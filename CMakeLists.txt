@@ -63,7 +63,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endif()
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Windows")
     target_sources(aereborn PRIVATE backend/wasapi_backend.cpp)
-    target_link_libraries(aereborn PRIVATE ole32 uuid cfgmgr32)
+    target_link_libraries(aereborn PRIVATE ole32 uuid cfgmgr32 winmm)
 endif()
 
 include(CTest)

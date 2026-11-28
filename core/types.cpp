@@ -2,8 +2,59 @@
 
 #include <algorithm>
 
+#if LINUX_OS_ENVIRONMENT || defined(__APPLE__)
+#include <pthread.h>
+#include <sched.h>
+#elif WINDOWS_OS_ENVIRONMENT
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <timeapi.h>
+#endif
+
 namespace aereborn
 {
+
+void configure_audio_thread(const char *name) noexcept
+{
+#if LINUX_OS_ENVIRONMENT || defined(__APPLE__)
+    const auto thread = pthread_self();
+#if LINUX_OS_ENVIRONMENT
+    pthread_setname_np(thread, name);
+    constexpr auto policy = SCHED_RR;
+    const auto priority = sched_get_priority_max(policy) - 1;
+#else
+    pthread_setname_np(name);
+    constexpr auto policy = SCHED_FIFO;
+    const auto priority = sched_get_priority_min(policy);
+#endif
+    if (priority >= 0)
+    {
+        sched_param params{};
+        params.sched_priority = priority;
+        pthread_setschedparam(thread, policy, &params);
+    }
+#elif WINDOWS_OS_ENVIRONMENT
+    (void)name;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
+    constexpr UINT timer_period_ms = 1;
+    struct TimerResolution
+    {
+        const bool requested = timeBeginPeriod(timer_period_ms) == TIMERR_NOERROR;
+
+        ~TimerResolution()
+        {
+            if (requested)
+                timeEndPeriod(timer_period_ms);
+        }
+    };
+    thread_local const TimerResolution timer_resolution{};
+#else
+    (void)name;
+#endif
+}
 
 void Buffer::resize(std::size_t channels, std::size_t capacity_frames)
 {

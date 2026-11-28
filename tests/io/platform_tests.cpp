@@ -14,11 +14,11 @@
 #endif
 #include <windows.h>
 #include <initguid.h>
-#include <functiondiscoverykeys_devpkey.h>
 #include <audioclient.h>
 #include <mmdeviceapi.h>
 #include <propidl.h>
 #include <propsys.h>
+#include <functiondiscoverykeys_devpkey.h>
 #include <wrl/client.h>
 #endif
 

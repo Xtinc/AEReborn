@@ -8,6 +8,11 @@
 namespace aereborn
 {
 
+/// @brief Request the platform's audio scheduling settings for the calling worker.
+/// @param name Null-terminated UTF-8 thread name of at most 15 bytes, used on Linux and macOS.
+/// @note A successful Windows timer resolution request is released when the thread exits.
+void configure_audio_thread(const char *name) noexcept;
+
 constexpr bool is_bandwidth(BandWidth bandwidth) noexcept
 {
     switch (bandwidth)

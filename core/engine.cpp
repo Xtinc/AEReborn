@@ -371,6 +371,9 @@ class Engine::Clock
         const auto interval = std::chrono::milliseconds(static_cast<std::uint32_t>(engine.period_));
         const auto first_deadline = std::chrono::steady_clock::now() + interval;
         thread_ = std::thread([this, &engine, interval, deadline = first_deadline]() mutable {
+#if WINDOWS_OS_ENVIRONMENT
+            configure_audio_thread(nullptr);
+#endif
             clock_engine = &engine;
             std::unique_lock<std::mutex> lock(mutex_);
             while (!changed_.wait_until(lock, deadline, [this] { return stopping_; }))
