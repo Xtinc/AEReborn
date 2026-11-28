@@ -147,6 +147,8 @@ void alsa_public_endpoints()
 
     AudioCenter audio;
     const DevConfig missing{"AERebornNoCard"};
+    const auto directions = AlsaBackend::probe_directions(AlsaBackend::normalize_device_name(missing.name, 0));
+    check(!directions.capture && !directions.playback, "An absent card exposes neither PCM direction");
     check(!audio.create_idev(missing) && AudioCenter::last_error() == RetCode::DEVLOST,
           "An absent bare card fails to open without recovery");
     check(static_cast<bool>(audio.create_odev(missing, DevFlags::RECOVERSOFT)), "The absent card can wait offline");
@@ -265,6 +267,8 @@ void wasapi_device(bool input, const std::wstring &id)
 {
     std::wstring friendly;
     auto config = device_config(id, friendly);
+    const auto endpoint_id = WasapiBackend::resolve_device_id(config.name, input);
+    check(!endpoint_id.empty(), "Resolve the configured endpoint ID without opening a stream");
     exercise_device(input, config, DevFlags::MEMCPY);
     AudioCenter audio;
     const auto wrong_direction = input ? audio.create_odev(config) : audio.create_idev(config);
@@ -279,7 +283,12 @@ void wasapi_device(bool input, const std::wstring &id)
     const auto named = create_named();
     check(named || AudioCenter::last_error() == RetCode::EPARAM, "A friendly name resolves or reports ambiguity");
     if (named)
+    {
+        check(WasapiBackend::resolve_device_id(config.name, input) == endpoint_id &&
+                  audio.dump_json().find("\"device\":\"" + endpoint_id + '"') != std::string::npos,
+              "The name lookup and the bound endpoint report the same ID");
         check(audio.remove(named) == RetCode::OK, "Release the endpoint resolved by name");
+    }
     if (friendly.size() > 1 && friendly.back() <= 0x7f)
     {
         friendly.pop_back();

@@ -176,7 +176,7 @@ AudioCenter::AudioCenter(BlockPeriod period)
 AudioCenter::~AudioCenter()
 {
     const auto shutdown = [this]() noexcept {
-        devices_->cancel_poll();
+        devices_->shutdown();
         graph_.reset();
         devices_.reset();
     };
@@ -191,6 +191,11 @@ NodeId AudioCenter::create_idev(const DevConfig &config, DevFlags flags)
 NodeId AudioCenter::create_odev(const DevConfig &config, DevFlags flags)
 {
     return dispatch(*commands_, [&] { return devices_->create_odev(config, flags); });
+}
+
+RetCode AudioCenter::set_device_callback(DeviceNotifyCallback callback, void *user_data)
+{
+    return call_status(*commands_, [&] { devices_->set_callback(callback, user_data); });
 }
 
 NodeId AudioCenter::create_iwav(const std::string &path, int repeat, std::chrono::microseconds io_period)
@@ -318,12 +323,18 @@ RetCode AudioCenter::remove(NodeId node)
 
 RetCode AudioCenter::commit()
 {
-    return call_status(*commands_, [&] { graph_->commit(); });
+    return call_status(*commands_, [&] {
+        graph_->commit();
+        devices_->publish_starts();
+    });
 }
 
 RetCode AudioCenter::start()
 {
-    return call_status(*commands_, [&] { graph_->start(); });
+    return call_status(*commands_, [&] {
+        graph_->start();
+        devices_->publish_starts();
+    });
 }
 
 RetCode AudioCenter::stop() noexcept

@@ -156,17 +156,26 @@ Result<Interface<IMMDevice>> find_friendly_name(IMMDeviceEnumerator &enumerator,
     return record_failure(failure, "WASAPI friendly name", HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
 }
 
-Result<Interface<IMMDevice>> resolve_device(IMMDeviceEnumerator &enumerator, const std::wstring &name,
+Result<Interface<IMMDevice>> resolve_device(const std::string &selection,
                                             EDataFlow direction, WasapiBackend::Failure &failure)
 {
+    const auto name = device_name(selection, failure);
+    if (!name)
+        return name.ret_code();
+    const auto enumerator = make_enumerator(failure);
+    if (!enumerator)
+        return enumerator.ret_code();
+
+    const auto &wide = name.value();
+    auto &devices = *enumerator.value();
     IMMDevice *device_ptr = nullptr;
-    const auto use_default = name.empty();
-    auto rc = use_default ? enumerator.GetDefaultAudioEndpoint(direction, eConsole, &device_ptr)
-                          : enumerator.GetDevice(name.c_str(), &device_ptr);
+    const auto use_default = wide.empty();
+    auto rc = use_default ? devices.GetDefaultAudioEndpoint(direction, eConsole, &device_ptr)
+                          : devices.GetDevice(wide.c_str(), &device_ptr);
     if (FAILED(rc))
     {
         if (!use_default && rc == HRESULT_FROM_WIN32(ERROR_NOT_FOUND))
-            return find_friendly_name(enumerator, name, direction, failure);
+            return find_friendly_name(devices, wide, direction, failure);
         return record_failure(failure, use_default ? "GetDefaultAudioEndpoint" : "GetDevice", rc);
     }
 
@@ -185,6 +194,15 @@ Result<Interface<IMMDevice>> resolve_device(IMMDeviceEnumerator &enumerator, con
     if (flow != direction)
         return record_failure(failure, "WASAPI endpoint direction", AUDCLNT_E_WRONG_ENDPOINT_TYPE);
     return device;
+}
+
+Result<std::unique_ptr<wchar_t, FreeComBuffer>> get_endpoint_id(IMMDevice &device, WasapiBackend::Failure &failure) noexcept
+{
+    LPWSTR id = nullptr;
+    const auto rc = device.GetId(&id);
+    if (FAILED(rc))
+        return record_failure(failure, "IMMDevice::GetId", rc);
+    return std::unique_ptr<wchar_t, FreeComBuffer>(id);
 }
 
 Result<Interface<IAudioClient>> activate(IMMDevice &device, WasapiBackend::Failure &failure) noexcept
@@ -249,6 +267,38 @@ Result<UINT32> initialize(IAudioClient &client, const WAVEFORMATEX &format, Wasa
 
 } // namespace
 
+std::string WasapiBackend::utf8_id(const wchar_t *id)
+{
+    if (!id)
+        return {};
+    const auto size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, id, -1, nullptr, 0, nullptr, nullptr);
+    if (size <= 1)
+        return {};
+    std::string result(static_cast<std::size_t>(size), '\0');
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, id, -1, &result[0], size, nullptr, nullptr))
+        return {};
+    result.pop_back();
+    return result;
+}
+
+std::string WasapiBackend::endpoint_id() const
+{
+    return utf8_id(device_id_.c_str());
+}
+
+std::string WasapiBackend::resolve_device_id(const std::string &name, bool capture)
+{
+    const ComApartment com(COINIT_APARTMENTTHREADED);
+    if (FAILED(com.result) && com.result != RPC_E_CHANGED_MODE)
+        return {};
+    Failure failure;
+    const auto device = resolve_device(name, capture ? eCapture : eRender, failure);
+    if (!device)
+        return {};
+    const auto id = get_endpoint_id(*device.value(), failure);
+    return id ? utf8_id(id.value().get()) : std::string{};
+}
+
 Result<PortSpec> WasapiBackend::on_open(bool capture, PortSpec logical, std::chrono::microseconds period)
 {
     failure_ = {};
@@ -256,26 +306,18 @@ Result<PortSpec> WasapiBackend::on_open(bool capture, PortSpec logical, std::chr
     if (FAILED(com.result) && com.result != RPC_E_CHANGED_MODE)
         return record_failure(failure_, "CoInitializeEx", com.result);
 
-    const auto name = device_name(device_, failure_);
-    if (!name)
-        return name.ret_code();
-    const auto enumerator = make_enumerator(failure_);
-    if (!enumerator)
-        return enumerator.ret_code();
-    const auto device = resolve_device(*enumerator.value(), name.value(), capture ? eCapture : eRender, failure_);
+    const auto device = resolve_device(device_, capture ? eCapture : eRender, failure_);
     if (!device)
         return device.ret_code();
-    LPWSTR id_ptr = nullptr;
-    auto rc = device.value()->GetId(&id_ptr);
-    if (FAILED(rc))
-        return record_failure(failure_, "IMMDevice::GetId", rc);
-    const std::unique_ptr<wchar_t, FreeComBuffer> id(id_ptr);
+    const auto id = get_endpoint_id(*device.value(), failure_);
+    if (!id)
+        return id.ret_code();
 
     const auto probe = activate(*device.value(), failure_);
     if (!probe)
         return probe.ret_code();
     WAVEFORMATEX *format_ptr = nullptr;
-    rc = probe.value()->GetMixFormat(&format_ptr);
+    const auto rc = probe.value()->GetMixFormat(&format_ptr);
     if (FAILED(rc))
         return record_failure(failure_, "IAudioClient::GetMixFormat", rc);
     const std::unique_ptr<WAVEFORMATEX, FreeComBuffer> format(format_ptr);
@@ -310,7 +352,7 @@ Result<PortSpec> WasapiBackend::on_open(bool capture, PortSpec logical, std::chr
     static_assert(sizeof(WAVEFORMATEXTENSIBLE) == 40, "Unexpected WAVEFORMATEXTENSIBLE layout");
     format_.fill(0);
     std::memcpy(format_.data(), format.get(), sizeof(*format) + format->cbSize);
-    device_id_.assign(id.get());
+    device_id_.assign(id.value().get());
     packet_ = std::move(packet);
     ready_ = ready.release();
     cancelled_ = cancelled.release();

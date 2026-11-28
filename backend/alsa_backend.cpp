@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <limits>
 #include <memory>
+#include <new>
 #include <utility>
 
 namespace aereborn
@@ -19,7 +20,9 @@ RetCode alsa_error(int error) noexcept
     return error == -ENODEV || error == -ENXIO || error == -ENOENT ? RetCode::DEVLOST : RetCode::IOFAILED;
 }
 
-std::string normalize_device_name(std::string card, unsigned int device)
+} // namespace
+
+std::string AlsaBackend::normalize_device_name(std::string card, unsigned int device)
 {
     if (card.empty())
         return "default";
@@ -28,7 +31,28 @@ std::string normalize_device_name(std::string card, unsigned int device)
     return "hw:CARD=" + card + ",DEV=" + std::to_string(device);
 }
 
-} // namespace
+AlsaBackend::PcmDirections AlsaBackend::probe_directions(const std::string &pcm_name) noexcept
+try
+{
+    const auto control_name = pcm_name.substr(0, pcm_name.rfind(",DEV="));
+    snd_ctl_t *handle = nullptr;
+    if (snd_ctl_open(&handle, control_name.c_str(), SND_CTL_NONBLOCK) < 0)
+        return {};
+    const std::unique_ptr<snd_ctl_t, decltype(&snd_ctl_close)> control(handle, snd_ctl_close);
+    const auto supports = [&](snd_pcm_stream_t stream) {
+        snd_pcm_info_t *info;
+        snd_pcm_info_alloca(&info);
+        snd_pcm_info_set_device(info, 0);
+        snd_pcm_info_set_subdevice(info, 0);
+        snd_pcm_info_set_stream(info, stream);
+        return snd_ctl_pcm_info(control.get(), info) == 0;
+    };
+    return {supports(SND_PCM_STREAM_CAPTURE), supports(SND_PCM_STREAM_PLAYBACK)};
+}
+catch (const std::bad_alloc &)
+{
+    return {};
+}
 
 AlsaBackend::AlsaBackend(std::string card, unsigned int device, bool use_mmap, bool fail_on_timeout)
     : ActiveBackend(true, fail_on_timeout), device_(normalize_device_name(std::move(card), device)), use_mmap_(use_mmap)

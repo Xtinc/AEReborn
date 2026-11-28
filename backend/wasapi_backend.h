@@ -44,6 +44,17 @@ class WasapiBackend final : public ActiveBackend
     /// @note Call on the control thread, serialized with bind(), start(), stop(), and unbind().
     Failure last_failure() const noexcept { return running() ? Failure{} : failure_; }
 
+    /// @brief Return the UTF-8 ID of the endpoint obtained during bind().
+    /// @note Call on the control thread, serialized with bind() and unbind().
+    std::string endpoint_id() const;
+
+    /// @brief Resolve a configured name using the same rules as bind(), without opening an audio stream.
+    /// @return The UTF-8 endpoint ID, or an empty string if the name cannot be resolved.
+    static std::string resolve_device_id(const std::string &name, bool capture);
+
+    /// @brief Convert a native WASAPI endpoint ID to UTF-8. Return empty for a missing or invalid ID.
+    static std::string utf8_id(const wchar_t *id);
+
   private:
     Result<PortSpec> on_open(bool capture, PortSpec logical, std::chrono::microseconds period) override;
     RetCode on_start() noexcept override;

@@ -17,6 +17,7 @@ struct DeviceStatus
 {
     const char *state = nullptr;
     RetCode error;
+    const char *device = nullptr; ///< Borrowed active or last configured hardware name.
 };
 
 struct ConfiguredNode

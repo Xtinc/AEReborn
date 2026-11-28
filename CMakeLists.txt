@@ -28,6 +28,7 @@ add_library(aereborn STATIC
     diag/inspect.cpp
     app/audio_center.cpp
     app/channel_map.cpp
+    app/device_monitor.cpp
     app/device_service.cpp
     app/graph_service.cpp
 )
@@ -47,12 +48,22 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(aereborn PRIVATE ALSA::ALSA)
         target_compile_definitions(aereborn PUBLIC AEREBORN_HAS_ALSA=1)
         message(STATUS "AEReborn found the ALSA library at ${ALSA_LIBRARY}")
+        find_path(UDEV_INCLUDE_DIR NAMES libudev.h)
+        find_library(UDEV_LIBRARY NAMES udev)
+        if(UDEV_INCLUDE_DIR AND UDEV_LIBRARY)
+            target_include_directories(aereborn PRIVATE "${UDEV_INCLUDE_DIR}")
+            target_link_libraries(aereborn PRIVATE "${UDEV_LIBRARY}")
+            target_compile_definitions(aereborn PRIVATE AEREBORN_HAS_UDEV=1)
+            message(STATUS "AEReborn enabled Linux device monitoring with ${UDEV_LIBRARY}")
+        else()
+            message(STATUS "AEReborn skipped Linux device monitoring because the libudev development files were not found")
+        endif()
     else()
         message(STATUS "AEReborn skipped ALSA because its development library or headers were not found")
     endif()
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Windows")
     target_sources(aereborn PRIVATE backend/wasapi_backend.cpp)
-    target_link_libraries(aereborn PRIVATE ole32 uuid)
+    target_link_libraries(aereborn PRIVATE ole32 uuid cfgmgr32)
 endif()
 
 include(CTest)

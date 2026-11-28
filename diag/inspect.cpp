@@ -165,6 +165,11 @@ void write_json_node(std::ostream &out, const ConfiguredNode &entry, bool in_pla
         write_json_string(out, entry.device.state);
         out << ",\"error\":";
         write_json_string(out, error_code_name(entry.device.error.code()));
+        if (entry.device.device && entry.device.device[0] != '\0')
+        {
+            out << ",\"device\":";
+            write_json_string(out, entry.device.device);
+        }
         out << '}';
     }
     out << '}';

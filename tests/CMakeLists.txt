@@ -30,11 +30,14 @@ foreach(case channel_map wav_routing_and_conversion live_control_and_cleanup con
     set_tests_properties(public.audio_center_${case} PROPERTIES LABELS public TIMEOUT 20)
 endforeach()
 
-set(device_tests device_parameters)
+set(device_tests device_parameters device_usb_slots)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ALSA_FOUND)
-    list(APPEND device_tests device_offline_recovery device_periodic_reset device_manual_restart)
+    list(APPEND device_tests device_offline_recovery device_callback_registration device_manual_restart)
 endif()
 aereborn_test_group(public device_recovery.cpp aereborn::aereborn ${device_tests})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ALSA_FOUND AND UDEV_INCLUDE_DIR AND UDEV_LIBRARY)
+    target_compile_definitions(aereborn_public_device_recovery PRIVATE AEREBORN_HAS_UDEV=1)
+endif()
 
 aereborn_test_group(bus wave_tests.cpp aereborn_test_plugins
     four_channel_song_archive repeated_tracks_and_segments three_output_specs)
@@ -67,6 +70,14 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ALSA_FOUND)
     aereborn_test_group(io platform_tests.cpp aereborn::aereborn
         alsa_interleaved alsa_prefer_mmap alsa_public_endpoints alsa_capture alsa_playback)
     set_property(TEST io.alsa_capture io.alsa_playback APPEND PROPERTY LABELS hardware)
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Windows" OR
+   (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ALSA_FOUND AND UDEV_INCLUDE_DIR AND UDEV_LIBRARY))
+    add_executable(aereborn_io_usb_hotplug_hardware io/usb_hotplug_hardware.cpp)
+    target_link_libraries(aereborn_io_usb_hotplug_hardware PRIVATE aereborn::aereborn)
+    target_include_directories(aereborn_io_usb_hotplug_hardware PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME io.usb_hotplug_hardware COMMAND aereborn_io_usb_hotplug_hardware)
+    set_tests_properties(io.usb_hotplug_hardware PROPERTIES LABELS "io;hardware" TIMEOUT 85 SKIP_RETURN_CODE 77)
 endif()
 aereborn_test_group(regression allocation_tests.cpp aereborn::aereborn
     commit_allocation_rollback backend_allocation_rollback command_queue_timer_allocation_rollback

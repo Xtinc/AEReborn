@@ -37,6 +37,19 @@ class AlsaBackend final : public ActiveBackend
         unbind();
     }
 
+    /// @brief Return the ALSA PCM name used for a configured card and device index.
+    static std::string normalize_device_name(std::string card, unsigned int device);
+
+    struct PcmDirections
+    {
+        bool capture = false;
+        bool playback = false;
+    };
+
+    /// @brief Query PCM device zero through the control interface without opening a stream.
+    /// @param pcm_name The hardware event name in hw:CARD=<card>,DEV=0 form.
+    static PcmDirections probe_directions(const std::string &pcm_name) noexcept;
+
   private:
     Result<PortSpec> on_open(bool capture, PortSpec logical, std::chrono::microseconds period) override;
     RetCode on_start() noexcept override;

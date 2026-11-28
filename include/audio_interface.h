@@ -16,13 +16,14 @@ class CommandQueue;
 class GraphService;
 class DeviceService;
 
-/// @brief Hardware endpoint options. RECOVERSOFT and RECOVERHARD are mutually exclusive.
+/// @brief Hardware endpoint options. RECOVERSOFT, RECOVERHARD, and HOTPLUG are mutually exclusive.
 enum class DevFlags : std::uint32_t
 {
     NONE        = 0,       ///< No options enabled.
     RECOVERSOFT = 1u << 0, ///< Wait for unavailable devices and retry I/O failures. Keep running on timeouts.
     RECOVERHARD = 1u << 1, ///< Also recover on timeouts and reopen periodically.
-    MEMCPY      = 1u << 2  ///< Force ALSA RW_INTERLEAVED. Accepted and ignored on Windows.
+    MEMCPY      = 1u << 2, ///< Force ALSA RW_INTERLEAVED. Accepted and ignored on Windows.
+    HOTPLUG     = 1u << 3  ///< Dynamic USB audio slot. The most recently inserted compatible device takes over.
 };
 
 constexpr DevFlags operator|(DevFlags lhs, DevFlags rhs) noexcept
@@ -45,6 +46,8 @@ constexpr bool has_flag(DevFlags flags, DevFlags flag) noexcept
 /// @note Empty name or "default" selects the system default. ALSA passes names containing ':' through
 ///       and expands a bare card name to hw:CARD=<name>,DEV=<device>. WASAPI accepts an endpoint ID
 ///       or a UTF-8 friendly name and ignores device.
+/// @note With HOTPLUG, an empty name waits for a USB arrival. A nonempty name selects a previously
+///       known device. "default" is invalid for a USB slot.
 /// @note The backend negotiates sample format and rate. The opened stream must accept exactly channels.
 ///       ALSA hw: applies that constraint to the hardware. ALSA PCM plugins can convert below the stream.
 struct DevConfig
@@ -55,6 +58,16 @@ struct DevConfig
     BlockPeriod period = BlockPeriod::INR_10MS; ///< Device batch and queue budget in milliseconds.
     std::size_t channels = 2;
 };
+
+/// @brief Notify hardware endpoint status changes on AudioCenter's control thread.
+/// @param node Logical hardware endpoint handle.
+/// @param device Active, configured, or last device name. USB arrivals supply the ALSA hardware
+///               name or the UTF-8 WASAPI endpoint ID. Never null and borrowed only for this call.
+/// @param online Whether the hardware is open and running.
+/// @param error OK when online, or the reason for going offline.
+/// @param user_data Caller pointer passed to set_device_callback().
+/// @note Return promptly without throwing or calling AudioCenter control methods.
+using DeviceNotifyCallback = void (*)(NodeId node, const char *device, bool online, RetCode error, void *user_data);
 
 /// @brief Build a weighted channel map for AudioCenter::create_matrix().
 /// @note Indices are zero-based and follow the direction from input to output.
@@ -126,7 +139,7 @@ class AudioCenter
 {
   public:
     /// @brief Construct a graph with the given software clock period.
-    /// @throws std::runtime_error If the period is unsupported or the control thread cannot start.
+    /// @throws std::runtime_error If the period is unsupported or a thread cannot start.
     explicit AudioCenter(BlockPeriod period = BlockPeriod::INR_10MS);
 
     /// @brief Unbind all endpoints, finalize recordings, and stop the software clock.
@@ -141,6 +154,10 @@ class AudioCenter
     /// @return A node handle, or an empty handle on failure. See last_error().
     /// @note With recovery enabled, a device that fails with DEVLOST or IOFAILED can start offline.
     ///       The endpoint supplies silence while offline and retries while in the running plan.
+    /// @note At most one HOTPLUG capture slot per center. A duplicate returns BUSY. An empty slot
+    ///       waits for USB events. A saved name is opened at creation and can wait on DEVLOST or IOFAILED.
+    ///       If the system device subscription is unavailable, creation fails with IOFAILED.
+    ///       Invalid flag combinations and HOTPLUG with "default" return EPARAM.
     NodeId create_idev(const DevConfig &config = {}, DevFlags flags = DevFlags::NONE);
 
     /// @brief Create a hardware playback endpoint with an F32P graph input.
@@ -149,7 +166,14 @@ class AudioCenter
     /// @return A node handle, or an empty handle on failure. See last_error().
     /// @note With recovery enabled, a device that fails with DEVLOST or IOFAILED can start offline.
     ///       The endpoint discards input while offline and retries while in the running plan.
+    /// @note At most one HOTPLUG playback slot per center. Device selection follows create_idev().
     NodeId create_odev(const DevConfig &config = {}, DevFlags flags = DevFlags::NONE);
+
+    /// @brief Register, replace, or clear the hardware device status callback (pass nullptr to clear).
+    /// @note Reports successful starts, reconnects, and switches, and runtime device failures.
+    ///       Planned stops, pauses, removals, and destruction emit no offline notification.
+    ///       On success the previous callback and user_data are no longer used.
+    RetCode set_device_callback(DeviceNotifyCallback callback, void *user_data = nullptr);
 
     /// @brief Probe an existing WAV file and create a source for its sample rate and channels.
     /// @param repeat Zero plays once, a positive value adds passes, and a negative value loops.
