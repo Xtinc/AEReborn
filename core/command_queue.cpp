@@ -74,6 +74,22 @@ bool CommandQueue::post(Task task)
     return true;
 }
 
+void CommandQueue::submit_sync(SyncTask &task)
+{
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (stopping_)
+        throw Error(RetCode::ESTATE);
+
+    task.preceding_posts = queue_.size();
+    if (sync_tail_)
+        sync_tail_->next = &task;
+    else
+        sync_head_ = &task;
+    sync_tail_ = &task;
+    cv_.notify_one();
+    sync_cv_.wait(lock, [&] { return task.done; });
+}
+
 CommandQueue::TimerId CommandQueue::post_after(Duration delay, Task task)
 {
     return add_timer(delay < Duration::zero() ? Duration::zero() : delay, Duration::zero(), std::move(task));
@@ -147,6 +163,29 @@ std::vector<CommandQueue::Timer>::iterator CommandQueue::earliest_timer() noexce
     });
 }
 
+void CommandQueue::run_batch(std::vector<Task> &batch, SyncTask *sync) noexcept
+{
+    std::size_t posted = 0;
+    while (sync)
+    {
+        // The count is relative to this snapshot of the asynchronous queue.
+        while (posted < sync->preceding_posts)
+            run_nothrow(batch[posted++]);
+
+        auto *task = sync;
+        sync = task->next;
+        task->run();
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            task->done = true;
+        }
+        sync_cv_.notify_all();
+    }
+    while (posted < batch.size())
+        run_nothrow(batch[posted++]);
+    batch.clear();
+}
+
 void CommandQueue::run() noexcept
 {
     current_queue = this;
@@ -161,23 +200,21 @@ void CommandQueue::run() noexcept
     for (;;)
     {
         Timer due{};
+        SyncTask *sync = nullptr;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             for (;;)
             {
-                if (stopping_)
+                const bool has_commands = !queue_.empty() || sync_head_;
+                if (stopping_ && !has_commands)
                 {
-                    batch.swap(queue_);
-                    if (batch.empty())
-                    {
-                        dropped_timers.swap(timers_);
-                        on_stop.swap(on_stop_);
-                    }
+                    dropped_timers.swap(timers_);
+                    on_stop.swap(on_stop_);
                     break;
                 }
 
                 // Give a due timer a turn after each immediate batch.
-                const auto timer = after_batch || queue_.empty() ? earliest_timer() : timers_.end();
+                const auto timer = !stopping_ && (after_batch || !has_commands) ? earliest_timer() : timers_.end();
                 if (timer != timers_.end() && timer->deadline <= Clock::now())
                 {
                     due.id = timer->id;
@@ -188,9 +225,11 @@ void CommandQueue::run() noexcept
                     break;
                 }
 
-                if (!queue_.empty())
+                if (has_commands)
                 {
                     batch.swap(queue_);
+                    sync = sync_head_;
+                    sync_head_ = sync_tail_ = nullptr;
                     break;
                 }
 
@@ -204,11 +243,9 @@ void CommandQueue::run() noexcept
             }
         }
 
-        if (!batch.empty())
+        if (!batch.empty() || sync)
         {
-            for (auto &task : batch)
-                run_nothrow(task);
-            batch.clear();
+            run_batch(batch, sync);
             after_batch = true;
             continue;
         }

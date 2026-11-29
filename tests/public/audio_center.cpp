@@ -10,6 +10,7 @@
 #include <iterator>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 namespace
@@ -20,11 +21,9 @@ using namespace aereborn::test;
 using namespace std::chrono_literals;
 using Bytes = std::vector<unsigned char>;
 
-void expect(RetCode actual, RetCode expected = RetCode::OK)
-{
-    if (actual != expected)
-        throw std::runtime_error(std::string("Expected ") + expected.what() + ", got " + actual.what());
-}
+static_assert(!std::is_default_constructible<ChannelMap>::value, "Channel maps require dimensions");
+static_assert(noexcept(std::declval<AudioCenter &>().push({}, nullptr, 0)), "Push cannot throw");
+static_assert(noexcept(std::declval<AudioCenter &>().pull({}, nullptr, 0)), "Pull cannot throw");
 
 Bytes read_file(const std::string &path)
 {
@@ -239,36 +238,34 @@ std::size_t queue_counter(const std::string &entry, const char *name)
 
 void callback_parameters()
 {
+    expect_error(RetCode::EPARAM, [] { AudioCenter invalid(static_cast<BlockPeriod>(3)); });
     AudioCenter audio;
     const AudioCallback ignore = [](const void *, void *, std::size_t, PortSpec, void *) {};
     using Factory = NodeId (AudioCenter::*)(PortSpec, AudioCallback, void *, std::chrono::microseconds);
     for (Factory create : {&AudioCenter::create_icallback, &AudioCenter::create_ocallback})
     {
-        expect(audio.commit());
+        audio.commit();
         const auto before = audio.dump_json();
         for (const auto spec : {PortSpec{}, stereo_planar, PortSpec{BandWidth::Full, 0, SampleFormat::S16LE},
                                 PortSpec{BandWidth::Full, 2, static_cast<SampleFormat>(100)}})
         {
-            check(!(audio.*create)(spec, ignore, nullptr, 10ms), "Reject an invalid PCM specification");
-            expect(AudioCenter::last_error(), RetCode::EPARAM);
+            expect_error(RetCode::EPARAM, [&] { (audio.*create)(spec, ignore, nullptr, 10ms); });
         }
-        check(!(audio.*create)(stereo_pcm, nullptr, nullptr, 10ms), "Reject a null callback");
-        expect(AudioCenter::last_error(), RetCode::EPARAM);
+        expect_error(RetCode::EPARAM, [&] { (audio.*create)(stereo_pcm, nullptr, nullptr, 10ms); });
         for (const auto period : {-1us, 0us, 20us})
         {
-            check(!(audio.*create)(stereo_pcm, ignore, nullptr, period), "Reject periods below one frame");
-            expect(AudioCenter::last_error(), RetCode::EPARAM);
+            expect_error(RetCode::EPARAM, [&] { (audio.*create)(stereo_pcm, ignore, nullptr, period); });
         }
-        check(!(audio.*create)(stereo_pcm, ignore, nullptr, std::chrono::microseconds::max()),
-              "Reject a period that exceeds queue capacity");
-        expect(AudioCenter::last_error(), RetCode::TOOLARGE);
+        expect_error(RetCode::TOOLARGE, [&] {
+            (audio.*create)(stereo_pcm, ignore, nullptr, std::chrono::microseconds::max());
+        });
         check(audio.dump_json() == before, "Rejected callback parameters leave the graph unchanged");
         for (const auto format : {SampleFormat::S16LE, SampleFormat::S24_3LE, SampleFormat::S24LE,
                                  SampleFormat::S32LE, SampleFormat::F32LE})
         {
             const auto id = (audio.*create)({BandWidth::Full, 2, format}, ignore, nullptr, 21us);
             check(static_cast<bool>(id), "Accept each interleaved format at the first whole-frame period");
-            expect(audio.remove(id));
+            audio.remove(id);
         }
     }
 }
@@ -290,15 +287,15 @@ void callback_mix_and_diagnostics()
     const auto wav_sink = audio.create_owav(archive);
     check(user && wave && mix && swap && callback && wav_sink, "Create the callback and WAV mix graph");
     check(audio.output_spec(user) == stereo_planar, "The callback source exposes planar float32 to the graph");
-    expect(audio.connect(user, mix[0]));
-    expect(audio.connect(wave, mix[1]));
-    expect(audio.connect(mix, swap));
-    expect(audio.connect(swap, callback));
-    expect(audio.connect(swap, wav_sink));
+    audio.connect(user, mix[0]);
+    audio.connect(wave, mix[1]);
+    audio.connect(mix, swap);
+    audio.connect(swap, callback);
+    audio.connect(swap, wav_sink);
     const auto stopped = audio.dump_json();
     for (const auto id : {user, callback})
         check(stopped.find(backend_state(id, "Stopped")) != std::string::npos, "New callbacks are stopped");
-    expect(audio.start());
+    audio.start();
     const auto first_steady_frame = sink.wait_for_levels(0, 4096, 12288);
     const auto snapshot = audio.dump_json();
     for (const auto &prefix : {std::string("{\"type\":\"UsrCapture\",") + backend_state(user, "Running"),
@@ -317,8 +314,8 @@ void callback_mix_and_diagnostics()
               "Callback diagnostics show a bounded queue");
         queue_counter(entry, id == user ? "underrun" : "overflow");
     }
-    expect(audio.stop());
-    expect(audio.remove(wav_sink));
+    audio.stop();
+    audio.remove(wav_sink);
     check(source.valid && sink.valid, "Both callbacks have the declared thread and buffer contract");
     const auto recorded = read_s16(archive, 48000, 2);
     constexpr std::size_t frame_bytes = 4;
@@ -346,17 +343,17 @@ void callback_explicit_conversion()
     const auto down = audio.create_convert(stereo_planar, cd_stereo);
     const auto callback = audio.create_ocallback(cd_pcm, CallbackSink::receive, &sink);
     check(user && matrix && up && mix && down && callback, "Create the explicit channel and rate conversion graph");
-    expect(audio.connect(user, up), RetCode::INVFMT);
-    expect(audio.connect(matrix, mix), RetCode::INVFMT);
-    expect(audio.connect(mix, callback), RetCode::INVFMT);
-    expect(audio.connect(user, matrix));
-    expect(audio.connect(matrix, up));
-    expect(audio.connect(up, mix));
-    expect(audio.connect(mix, down));
-    expect(audio.connect(down, callback));
-    expect(audio.start());
+    expect_error(RetCode::INVFMT, [&] { audio.connect(user, up); });
+    expect_error(RetCode::INVFMT, [&] { audio.connect(matrix, mix); });
+    expect_error(RetCode::INVFMT, [&] { audio.connect(mix, callback); });
+    audio.connect(user, matrix);
+    audio.connect(matrix, up);
+    audio.connect(up, mix);
+    audio.connect(mix, down);
+    audio.connect(down, callback);
+    audio.start();
     sink.wait_for_levels(0, 6144, -3072, 1);
-    expect(audio.stop());
+    audio.stop();
     check(source.valid && sink.valid, "Conversion keeps each callback's original PCM specification");
 }
 
@@ -373,26 +370,26 @@ void callback_live_control()
     const auto mix = audio.create_mixer(BandWidth::Full, 2, 2);
     const auto callback = audio.create_ocallback(stereo_pcm, CallbackSink::receive, &sink);
     check(high && normal && mix && callback, "Create the priority graph");
-    expect(audio.connect(normal, mix[1]));
-    expect(audio.connect(mix, callback));
-    expect(audio.set_high_priority(mix[0], true));
-    expect(audio.start());
+    audio.connect(normal, mix[1]);
+    audio.connect(mix, callback);
+    audio.set_high_priority(mix[0], true);
+    audio.start();
     sink.wait_for_levels(0, 8192, 8192);
     check(source.calls == 0, "An unconnected callback source has no worker in the plan");
-    expect(audio.connect(high, mix[0]));
-    expect(audio.commit());
+    audio.connect(high, mix[0]);
+    audio.commit();
     wait_for([&] { return source.calls > 0; }, "The committed callback source starts");
     sink.wait_for_levels(sink.delivered, 0, 0);
-    expect(audio.set_paused(high, true));
-    expect(audio.commit());
+    audio.set_paused(high, true);
+    audio.commit();
     const auto paused = source.calls.load();
     sink.wait_for_levels(sink.delivered, 8192, 8192);
     check(source.calls == paused, "Committed pause joins the source and releases high-priority suppression");
-    expect(audio.set_paused(high, false));
-    expect(audio.commit());
+    audio.set_paused(high, false);
+    audio.commit();
     wait_for([&] { return source.calls > paused; }, "The resumed source starts again");
     sink.wait_for_levels(sink.delivered, 0, 0);
-    expect(audio.remove(high));
+    audio.remove(high);
     const auto removed = source.calls.load();
     sink.wait_for_levels(sink.delivered, 8192, 8192);
     check(source.calls == removed && source.valid && sink.valid, "Removal joins the source during playback");
@@ -418,15 +415,15 @@ void callback_isolation_and_drain()
     CallbackSource source{stereo_pcm, 480, {4096, -4096}};
     CallbackSink fast(stereo_pcm, 480);
     SlowSink slow;
-    std::future<RetCode> pause;
+    std::future<void> pause;
     AudioCenter audio;
     const auto user = audio.create_icallback(stereo_pcm, CallbackSource::fill, &source);
     const auto fast_sink = audio.create_ocallback(stereo_pcm, CallbackSink::receive, &fast);
     const auto slow_sink = audio.create_ocallback(stereo_pcm, SlowSink::receive, &slow, 7ms);
     check(user && fast_sink && slow_sink, "Create two independent playback workers");
-    expect(audio.connect(user, fast_sink));
-    expect(audio.connect(user, slow_sink));
-    expect(audio.start());
+    audio.connect(user, fast_sink);
+    audio.connect(user, slow_sink);
+    audio.start();
     wait_for([&] { return slow.entered.load(); }, "The slow output callback is blocked in its first batch");
     const auto before = tick(audio);
     fast.wait_for_levels(fast.delivered, 4096, -4096);
@@ -438,26 +435,26 @@ void callback_isolation_and_drain()
     check(tick(audio) > before && slow.sink.delivered == 0 && queued == queue_counter(slow_entry, "capacity") &&
               queue_counter(endpoint_entry(snapshot, fast_sink), "overflow") == 0,
           "The clock and fast branch continue while the slow queue remains full");
-    expect(audio.set_paused(slow_sink, true));
-    expect(audio.disconnect(user, fast_sink));
-    pause = std::async(std::launch::async, [&] { return audio.commit(); });
+    audio.set_paused(slow_sink, true);
+    audio.disconnect(user, fast_sink);
+    pause = std::async(std::launch::async, [&] { audio.commit(); });
     // Silence on the fast branch proves the new plan is active before the slow worker resumes.
     fast.wait_for_levels(fast.delivered, 0, 0);
     slow.release.set_value();
-    expect(pause.get());
+    pause.get();
     check(source.valid && fast.valid && slow.sink.valid && slow.sink.delivered == 336 + queued &&
               slow.sink.last_batch == queued % 336 && slow.sink.last_batch > 0,
           "Pause returns after the in-flight batch and every queued frame, including the short tail");
-    expect(audio.stop());
+    audio.stop();
 
     CallbackSink tail(stereo_pcm, 480000);
     AudioCenter draining;
     check(static_cast<bool>(draining.create_ocallback(stereo_pcm, CallbackSink::receive, &tail, 10s)),
           "Create a sink whose batch exceeds the test run");
-    expect(draining.start());
+    draining.start();
     advance(draining, 3);
     check(tail.calls == 0, "Steady playback waits for a full batch");
-    expect(draining.stop());
+    draining.stop();
     check(tail.calls == 1 && tail.valid && tail.last_batch == tail.delivered &&
               tail.last_batch >= 960 && tail.last_batch < tail.batch_frames && !has_signal(tail.samples),
           "Stop joins the worker after delivering a single short batch of queued silence");
@@ -471,21 +468,18 @@ void push_pull_parameters()
         for (const auto spec : {stereo_planar, PortSpec{BandWidth::Unknown, 2, SampleFormat::S16LE},
                                 PortSpec{BandWidth::Full, 0, SampleFormat::S16LE}})
         {
-            check(!(audio.*create)(spec, 10ms), "Reject an invalid interleaved PCM specification");
-            expect(AudioCenter::last_error(), RetCode::EPARAM);
+            expect_error(RetCode::EPARAM, [&] { (audio.*create)(spec, 10ms); });
         }
         for (const auto period : {-1us, 0us, 20us})
         {
-            check(!(audio.*create)(stereo_pcm, period), "Reject a period shorter than one frame");
-            expect(AudioCenter::last_error(), RetCode::EPARAM);
+            expect_error(RetCode::EPARAM, [&] { (audio.*create)(stereo_pcm, period); });
         }
-        check(!(audio.*create)(stereo_pcm, std::chrono::microseconds::max()), "Reject an oversized queue");
-        expect(AudioCenter::last_error(), RetCode::TOOLARGE);
+        expect_error(RetCode::TOOLARGE, [&] { (audio.*create)(stereo_pcm, std::chrono::microseconds::max()); });
         for (const auto format : {SampleFormat::S24LE, SampleFormat::S32LE})
         {
             const auto node = (audio.*create)({BandWidth::Full, 2, format}, 21us);
             check(static_cast<bool>(node), "Accept PCM in four-byte slots at the minimum valid period");
-            expect(audio.remove(node));
+            audio.remove(node);
         }
     }
 
@@ -497,32 +491,30 @@ void push_pull_parameters()
     check(source && sink && mixer && wav, "Create the nodes used by the error checks");
     check(audio.output_spec(source) == stereo_planar, "A push source exposes the matching F32P graph port");
     unsigned char pcm[4]{};
-    const auto verify = [&](NodeId push_id, NodeId pull_id, unsigned char *data, std::size_t frames, RetCode error) {
+    const auto verify = [&](NodeId push_id, NodeId pull_id, unsigned char *data, std::size_t frames) {
         check(audio.push(push_id, data, frames) == 0, "Push returns zero frames");
-        expect(AudioCenter::last_error(), error);
         check(audio.pull(pull_id, data, frames) == 0, "Pull returns zero frames");
-        expect(AudioCenter::last_error(), error);
     };
-    verify(source[1], sink[1], pcm, 1, RetCode::EPORT);
-    verify({}, {}, pcm, 1, RetCode::ENODE);
-    verify(sink, source, pcm, 1, RetCode::ETYPE);
-    verify(mixer, wav, pcm, 1, RetCode::ETYPE);
-    verify(source, sink, nullptr, 1, RetCode::EPARAM);
-    verify(source, sink, pcm, std::numeric_limits<std::size_t>::max() / sizeof(pcm) + 1, RetCode::TOOLARGE);
-    verify(source, sink, nullptr, 0, RetCode::ESTATE);
-    expect(audio.connect(source, sink));
-    expect(audio.start());
-    verify(source, sink, nullptr, 0, RetCode::OK);
+    verify(source, sink, pcm, 1);
+    audio.connect(source, sink);
+    audio.start();
+    verify(source[1], sink[1], pcm, 1);
+    verify({}, {}, pcm, 1);
+    verify(sink, source, pcm, 1);
+    verify(mixer, wav, pcm, 1);
+    verify(source, sink, nullptr, 1);
+    verify(source, sink, pcm, std::numeric_limits<std::size_t>::max() / sizeof(pcm) + 1);
+    verify(source, sink, nullptr, 0);
     advance(audio, 2);
     check(queue_counter(endpoint_entry(audio.dump_json(), sink), "frames") > 0, "Playback queues frames before pause");
-    expect(audio.set_paused(source, true));
-    expect(audio.set_paused(sink, true));
-    expect(audio.commit());
-    verify(source, sink, pcm, 1, RetCode::ESTATE);
+    audio.set_paused(source, true);
+    audio.set_paused(sink, true);
+    audio.commit();
+    verify(source, sink, pcm, 1);
     check(queue_counter(endpoint_entry(audio.dump_json(), sink), "frames") == 0, "Pause discards the playback queue");
-    expect(audio.remove(source));
-    expect(audio.remove(sink));
-    verify(source, sink, pcm, 1, RetCode::ENODE);
+    audio.remove(source);
+    audio.remove(sink);
+    verify(source, sink, pcm, 1);
 }
 
 void push_pull_pcm()
@@ -553,14 +545,12 @@ void push_pull_pcm()
         const auto swap = audio.create_matrix(BandWidth::Full, ChannelMap::select(2, {1, 0}));
         const auto sink = audio.create_opull(spec, 100ms);
         check(source && mix && swap && sink, "Create each same-rate PCM route");
-        expect(audio.connect(source, mix));
-        expect(audio.connect(mix, swap));
-        expect(audio.connect(swap, sink));
-        expect(audio.start());
+        audio.connect(source, mix);
+        audio.connect(mix, swap);
+        audio.connect(swap, sink);
+        audio.start();
         const auto offer = [&](std::size_t offset) {
-            const auto count = audio.push(source, pcm.data() + offset * frame_bytes, frames - offset);
-            expect(AudioCenter::last_error());
-            return count;
+            return audio.push(source, pcm.data() + offset * frame_bytes, frames - offset);
         };
         auto sent = offer(0);
         check(sent > block && sent < frames, "A burst crosses scratch slices and stops at the queue limit");
@@ -598,7 +588,6 @@ void push_pull_pcm()
             {
                 std::fill(out.begin(), out.end(), 0xa5);
                 count = audio.pull(sink, out.data(), out.size() / frame_bytes);
-                expect(AudioCenter::last_error());
                 sliced_pull |= count > block;
                 check(std::all_of(out.begin() + count * frame_bytes, out.end(),
                                   [](unsigned char byte) { return byte == 0xa5; }), "Pull leaves the suffix intact");
@@ -638,15 +627,15 @@ void push_pull_conversion()
     const auto pull = audio.create_opull(stereo_pcm);
     const auto writer = audio.create_owav(archive);
     check(push && matrix && convert && wav && mix && pull && writer, "Create the heterogeneous mix graph");
-    expect(audio.connect(push, convert), RetCode::INVFMT);
-    expect(audio.connect(matrix, mix), RetCode::INVFMT);
-    expect(audio.connect(push, matrix));
-    expect(audio.connect(matrix, convert));
-    expect(audio.connect(convert, mix[0]));
-    expect(audio.connect(wav, mix[1]));
-    expect(audio.connect(mix, pull));
-    expect(audio.connect(mix, writer));
-    expect(audio.start());
+    expect_error(RetCode::INVFMT, [&] { audio.connect(push, convert); });
+    expect_error(RetCode::INVFMT, [&] { audio.connect(matrix, mix); });
+    audio.connect(push, matrix);
+    audio.connect(matrix, convert);
+    audio.connect(convert, mix[0]);
+    audio.connect(wav, mix[1]);
+    audio.connect(mix, pull);
+    audio.connect(mix, writer);
+    audio.start();
     Bytes pcm(1600 * 2);
     for (std::size_t byte = 1; byte < pcm.size(); byte += 2)
         pcm[byte] = 0x10;
@@ -654,7 +643,6 @@ void push_pull_conversion()
     Bytes out(1920 * 4), steady;
     wait_for([&] {
         const auto frames = audio.pull(pull, out.data(), out.size() / 4);
-        expect(AudioCenter::last_error());
         for (std::size_t frame = 0; frame < frames; ++frame)
         {
             const auto offset = frame * 4;
@@ -668,8 +656,8 @@ void push_pull_conversion()
         }
         return false;
     }, "The converted mono signal mixes with stereo WAV at the expected levels");
-    expect(audio.stop());
-    expect(audio.remove(writer));
+    audio.stop();
+    audio.remove(writer);
     const auto recorded = read_s16(archive, 48000, 2);
     for (std::size_t offset = 0; offset + steady.size() <= recorded.size(); offset += 4)
         if (std::equal(steady.begin(), steady.end(), recorded.begin() + offset))
@@ -686,22 +674,21 @@ void push_pull_priority()
     const auto mix = audio.create_mixer(BandWidth::Full, 2, 2);
     const auto sink = audio.create_opull(stereo_pcm, 40ms);
     check(voice && background && mix && sink, "Create the high-priority push route");
-    expect(audio.connect(voice, mix[0]));
-    expect(audio.connect(background, mix[1]));
-    expect(audio.connect(mix, sink));
-    expect(audio.set_high_priority(mix[0], true));
-    expect(audio.start());
+    audio.connect(voice, mix[0]);
+    audio.connect(background, mix[1]);
+    audio.connect(mix, sink);
+    audio.set_high_priority(mix[0], true);
+    audio.start();
     advance(audio, 4);
     Bytes out(8 * 480 * 4);
     while (audio.pull(sink, out.data(), out.size() / 4))
-        expect(AudioCenter::last_error());
-    expect(AudioCenter::last_error());
+    {
+    }
     Bytes voice_pcm(2 * 480 * 4, 0);
     check(audio.push(voice, voice_pcm.data(), 2 * 480) == 2 * 480, "Two intentional silent blocks enter the high-priority queue");
     std::vector<int> levels;
     wait_for([&] {
         const auto frames = audio.pull(sink, out.data(), out.size() / 4);
-        expect(AudioCenter::last_error());
         for (std::size_t frame = 0; frame < frames; ++frame)
             levels.push_back(CallbackSink::sample(out, frame * 4));
         return levels.size() >= 6 * 480;
@@ -716,7 +703,7 @@ void push_pull_priority()
                   fade[1440 + frame] == 8192,
               "The two active blocks suppress the normal input and its first empty block fades back in");
     }
-    expect(audio.stop());
+    audio.stop();
     check(normal.valid, "The background callback remains active through recovery");
 }
 
@@ -727,35 +714,34 @@ void push_pull_concurrency()
     const auto matrix = audio.create_matrix(BandWidth::Full, ChannelMap::identity(2));
     const auto sink = audio.create_opull(stereo_pcm);
     check(source && matrix && sink, "Create the concurrent push/pull route");
-    expect(audio.connect(source, matrix));
-    expect(audio.connect(matrix, sink));
-    expect(audio.start());
+    audio.connect(source, matrix);
+    audio.connect(matrix, sink);
+    audio.start();
 
     struct Counts
     {
         std::atomic<std::size_t> frames{0};
-        std::atomic<std::size_t> stopped{0};
+        std::atomic<std::size_t> empty_transfers{0};
     };
     Counts sent, received;
     std::atomic<bool> done{false};
+    std::atomic<bool> removed{false};
     const auto push = [&](void *pcm, std::size_t frames) { return audio.push(source, pcm, frames); };
     const auto pull = [&](void *pcm, std::size_t frames) { return audio.pull(sink, pcm, frames); };
     const auto run = [&](const auto &transfer, Counts &counts) {
         unsigned char pcm[4 * 247]{};
         while (!done)
         {
-            counts.frames += transfer(pcm, 247);
-            const auto status = AudioCenter::last_error();
-            if (status == RetCode::ENODE)
+            if (removed)
             {
                 check(transfer(pcm, 247) == 0, "Subsequent calls return zero after removal");
-                expect(AudioCenter::last_error(), RetCode::ENODE);
                 return;
             }
-            if (status == RetCode::ESTATE)
-                ++counts.stopped;
+            const auto frames = transfer(pcm, 247);
+            if (frames)
+                counts.frames += frames;
             else
-                expect(status);
+                ++counts.empty_transfers;
             std::this_thread::yield();
         }
     };
@@ -771,41 +757,41 @@ void push_pull_concurrency()
     wait_for([&] { return sent.frames > 0 && received.frames > 0; }, "Both workers transfer frames");
     for (int iteration = 0; iteration < 8; ++iteration)
     {
-        expect(audio.set_gain(matrix, iteration % 2 ? 0.5f : 1.0f));
+        audio.set_gain(matrix, iteration % 2 ? 0.5f : 1.0f);
         const auto unrelated = audio.create_mixer(BandWidth::Full, 1, 1);
         check(static_cast<bool>(unrelated), "An unrelated node can be created during transfers");
-        expect(audio.remove(unrelated));
-        expect(audio.disconnect(matrix));
-        expect(audio.set_paused(source, true));
-        expect(audio.set_paused(sink, true));
-        expect(audio.commit());
-        const auto stopped_pushes = sent.stopped.load();
-        const auto stopped_pulls = received.stopped.load();
-        wait_for([&] { return sent.stopped > stopped_pushes && received.stopped > stopped_pulls; },
+        audio.remove(unrelated);
+        audio.disconnect(matrix);
+        audio.set_paused(source, true);
+        audio.set_paused(sink, true);
+        audio.commit();
+        const auto stopped_pushes = sent.empty_transfers.load();
+        const auto stopped_pulls = received.empty_transfers.load();
+        wait_for([&] { return sent.empty_transfers > stopped_pushes && received.empty_transfers > stopped_pulls; },
                  "Both workers observe the committed pause");
         const auto sent_before = sent.frames.load();
         const auto received_before = received.frames.load();
-        expect(audio.connect(source, matrix));
-        expect(audio.set_paused(source, false));
-        expect(audio.set_paused(sink, false));
-        expect(audio.commit());
+        audio.connect(source, matrix);
+        audio.set_paused(source, false);
+        audio.set_paused(sink, false);
+        audio.commit();
         wait_for([&] { return sent.frames > sent_before && received.frames > received_before; },
                  "Both workers resume after reconnection");
     }
-    expect(audio.stop());
-    const auto stopped_pushes = sent.stopped.load();
-    const auto stopped_pulls = received.stopped.load();
-    wait_for([&] { return sent.stopped > stopped_pushes && received.stopped > stopped_pulls; },
+    audio.stop();
+    const auto stopped_pushes = sent.empty_transfers.load();
+    const auto stopped_pulls = received.empty_transfers.load();
+    wait_for([&] { return sent.empty_transfers > stopped_pushes && received.empty_transfers > stopped_pulls; },
              "Both workers observe stop");
-    expect(audio.start());
-    expect(audio.remove(source));
-    expect(audio.remove(sink));
+    audio.start();
+    audio.remove(source);
+    audio.remove(sink);
+    removed = true;
     wait_for([&] {
         return producer.wait_for(0ms) == std::future_status::ready &&
                second_producer.wait_for(0ms) == std::future_status::ready &&
                consumer.wait_for(0ms) == std::future_status::ready;
     }, "Each worker observes removal");
-    expect(AudioCenter::last_error());
     producer.get();
     second_producer.get();
     consumer.get();
@@ -826,7 +812,7 @@ void push_pull_during_control_wait()
                 gate.ready.wait_for(5s);
         }
     } gate;
-    std::future<RetCode> commit;
+    std::future<void> commit;
     AudioCenter audio;
     const auto source = audio.create_ipush(stereo_pcm);
     const auto sink = audio.create_opull(stereo_pcm);
@@ -834,28 +820,22 @@ void push_pull_during_control_wait()
     const auto blocked = audio.create_ocallback(stereo_pcm, Gate::wait, &gate);
     const auto mixer = audio.create_mixer(BandWidth::Full, 2, 1);
     check(source && sink && idle && blocked && mixer, "Create independent passive and callback branches");
-    expect(audio.connect(source, sink));
-    expect(audio.start());
+    audio.connect(source, sink);
+    audio.start();
     unsigned char one_frame[4]{};
     check(audio.push(idle, one_frame, 1) == 0, "An unused push source is excluded from the plan");
-    expect(AudioCenter::last_error(), RetCode::ESTATE);
     wait_for([&] { return gate.entered.load(); }, "The callback holds its first playback batch");
-    expect(audio.set_paused(blocked, true));
-    commit = std::async(std::launch::async, [&] { return audio.commit(); });
+    audio.set_paused(blocked, true);
+    commit = std::async(std::launch::async, [&] { audio.commit(); });
     check(commit.wait_for(30ms) == std::future_status::timeout, "The commit waits for the callback");
     check(audio.push(source, one_frame, 1) == 1, "Push proceeds while commit is held");
-    expect(AudioCenter::last_error());
     check(audio.pull(sink, one_frame, 1) == 1, "Pull proceeds while commit is held");
-    expect(AudioCenter::last_error());
     check(audio.push({}, one_frame, 1) == 0, "A missing handle is rejected while commit is held");
-    expect(AudioCenter::last_error(), RetCode::ENODE);
     check(audio.push(mixer, one_frame, 1) == 0, "A mixer handle is rejected while commit is held");
-    expect(AudioCenter::last_error(), RetCode::ETYPE);
     check(audio.pull(blocked, one_frame, 1) == 0, "A callback handle is rejected while commit is held");
-    expect(AudioCenter::last_error(), RetCode::ETYPE);
     check(commit.wait_for(0ms) == std::future_status::timeout, "Transfers and handle errors bypass the control queue");
     gate.release.set_value();
-    expect(commit.get());
+    commit.get();
 }
 
 bool runs_before(const std::string &snapshot, NodeId first, NodeId second)
@@ -874,7 +854,7 @@ bool runs_before(const std::string &snapshot, NodeId first, NodeId second)
 void channel_map()
 {
     const auto selected = ChannelMap::select(3, std::vector<std::size_t>{2, 0, 2});
-    check(selected.valid() && selected.input_channels() == 3 && selected.output_channels() == 3 &&
+    check(selected.input_channels() == 3 && selected.output_channels() == 3 &&
               selected.coefficients() == std::vector<float>{0, 0, 1, 1, 0, 0, 0, 0, 1},
           "Selection reorders and duplicates input channels in output order");
     const auto sliced = ChannelMap::slice(3, 1, 2);
@@ -889,26 +869,29 @@ void channel_map()
     const std::vector<float> raw{1.0f, -0.5f};
     auto moved_from = ChannelMap::dense(2, 1, raw);
     auto moved = std::move(moved_from);
-    check(moved.valid() && moved.coefficients() == raw, "A dense map preserves coefficients through a move");
-    expect(moved_from.route(0, 0).status(), RetCode::EPARAM);
+    check(moved.coefficients() == raw, "A dense map preserves coefficients through a move");
+    expect_error(RetCode::EPARAM, [&] { moved_from.route(0, 0); });
     check(moved_from.weight(0, 0) == 0.0f, "Moved-from maps are safe to query");
 
     const auto infinity = std::numeric_limits<float>::infinity();
     const auto largest = std::numeric_limits<float>::max();
-    expect(ChannelMap().status(), RetCode::EPARAM);
-    expect(ChannelMap(0, 2).status(), RetCode::EPARAM);
-    expect(ChannelMap::identity(std::numeric_limits<std::size_t>::max()).status(), RetCode::TOOLARGE);
-    expect(ChannelMap::select(3, {}).status(), RetCode::EPARAM);
-    expect(ChannelMap::select(3, {3}).status(), RetCode::EPARAM);
-    expect(ChannelMap::slice(3, 1, std::numeric_limits<std::size_t>::max()).status(), RetCode::EPARAM);
-    expect(ChannelMap::dense(2, 1, {1.0f}).status(), RetCode::EPARAM);
-    expect(ChannelMap::dense(1, 1, {std::numeric_limits<float>::quiet_NaN()}).status(), RetCode::EPARAM);
-    expect(ChannelMap(2, 1).mix({}, 0).status(), RetCode::EPARAM);
-    expect(ChannelMap(2, 1).mix({0, 2}, 0).status(), RetCode::EPARAM);
-    expect(ChannelMap(2, 1).route(0, 0, infinity).status(), RetCode::EPARAM);
+    expect_error(RetCode::EPARAM, [] { ChannelMap(0, 2); });
+    expect_error(RetCode::TOOLARGE, [] { ChannelMap::identity(std::numeric_limits<std::size_t>::max()); });
+    expect_error(RetCode::EPARAM, [] { ChannelMap::select(3, {}); });
+    expect_error(RetCode::EPARAM, [] { ChannelMap::select(3, {3}); });
+    expect_error(RetCode::EPARAM, [] { ChannelMap::slice(3, 1, std::numeric_limits<std::size_t>::max()); });
+    expect_error(RetCode::EPARAM, [] { ChannelMap::dense(2, 1, {1.0f}); });
+    expect_error(RetCode::EPARAM, [] { ChannelMap::dense(1, 1, {std::numeric_limits<float>::quiet_NaN()}); });
+    expect_error(RetCode::EPARAM, [&] { replaced.mix({}, 0); });
+    expect_error(RetCode::EPARAM, [&] { replaced.mix({0, 3}, 0); });
+    expect_error(RetCode::EPARAM, [&] { replaced.mix({0, 0}, 0); });
+    expect_error(RetCode::EPARAM, [&] { replaced.route(0, 0, infinity); });
+    expect_error(RetCode::EPARAM, [&] { replaced.route(0, 1); });
+    check(replaced.coefficients() == std::vector<float>{0.5f, 0.5f, 0}, "Rejected edits leave the map intact");
+    replaced.route(2, 0);
+    check(replaced.weight(2, 0) == 1.0f, "Successful edits can follow rejected ones");
     auto overflow = ChannelMap::dense(2, 1, {1.0f, largest});
-    overflow.scale_output(0, 2.0f);
-    expect(overflow.status(), RetCode::EPARAM);
+    expect_error(RetCode::EPARAM, [&] { overflow.scale_output(0, 2.0f); });
     check(overflow.coefficients() == std::vector<float>{1.0f, largest},
           "A scaling overflow leaves the full row intact");
 
@@ -917,22 +900,18 @@ void channel_map()
     const auto output = files.path("-output.wav");
     write_constant_stereo(input);
     AudioCenter audio;
-    check(!audio.create_matrix(BandWidth::Full, ChannelMap()), "Invalid maps do not create nodes");
-    expect(AudioCenter::last_error(), RetCode::EPARAM);
-    check(!audio.create_matrix(BandWidth::Full, ChannelMap::identity(std::numeric_limits<std::size_t>::max())),
-          "Map capacity failures do not create nodes");
-    expect(AudioCenter::last_error(), RetCode::TOOLARGE);
+    expect_error(RetCode::EPARAM, [&] { audio.create_matrix(BandWidth::Full, moved_from); });
     const auto source = audio.create_iwav(input, -1);
     ChannelMap negative(2, 1);
     negative.route(0, 0, 2.0f).mix(std::vector<std::size_t>{0, 1}, 0, -1.0f);
     const auto matrix = audio.create_matrix(BandWidth::Full, negative, 0.5f);
     const auto sink = audio.create_owav(output, {BandWidth::Full, 1, SampleFormat::S16LE});
     check(source && matrix && sink, "Create a two-to-one route from the map");
-    expect(audio.connect(source, matrix));
-    expect(audio.connect(matrix, sink));
-    expect(audio.start());
+    audio.connect(source, matrix);
+    audio.connect(matrix, sink);
+    audio.start();
     advance(audio, 8);
-    expect(audio.remove(sink));
+    audio.remove(sink);
     find_steady_level(read_s16(output, 48000, 1), 0, static_cast<std::uint16_t>(-4096), 1);
 }
 
@@ -956,28 +935,26 @@ void wav_routing_and_conversion()
     const auto out_mono = audio.create_owav(mono, cd_mono);
     check(source && mixer && matrix && out_stereo && out_mono, "Create all WAV routes");
     check(audio.output_spec(source) == stereo_graph, "WAV sources expose their graph-side specifications");
-    check(!audio.output_spec(source[1]).valid(), "An absent output port has no specification");
-    expect(AudioCenter::last_error(), RetCode::EPORT);
-    check(!audio.create_convert(stereo_graph, mono_graph), "Convert preserves the channel count");
-    expect(AudioCenter::last_error(), RetCode::EPARAM);
+    expect_error(RetCode::EPORT, [&] { audio.output_spec(source[1]); });
+    expect_error(RetCode::EPARAM, [&] { audio.create_convert(stereo_graph, mono_graph); });
     const auto downmix = audio.create_matrix(BandWidth::Full, ChannelMap::to_mono(2));
     const auto downsample = audio.create_convert(mono_graph, cd_mono_graph);
     const auto decode = audio.create_convert({BandWidth::Full, 2, SampleFormat::F32LE}, stereo_graph);
     check(downmix && downsample && decode, "Create explicit channel, rate and format converters");
     const auto before_rejected_links = audio.dump_json();
-    expect(audio.connect(matrix, decode), RetCode::INVFMT);
-    expect(audio.connect(matrix, downsample), RetCode::INVFMT);
-    expect(audio.connect(downmix, out_mono), RetCode::INVFMT);
+    expect_error(RetCode::INVFMT, [&] { audio.connect(matrix, decode); });
+    expect_error(RetCode::INVFMT, [&] { audio.connect(matrix, downsample); });
+    expect_error(RetCode::INVFMT, [&] { audio.connect(downmix, out_mono); });
     check(audio.dump_json() == before_rejected_links, "Incompatible connections leave the configured graph intact");
-    expect(audio.remove(decode));
-    expect(audio.connect(source, mixer[1]));
-    expect(audio.connect(mixer, matrix));
-    expect(audio.connect(matrix, out_stereo));
-    expect(audio.connect(matrix, downmix));
-    expect(audio.connect(downmix, downsample));
-    expect(audio.connect(downsample, out_mono));
-    expect(audio.start());
-    expect(audio.start(), RetCode::BUSY);
+    audio.remove(decode);
+    audio.connect(source, mixer[1]);
+    audio.connect(mixer, matrix);
+    audio.connect(matrix, out_stereo);
+    audio.connect(matrix, downmix);
+    audio.connect(downmix, downsample);
+    audio.connect(downsample, out_mono);
+    audio.start();
+    expect_error(RetCode::BUSY, [&] { audio.start(); });
 
     const auto snapshot = audio.dump_json();
     check(runs_before(snapshot, downmix, downsample), "Downmix precedes resampling");
@@ -990,8 +967,8 @@ void wav_routing_and_conversion()
     const auto added_source = audio.create_iwav(input, -1);
     const auto added_sink = audio.create_owav(added);
     check(added_source && added_sink, "Create an independent branch while the engine is running");
-    expect(audio.connect(added_source, added_sink));
-    expect(audio.set_paused(out_stereo, true));
+    audio.connect(added_source, added_sink);
+    audio.set_paused(out_stereo, true);
     const auto stereo_node = "\"id\":" + std::to_string(out_stereo.node()) + ",\"type\":\"Playback\",\"in_plan\":";
     const auto stereo_link = "\"from\":[" + std::to_string(matrix.node()) + ",0],\"to\":[" +
                              std::to_string(out_stereo.node()) + ",0],\"in_plan\":";
@@ -1001,7 +978,7 @@ void wav_routing_and_conversion()
               drafted.find(stereo_link + "true") != std::string::npos &&
               drafted.find(added_node + "false,\"paused\":false") != std::string::npos,
           "JSON shows pending pause and the newly configured branch alongside the committed plan");
-    expect(audio.commit());
+    audio.commit();
     const auto published = audio.dump_json();
     check(published.find(stereo_node + "false,\"paused\":true") != std::string::npos &&
               published.find(stereo_link + "false") != std::string::npos &&
@@ -1013,13 +990,13 @@ void wav_routing_and_conversion()
     advance(audio, 8);
     check(audio.dump_json().find("\"error\":\"EOS\"") != std::string::npos,
           "The original capture keeps its EOS status while the new branch runs");
-    expect(audio.stop());
-    expect(audio.stop());
-    expect(audio.remove(out_stereo));
-    expect(audio.remove(out_mono));
+    audio.stop();
+    audio.stop();
+    audio.remove(out_stereo);
+    audio.remove(out_mono);
     check(audio.output_spec(downsample) == cd_mono_graph, "Removing a sink keeps the explicit converter");
-    expect(audio.remove(added_sink));
-    expect(audio.remove(added_source));
+    audio.remove(added_sink);
+    audio.remove(added_source);
     check(has_signal(read_s16(stereo, 48000, 2)), "Stereo branch contains audio");
     check(has_signal(read_s16(mono, 44100, 1)), "Downmixed and resampled branch contains audio");
     check(has_signal(read_s16(added, 48000, 2)), "The branch added during runtime records audio");
@@ -1029,20 +1006,20 @@ void wav_routing_and_conversion()
     const auto upsample = audio.create_convert(cd_mono_graph, mono_graph);
     const auto upmix = audio.create_matrix(BandWidth::Full, ChannelMap::select(1, {0, 0}));
     check(mono_source && stereo_sink && upsample && upmix, "Create the reverse specification route");
-    expect(audio.connect(mono_source, upsample));
-    expect(audio.connect(upsample, upmix));
-    expect(audio.connect(upmix, stereo_sink));
-    expect(audio.commit());
+    audio.connect(mono_source, upsample);
+    audio.connect(upsample, upmix);
+    audio.connect(upmix, stereo_sink);
+    audio.commit();
     const auto stopped = audio.dump_json();
     check(stopped.find("\"engine\":{\"state\":\"Ready\"") != std::string::npos &&
               stopped.find(backend_state(mono_source, "Stopped")) != std::string::npos &&
               stopped.find(backend_state(stereo_sink, "Stopped")) != std::string::npos &&
               stopped.find("\"state\":\"Running\"") == std::string::npos,
           "A stopped engine can publish a new plan without starting its backends");
-    expect(audio.start());
+    audio.start();
     check(runs_before(audio.dump_json(), upsample, upmix), "Mono resampling precedes channel duplication");
     advance(audio, 6);
-    expect(audio.remove(stereo_sink));
+    audio.remove(stereo_sink);
     const auto upmixed_pcm = read_s16(upmixed, 48000, 2);
     check(has_signal(upmixed_pcm), "Upsampled branch contains audio");
     for (std::size_t sample = 0; sample < upmixed_pcm.size(); sample += 4)
@@ -1065,50 +1042,50 @@ void live_control_and_cleanup()
     const auto sink = audio.create_owav(output);
     const auto monitor_sink = audio.create_owav(monitor);
     check(source && mix && gain && downstream && sink && monitor_sink, "Create the live graph");
-    expect(audio.connect(source, mix));
-    expect(audio.connect(source, mix[1]));
-    expect(audio.connect(mix, gain));
-    expect(audio.connect(gain, sink));
-    expect(audio.connect(gain, downstream));
-    expect(audio.connect(downstream, gain), RetCode::INPUTBUSY);
-    expect(audio.connect(gain, mix), RetCode::INPUTBUSY);
-    expect(audio.disconnect(source, mix));
-    expect(audio.connect(downstream, mix), RetCode::CYCLE);
-    expect(audio.connect(source, mix));
-    expect(audio.connect(source, mix), RetCode::DUPLICATE);
-    expect(audio.disconnect({}, sink), RetCode::ENODE);
-    expect(audio.disconnect(gain[1], sink), RetCode::EPORT);
-    expect(audio.disconnect(source, sink), RetCode::ECONN);
-    expect(audio.disconnect(gain, sink));
-    expect(audio.disconnect(sink), RetCode::ECONN);
-    expect(audio.connect(gain, sink));
-    expect(audio.connect(source, monitor_sink));
-    expect(audio.remove(mix[1]), RetCode::EPORT);
-    expect(audio.set_gain(mix, 0.5f), RetCode::ETYPE);
-    expect(audio.set_muted(mix[2], true), RetCode::EPORT);
-    expect(audio.start());
+    audio.connect(source, mix);
+    audio.connect(source, mix[1]);
+    audio.connect(mix, gain);
+    audio.connect(gain, sink);
+    audio.connect(gain, downstream);
+    expect_error(RetCode::INPUTBUSY, [&] { audio.connect(downstream, gain); });
+    expect_error(RetCode::INPUTBUSY, [&] { audio.connect(gain, mix); });
+    audio.disconnect(source, mix);
+    expect_error(RetCode::CYCLE, [&] { audio.connect(downstream, mix); });
+    audio.connect(source, mix);
+    expect_error(RetCode::DUPLICATE, [&] { audio.connect(source, mix); });
+    expect_error(RetCode::ENODE, [&] { audio.disconnect({}, sink); });
+    expect_error(RetCode::EPORT, [&] { audio.disconnect(gain[1], sink); });
+    expect_error(RetCode::ECONN, [&] { audio.disconnect(source, sink); });
+    audio.disconnect(gain, sink);
+    expect_error(RetCode::ECONN, [&] { audio.disconnect(sink); });
+    audio.connect(gain, sink);
+    audio.connect(source, monitor_sink);
+    expect_error(RetCode::EPORT, [&] { audio.remove(mix[1]); });
+    expect_error(RetCode::ETYPE, [&] { audio.set_gain(mix, 0.5f); });
+    expect_error(RetCode::EPORT, [&] { audio.set_muted(mix[2], true); });
+    audio.start();
     advance(audio, 8);
-    expect(audio.set_high_priority(mix[1], true));
+    audio.set_high_priority(mix[1], true);
     advance(audio, 8);
-    expect(audio.set_gain(gain, 0.5f));
+    audio.set_gain(gain, 0.5f);
     advance(audio, 8);
-    expect(audio.set_muted(mix, true));
-    expect(audio.set_muted(mix[1], true));
+    audio.set_muted(mix, true);
+    audio.set_muted(mix[1], true);
     advance(audio, 8);
-    expect(audio.set_muted(mix[1], false));
+    audio.set_muted(mix[1], false);
     advance(audio, 8);
     check(audio.dump_json().find("\"high\":true,\"muted\":false") != std::string::npos,
           "Report the live priority setting");
-    expect(audio.disconnect(sink));
-    expect(audio.commit());
+    audio.disconnect(sink);
+    audio.commit();
     advance(audio, 8);
-    expect(audio.set_paused(sink, true));
-    expect(audio.commit());
+    audio.set_paused(sink, true);
+    audio.commit();
     check(audio.dump_json().find("\"id\":" + std::to_string(sink.node()) +
                                  ",\"type\":\"Playback\",\"in_plan\":false,\"paused\":true") != std::string::npos,
           "Pausing the recorder removes it from the running plan");
     advance(audio, 5);
-    expect(audio.remove(sink));
+    audio.remove(sink);
     const auto sound = read_s16(output, 48000, 2);
     check(sound.size() >= 480 * 8 * 4 && has_signal(sound), "The recorder captures the routed signal");
     auto cursor = find_steady_level(sound, 0, 16384);
@@ -1119,24 +1096,23 @@ void live_control_and_cleanup()
     check(std::none_of(sound.end() - 480 * 4 * 4, sound.end(), [](unsigned char byte) { return byte != 0; }),
           "Disconnect keeps recording silence through the final blocks");
 
-    expect(audio.set_paused(monitor_sink, true));
-    expect(audio.commit());
+    audio.set_paused(monitor_sink, true);
+    audio.commit();
     const auto paused = audio.dump_json();
     check(paused.find(backend_state(monitor_sink, "Stopped")) != std::string::npos,
           "A paused recorder's backend stops");
-    expect(audio.set_paused(monitor_sink, false));
-    expect(audio.commit());
+    audio.set_paused(monitor_sink, false);
+    audio.commit();
     const auto resumed = audio.dump_json();
     check(resumed.find(backend_state(source, "Running")) != std::string::npos &&
               resumed.find(backend_state(monitor_sink, "Running")) != std::string::npos,
           "Both endpoints restart when the recorder rejoins the plan");
 
-    expect(audio.remove(source)); // Unbind while the old plan still includes this endpoint.
-    expect(audio.commit());
-    expect(audio.remove(monitor_sink));
+    audio.remove(source); // Unbind while the old plan still includes this endpoint.
+    audio.commit();
+    audio.remove(monitor_sink);
     find_steady_level(read_s16(monitor, 48000, 2), 0, 8192);
-    check(!audio.create_iwav(output + ".missing"), "Missing input returns an empty handle");
-    expect(AudioCenter::last_error(), RetCode::IOFAILED);
+    expect_error(RetCode::IOFAILED, [&] { audio.create_iwav(output + ".missing"); });
 }
 
 void concurrency_and_teardown()
@@ -1149,37 +1125,33 @@ void concurrency_and_teardown()
     {
         AudioCenter audio;
         const auto source = audio.create_iwav(input, -1);
-        check(!audio.create_owav(input), "Creating a WAV output must preserve the existing input path");
-        expect(AudioCenter::last_error(), RetCode::BUSY);
+        expect_error(RetCode::BUSY, [&] { audio.create_owav(input); });
         const auto matrix = audio.create_matrix(BandWidth::Full, ChannelMap::identity(2));
         const auto mixer = audio.create_mixer(BandWidth::Full, 2, 2);
         const auto sink = audio.create_owav(output);
         check(source && matrix && mixer && sink, "Create the teardown graph");
-        expect(audio.connect(source, matrix));
-        expect(audio.connect(matrix, mixer));
-        expect(audio.connect(mixer, sink));
-        expect(audio.start());
-        expect(audio.set_gain({}, 1.0f), RetCode::ENODE);
+        audio.connect(source, matrix);
+        audio.connect(matrix, mixer);
+        audio.connect(mixer, sink);
+        audio.start();
+        expect_error(RetCode::ENODE, [&] { audio.set_gain({}, 1.0f); });
         auto control = std::async(std::launch::async, [&] {
             for (int i = 0; i < 10; ++i)
             {
-                expect(audio.set_gain(matrix, 0.5f));
-                expect(audio.set_muted(mixer[1], i % 2 != 0));
+                audio.set_gain(matrix, 0.5f);
+                audio.set_muted(mixer[1], i % 2 != 0);
             }
-            expect(AudioCenter::last_error());
         });
         auto diagnostics = std::async(std::launch::async, [&] {
             for (int i = 0; i < 10; ++i)
             {
                 check(!audio.dump_json().empty(), "Concurrent diagnostics are available");
-                expect(audio.commit());
+                audio.commit();
             }
-            expect(audio.set_gain(mixer, 0.5f), RetCode::ETYPE);
-            expect(AudioCenter::last_error(), RetCode::ETYPE);
+            expect_error(RetCode::ETYPE, [&] { audio.set_gain(mixer, 0.5f); });
         });
         control.get();
         diagnostics.get();
-        expect(AudioCenter::last_error(), RetCode::ENODE);
         advance(audio, 8);
     }
     check(original == read_file(input), "Existing input is byte-for-byte unchanged");

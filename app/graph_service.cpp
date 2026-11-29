@@ -36,7 +36,7 @@ GraphService::~GraphService()
     assert(commands_.on_thread());
     // External calls have already returned, so teardown can unbind directly.
     for (auto it = nodes_.rbegin(); it != nodes_.rend(); ++it)
-        if (const auto &endpoint = it->second.endpoint)
+        if (const auto &endpoint = it->second)
             endpoint->unbind();
     engine_.stop();
 }
@@ -44,16 +44,16 @@ GraphService::~GraphService()
 NodeId GraphService::add_node(std::unique_ptr<Node> node)
 {
     assert(commands_.on_thread());
-    return insert_node(std::move(node), /*published=*/true)->first;
+    return insert_node(std::move(node))->first;
 }
 
-GraphService::NodeMap::iterator GraphService::insert_node(std::unique_ptr<Node> node, bool published)
+GraphService::NodeMap::iterator GraphService::insert_node(std::unique_ptr<Node> node)
 {
     const auto id = engine_.add_node(std::move(node));
     const auto cleanup = [&]() noexcept { engine_.remove_node(id); };
     ScopeExit<decltype(cleanup)> rollback(cleanup);
     const std::lock_guard<std::mutex> lock(nodes_mutex_);
-    const auto entry = nodes_.emplace(id, NodeEntry{{}, published}).first;
+    const auto entry = nodes_.emplace(id, nullptr).first;
     rollback.dismiss();
     return entry;
 }
@@ -61,7 +61,7 @@ GraphService::NodeMap::iterator GraphService::insert_node(std::unique_ptr<Node> 
 std::shared_ptr<NodeBinding> GraphService::detach_node(NodeMap::iterator entry)
 {
     const std::lock_guard<std::mutex> lock(nodes_mutex_);
-    auto endpoint = std::move(entry->second.endpoint);
+    auto endpoint = std::move(entry->second);
     nodes_.erase(entry);
     return endpoint;
 }
@@ -74,7 +74,7 @@ NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::shared_pt
     auto &node = *endpoint;
     node.prepare(engine_.block_period());
     // Reserve the table entry before bind() can create a file, then publish after binding.
-    const auto entry = insert_node(std::move(endpoint), /*published=*/false);
+    const auto entry = insert_node(std::move(endpoint));
     const auto id = entry->first;
     const auto cleanup = [&]() noexcept {
         binding->unbind();
@@ -85,26 +85,20 @@ NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::shared_pt
     binding->bind(node);
     {
         const std::lock_guard<std::mutex> lock(nodes_mutex_);
-        entry->second.endpoint = std::move(binding);
-        entry->second.published = true;
+        entry->second = std::move(binding);
     }
     rollback.dismiss();
     return id;
 }
 
-Result<std::shared_ptr<NodeBinding>> GraphService::find_binding(NodeId node, BindingMatcher &matches) noexcept
+std::shared_ptr<NodeBinding> GraphService::find_binding(NodeId node) noexcept
 {
     if (node.port() != 0)
-        return RetCode::EPORT;
+        return nullptr;
 
     const std::lock_guard<std::mutex> lock(nodes_mutex_);
     const auto entry = nodes_.find(node);
-    if (entry == nodes_.end() || !entry->second.published)
-        return RetCode::ENODE;
-    const auto &endpoint = entry->second.endpoint;
-    if (endpoint && matches(*endpoint))
-        return endpoint;
-    return RetCode::ETYPE;
+    return entry == nodes_.end() ? nullptr : entry->second;
 }
 
 NodeId GraphService::create_mixer(BandWidth bandwidth, std::size_t channels, std::size_t inputs)
@@ -134,11 +128,10 @@ GraphService::NodeMap::iterator GraphService::find_node(NodeId node)
     return entry;
 }
 
-PortSpec GraphService::port_spec(NodeId port, bool output)
+PortSpec GraphService::output_spec(NodeId port)
 {
     assert(commands_.on_thread());
-    const auto &node = *engine_.node(port.base());
-    const auto ports = output ? node.outputs() : node.inputs();
+    const auto ports = engine_.node(port.base())->outputs();
     if (port.port() >= ports.size())
         throw Error(RetCode::EPORT);
     return ports[port.port()];
@@ -173,7 +166,7 @@ NodeBinding *GraphService::find_endpoint(NodeId node) noexcept
 {
     assert(commands_.on_thread());
     const auto entry = nodes_.find(node);
-    return entry == nodes_.end() ? nullptr : entry->second.endpoint.get();
+    return entry == nodes_.end() ? nullptr : entry->second.get();
 }
 
 void GraphService::commit()
@@ -229,7 +222,7 @@ void GraphService::stop() noexcept
 {
     assert(commands_.on_thread());
     for (auto it = nodes_.rbegin(); it != nodes_.rend(); ++it)
-        if (const auto &endpoint = it->second.endpoint)
+        if (const auto &endpoint = it->second)
             endpoint->stop();
     engine_.stop();
 }
@@ -267,11 +260,14 @@ std::string GraphService::dump_json()
     nodes.reserve(nodes_.size());
     for (const auto &entry : nodes_)
     {
-        const auto &endpoint = entry.second.endpoint;
-        nodes.push_back({entry.first, engine_.node(entry.first), engine_.node_paused(entry.first),
-                         endpoint ? endpoint->device_status() : DeviceStatus{}});
-        if (const auto *backend = endpoint ? endpoint->backend() : nullptr)
-            drivers.push_back(backend);
+        DeviceStatus status{};
+        if (const auto &endpoint = entry.second)
+        {
+            status = endpoint->device_status();
+            if (const auto *backend = endpoint->backend())
+                drivers.push_back(backend);
+        }
+        nodes.push_back({entry.first, engine_.node(entry.first), engine_.node_paused(entry.first), status});
     }
     return aereborn::dump_json(engine_, {nodes.data(), nodes.size()}, {connections.data(), connections.size()},
                               {drivers.data(), drivers.size()});

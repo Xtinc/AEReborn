@@ -28,6 +28,10 @@ class PushSource final : public PassiveBackend
     /// @throws Error RetCode::INVFMT for a different PortSpec, or RetCode::EPARAM for nonzero frames with a null pointer.
     std::size_t push(IBBlock input);
 
+    /// @brief Push PCM from a buffer already validated against the configured input layout.
+    /// @pre A nonempty buffer contains the specified number of frames in that layout.
+    std::size_t transfer_pcm(const std::uint8_t *bytes, std::size_t frames) noexcept;
+
   private:
     const PortSpec input_spec_;
 };

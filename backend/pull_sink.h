@@ -26,6 +26,10 @@ class PullSink final : public PassiveBackend
     /// @throws Error RetCode::INVFMT for a different PortSpec, or RetCode::EPARAM for a nonempty null buffer.
     std::size_t pull(OBBlock output);
 
+    /// @brief Pull PCM into a buffer already validated against the configured output layout.
+    /// @pre A nonempty buffer holds the specified number of frames in that layout.
+    std::size_t transfer_pcm(std::uint8_t *bytes, std::size_t frames) noexcept;
+
   private:
     const PortSpec output_spec_;
 };

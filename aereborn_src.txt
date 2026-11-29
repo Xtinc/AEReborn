@@ -32,9 +32,10 @@
 
 ## 3. 错误处理
 
-- 控制接口用 `aereborn::Error` 报告参数、状态、容量和设备操作失败。调用方用 `Error::code()` 取得 `RetCode::Code`。标准库的分配和线程创建异常，以及自定义节点的异常，直接传播给调用方。
+- 公开和内部控制接口用 `aereborn::Error` 报告参数、状态、容量和设备操作失败。调用方用 `Error::code()` 取得 `RetCode::Code`。标准库的分配和线程创建异常，以及自定义节点的异常，直接传播给调用方。
 - 后端驱动用 `RetCode` 或 `Result<T>` 报告设备状态。检查成功后再读 `value()`。在绑定和启动的控制边界使用 `throw_if_error()` 或 `value_or_throw()`，工作线程通过 `last_error()` 报告终止原因。`on_open()` 在控制侧运行，资源准备异常可以传播。
 - 工作线程的 I/O 钩子以及实时渲染、DSP、后端停止和解绑使用 `noexcept`。I/O 报告设备错误，DSP 和队列返回处理结果，内部前置条件用断言表达。
+- 公开的 `AudioCenter::push()` 和 `pull()` 使用 `noexcept` 并返回实际传输帧数。无法传输时返回零。设备通知和诊断快照保留异步状态码，回调必须正常返回。公开停机和析构使用 `noexcept`，停机的同步派发无需堆分配。
 - 在建立约束的入口做校验。连接时检查完整端口规格和输入占用，Matrix 构造时检查矩阵尺寸，绑定设备缓冲时检查长度与占用状态。处理路径直接使用已经校验和准备好的数据。
 - 资源准备成功后再发布可用状态。失败时保留有效状态，使调用方可以重试。用资源所有权和作用域清理处理失败回滚。
 
@@ -416,6 +417,22 @@ bool CommandQueue::post(Task task)
     return true;
 }
 
+void CommandQueue::submit_sync(SyncTask &task)
+{
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (stopping_)
+        throw Error(RetCode::ESTATE);
+
+    task.preceding_posts = queue_.size();
+    if (sync_tail_)
+        sync_tail_->next = &task;
+    else
+        sync_head_ = &task;
+    sync_tail_ = &task;
+    cv_.notify_one();
+    sync_cv_.wait(lock, [&] { return task.done; });
+}
+
 CommandQueue::TimerId CommandQueue::post_after(Duration delay, Task task)
 {
     return add_timer(delay < Duration::zero() ? Duration::zero() : delay, Duration::zero(), std::move(task));
@@ -489,6 +506,29 @@ std::vector<CommandQueue::Timer>::iterator CommandQueue::earliest_timer() noexce
     });
 }
 
+void CommandQueue::run_batch(std::vector<Task> &batch, SyncTask *sync) noexcept
+{
+    std::size_t posted = 0;
+    while (sync)
+    {
+        // The count is relative to this snapshot of the asynchronous queue.
+        while (posted < sync->preceding_posts)
+            run_nothrow(batch[posted++]);
+
+        auto *task = sync;
+        sync = task->next;
+        task->run();
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            task->done = true;
+        }
+        sync_cv_.notify_all();
+    }
+    while (posted < batch.size())
+        run_nothrow(batch[posted++]);
+    batch.clear();
+}
+
 void CommandQueue::run() noexcept
 {
     current_queue = this;
@@ -503,23 +543,21 @@ void CommandQueue::run() noexcept
     for (;;)
     {
         Timer due{};
+        SyncTask *sync = nullptr;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             for (;;)
             {
-                if (stopping_)
+                const bool has_commands = !queue_.empty() || sync_head_;
+                if (stopping_ && !has_commands)
                 {
-                    batch.swap(queue_);
-                    if (batch.empty())
-                    {
-                        dropped_timers.swap(timers_);
-                        on_stop.swap(on_stop_);
-                    }
+                    dropped_timers.swap(timers_);
+                    on_stop.swap(on_stop_);
                     break;
                 }
 
                 // Give a due timer a turn after each immediate batch.
-                const auto timer = after_batch || queue_.empty() ? earliest_timer() : timers_.end();
+                const auto timer = !stopping_ && (after_batch || !has_commands) ? earliest_timer() : timers_.end();
                 if (timer != timers_.end() && timer->deadline <= Clock::now())
                 {
                     due.id = timer->id;
@@ -530,9 +568,11 @@ void CommandQueue::run() noexcept
                     break;
                 }
 
-                if (!queue_.empty())
+                if (has_commands)
                 {
                     batch.swap(queue_);
+                    sync = sync_head_;
+                    sync_head_ = sync_tail_ = nullptr;
                     break;
                 }
 
@@ -546,11 +586,9 @@ void CommandQueue::run() noexcept
             }
         }
 
-        if (!batch.empty())
+        if (!batch.empty() || sync)
         {
-            for (auto &task : batch)
-                run_nothrow(task);
-            batch.clear();
+            run_batch(batch, sync);
             after_batch = true;
             continue;
         }
@@ -591,11 +629,13 @@ void CommandQueue::run() noexcept
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <functional>
-#include <future>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -645,7 +685,7 @@ class CommandQueue
     /// @tparam Fn Callable invoked as an lvalue without copying or moving it.
     /// @return Result of fn. The caller is responsible for the lifetime of any returned reference.
     /// @throws Error RetCode::ESTATE if an external submission finds the queue stopped or stopping.
-    /// @note Exceptions from fn propagate to the caller.
+    /// @note Submitting and waiting for accepted work requires no heap allocation. Exceptions from fn propagate.
     /// @note Executes inline without queueing if already on the worker thread (including inside on_stop).
     template <class Fn> auto sync(Fn &&fn) -> decltype(fn())
     {
@@ -653,11 +693,30 @@ class CommandQueue
             return fn();
 
         using R = decltype(fn());
-        auto task = std::make_shared<std::packaged_task<R()>>(std::ref(fn));
-        auto future = task->get_future();
-        if (!post([task]() noexcept { (*task)(); }))
-            throw Error(RetCode::ESTATE);
-        return future.get();
+        struct Call final : SyncTask
+        {
+            explicit Call(Fn &callable) noexcept : fn(callable) {}
+
+            Fn &fn;
+            SyncResult<R> result;
+            std::exception_ptr error;
+
+            void run() noexcept override
+            {
+                try
+                {
+                    result.invoke(fn);
+                }
+                catch (...)
+                {
+                    error = std::current_exception();
+                }
+            }
+        } call(fn);
+        submit_sync(call);
+        if (call.error)
+            std::rethrow_exception(call.error);
+        return call.result.take();
     }
 
     /// @brief Submit an asynchronous command without waiting for execution to finish.
@@ -686,6 +745,49 @@ class CommandQueue
     void cancel(TimerId id) noexcept;
 
   private:
+    template <class R, class = void> struct SyncResult
+    {
+        template <class Fn> void invoke(Fn &fn) { value = ::new (&storage) R(fn()); }
+        R &&take() noexcept { return std::move(*value); }
+        ~SyncResult()
+        {
+            if (value)
+                value->~R();
+        }
+
+        typename std::aligned_storage<sizeof(R), alignof(R)>::type storage;
+        R *value = nullptr;
+    };
+
+    template <class R> struct SyncResult<R, typename std::enable_if<std::is_reference<R>::value>::type>
+    {
+        template <class Fn> void invoke(Fn &fn)
+        {
+            auto &&reference = fn();
+            value = std::addressof(reference);
+        }
+        R take() const noexcept { return static_cast<R>(*value); }
+
+        typename std::remove_reference<R>::type *value = nullptr;
+    };
+
+    template <class R> struct SyncResult<R, typename std::enable_if<std::is_void<R>::value>::type>
+    {
+        template <class Fn> void invoke(Fn &fn) { fn(); }
+        void take() const noexcept {}
+    };
+
+    struct SyncTask
+    {
+        virtual void run() noexcept = 0;
+        SyncTask *next = nullptr;
+        std::size_t preceding_posts = 0;
+        bool done = false;
+
+      protected:
+        ~SyncTask() = default;
+    };
+
     struct Timer
     {
         TimerId id = 0;
@@ -706,11 +808,16 @@ class CommandQueue
     std::vector<Timer>::iterator find_timer(TimerId id) noexcept;
     std::vector<Timer>::iterator earliest_timer() noexcept;
     void erase_timer(std::vector<Timer>::iterator it) noexcept;
+    void submit_sync(SyncTask &task);
+    void run_batch(std::vector<Task> &batch, SyncTask *sync) noexcept;
     void run() noexcept;
 
     std::mutex mutex_;
     std::condition_variable cv_;
+    std::condition_variable sync_cv_;
     std::vector<Task> queue_;
+    SyncTask *sync_head_ = nullptr;
+    SyncTask *sync_tail_ = nullptr;
     std::vector<Timer> timers_;
     Task on_stop_;
     TimerId next_timer_id_ = 1;
@@ -1125,9 +1232,7 @@ class Engine::Clock
         const auto interval = std::chrono::milliseconds(static_cast<std::uint32_t>(engine.period_));
         const auto first_deadline = std::chrono::steady_clock::now() + interval;
         thread_ = std::thread([this, &engine, interval, deadline = first_deadline]() mutable {
-#if WINDOWS_OS_ENVIRONMENT
-            configure_audio_thread(nullptr);
-#endif
+            configure_audio_thread("ae-clock");
             clock_engine = &engine;
             std::unique_lock<std::mutex> lock(mutex_);
             while (!changed_.wait_until(lock, deadline, [this] { return stopping_; }))
@@ -2606,27 +2711,11 @@ class SincResampler
 
 #include "audio_types.h"
 #include <cassert>
-#include <stdexcept>
-#include <string>
 #include <type_traits>
 #include <utility>
 
 namespace aereborn
 {
-
-/// @brief Exception for AEReborn control-side validation and operation failures.
-class Error : public std::runtime_error
-{
-  public:
-    explicit Error(RetCode code) : std::runtime_error(code.what()), code_(code) {}
-    Error(RetCode code, const char *detail) : std::runtime_error(detail), code_(code) {}
-    Error(RetCode code, const std::string &detail) : std::runtime_error(detail), code_(code) {}
-
-    RetCode::Code code() const noexcept { return code_.code(); }
-
-  private:
-    RetCode code_;
-};
 
 /// @brief Throw Error if the operation did not return OK.
 inline void throw_if_error(RetCode code)
@@ -2737,11 +2826,13 @@ void configure_audio_thread(const char *name) noexcept
 #if LINUX_OS_ENVIRONMENT || defined(__APPLE__)
     const auto thread = pthread_self();
 #if LINUX_OS_ENVIRONMENT
-    pthread_setname_np(thread, name);
+    if (name && *name)
+        pthread_setname_np(thread, name);
     constexpr auto policy = SCHED_RR;
     const auto priority = sched_get_priority_max(policy) - 1;
 #else
-    pthread_setname_np(name);
+    if (name && *name)
+        pthread_setname_np(name);
     constexpr auto policy = SCHED_FIFO;
     const auto priority = sched_get_priority_min(policy);
 #endif
@@ -4036,7 +4127,6 @@ class Mixer final : public Node
 #include <cerrno>
 #include <limits>
 #include <memory>
-#include <new>
 #include <utility>
 
 namespace aereborn
@@ -4078,7 +4168,7 @@ try
     };
     return {supports(SND_PCM_STREAM_CAPTURE), supports(SND_PCM_STREAM_PLAYBACK)};
 }
-catch (const std::bad_alloc &)
+catch (...)
 {
     return {};
 }
@@ -5517,12 +5607,15 @@ std::size_t PullSink::pull(OBBlock output)
 {
     if (output.spec() != output_spec_)
         throw Error(RetCode::INVFMT, "PullSink output spec mismatch");
-    const auto total_frames = output.frames();
-    if (!total_frames)
-        return 0;
+    const auto frames = output.frames();
     auto *bytes = output.byte_view().data();
-    if (!bytes)
+    if (frames && !bytes)
         throw Error(RetCode::EPARAM, "PullSink output data is null");
+    return transfer_pcm(bytes, frames);
+}
+
+std::size_t PullSink::transfer_pcm(std::uint8_t *bytes, std::size_t total_frames) noexcept
+{
     if (!running())
         return 0;
 
@@ -5579,6 +5672,10 @@ class PullSink final : public PassiveBackend
     /// @throws Error RetCode::INVFMT for a different PortSpec, or RetCode::EPARAM for a nonempty null buffer.
     std::size_t pull(OBBlock output);
 
+    /// @brief Pull PCM into a buffer already validated against the configured output layout.
+    /// @pre A nonempty buffer holds the specified number of frames in that layout.
+    std::size_t transfer_pcm(std::uint8_t *bytes, std::size_t frames) noexcept;
+
   private:
     const PortSpec output_spec_;
 };
@@ -5610,12 +5707,15 @@ std::size_t PushSource::push(IBBlock input)
 {
     if (input.spec() != input_spec_)
         throw Error(RetCode::INVFMT, "PushSource input spec mismatch");
-    const auto total_frames = input.frames();
-    if (!total_frames)
-        return 0;
+    const auto frames = input.frames();
     const auto *bytes = input.byte_view().data();
-    if (!bytes)
+    if (frames && !bytes)
         throw Error(RetCode::EPARAM, "PushSource input data is null");
+    return transfer_pcm(bytes, frames);
+}
+
+std::size_t PushSource::transfer_pcm(const std::uint8_t *bytes, std::size_t total_frames) noexcept
+{
     if (!running())
         return 0;
 
@@ -5671,6 +5771,10 @@ class PushSource final : public PassiveBackend
     ///         including when stopped or when the queue has less space than the FIR output bound.
     /// @throws Error RetCode::INVFMT for a different PortSpec, or RetCode::EPARAM for nonzero frames with a null pointer.
     std::size_t push(IBBlock input);
+
+    /// @brief Push PCM from a buffer already validated against the configured input layout.
+    /// @pre A nonempty buffer contains the specified number of frames in that layout.
+    std::size_t transfer_pcm(const std::uint8_t *bytes, std::size_t frames) noexcept;
 
   private:
     const PortSpec input_spec_;
@@ -7376,79 +7480,72 @@ using DeviceNotifyCallback = void (*)(NodeId node, const char *device, bool onli
 
 /// @brief Build a weighted channel map for AudioCenter::create_matrix().
 /// @note Indices are zero-based and follow the direction from input to output.
-///       Construction and editing keep the first error. Later edits leave the map alone.
+///       Invalid dimensions, indices, or coefficients throw Error. Failed edits preserve the map.
 class ChannelMap
 {
   public:
-    /// @brief Construct an empty map with status EPARAM.
-    ChannelMap() noexcept = default;
     /// @brief Construct a silent map with the given input and output channel counts.
-    explicit ChannelMap(std::size_t input_channels, std::size_t output_channels) noexcept;
+    explicit ChannelMap(std::size_t input_channels, std::size_t output_channels);
 
     /// @brief Route every input to the corresponding output at unity gain.
-    static ChannelMap identity(std::size_t channels) noexcept;
+    static ChannelMap identity(std::size_t channels);
     /// @brief Pick inputs in output order. An input may appear more than once.
-    static ChannelMap select(std::size_t input_channels, const std::vector<std::size_t> &sources) noexcept;
+    static ChannelMap select(std::size_t input_channels, const std::vector<std::size_t> &sources);
     /// @copydoc select(std::size_t, const std::vector<std::size_t>&)
-    static ChannelMap select(std::size_t input_channels, std::initializer_list<std::size_t> sources) noexcept;
+    static ChannelMap select(std::size_t input_channels, std::initializer_list<std::size_t> sources);
     /// @brief Pick count consecutive input channels starting at first.
-    static ChannelMap slice(std::size_t input_channels, std::size_t first, std::size_t count) noexcept;
+    static ChannelMap slice(std::size_t input_channels, std::size_t first, std::size_t count);
     /// @brief Average the input channels into a single output.
-    static ChannelMap to_mono(std::size_t input_channels) noexcept;
+    static ChannelMap to_mono(std::size_t input_channels);
     /// @brief Copy one input channel to every output.
-    static ChannelMap from_mono(std::size_t output_channels) noexcept;
+    static ChannelMap from_mono(std::size_t output_channels);
     /// @brief Copy row-major coefficients, one row of input weights per output.
     static ChannelMap dense(std::size_t input_channels, std::size_t output_channels,
-                            const std::vector<float> &coefficients) noexcept;
+                            const std::vector<float> &coefficients);
     /// @copydoc dense(std::size_t, std::size_t, const std::vector<float>&)
     static ChannelMap dense(std::size_t input_channels, std::size_t output_channels,
-                            std::initializer_list<float> coefficients) noexcept;
+                            std::initializer_list<float> coefficients);
 
     /// @brief Set the weight from one input to one output. Zero disconnects that route.
-    ChannelMap &route(std::size_t from, std::size_t to, float weight = 1.0f) noexcept;
+    ChannelMap &route(std::size_t from, std::size_t to, float weight = 1.0f);
     /// @brief Replace an output's weights with gain divided equally among distinct inputs.
-    ChannelMap &mix(const std::vector<std::size_t> &from, std::size_t to, float gain = 1.0f) noexcept;
+    ChannelMap &mix(const std::vector<std::size_t> &from, std::size_t to, float gain = 1.0f);
     /// @copydoc mix(const std::vector<std::size_t>&, std::size_t, float)
-    ChannelMap &mix(std::initializer_list<std::size_t> from, std::size_t to, float gain = 1.0f) noexcept;
+    ChannelMap &mix(std::initializer_list<std::size_t> from, std::size_t to, float gain = 1.0f);
     /// @brief Multiply the weights feeding one output by factor.
-    ChannelMap &scale_output(std::size_t to, float factor) noexcept;
+    ChannelMap &scale_output(std::size_t to, float factor);
 
-    /// @brief Report whether this map can be passed to AudioCenter::create_matrix().
-    bool valid() const noexcept;
-    /// @brief Report EPARAM for invalid maps or edits and TOOLARGE for capacity or allocation failures.
-    RetCode status() const noexcept;
     std::size_t input_channels() const noexcept { return input_channels_; }
     std::size_t output_channels() const noexcept { return output_channels_; }
-    /// @brief Return a routing weight, or zero for an invalid map or index.
+    /// @brief Return a routing weight, or zero for an out-of-range index or a moved-from map.
     float weight(std::size_t from, std::size_t to) const noexcept;
     /// @brief Borrow row-major coefficients until the map is edited, moved, or destroyed.
     const std::vector<float> &coefficients() const noexcept { return coefficients_; }
 
   private:
-    static ChannelMap select(std::size_t input_channels, const std::size_t *sources, std::size_t count) noexcept;
-    static ChannelMap dense(std::size_t input_channels, std::size_t output_channels,
-                            const float *coefficients, std::size_t count) noexcept;
-    ChannelMap &mix(const std::size_t *from, std::size_t count, std::size_t to, float gain) noexcept;
-    float *output_row(std::size_t to) noexcept;
+    ChannelMap(std::size_t inputs, std::size_t outputs, const float *coefficients, std::size_t count);
+    static ChannelMap select(std::size_t input_channels, const std::size_t *sources, std::size_t count);
+    ChannelMap &mix(const std::size_t *from, std::size_t count, std::size_t to, float gain);
+    float *output_row(std::size_t to);
 
-    std::size_t input_channels_ = 0;
-    std::size_t output_channels_ = 0;
     std::vector<float> coefficients_;
-    RetCode status_{RetCode::EPARAM};
+    std::size_t input_channels_;
+    std::size_t output_channels_;
 };
 
 /// @brief Control a graph of hardware, WAV, callback, and push/pull endpoints, mixers, and channel matrices.
-/// @note Control calls serialize on a control thread and may block.
+/// @note Control calls serialize on a control thread and may block. They report validation
+///       and operation failures through Error. Allocation and thread creation exceptions propagate.
 /// @pre All external calls must return before destruction begins.
 class AudioCenter
 {
   public:
     /// @brief Construct a graph with the given software clock period.
-    /// @throws std::runtime_error If the period is unsupported or a thread cannot start.
+    /// @throws Error RetCode::EPARAM if the period is unsupported.
     explicit AudioCenter(BlockPeriod period = BlockPeriod::INR_10MS);
 
     /// @brief Unbind all endpoints, finalize recordings, and stop the software clock.
-    ~AudioCenter();
+    ~AudioCenter() noexcept;
 
     AudioCenter(const AudioCenter &) = delete;
     AudioCenter &operator=(const AudioCenter &) = delete;
@@ -7456,19 +7553,19 @@ class AudioCenter
     /// @brief Create a hardware capture endpoint with an F32P graph output.
     /// @param config Device selection and graph sample rate, channel count, and device I/O budget.
     /// @param flags Optional recovery and access mode flags.
-    /// @return A node handle, or an empty handle on failure. See last_error().
+    /// @return A valid node handle.
     /// @note With recovery enabled, a device that fails with DEVLOST or IOFAILED can start offline.
     ///       The endpoint supplies silence while offline and retries while in the running plan.
-    /// @note At most one HOTPLUG capture slot per center. A duplicate returns BUSY. An empty slot
+    /// @note At most one HOTPLUG capture slot per center. A duplicate throws Error with code BUSY. An empty slot
     ///       waits for USB events. A saved name is opened at creation and can wait on DEVLOST or IOFAILED.
-    ///       If the system device subscription is unavailable, creation fails with IOFAILED.
-    ///       Invalid flag combinations and HOTPLUG with "default" return EPARAM.
+    ///       If the system device subscription is unavailable, creation throws Error with code IOFAILED.
+    ///       Invalid flag combinations and HOTPLUG with "default" throw Error with code EPARAM.
     NodeId create_idev(const DevConfig &config = {}, DevFlags flags = DevFlags::NONE);
 
     /// @brief Create a hardware playback endpoint with an F32P graph input.
     /// @param config Device selection and graph sample rate, channel count, and device I/O budget.
     /// @param flags Optional recovery and access mode flags.
-    /// @return A node handle, or an empty handle on failure. See last_error().
+    /// @return A valid node handle.
     /// @note With recovery enabled, a device that fails with DEVLOST or IOFAILED can start offline.
     ///       The endpoint discards input while offline and retries while in the running plan.
     /// @note At most one HOTPLUG playback slot per center. Device selection follows create_idev().
@@ -7478,12 +7575,12 @@ class AudioCenter
     /// @note Reports successful starts, reconnects, and switches, and runtime device failures.
     ///       Planned stops, pauses, removals, and destruction emit no offline notification.
     ///       On success the previous callback and user_data are no longer used.
-    RetCode set_device_callback(DeviceNotifyCallback callback, void *user_data = nullptr);
+    void set_device_callback(DeviceNotifyCallback callback, void *user_data = nullptr);
 
     /// @brief Probe an existing WAV file and create a source for its sample rate and channels.
     /// @param repeat Zero plays once, a positive value adds passes, and a negative value loops.
     /// @param io_period External I/O batch duration used for queue sizing.
-    /// @return A node handle, or an empty handle on failure. See last_error().
+    /// @return A valid node handle.
     /// @note Restarting resumes at the next frame to read. Recreate the node to rewind.
     NodeId create_iwav(const std::string &path, int repeat = 0,
                        std::chrono::microseconds io_period = std::chrono::milliseconds(10));
@@ -7492,7 +7589,8 @@ class AudioCenter
     /// @param spec WAV sample rate, channels, and one of S16LE, S24_3LE, S32LE, or F32LE.
     /// @param segment_duration Positive values select numbered files of this audio duration.
     /// @param io_period External I/O batch duration used for queue sizing.
-    /// @return A node handle, or an empty handle on failure. An existing single file reports BUSY.
+    /// @return A valid node handle.
+    /// @throws Error RetCode::BUSY if the target single file already exists.
     /// @note Stop drains buffered audio. Removal and destruction finalize the open file.
     NodeId create_owav(const std::string &path, PortSpec spec = {BandWidth::Full, 2, SampleFormat::S16LE},
                        std::chrono::seconds segment_duration = std::chrono::seconds(0),
@@ -7503,7 +7601,7 @@ class AudioCenter
     /// @param callback Non-null function that fills a zero-initialized output buffer on a worker thread.
     /// @param user_data Caller pointer that must stay valid while the endpoint can call the callback.
     /// @param io_period Duration used to size batches and the queue. The batch frame count rounds down.
-    /// @return A node handle, or an empty handle on failure. See last_error().
+    /// @return A valid node handle.
     NodeId create_icallback(PortSpec spec, AudioCallback callback, void *user_data = nullptr,
                             std::chrono::microseconds io_period = std::chrono::milliseconds(10));
 
@@ -7512,7 +7610,7 @@ class AudioCenter
     /// @param callback Non-null function that receives read-only input on a worker thread.
     /// @param user_data Caller pointer that must stay valid while the endpoint can call the callback.
     /// @param io_period Duration used to size batches and the queue. The batch frame count rounds down.
-    /// @return A node handle, or an empty handle on failure. See last_error().
+    /// @return A valid node handle.
     /// @note Stop and committed pause drain buffered audio before returning. The last batch may be shorter.
     NodeId create_ocallback(PortSpec spec, AudioCallback callback, void *user_data = nullptr,
                             std::chrono::microseconds io_period = std::chrono::milliseconds(10));
@@ -7520,13 +7618,13 @@ class AudioCenter
     /// @brief Create a caller-driven PCM source with an F32P graph output.
     /// @param spec Fixed sample rate, channel count, and interleaved PCM format (S16LE, S24_3LE, S24LE, S32LE, or F32LE).
     /// @param io_period Burst duration budget used to size the queue.
-    /// @return A node handle, or an empty handle on failure. See last_error().
+    /// @return A valid node handle.
     NodeId create_ipush(PortSpec spec, std::chrono::microseconds io_period = std::chrono::milliseconds(10));
 
     /// @brief Create a caller-driven PCM sink with an F32P graph input.
     /// @param spec Fixed sample rate, channel count, and one of create_ipush()'s interleaved PCM formats.
     /// @param io_period Burst duration budget used to size the queue.
-    /// @return A node handle, or an empty handle on failure. See last_error().
+    /// @return A valid node handle.
     /// @note Stop and committed pause discard buffered frames.
     NodeId create_opull(PortSpec spec, std::chrono::microseconds io_period = std::chrono::milliseconds(10));
 
@@ -7537,8 +7635,8 @@ class AudioCenter
     /// @return Frames accepted. Resume a short write at this frame offset.
     /// @note Intended for application threads. Calls serialize per node with each other and lifecycle changes.
     ///       Handle lookup and transfer run on the calling thread.
-    /// @note last_error() reports OK on success or backpressure, ESTATE when stopped, or EPORT, ENODE, ETYPE,
-    ///       EPARAM, or TOOLARGE for invalid handles, buffers, or sizes.
+    /// @note Returns zero when no transfer is possible, including a full queue, an inactive
+    ///       endpoint, or an invalid handle, buffer, or frame count.
     std::size_t push(NodeId node, const void *data, std::size_t frames) noexcept;
 
     /// @brief Read available interleaved PCM from a pull sink without waiting for audio.
@@ -7546,64 +7644,60 @@ class AudioCenter
     /// @param data Borrowed writable PCM in the declared format, valid for this call. May be null for zero frames.
     /// @param frames Maximum number of output frames to read.
     /// @return Frames written. The unwritten suffix is left intact.
-    /// @note Uses the same serialization and last_error() rules as push().
+    /// @note Uses the same serialization and validation as push(). Returns zero when no audio can be read.
     std::size_t pull(NodeId node, void *data, std::size_t frames) noexcept;
 
-    /// @brief Create an F32P mixer with 1 to 64 inputs. Returns an empty handle on failure.
+    /// @brief Create an F32P mixer with 1 to 64 inputs.
     NodeId create_mixer(BandWidth bandwidth, std::size_t channels, std::size_t inputs);
     /// @brief Create a node by copying a channel map and applying the given linear gain.
-    /// @return A node handle, or an empty handle on failure.
-    /// @note Use ChannelMap::identity(channels) for a gain-only node. Keep the map available for reading until this call returns. See last_error() on failure.
+    /// @return A valid node handle.
+    /// @note Use ChannelMap::identity(channels) for a gain-only node. Keep the map available for reading until this call returns.
     NodeId create_matrix(BandWidth bandwidth, const ChannelMap &map, float gain = 1.0f);
 
     /// @brief Create a sample rate and format converter. Input and output must have the same channel count.
-    /// @return A node handle, or an empty handle on failure. See last_error().
+    /// @return A valid node handle.
     /// @note Use create_matrix() to change the channel count.
     NodeId create_convert(PortSpec input, PortSpec output);
 
     /// @brief Read the graph-side specification of an output port.
-    /// @return The port specification, or an invalid specification on failure. See last_error().
+    /// @return The port specification.
     PortSpec output_spec(NodeId port) const;
 
     /// @brief Stage a connection between ports with identical sample rate, channel count and sample format.
-    /// @return INVFMT if the port specifications differ.
-    RetCode connect(NodeId from, NodeId to);
+    /// @throws Error RetCode::INVFMT if the port specifications differ.
+    void connect(NodeId from, NodeId to);
     /// @brief Stage removal of the given connection.
-    RetCode disconnect(NodeId from, NodeId to);
+    void disconnect(NodeId from, NodeId to);
     /// @brief Stage removal of the connection at the destination input.
     /// @note After commit, unpaused outputs without a source receive silence while the graph runs.
-    RetCode disconnect(NodeId to);
+    void disconnect(NodeId to);
     /// @brief Remove a node and its connections from the draft. The handle must select port zero.
     /// @note Endpoint removal unbinds immediately, including when an old plan still contains it.
-    RetCode remove(NodeId node);
+    void remove(NodeId node);
 
     /// @brief Publish the draft and reconcile backend starts and stops while running.
     /// @note Graph preparation failure retains the current plan. If a backend fails to start
     /// after publication, the new plan remains current and the graph stops. Hardware endpoints
     /// with recovery enabled handle their start failures locally.
-    RetCode commit();
+    void commit();
     /// @brief Commit pending edits, start the backends in the plan, and start the clock.
-    RetCode start();
+    void start();
     /// @brief Stop the backends and clock. WAV and callback outputs drain and pull sinks discard queued audio.
     /// @note WAV files stay open.
-    RetCode stop() noexcept;
+    void stop() noexcept;
 
     /// @brief Stage a node pause or resume for the next commit. The handle must select port zero.
-    RetCode set_paused(NodeId node, bool paused);
+    void set_paused(NodeId node, bool paused);
     /// @brief Set a matrix's linear gain target. The handle must select port zero.
-    RetCode set_gain(NodeId matrix, float gain);
+    void set_gain(NodeId matrix, float gain);
     /// @brief Set a mixer's mute flag for the given input port.
-    RetCode set_muted(NodeId mixer_port, bool muted);
+    void set_muted(NodeId mixer_port, bool muted);
     /// @brief Set a mixer's high-priority flag for the given input port.
-    RetCode set_high_priority(NodeId mixer_port, bool high);
+    void set_high_priority(NodeId mixer_port, bool high);
 
     /// @brief Describe the configured graph as JSON with live backend metrics and committed execution order.
-    /// @return The snapshot, or an empty string on failure. See last_error().
+    /// @return The JSON snapshot.
     std::string dump_json() const;
-
-    /// @brief Return the status of the most recent control, diagnostic, or push/pull call on this thread.
-    /// @note Successful calls store OK. Construction, destruction, and this query leave it alone.
-    static RetCode last_error() noexcept;
 
   private:
     std::unique_ptr<CommandQueue> commands_;
@@ -7621,6 +7715,8 @@ class AudioCenter
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <sdkddkver.h>
@@ -7717,6 +7813,20 @@ class RetCode
 };
 
 static_assert(sizeof(RetCode) == 4, "RetCode must remain a 4-byte value");
+
+/// @brief Exception for AEReborn control-side validation and operation failures.
+class Error : public std::runtime_error
+{
+  public:
+    explicit Error(RetCode code) : std::runtime_error(code.what()), code_(code) {}
+    Error(RetCode code, const char *detail) : std::runtime_error(detail), code_(code) {}
+    Error(RetCode code, const std::string &detail) : std::runtime_error(detail), code_(code) {}
+
+    RetCode::Code code() const noexcept { return code_.code(); }
+
+  private:
+    RetCode code_;
+};
 
 /// @brief Supported audio bandwidths (sample rates in Hz).
 enum class BandWidth : std::uint32_t
@@ -8233,10 +8343,10 @@ std::string dump_json(const Engine &engine, View<const ConfiguredNode> nodes, Vi
 #include "core/command_queue.h"
 #include "device_service.h"
 #include "graph_service.h"
+#include <cassert>
 #include <functional>
 #include <limits>
 #include <mutex>
-#include <new>
 #include <utility>
 
 namespace aereborn
@@ -8244,47 +8354,10 @@ namespace aereborn
 namespace
 {
 
-thread_local RetCode thread_last_error;
-
-template <class Fn> auto invoke(Fn &&fn) noexcept -> decltype(fn())
-{
-    try
-    {
-        return fn();
-    }
-    catch (const Error &error)
-    {
-        thread_last_error = error.code();
-    }
-    catch (const std::bad_alloc &)
-    {
-        thread_last_error = RetCode::TOOLARGE;
-    }
-    catch (...)
-    {
-        thread_last_error = RetCode::FAILED;
-    }
-    return decltype(fn())();
-}
-
-template <class Fn> auto dispatch(CommandQueue &commands, Fn &&fn) noexcept -> decltype(fn())
-{
-    thread_last_error = RetCode::OK;
-    return invoke([&] { return commands.sync(fn); });
-}
-
-template <class Fn> RetCode call_status(CommandQueue &commands, Fn &&fn) noexcept
-{
-    dispatch(commands, fn);
-    return thread_last_error;
-}
-
 template <class Endpoint, class Driver> void bind_driver(Driver &driver, Node &node)
 {
-    auto *endpoint = dynamic_cast<Endpoint *>(&node);
-    if (!endpoint)
-        throw Error(RetCode::ETYPE);
-    driver.bind(*endpoint);
+    assert(dynamic_cast<Endpoint *>(&node));
+    driver.bind(static_cast<Endpoint &>(node));
 }
 
 template <class Endpoint, class Driver>
@@ -8334,18 +8407,13 @@ struct PassiveBinding final : NodeBinding
 
     Driver driver;
 
-    template <class Byte, class Block>
-    Result<std::size_t> transfer(Byte *data, std::size_t frames, std::size_t (Driver::*operation)(Block))
+    template <class Byte> std::size_t transfer(Byte *data, std::size_t frames) noexcept
     {
-        if (frames && !data)
-            return RetCode::EPARAM;
-        if (frames > max_frames_)
-            return RetCode::TOOLARGE;
+        if (!data || !frames || frames > max_frames_)
+            return 0;
 
         const std::lock_guard<std::mutex> lock(mutex_);
-        if (!driver.running())
-            return driver.bound() ? RetCode::ESTATE : RetCode::ENODE;
-        return (driver.*operation)({data, driver.device_spec(), frames});
+        return driver.transfer_pcm(data, frames);
     }
 
   private:
@@ -8370,22 +8438,12 @@ NodeId add_pcm_endpoint(GraphService &graph, PortSpec spec, std::chrono::microse
     return graph.add_endpoint(std::move(endpoint), std::move(binding));
 }
 
-template <class Binding> bool matches(const NodeBinding &binding) noexcept
+template <class Binding, class Byte>
+std::size_t transfer_pcm(GraphService &graph, NodeId node, Byte *data, std::size_t frames) noexcept
 {
-    return dynamic_cast<const Binding *>(&binding) != nullptr;
-}
-
-template <class Binding, class Driver, class Byte, class Block>
-std::size_t transfer_pcm(GraphService &graph, NodeId node, Byte *data, std::size_t frames,
-                         std::size_t (Driver::*operation)(Block)) noexcept
-{
-    return invoke([&] {
-        const auto endpoint = graph.find_binding(node, matches<Binding>);
-        const auto result = endpoint ? static_cast<Binding &>(*endpoint.value()).transfer(data, frames, operation)
-                                     : Result<std::size_t>(endpoint.ret_code());
-        thread_last_error = result.ret_code();
-        return result ? result.value() : 0;
-    });
+    const auto binding = graph.find_binding(node);
+    auto *endpoint = dynamic_cast<Binding *>(binding.get());
+    return endpoint ? endpoint->transfer(data, frames) : 0;
 }
 
 } // namespace
@@ -8395,13 +8453,12 @@ AudioCenter::AudioCenter(BlockPeriod period)
 {
     commands_->sync([&] {
         auto graph = std::make_unique<GraphService>(*commands_, period);
-        auto devices = std::make_unique<DeviceService>(*commands_, *graph);
+        devices_ = std::make_unique<DeviceService>(*commands_, *graph);
         graph_ = std::move(graph);
-        devices_ = std::move(devices);
     });
 }
 
-AudioCenter::~AudioCenter()
+AudioCenter::~AudioCenter() noexcept
 {
     const auto shutdown = [this]() noexcept {
         devices_->shutdown();
@@ -8413,22 +8470,22 @@ AudioCenter::~AudioCenter()
 
 NodeId AudioCenter::create_idev(const DevConfig &config, DevFlags flags)
 {
-    return dispatch(*commands_, [&] { return devices_->create_idev(config, flags); });
+    return commands_->sync([&] { return devices_->create_idev(config, flags); });
 }
 
 NodeId AudioCenter::create_odev(const DevConfig &config, DevFlags flags)
 {
-    return dispatch(*commands_, [&] { return devices_->create_odev(config, flags); });
+    return commands_->sync([&] { return devices_->create_odev(config, flags); });
 }
 
-RetCode AudioCenter::set_device_callback(DeviceNotifyCallback callback, void *user_data)
+void AudioCenter::set_device_callback(DeviceNotifyCallback callback, void *user_data)
 {
-    return call_status(*commands_, [&] { devices_->set_callback(callback, user_data); });
+    commands_->sync([&] { devices_->set_callback(callback, user_data); });
 }
 
 NodeId AudioCenter::create_iwav(const std::string &path, int repeat, std::chrono::microseconds io_period)
 {
-    return dispatch(*commands_, [&] {
+    return commands_->sync([&] {
         using Binding = ActiveBinding<Capture, WavCapture>;
         auto binding = repeat > 0 ? std::make_shared<Binding>(path, WavCapture::Repeat{static_cast<std::size_t>(repeat)})
                                   : std::make_shared<Binding>(path, repeat < 0);
@@ -8441,7 +8498,7 @@ NodeId AudioCenter::create_iwav(const std::string &path, int repeat, std::chrono
 NodeId AudioCenter::create_owav(const std::string &path, PortSpec spec, std::chrono::seconds segment_duration,
                                std::chrono::microseconds io_period)
 {
-    return dispatch(*commands_, [&] {
+    return commands_->sync([&] {
         if (!spec.valid())
             throw Error(RetCode::EPARAM);
         throw_if_error(WavFile::max_write_frames(spec).ret_code());
@@ -8455,7 +8512,7 @@ NodeId AudioCenter::create_owav(const std::string &path, PortSpec spec, std::chr
 NodeId AudioCenter::create_icallback(PortSpec spec, AudioCallback callback, void *user_data,
                                     std::chrono::microseconds io_period)
 {
-    return dispatch(*commands_, [&] {
+    return commands_->sync([&] {
         if (!callback)
             throw Error(RetCode::EPARAM);
         const auto transfer = [callback, user_data](OBBlock block) noexcept {
@@ -8469,7 +8526,7 @@ NodeId AudioCenter::create_icallback(PortSpec spec, AudioCallback callback, void
 NodeId AudioCenter::create_ocallback(PortSpec spec, AudioCallback callback, void *user_data,
                                     std::chrono::microseconds io_period)
 {
-    return dispatch(*commands_, [&] {
+    return commands_->sync([&] {
         if (!callback)
             throw Error(RetCode::EPARAM);
         const auto transfer = [callback, user_data](IBBlock block) noexcept {
@@ -8482,7 +8539,7 @@ NodeId AudioCenter::create_ocallback(PortSpec spec, AudioCallback callback, void
 
 NodeId AudioCenter::create_ipush(PortSpec spec, std::chrono::microseconds io_period)
 {
-    return dispatch(*commands_, [&] {
+    return commands_->sync([&] {
         auto binding = std::make_shared<PushBinding>(spec);
         return add_pcm_endpoint<Capture>(*graph_, spec, io_period, std::move(binding));
     });
@@ -8490,7 +8547,7 @@ NodeId AudioCenter::create_ipush(PortSpec spec, std::chrono::microseconds io_per
 
 NodeId AudioCenter::create_opull(PortSpec spec, std::chrono::microseconds io_period)
 {
-    return dispatch(*commands_, [&] {
+    return commands_->sync([&] {
         auto binding = std::make_shared<PullBinding>(spec);
         return add_pcm_endpoint<Playback>(*graph_, spec, io_period, std::move(binding));
     });
@@ -8498,23 +8555,22 @@ NodeId AudioCenter::create_opull(PortSpec spec, std::chrono::microseconds io_per
 
 std::size_t AudioCenter::push(NodeId node, const void *data, std::size_t frames) noexcept
 {
-    return transfer_pcm<PushBinding>(*graph_, node, static_cast<const std::uint8_t *>(data), frames, &PushSource::push);
+    return transfer_pcm<PushBinding>(*graph_, node, static_cast<const std::uint8_t *>(data), frames);
 }
 
 std::size_t AudioCenter::pull(NodeId node, void *data, std::size_t frames) noexcept
 {
-    return transfer_pcm<PullBinding>(*graph_, node, static_cast<std::uint8_t *>(data), frames, &PullSink::pull);
+    return transfer_pcm<PullBinding>(*graph_, node, static_cast<std::uint8_t *>(data), frames);
 }
 
 NodeId AudioCenter::create_mixer(BandWidth bandwidth, std::size_t channels, std::size_t inputs)
 {
-    return dispatch(*commands_, [&] { return graph_->create_mixer(bandwidth, channels, inputs); });
+    return commands_->sync([&] { return graph_->create_mixer(bandwidth, channels, inputs); });
 }
 
 NodeId AudioCenter::create_matrix(BandWidth bandwidth, const ChannelMap &map, float gain)
 {
-    return dispatch(*commands_, [&] {
-        throw_if_error(map.status());
+    return commands_->sync([&] {
         const auto &coefficients = map.coefficients();
         return graph_->create_matrix(bandwidth, map.input_channels(), map.output_channels(),
                                      {coefficients.data(), coefficients.size()}, gain);
@@ -8523,83 +8579,78 @@ NodeId AudioCenter::create_matrix(BandWidth bandwidth, const ChannelMap &map, fl
 
 NodeId AudioCenter::create_convert(PortSpec input, PortSpec output)
 {
-    return dispatch(*commands_, [&] { return graph_->create_convert(input, output); });
+    return commands_->sync([&] { return graph_->create_convert(input, output); });
 }
 
 PortSpec AudioCenter::output_spec(NodeId port) const
 {
-    return dispatch(*commands_, [&] { return graph_->port_spec(port, true); });
+    return commands_->sync([&] { return graph_->output_spec(port); });
 }
 
-RetCode AudioCenter::connect(NodeId from, NodeId to)
+void AudioCenter::connect(NodeId from, NodeId to)
 {
-    return call_status(*commands_, [&] { graph_->connect(from, to); });
+    commands_->sync([&] { graph_->connect(from, to); });
 }
 
-RetCode AudioCenter::disconnect(NodeId from, NodeId to)
+void AudioCenter::disconnect(NodeId from, NodeId to)
 {
-    return call_status(*commands_, [&] { graph_->disconnect(from, to); });
+    commands_->sync([&] { graph_->disconnect(from, to); });
 }
 
-RetCode AudioCenter::disconnect(NodeId to)
+void AudioCenter::disconnect(NodeId to)
 {
-    return call_status(*commands_, [&] { graph_->disconnect(to); });
+    commands_->sync([&] { graph_->disconnect(to); });
 }
 
-RetCode AudioCenter::remove(NodeId node)
+void AudioCenter::remove(NodeId node)
 {
-    return call_status(*commands_, [&] { graph_->remove(node); });
+    commands_->sync([&] { graph_->remove(node); });
 }
 
-RetCode AudioCenter::commit()
+void AudioCenter::commit()
 {
-    return call_status(*commands_, [&] {
+    commands_->sync([&] {
         graph_->commit();
         devices_->publish_starts();
     });
 }
 
-RetCode AudioCenter::start()
+void AudioCenter::start()
 {
-    return call_status(*commands_, [&] {
+    commands_->sync([&] {
         graph_->start();
         devices_->publish_starts();
     });
 }
 
-RetCode AudioCenter::stop() noexcept
+void AudioCenter::stop() noexcept
 {
-    return call_status(*commands_, [&] { graph_->stop(); });
+    commands_->sync([&]() noexcept { graph_->stop(); });
 }
 
-RetCode AudioCenter::set_paused(NodeId node, bool paused)
+void AudioCenter::set_paused(NodeId node, bool paused)
 {
-    return call_status(*commands_, [&] { graph_->set_paused(node, paused); });
+    commands_->sync([&] { graph_->set_paused(node, paused); });
 }
 
-RetCode AudioCenter::set_gain(NodeId matrix, float gain)
+void AudioCenter::set_gain(NodeId matrix, float gain)
 {
-    return call_status(*commands_, [&] { graph_->set_gain(matrix, gain); });
+    commands_->sync([&] { graph_->set_gain(matrix, gain); });
 }
 
-RetCode AudioCenter::set_muted(NodeId mixer_port, bool muted)
+void AudioCenter::set_muted(NodeId mixer_port, bool muted)
 {
-    return call_status(*commands_, [&] { graph_->set_muted(mixer_port, muted); });
+    commands_->sync([&] { graph_->set_muted(mixer_port, muted); });
 }
 
-RetCode AudioCenter::set_high_priority(NodeId mixer_port, bool high)
+void AudioCenter::set_high_priority(NodeId mixer_port, bool high)
 {
-    return call_status(*commands_, [&] { graph_->set_high_priority(mixer_port, high); });
+    commands_->sync([&] { graph_->set_high_priority(mixer_port, high); });
 }
 
 std::string AudioCenter::dump_json() const
 {
-    return dispatch(*commands_, [&] { return graph_->dump_json(); });
-}
-
-RetCode AudioCenter::last_error() noexcept
-{
-    return thread_last_error;
+    return commands_->sync([&] { return graph_->dump_json(); });
 }
 
 } // namespace aereborn
@@ -8609,95 +8660,87 @@ RetCode AudioCenter::last_error() noexcept
 
 #include <algorithm>
 #include <cmath>
-#include <new>
 
 namespace aereborn
 {
 namespace
 {
 
-RetCode check_dimensions(std::size_t inputs, std::size_t outputs, std::size_t capacity) noexcept
+std::size_t coefficient_count(std::size_t inputs, std::size_t outputs, std::size_t capacity)
 {
     if (!inputs || !outputs)
-        return RetCode::EPARAM;
+        throw Error(RetCode::EPARAM);
     if (outputs > capacity / inputs)
-        return RetCode::TOOLARGE;
-    return RetCode::OK;
+        throw Error(RetCode::TOOLARGE);
+    return inputs * outputs;
 }
 
 } // namespace
 
-ChannelMap::ChannelMap(std::size_t input_channels, std::size_t output_channels) noexcept
-    : status_(check_dimensions(input_channels, output_channels, coefficients_.max_size()))
+ChannelMap::ChannelMap(std::size_t input_channels, std::size_t output_channels)
+    : input_channels_(input_channels), output_channels_(output_channels)
 {
-    if (!status_)
-        return;
-
-    try
-    {
-        coefficients_.resize(input_channels * output_channels);
-        input_channels_ = input_channels;
-        output_channels_ = output_channels;
-    }
-    catch (const std::bad_alloc &)
-    {
-        status_ = RetCode::TOOLARGE;
-    }
+    coefficients_.resize(coefficient_count(input_channels, output_channels, coefficients_.max_size()));
 }
 
-ChannelMap ChannelMap::identity(std::size_t channels) noexcept
+ChannelMap::ChannelMap(std::size_t inputs, std::size_t outputs, const float *coefficients, std::size_t count)
+    : input_channels_(inputs), output_channels_(outputs)
+{
+    if (count != coefficient_count(inputs, outputs, coefficients_.max_size()) ||
+        !std::all_of(coefficients, coefficients + count, [](float weight) { return std::isfinite(weight); }))
+        throw Error(RetCode::EPARAM);
+    coefficients_.assign(coefficients, coefficients + count);
+}
+
+ChannelMap ChannelMap::identity(std::size_t channels)
 {
     ChannelMap map(channels, channels);
-    if (map.valid())
-        for (std::size_t channel = 0; channel < channels; ++channel)
-            map.coefficients_[channel * channels + channel] = 1.0f;
+    for (std::size_t channel = 0; channel < channels; ++channel)
+        map.coefficients_[channel * channels + channel] = 1.0f;
     return map;
 }
 
-ChannelMap ChannelMap::select(std::size_t input_channels, const std::vector<std::size_t> &sources) noexcept
+ChannelMap ChannelMap::select(std::size_t input_channels, const std::vector<std::size_t> &sources)
 {
     return select(input_channels, sources.data(), sources.size());
 }
 
-ChannelMap ChannelMap::select(std::size_t input_channels, std::initializer_list<std::size_t> sources) noexcept
+ChannelMap ChannelMap::select(std::size_t input_channels, std::initializer_list<std::size_t> sources)
 {
     return select(input_channels, sources.begin(), sources.size());
 }
 
-ChannelMap ChannelMap::select(std::size_t input_channels, const std::size_t *sources, std::size_t count) noexcept
+ChannelMap ChannelMap::select(std::size_t input_channels, const std::size_t *sources, std::size_t count)
 {
     for (std::size_t output = 0; output < count; ++output)
         if (sources[output] >= input_channels)
-            return {};
+            throw Error(RetCode::EPARAM);
 
     ChannelMap map(input_channels, count);
-    if (map.valid())
-        for (std::size_t output = 0; output < count; ++output)
-            map.coefficients_[output * input_channels + sources[output]] = 1.0f;
+    for (std::size_t output = 0; output < count; ++output)
+        map.coefficients_[output * input_channels + sources[output]] = 1.0f;
     return map;
 }
 
-ChannelMap ChannelMap::slice(std::size_t input_channels, std::size_t first, std::size_t count) noexcept
+ChannelMap ChannelMap::slice(std::size_t input_channels, std::size_t first, std::size_t count)
 {
     if (first > input_channels || count > input_channels - first)
-        return {};
+        throw Error(RetCode::EPARAM);
 
     ChannelMap map(input_channels, count);
-    if (map.valid())
-        for (std::size_t output = 0; output < count; ++output)
-            map.coefficients_[output * input_channels + first + output] = 1.0f;
+    for (std::size_t output = 0; output < count; ++output)
+        map.coefficients_[output * input_channels + first + output] = 1.0f;
     return map;
 }
 
-ChannelMap ChannelMap::to_mono(std::size_t input_channels) noexcept
+ChannelMap ChannelMap::to_mono(std::size_t input_channels)
 {
     ChannelMap map(input_channels, 1);
-    if (map.valid())
-        std::fill(map.coefficients_.begin(), map.coefficients_.end(), 1.0f / static_cast<float>(input_channels));
+    std::fill(map.coefficients_.begin(), map.coefficients_.end(), 1.0f / static_cast<float>(input_channels));
     return map;
 }
 
-ChannelMap ChannelMap::from_mono(std::size_t output_channels) noexcept
+ChannelMap ChannelMap::from_mono(std::size_t output_channels)
 {
     ChannelMap map(1, output_channels);
     std::fill(map.coefficients_.begin(), map.coefficients_.end(), 1.0f);
@@ -8705,81 +8748,43 @@ ChannelMap ChannelMap::from_mono(std::size_t output_channels) noexcept
 }
 
 ChannelMap ChannelMap::dense(std::size_t input_channels, std::size_t output_channels,
-                             const std::vector<float> &coefficients) noexcept
+                             const std::vector<float> &coefficients)
 {
-    return dense(input_channels, output_channels, coefficients.data(), coefficients.size());
+    return {input_channels, output_channels, coefficients.data(), coefficients.size()};
 }
 
 ChannelMap ChannelMap::dense(std::size_t input_channels, std::size_t output_channels,
-                             std::initializer_list<float> coefficients) noexcept
+                             std::initializer_list<float> coefficients)
 {
-    return dense(input_channels, output_channels, coefficients.begin(), coefficients.size());
+    return {input_channels, output_channels, coefficients.begin(), coefficients.size()};
 }
 
-ChannelMap ChannelMap::dense(std::size_t input_channels, std::size_t output_channels, const float *coefficients,
-                             std::size_t count) noexcept
+ChannelMap &ChannelMap::route(std::size_t from, std::size_t to, float weight)
 {
-    ChannelMap map;
-    map.status_ = check_dimensions(input_channels, output_channels, map.coefficients_.max_size());
-    if (!map.status_)
-        return map;
-    if (count != input_channels * output_channels ||
-        !std::all_of(coefficients, coefficients + count, [](float weight) { return std::isfinite(weight); }))
-        return {};
-
-    try
-    {
-        map.coefficients_.assign(coefficients, coefficients + count);
-        map.input_channels_ = input_channels;
-        map.output_channels_ = output_channels;
-    }
-    catch (const std::bad_alloc &)
-    {
-        map.status_ = RetCode::TOOLARGE;
-    }
-    return map;
-}
-
-ChannelMap &ChannelMap::route(std::size_t from, std::size_t to, float weight) noexcept
-{
-    if (auto *row = output_row(to))
-    {
-        if (from < input_channels_ && std::isfinite(weight))
-            row[from] = weight;
-        else
-            status_ = RetCode::EPARAM;
-    }
+    if (from >= input_channels_ || !std::isfinite(weight))
+        throw Error(RetCode::EPARAM);
+    output_row(to)[from] = weight;
     return *this;
 }
 
-ChannelMap &ChannelMap::mix(const std::vector<std::size_t> &from, std::size_t to, float gain) noexcept
+ChannelMap &ChannelMap::mix(const std::vector<std::size_t> &from, std::size_t to, float gain)
 {
     return mix(from.data(), from.size(), to, gain);
 }
 
-ChannelMap &ChannelMap::mix(std::initializer_list<std::size_t> from, std::size_t to, float gain) noexcept
+ChannelMap &ChannelMap::mix(std::initializer_list<std::size_t> from, std::size_t to, float gain)
 {
     return mix(from.begin(), from.size(), to, gain);
 }
 
-ChannelMap &ChannelMap::mix(const std::size_t *from, std::size_t count, std::size_t to, float gain) noexcept
+ChannelMap &ChannelMap::mix(const std::size_t *from, std::size_t count, std::size_t to, float gain)
 {
     auto *row = output_row(to);
-    if (!row)
-        return *this;
     if (!count || count > input_channels_ || !std::isfinite(gain))
-    {
-        status_ = RetCode::EPARAM;
-        return *this;
-    }
+        throw Error(RetCode::EPARAM);
     for (std::size_t i = 0; i < count; ++i)
-    {
         if (from[i] >= input_channels_ || std::find(from, from + i, from[i]) != from + i)
-        {
-            status_ = RetCode::EPARAM;
-            return *this;
-        }
-    }
+            throw Error(RetCode::EPARAM);
 
     const auto weight = gain / static_cast<float>(count);
     std::fill_n(row, input_channels_, 0.0f);
@@ -8788,51 +8793,29 @@ ChannelMap &ChannelMap::mix(const std::size_t *from, std::size_t count, std::siz
     return *this;
 }
 
-ChannelMap &ChannelMap::scale_output(std::size_t to, float factor) noexcept
+ChannelMap &ChannelMap::scale_output(std::size_t to, float factor)
 {
     auto *row = output_row(to);
-    if (!row)
-        return *this;
     const auto end = row + input_channels_;
     if (!std::isfinite(factor) ||
         !std::all_of(row, end, [factor](float weight) { return std::isfinite(weight * factor); }))
-    {
-        status_ = RetCode::EPARAM;
-        return *this;
-    }
+        throw Error(RetCode::EPARAM);
     for (auto *weight = row; weight != end; ++weight)
         *weight *= factor;
     return *this;
 }
 
-bool ChannelMap::valid() const noexcept
-{
-    return static_cast<bool>(status());
-}
-
-RetCode ChannelMap::status() const noexcept
-{
-    if (status_ && (!input_channels_ || !output_channels_ || coefficients_.size() != input_channels_ * output_channels_))
-        return RetCode::EPARAM;
-    return status_;
-}
-
 float ChannelMap::weight(std::size_t from, std::size_t to) const noexcept
 {
-    if (!valid() || from >= input_channels_ || to >= output_channels_)
+    if (from >= input_channels_ || to >= output_channels_ || coefficients_.size() != input_channels_ * output_channels_)
         return 0.0f;
     return coefficients_[to * input_channels_ + from];
 }
 
-float *ChannelMap::output_row(std::size_t to) noexcept
+float *ChannelMap::output_row(std::size_t to)
 {
-    if (!valid())
-        return nullptr;
-    if (to >= output_channels_)
-    {
-        status_ = RetCode::EPARAM;
-        return nullptr;
-    }
+    if (to >= output_channels_ || coefficients_.size() != input_channels_ * output_channels_)
+        throw Error(RetCode::EPARAM);
     return coefficients_.data() + to * input_channels_;
 }
 
@@ -10123,7 +10106,7 @@ GraphService::~GraphService()
     assert(commands_.on_thread());
     // External calls have already returned, so teardown can unbind directly.
     for (auto it = nodes_.rbegin(); it != nodes_.rend(); ++it)
-        if (const auto &endpoint = it->second.endpoint)
+        if (const auto &endpoint = it->second)
             endpoint->unbind();
     engine_.stop();
 }
@@ -10131,16 +10114,16 @@ GraphService::~GraphService()
 NodeId GraphService::add_node(std::unique_ptr<Node> node)
 {
     assert(commands_.on_thread());
-    return insert_node(std::move(node), /*published=*/true)->first;
+    return insert_node(std::move(node))->first;
 }
 
-GraphService::NodeMap::iterator GraphService::insert_node(std::unique_ptr<Node> node, bool published)
+GraphService::NodeMap::iterator GraphService::insert_node(std::unique_ptr<Node> node)
 {
     const auto id = engine_.add_node(std::move(node));
     const auto cleanup = [&]() noexcept { engine_.remove_node(id); };
     ScopeExit<decltype(cleanup)> rollback(cleanup);
     const std::lock_guard<std::mutex> lock(nodes_mutex_);
-    const auto entry = nodes_.emplace(id, NodeEntry{{}, published}).first;
+    const auto entry = nodes_.emplace(id, nullptr).first;
     rollback.dismiss();
     return entry;
 }
@@ -10148,7 +10131,7 @@ GraphService::NodeMap::iterator GraphService::insert_node(std::unique_ptr<Node> 
 std::shared_ptr<NodeBinding> GraphService::detach_node(NodeMap::iterator entry)
 {
     const std::lock_guard<std::mutex> lock(nodes_mutex_);
-    auto endpoint = std::move(entry->second.endpoint);
+    auto endpoint = std::move(entry->second);
     nodes_.erase(entry);
     return endpoint;
 }
@@ -10161,7 +10144,7 @@ NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::shared_pt
     auto &node = *endpoint;
     node.prepare(engine_.block_period());
     // Reserve the table entry before bind() can create a file, then publish after binding.
-    const auto entry = insert_node(std::move(endpoint), /*published=*/false);
+    const auto entry = insert_node(std::move(endpoint));
     const auto id = entry->first;
     const auto cleanup = [&]() noexcept {
         binding->unbind();
@@ -10172,26 +10155,20 @@ NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::shared_pt
     binding->bind(node);
     {
         const std::lock_guard<std::mutex> lock(nodes_mutex_);
-        entry->second.endpoint = std::move(binding);
-        entry->second.published = true;
+        entry->second = std::move(binding);
     }
     rollback.dismiss();
     return id;
 }
 
-Result<std::shared_ptr<NodeBinding>> GraphService::find_binding(NodeId node, BindingMatcher &matches) noexcept
+std::shared_ptr<NodeBinding> GraphService::find_binding(NodeId node) noexcept
 {
     if (node.port() != 0)
-        return RetCode::EPORT;
+        return nullptr;
 
     const std::lock_guard<std::mutex> lock(nodes_mutex_);
     const auto entry = nodes_.find(node);
-    if (entry == nodes_.end() || !entry->second.published)
-        return RetCode::ENODE;
-    const auto &endpoint = entry->second.endpoint;
-    if (endpoint && matches(*endpoint))
-        return endpoint;
-    return RetCode::ETYPE;
+    return entry == nodes_.end() ? nullptr : entry->second;
 }
 
 NodeId GraphService::create_mixer(BandWidth bandwidth, std::size_t channels, std::size_t inputs)
@@ -10221,11 +10198,10 @@ GraphService::NodeMap::iterator GraphService::find_node(NodeId node)
     return entry;
 }
 
-PortSpec GraphService::port_spec(NodeId port, bool output)
+PortSpec GraphService::output_spec(NodeId port)
 {
     assert(commands_.on_thread());
-    const auto &node = *engine_.node(port.base());
-    const auto ports = output ? node.outputs() : node.inputs();
+    const auto ports = engine_.node(port.base())->outputs();
     if (port.port() >= ports.size())
         throw Error(RetCode::EPORT);
     return ports[port.port()];
@@ -10260,7 +10236,7 @@ NodeBinding *GraphService::find_endpoint(NodeId node) noexcept
 {
     assert(commands_.on_thread());
     const auto entry = nodes_.find(node);
-    return entry == nodes_.end() ? nullptr : entry->second.endpoint.get();
+    return entry == nodes_.end() ? nullptr : entry->second.get();
 }
 
 void GraphService::commit()
@@ -10316,7 +10292,7 @@ void GraphService::stop() noexcept
 {
     assert(commands_.on_thread());
     for (auto it = nodes_.rbegin(); it != nodes_.rend(); ++it)
-        if (const auto &endpoint = it->second.endpoint)
+        if (const auto &endpoint = it->second)
             endpoint->stop();
     engine_.stop();
 }
@@ -10354,11 +10330,14 @@ std::string GraphService::dump_json()
     nodes.reserve(nodes_.size());
     for (const auto &entry : nodes_)
     {
-        const auto &endpoint = entry.second.endpoint;
-        nodes.push_back({entry.first, engine_.node(entry.first), engine_.node_paused(entry.first),
-                         endpoint ? endpoint->device_status() : DeviceStatus{}});
-        if (const auto *backend = endpoint ? endpoint->backend() : nullptr)
-            drivers.push_back(backend);
+        DeviceStatus status{};
+        if (const auto &endpoint = entry.second)
+        {
+            status = endpoint->device_status();
+            if (const auto *backend = endpoint->backend())
+                drivers.push_back(backend);
+        }
+        nodes.push_back({entry.first, engine_.node(entry.first), engine_.node_paused(entry.first), status});
     }
     return aereborn::dump_json(engine_, {nodes.data(), nodes.size()}, {connections.data(), connections.size()},
                               {drivers.data(), drivers.size()});
@@ -10408,8 +10387,6 @@ struct NodeBinding
 class GraphService
 {
   public:
-    using BindingMatcher = bool(const NodeBinding &);
-
     GraphService(CommandQueue &commands, BlockPeriod period);
     /// @brief Unbind backends and stop the engine on the control thread.
     ~GraphService();
@@ -10423,7 +10400,7 @@ class GraphService
     NodeId create_matrix(BandWidth bandwidth, std::size_t input_channels, std::size_t output_channels,
                          View<const float> coefficients, float gain);
     NodeId create_convert(PortSpec input, PortSpec output);
-    PortSpec port_spec(NodeId port, bool output);
+    PortSpec output_spec(NodeId port);
 
     void connect(NodeId from, NodeId to);
     void disconnect(NodeId from, NodeId to);
@@ -10439,21 +10416,16 @@ class GraphService
     void set_muted(NodeId mixer_port, bool muted);
     void set_high_priority(NodeId mixer_port, bool high);
 
-    /// @brief Match an endpoint under the table lock and retain it for a caller-thread transfer.
-    /// @pre matches only checks the binding type and does not throw.
-    Result<std::shared_ptr<NodeBinding>> find_binding(NodeId node, BindingMatcher &matches) noexcept;
+    /// @brief Retain a published endpoint binding for a caller-thread transfer.
+    /// @return The binding, or nullptr if the handle does not refer to a bound endpoint.
+    std::shared_ptr<NodeBinding> find_binding(NodeId node) noexcept;
 
     std::string dump_json();
 
   private:
-    struct NodeEntry
-    {
-        std::shared_ptr<NodeBinding> endpoint;
-        bool published;
-    };
-    using NodeMap = std::map<NodeId, NodeEntry>;
+    using NodeMap = std::map<NodeId, std::shared_ptr<NodeBinding>>;
 
-    NodeMap::iterator insert_node(std::unique_ptr<Node> node, bool published);
+    NodeMap::iterator insert_node(std::unique_ptr<Node> node);
     std::shared_ptr<NodeBinding> detach_node(NodeMap::iterator entry);
     NodeMap::iterator find_node(NodeId node);
     NodeBinding *find_endpoint(NodeId node) noexcept;

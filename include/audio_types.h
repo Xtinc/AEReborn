@@ -3,6 +3,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <sdkddkver.h>
@@ -99,6 +101,20 @@ class RetCode
 };
 
 static_assert(sizeof(RetCode) == 4, "RetCode must remain a 4-byte value");
+
+/// @brief Exception for AEReborn control-side validation and operation failures.
+class Error : public std::runtime_error
+{
+  public:
+    explicit Error(RetCode code) : std::runtime_error(code.what()), code_(code) {}
+    Error(RetCode code, const char *detail) : std::runtime_error(detail), code_(code) {}
+    Error(RetCode code, const std::string &detail) : std::runtime_error(detail), code_(code) {}
+
+    RetCode::Code code() const noexcept { return code_.code(); }
+
+  private:
+    RetCode code_;
+};
 
 /// @brief Supported audio bandwidths (sample rates in Hz).
 enum class BandWidth : std::uint32_t

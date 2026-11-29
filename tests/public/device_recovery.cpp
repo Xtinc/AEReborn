@@ -24,28 +24,22 @@ void device_parameters()
     AudioCenter audio;
     auto invalid = config;
     invalid.bandwidth = BandWidth::Unknown;
-    check(!audio.create_idev(invalid) && AudioCenter::last_error() == RetCode::EPARAM, "Reject invalid bandwidth");
+    expect_error(RetCode::EPARAM, [&] { audio.create_idev(invalid); });
     invalid = config;
     invalid.period = static_cast<BlockPeriod>(3);
-    check(!audio.create_odev(invalid) && AudioCenter::last_error() == RetCode::EPARAM, "Reject invalid period");
+    expect_error(RetCode::EPARAM, [&] { audio.create_odev(invalid); });
     invalid = config;
     invalid.channels = 0;
-    check(!audio.create_idev(invalid) && AudioCenter::last_error() == RetCode::EPARAM, "Reject zero channels");
-    check(!audio.create_odev(config, static_cast<DevFlags>(16)) && AudioCenter::last_error() == RetCode::EPARAM,
-          "Reject unknown flags");
-    check(!audio.create_idev(config, DevFlags::RECOVERSOFT | DevFlags::RECOVERHARD) &&
-              AudioCenter::last_error() == RetCode::EPARAM,
-          "Reject mutually exclusive recovery flags");
+    expect_error(RetCode::EPARAM, [&] { audio.create_idev(invalid); });
+    expect_error(RetCode::EPARAM, [&] { audio.create_odev(config, static_cast<DevFlags>(16)); });
+    expect_error(RetCode::EPARAM, [&] { audio.create_idev(config, DevFlags::RECOVERSOFT | DevFlags::RECOVERHARD); });
     for (const auto recovery : {DevFlags::RECOVERSOFT, DevFlags::RECOVERHARD})
-        check(!audio.create_idev(config, recovery | DevFlags::HOTPLUG) && AudioCenter::last_error() == RetCode::EPARAM,
-              "Reject recovery flags combined with a USB slot");
+        expect_error(RetCode::EPARAM, [&] { audio.create_idev(config, recovery | DevFlags::HOTPLUG); });
     auto named = config;
     named.name = "default";
-    check(!audio.create_odev(named, DevFlags::HOTPLUG) && AudioCenter::last_error() == RetCode::EPARAM,
-          "Reject default as the USB slot name");
+    expect_error(RetCode::EPARAM, [&] { audio.create_odev(named, DevFlags::HOTPLUG); });
 #if !defined(AEREBORN_HAS_ALSA) && !WINDOWS_OS_ENVIRONMENT
-    check(!audio.create_odev(config, DevFlags::RECOVERHARD) && AudioCenter::last_error() == RetCode::IOFAILED,
-          "A missing platform implementation cannot create a placeholder");
+    expect_error(RetCode::IOFAILED, [&] { audio.create_odev(config, DevFlags::RECOVERHARD); });
 #endif
 }
 
@@ -59,40 +53,42 @@ void device_usb_slots()
     std::atomic<int> calls{0};
     {
         AudioCenter audio(BlockPeriod::INR_05MS);
-        check(audio.set_device_callback(count_status, &calls) == RetCode::OK, "Register a callback");
-        const auto input = audio.create_idev(config, DevFlags::HOTPLUG | DevFlags::MEMCPY);
-#if !WINDOWS_OS_ENVIRONMENT && (!defined(AEREBORN_HAS_ALSA) || !defined(AEREBORN_HAS_UDEV))
-        check(!input, "A build without the platform audio backend or monitor cannot create USB slots");
-#endif
-        if (!input)
+        audio.set_device_callback(count_status, &calls);
+        NodeId input;
+        try
         {
-            check(AudioCenter::last_error() == RetCode::IOFAILED, "An unavailable monitor rejects an empty USB slot");
+            input = audio.create_idev(config, DevFlags::HOTPLUG | DevFlags::MEMCPY);
+        }
+        catch (const Error &error)
+        {
+            check(error.code() == RetCode::IOFAILED, "An unavailable monitor rejects an empty USB slot");
             auto named = config;
             named.name = "hw:CARD=AERebornNoCard,DEV=0";
-            check(!audio.create_odev(named, DevFlags::HOTPLUG) && AudioCenter::last_error() == RetCode::IOFAILED,
-                  "An unavailable monitor also rejects a remembered USB slot");
+            expect_error(RetCode::IOFAILED, [&] { audio.create_odev(named, DevFlags::HOTPLUG); });
             check(audio.dump_json().find("\"device_status\":") == std::string::npos,
                   "Failed USB slot creation leaves no hardware nodes");
             return;
         }
+#if !WINDOWS_OS_ENVIRONMENT && (!defined(AEREBORN_HAS_ALSA) || !defined(AEREBORN_HAS_UDEV))
+        check(false, "A build without the platform audio backend or monitor cannot create USB slots");
+#endif
         const auto output = audio.create_odev(config, DevFlags::HOTPLUG);
         check(input && output, "Create one empty USB slot per direction");
-        check(!audio.create_idev(config, DevFlags::HOTPLUG) && AudioCenter::last_error() == RetCode::BUSY,
-              "Reject a second capture slot");
-        check(!audio.create_odev(config, DevFlags::HOTPLUG) && AudioCenter::last_error() == RetCode::BUSY,
-              "Reject a second playback slot");
+        expect_error(RetCode::BUSY, [&] { audio.create_idev(config, DevFlags::HOTPLUG); });
+        expect_error(RetCode::BUSY, [&] { audio.create_odev(config, DevFlags::HOTPLUG); });
         const auto monitor = audio.create_opull({BandWidth::Full, 1, SampleFormat::F32LE}, 5ms);
-        check(monitor && audio.connect(input, output) == RetCode::OK && audio.connect(input, monitor) == RetCode::OK &&
-                  audio.start() == RetCode::OK,
-              "Run a graph with driverless USB slots in both directions");
+        audio.connect(input, output);
+        audio.connect(input, monitor);
+        audio.start();
         std::array<float, 240> samples;
         samples.fill(1.0f);
         wait_for([&] { return audio.pull(monitor, samples.data(), samples.size()) == samples.size(); },
                  "The downstream monitor keeps receiving frames");
         check(std::all_of(samples.begin(), samples.end(), [](float sample) { return sample == 0.0f; }),
               "The empty capture slot supplies silence");
-        check(audio.stop() == RetCode::OK && audio.remove(input) == RetCode::OK &&
-                  audio.create_idev(config, DevFlags::HOTPLUG),
+        audio.stop();
+        audio.remove(input);
+        check(static_cast<bool>(audio.create_idev(config, DevFlags::HOTPLUG)),
               "Removal releases the slot for reuse");
     }
     check(calls == 0, "Empty slots and planned shutdown emit no notifications");
@@ -157,23 +153,21 @@ void device_offline_recovery()
     VirtualPcm pcm(false);
     std::atomic<bool> default_reported{false};
     AudioCenter audio(BlockPeriod::INR_05MS);
-    check(audio.set_device_callback([](NodeId, const char *name, bool online, RetCode, void *data) {
+    audio.set_device_callback([](NodeId, const char *name, bool online, RetCode, void *data) {
         if (online)
             *static_cast<std::atomic<bool> *>(data) = std::strcmp(name, "default") == 0;
-    }, &default_reported) == RetCode::OK, "Register the default device callback");
-    check(!audio.create_idev(config, DevFlags::MEMCPY) && AudioCenter::last_error() == RetCode::DEVLOST,
-          "An unavailable PCM fails immediately without recovery");
+    }, &default_reported);
+    expect_error(RetCode::DEVLOST, [&] { audio.create_idev(config, DevFlags::MEMCPY); });
     const auto input = audio.create_idev(config, DevFlags::RECOVERSOFT | DevFlags::MEMCPY);
     const auto output = audio.create_odev(config, DevFlags::RECOVERHARD | DevFlags::MEMCPY);
     const auto monitor = audio.create_opull({BandWidth::Full, 1, SampleFormat::F32LE}, 5ms);
     check(input && output && monitor, "Create offline hardware endpoints and a monitor");
-    check(audio.connect(input, output) == RetCode::OK && audio.connect(input, monitor) == RetCode::OK,
-          "Connect the offline endpoints through the public graph");
-    audio.push(input, nullptr, 0);
-    check(AudioCenter::last_error() == RetCode::ETYPE, "Hardware capture rejects passive push");
-    audio.pull(output, nullptr, 0);
-    check(AudioCenter::last_error() == RetCode::ETYPE, "Hardware playback rejects passive pull");
-    check(audio.start() == RetCode::OK, "Start the graph with unavailable devices");
+    audio.connect(input, output);
+    audio.connect(input, monitor);
+    float sample = 0.0f;
+    check(audio.push(input, &sample, 1) == 0, "Hardware capture rejects passive push");
+    check(audio.pull(output, &sample, 1) == 0, "Hardware playback rejects passive pull");
+    audio.start();
     const auto started = std::chrono::steady_clock::now();
     check(device_has_state(audio, input, "waiting", "DEVLOST") &&
               device_has_state(audio, output, "waiting", "DEVLOST"),
@@ -188,16 +182,16 @@ void device_offline_recovery()
     check(std::all_of(samples.begin(), samples.end(), [](float sample) { return sample == 0.0f; }),
           "Offline capture supplies silence");
 
-    check(audio.set_paused(output, true) == RetCode::OK && audio.commit() == RetCode::OK,
-          "Commit a pause while playback is waiting");
+    audio.set_paused(output, true);
+    audio.commit();
     pcm.set_available(true);
     wait_for([&] { return device_has_state(audio, input, "online"); }, "The next health check opens capture");
     check(default_reported, "An empty fixed name reports default when capture comes online");
     check(std::chrono::steady_clock::now() - started >= 950ms, "Capture honors the one-second health interval");
     check(device_has_state(audio, output, "stopped", "DEVLOST"), "Paused playback keeps its last bind error");
-    check(audio.set_paused(output, false) == RetCode::OK && audio.commit() == RetCode::OK &&
-              device_has_state(audio, output, "online"),
-          "Playback opens when it reenters the running plan");
+    audio.set_paused(output, false);
+    audio.commit();
+    check(device_has_state(audio, output, "online"), "Playback opens when it reenters the running plan");
 }
 
 void device_callback_registration()
@@ -211,26 +205,31 @@ void device_callback_registration()
     {
         AudioCenter audio;
         const auto output = audio.create_odev(named, DevFlags::MEMCPY);
-        check(output && audio.set_device_callback(count_status, &first) == RetCode::OK && audio.start() == RetCode::OK,
-              "Start a named fixed device using the public API");
+        audio.set_device_callback(count_status, &first);
+        audio.start();
         check(first == 1 && device_has_state(audio, output, "online") &&
                   audio.dump_json().find("\"device\":\"named:playback\"") != std::string::npos,
               "Publish the successful start and include the device name in diagnostics");
-        check(audio.set_paused(output, true) == RetCode::OK && audio.commit() == RetCode::OK && first == 1,
-              "A committed pause emits no notification");
-        check(audio.set_device_callback(count_status, &second) == RetCode::OK &&
-                  audio.set_paused(output, false) == RetCode::OK && audio.commit() == RetCode::OK &&
-                  first == 1 && second == 1,
-              "Resuming uses the replacement callback and caller data");
-        check(audio.stop() == RetCode::OK && audio.start() == RetCode::OK && second == 2,
-              "A planned stop is silent and the next start reports online");
-        check(audio.set_device_callback(nullptr, &second) == RetCode::OK && audio.stop() == RetCode::OK &&
-                  audio.start() == RetCode::OK && second == 2,
-              "Clearing the callback suppresses future calls");
-        check(audio.set_device_callback(count_status, &second) == RetCode::OK && audio.remove(output) == RetCode::OK,
-              "Remove an online endpoint without reporting a hardware failure");
-        check(audio.create_odev(named, DevFlags::MEMCPY) && audio.commit() == RetCode::OK && second == 3,
-              "A live commit reports the new endpoint online");
+        audio.set_paused(output, true);
+        audio.commit();
+        check(first == 1, "A committed pause emits no notification");
+        audio.set_device_callback(count_status, &second);
+        audio.set_paused(output, false);
+        audio.commit();
+        check(first == 1 && second == 1, "Resuming uses the replacement callback and caller data");
+        audio.stop();
+        audio.start();
+        check(second == 2, "A planned stop is silent and the next start reports online");
+        audio.set_device_callback(nullptr, &second);
+        audio.stop();
+        audio.start();
+        check(second == 2, "Clearing the callback suppresses future calls");
+        audio.set_device_callback(count_status, &second);
+        audio.remove(output);
+        check(second == 2, "Removing an online endpoint emits no notification");
+        audio.create_odev(named, DevFlags::MEMCPY);
+        audio.commit();
+        check(second == 3, "A live commit reports the new endpoint online");
     }
     check(first == 1 && second == 3, "Destroying an online endpoint emits no notification");
 }
@@ -248,14 +247,14 @@ void device_manual_restart()
         pcm.configure(faulty);
         AudioCenter audio;
         const auto output = audio.create_odev(named, recovery | DevFlags::MEMCPY);
-        check(output && audio.start() == RetCode::OK, "Start a named PCM whose writes fail");
+        audio.start();
         const auto state = recovery == DevFlags::NONE ? "failed" : "waiting";
         wait_for([&] { return device_has_state(audio, output, state, "IOFAILED"); }, "The worker reports the write failure");
-        check(audio.stop() == RetCode::OK && device_has_state(audio, output, "stopped", "IOFAILED"),
-              "Stop retains the worker error");
+        audio.stop();
+        check(device_has_state(audio, output, "stopped", "IOFAILED"), "Stop retains the worker error");
         pcm.configure(healthy);
-        check(audio.start() == RetCode::OK && device_has_state(audio, output, "online"),
-              "Restart opens the new PCM immediately");
+        audio.start();
+        check(device_has_state(audio, output, "online"), "Restart opens the new PCM immediately");
         std::this_thread::sleep_for(30ms);
         check(device_has_state(audio, output, "online"), "Restart keeps using the working PCM");
     }
@@ -265,12 +264,23 @@ void device_manual_restart()
     auto defaults = config;
     defaults.name = "default";
     const auto output = audio.create_odev(defaults, DevFlags::MEMCPY);
-    check(output && audio.start() == RetCode::OK && audio.stop() == RetCode::OK, "Stop a healthy default stream");
+    audio.start();
+    audio.stop();
     pcm.set_available(false);
-    check(audio.start() == RetCode::DEVLOST, "Restart resolves the current default instead of using the old PCM");
+    expect_error(RetCode::DEVLOST, [&] { audio.start(); });
     pcm.set_available(true);
-    check(audio.start() == RetCode::OK && device_has_state(audio, output, "online"),
-          "A later restart opens the available default PCM");
+    audio.start();
+    check(device_has_state(audio, output, "online"), "A later restart opens the available default PCM");
+
+    audio.set_paused(output, true);
+    audio.commit();
+    pcm.set_available(false);
+    audio.set_paused(output, false);
+    expect_error(RetCode::DEVLOST, [&] { audio.commit(); });
+    check(device_has_state(audio, output, "stopped", "DEVLOST"), "A device error during commit stops the graph");
+    pcm.set_available(true);
+    audio.start();
+    check(device_has_state(audio, output, "online"), "Restart uses the plan published by the failed commit");
 }
 
 #endif

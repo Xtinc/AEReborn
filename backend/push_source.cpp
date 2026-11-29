@@ -20,12 +20,15 @@ std::size_t PushSource::push(IBBlock input)
 {
     if (input.spec() != input_spec_)
         throw Error(RetCode::INVFMT, "PushSource input spec mismatch");
-    const auto total_frames = input.frames();
-    if (!total_frames)
-        return 0;
+    const auto frames = input.frames();
     const auto *bytes = input.byte_view().data();
-    if (!bytes)
+    if (frames && !bytes)
         throw Error(RetCode::EPARAM, "PushSource input data is null");
+    return transfer_pcm(bytes, frames);
+}
+
+std::size_t PushSource::transfer_pcm(const std::uint8_t *bytes, std::size_t total_frames) noexcept
+{
     if (!running())
         return 0;
 

@@ -198,7 +198,7 @@ Tone / BUS（48k F32P）
 - `PushSource` 绑定 `Capture`，由应用串行执行 `push(IBBlock)`、控制接口、状态查询和析构。可用单消费者指令队列执行这些操作。PCM 缓冲至少保留到 `push()` 返回。同一流的分片按顺序投递，停止接收旧流数据后再执行停机或重启。`push()` 返回本次接收的输入帧数，后续从该偏移续推。队列空位不足时可能返回零，图侧缺帧时补静音。`stop()` 丢弃未消费的帧并复位重采样器。
 - `PullSink` 同样由应用串行调用，`pull(OBBlock)` 读取 `Playback` 中当前可用的 PCM。`UsrCapture` 和 `UsrPlayback` 各由同步工作线程运行，批次帧数为采样率乘以 `io_period` 后向下取整。采集由队列空位驱动，播放由队列中的可用帧驱动，排空时可交付短尾包。
 - `stop()` 下线并复位 DSP 和漂移，保留绑定和已分配工作区。同步播放先关闭图侧写入，写完已排队帧及 FIR 尾部。同步 I/O 钩子须自行完成操作。切换设备时依次调用旧后端的 `unbind()` 和新后端的 `bind(endpoint)`、`start()`。
-- 异步播放补齐设备批次的静音，后端通过 `last_error()` 返回 I/O 终止原因。异步等待和数据交接共用以最后一次 I/O 进展为起点的截止时间。主动停止可唤醒设备等待。测试通过真实的 I/O 工作线程验证设备交接。
+- 异步播放补齐设备批次的静音，后端通过 `ActiveBackend::last_error()` 返回 I/O 终止原因。异步等待和数据交接共用以最后一次 I/O 进展为起点的截止时间。主动停止可唤醒设备等待。测试通过真实的 I/O 工作线程验证设备交接。
 - `Engine::stop()` 唤醒时钟并等待在途图处理退出。先停止绑定的后端，再调用 `Engine::reset()`。在移除、替换端点或销毁 Engine 前解绑其后端。派生驱动析构时先调用 `unbind()`。
 - 调用方在控制侧串行执行控制接口和析构。同一 Engine 的时钟线程调用控制接口时抛出 `Error(RetCode::BUSY)`。节点需要请求修改引擎时，通过预分配的事件交接通知控制侧，并直接返回。实例有效期间可并发读取 `block_period()` 与 `tick_position()`。
 - 处理路径尽量避免锁等待，禁止堆分配、释放和调用普通应用回调。异步使用块数据必须在 process() 返回前复制到后端自有缓冲。
@@ -260,26 +260,26 @@ npm --prefix tools run build:exe -- /path/to/qjs-linux-x86_64
 
 ### AudioCenter
 
-应用通过 `include/audio_interface.h` 使用 `AudioCenter` 创建硬件、WAV、回调和主动推拉端点，以及 Mixer、Matrix 和 Convert。门面将图编辑、运行控制和诊断同步派发至控制线程，并在控制线程完成 WAV、回调和推拉端点的装配。PCM 推拉由调用线程直接执行。`GraphService` 管理图、节点表和计划切换，`DeviceService` 管理硬件设备与恢复。析构时先清空设备回调并停止硬件监听与定时器，再解绑图端点，最后销毁设备服务。所有调用线程须在实例析构前结束对实例的访问。控制方法返回 `RetCode`，创建失败返回空句柄，诊断失败返回空字符串。`AudioCenter::last_error()` 返回调用线程最近一次控制、诊断或推拉操作的状态。
+应用通过 `include/audio_interface.h` 使用 `AudioCenter` 创建硬件、WAV、回调和主动推拉端点，以及 Mixer、Matrix 和 Convert。门面将图编辑、运行控制和诊断同步派发至控制线程，并在控制线程完成 WAV、回调和推拉端点的装配。PCM 推拉由调用线程直接执行。`GraphService` 管理图、节点表和计划切换，`DeviceService` 管理硬件设备与恢复。析构时先清空设备回调并停止硬件监听与定时器，再解绑图端点，最后销毁设备服务。所有调用线程须在实例析构前结束对实例的访问。建图、控制和诊断在失败时抛出公开的 `aereborn::Error`，可用 `code()` 读取错误码。创建和查询成功时直接返回句柄或数据。标准库的分配和线程创建异常直接传播给调用方。`stop()` 和析构均为 `noexcept`。同步命令的投递和等待使用调用栈，停机无需分配堆内存。
 
-- 使用 `ChannelMap` 描述声道映射。索引从零开始，`route(from, to, weight)` 按输入到输出设置权重，`mix({0, 2}, 0)` 将输入 0 和 2 等权混到输出 0。纯增益节点使用 `ChannelMap::identity(channels)`；可用 `ChannelMap::select(4, {2, 3})` 选取一对立体声，也可用 `dense()` 传入按输出行排列的系数。`create_matrix(rate, map, gain)` 复制映射后创建节点。构造或修改映射时发生的首个错误可通过 `map.status()` 查询，也会由创建调用通过 `last_error()` 返回。
-- `connect(from, to)` 要求采样率、声道数和样本格式完全相同，任一项不同返回 `INVFMT`。调用者用 `create_matrix()` 改变声道数，用 `create_convert(input, output)` 改变采样率或样本格式，然后逐段连接。`output_spec(port)` 可读取节点的图侧规格。WAV、回调和推拉端点的图侧样本格式为 F32P，后端处理各自的交错 PCM 格式。断开边时，显式创建的转换节点仍由调用者管理。
-- `create_idev()` 和 `create_odev()` 创建硬件采集和播放端点。`DevConfig` 默认选择系统默认设备，图侧为 48 kHz、双声道、F32P，设备 I/O 预算为 10 ms。ALSA 将裸卡名展开为 `hw:CARD=<name>,DEV=<device>`，含 `:` 的 PCM 名称原样传入。WASAPI 使用 UTF-8 Endpoint ID 或友好名，精确名称优先于子串匹配，匹配不唯一时返回 `EPARAM`。
-- ALSA 协商交错 PCM 的位深与采样率，优先 MMAP，回退到 RW。`DevFlags::MEMCPY` 强制 RW，可与任一恢复模式组合，Windows 接受并忽略该位。WASAPI 使用共享模式的混音格式。协商后的流须接受精确声道数，否则返回 `INVFMT`。对于 ALSA `hw:`，这个要求直接适用于硬件。`plughw:` 等 PCM 插件可以在其下游完成声道转换。图侧声道映射由 `Matrix` 完成。
+- 使用 `ChannelMap` 描述声道映射。索引从零开始，`route(from, to, weight)` 按输入到输出设置权重，`mix({0, 2}, 0)` 将输入 0 和 2 等权混到输出 0。纯增益节点使用 `ChannelMap::identity(channels)`；可用 `ChannelMap::select(4, {2, 3})` 选取一对立体声，也可用 `dense()` 传入按输出行排列的系数。`create_matrix(rate, map, gain)` 复制映射后创建节点。非法维度、索引、系数或 `mix()` 中的重复输入会立即抛出 `Error`。容量超限使用 `TOOLARGE`，其余验证失败使用 `EPARAM`。编辑失败时保留原映射。
+- `connect(from, to)` 要求采样率、声道数和样本格式完全相同，任一项不同则抛出代码为 `INVFMT` 的 `Error`。调用者用 `create_matrix()` 改变声道数，用 `create_convert(input, output)` 改变采样率或样本格式，然后逐段连接。`output_spec(port)` 可读取节点的图侧规格。WAV、回调和推拉端点的图侧样本格式为 F32P，后端处理各自的交错 PCM 格式。断开边时，显式创建的转换节点仍由调用者管理。
+- `create_idev()` 和 `create_odev()` 创建硬件采集和播放端点。`DevConfig` 默认选择系统默认设备，图侧为 48 kHz、双声道、F32P，设备 I/O 预算为 10 ms。ALSA 将裸卡名展开为 `hw:CARD=<name>,DEV=<device>`，含 `:` 的 PCM 名称原样传入。WASAPI 使用 UTF-8 Endpoint ID 或友好名，精确名称优先于子串匹配，匹配不唯一时抛出代码为 `EPARAM` 的 `Error`。
+- ALSA 协商交错 PCM 的位深与采样率，优先 MMAP，回退到 RW。`DevFlags::MEMCPY` 强制 RW，可与任一恢复模式组合，Windows 接受并忽略该位。WASAPI 使用共享模式的混音格式。协商后的流须接受精确声道数，否则抛出代码为 `INVFMT` 的 `Error`。对于 ALSA `hw:`，这个要求直接适用于硬件。`plughw:` 等 PCM 插件可以在其下游完成声道转换。图侧声道映射由 `Matrix` 完成。
 - `RECOVERSOFT` 忽略 I/O 超时，遇设备离线或 I/O 失败时重连。`RECOVERHARD` 也恢复超时，并按第 5 节所述间隔定期重开。两种模式都允许创建离线占位端点，巡检从端点进入运行计划后开始。遇不可恢复错误时该路停止巡检，可通过停止和重新启动再次尝试。受影响支路在重开和队列预填充期间会短暂静音或丢帧。
-- `HOTPLUG` 每个方向最多可创建一个槽位，重复创建返回 `BUSY`。系统监听不可用时，创建失败并返回 `IOFAILED`。监听正常时，空名称直接等待 USB 插入，保存的设备名会在创建时试开。设备不可用时保留槽位，格式或参数无效时创建失败。`HOTPLUG` 与两种固定恢复模式互斥，配置为 `default` 时返回 `EPARAM`，可与 `MEMCPY` 组合。
+- `HOTPLUG` 每个方向最多可创建一个槽位，重复创建抛出代码为 `BUSY` 的 `Error`。系统监听不可用时，创建抛出代码为 `IOFAILED` 的 `Error`。监听正常时，空名称直接等待 USB 插入，保存的设备名会在创建时试开。设备不可用时保留槽位，格式或参数无效时创建失败。`HOTPLUG` 与两种固定恢复模式互斥，配置为 `default` 时抛出代码为 `EPARAM` 的 `Error`，可与 `MEMCPY` 组合。
 - `set_device_callback()` 注册、替换或注销 `DeviceNotifyCallback`。设备进入运行计划并成功启动、恢复上线、热切换成功或运行时掉线时，在控制线程报告端点、设备名、在线状态和错误码。每次调用期间可借用设备名，保存名称时须复制字符串。等待期间的重试失败和主动停止、暂停、移除、析构不发送掉线通知。回调须尽快返回，且不得抛异常或调用控制方法。注销成功返回后即可释放旧 `user_data`。`dump_json()` 的 `device_status` 含状态、最近错误，以及有记录时的当前或最近设备名。
 - `create_icallback()` 提供可写的输出缓冲，`create_ocallback()` 提供只读的输入缓冲。两者使用 `AudioCallback`，另一方向的指针为 `nullptr`，缓冲只在当次调用中有效。回调侧采样率及声道数与图端口一致，只需 PCM 编解码。回调须返回且不得抛异常或调用 `AudioCenter` 控制方法。默认批次时长为 10 ms，48 kHz 时为 480 帧。
 - 回调输入只有进入生效计划才启动，交付的全零样本仍视为活跃输入，因此高优先级回调源仍会压制普通输入。可提交暂停或静音对应的 Mixer 输入来解除压制。
 - `stop()`、移出计划的 `commit()`、`remove()` 和析构均等待相关回调线程退出。回调输出在退出时排空已排队的音频，最后一批可能较短。调用方须让 `user_data` 在这些操作返回前保持有效。如果之后重启或恢复端点，回调仍使用原来的指针。
-- `create_ipush()` 和 `create_opull()` 创建使用固定交错 PCM 的端点，图侧使用同采样率、同声道数的 F32P。业务线程用 `push()` 和 `pull()` 传递当次调用期间有效的缓冲，返回实际接受或写入的帧数。短写后按已接受帧数续推，短读保留缓冲的未写后缀。队列满或空时可返回 0，状态为 `OK`。未启动或移出生效计划的端点返回 `ESTATE`。高优先级推流的队列耗尽后，Mixer 在首个无该路输入的块内恢复普通输入的增益。
-- `io_period` 为推拉队列提供突发数据预算，默认 10 ms。内部转换按最多 10 ms 的工作区切片处理。`GraphService` 在同一张节点表中登记节点与 `NodeBinding`。业务线程通过查表直接判定 `ENODE` 和 `ETYPE`，取得端点引用后立即释放表锁。推拉端点在同一节点内串行传输和启停。移除先摘除表项，再等待在途传输并解绑。停止或提交暂停会丢弃推拉端点的缓冲帧，业务线程可在停机前读取队列中可用的帧。
+- `create_ipush()` 和 `create_opull()` 创建使用固定交错 PCM 的端点，图侧使用同采样率、同声道数的 F32P。业务线程用 `push()` 和 `pull()` 传递当次调用期间有效的缓冲，返回实际接受或写入的帧数。短写后按已接受帧数续推，短读保留缓冲的未写后缀。`push()` 和 `pull()` 均为 `noexcept`。队列满或空、端点未运行或已移除、句柄无效以及帧数溢出时均返回 0。空指针或零帧请求在查表前直接返回 0。高优先级推流的队列耗尽后，Mixer 在首个无该路输入的块内恢复普通输入的增益。
+- `io_period` 为推拉队列提供突发数据预算，默认 10 ms。内部转换按最多 10 ms 的工作区切片处理。`GraphService` 在同一张节点表中登记节点与 `NodeBinding`。业务线程查表取得端点引用后立即释放表锁。推拉端点在同一节点内串行传输和启停。移除先摘除表项，再等待在途传输并解绑。停止或提交暂停会丢弃推拉端点的缓冲帧，业务线程可在停机前读取队列中可用的帧。
 - 首次 `start()` 和草稿有变化时会自动提交。运行中 `commit()` 的图准备失败会保留当前计划。发布新计划后，门面先按旧计划的逆执行顺序停止离场后端，再按新计划的执行顺序启动入场后端。离场的录音后端可以在计划切换后排空队列。留在计划里的后端延续原有状态，包括自然结束和 I/O 错误。启用恢复的硬件端点在本路处理启动失败，其余后端启动失败时门面停止后端和时钟并保留新计划。移除端点会立即解绑，旧计划里仍存在的采集端点输出静音，播放端点停止接收数据。
-- 未暂停的 WAV、回调和拉取输出在提交断连后继续接收静音，以保留时间轴。暂停输出节点并提交会停止该后端。单文件 WAV 输出在创建节点时独占打开，目标已存在时返回 `BUSY`。编号分段跳过已有文件。`stop()` 排空录音队列并保留打开的文件，移除输出或销毁实例会回填最终的 WAV 文件长度。
+- 未暂停的 WAV、回调和拉取输出在提交断连后继续接收静音，以保留时间轴。暂停输出节点并提交会停止该后端。单文件 WAV 输出在创建节点时独占打开，目标已存在时抛出代码为 `BUSY` 的 `Error`。编号分段跳过已有文件。`stop()` 排空录音队列并保留打开的文件，移除输出或销毁实例会回填最终的 WAV 文件长度。
 
 ### 构建与验证
 
-项目使用 C++14。CMake 目标 `aereborn::aereborn` 链接静态库 `aereborn`，其中包含内核、插件、后端、诊断模块和应用门面（`app/`）。目标公开 `include/` 头路径。应用通过 `#include "audio_interface.h"` 使用 `AudioCenter`，也可通过 `#include "audio_types.h"` 单独使用基础类型。库链接 `Threads::Threads`。Linux 在查找到 ALSA 开发库时编译 ALSA 后端并定义 `AEREBORN_HAS_ALSA`，同时查找到 `libudev` 开发库时启用系统设备监听。Windows 编译 WASAPI 后端并链接 `cfgmgr32`。只构建库可设置 `-DBUILD_TESTING=OFF -DBUILD_EXAMPLES=OFF`。
+项目使用 C++14。CMake 目标 `aereborn::aereborn` 链接静态库 `aereborn`，其中包含内核、插件、后端、诊断模块和应用门面（`app/`）。目标公开 `include/` 头路径。应用通过 `#include "audio_interface.h"` 使用 `AudioCenter`，也可通过 `#include "audio_types.h"` 单独使用基础类型。库链接 `Threads::Threads`。Linux 在查找到 ALSA 开发库时编译 ALSA 后端并定义 `AEREBORN_HAS_ALSA`，同时查找到 `libudev` 开发库时启用系统设备监听。Windows 编译 WASAPI 后端并链接 `ole32`、`uuid`、`cfgmgr32` 和 `winmm`。`winmm` 提供音频线程请求和释放计时器分辨率所用的 `timeBeginPeriod()` 和 `timeEndPeriod()`。只构建库可设置 `-DBUILD_TESTING=OFF -DBUILD_EXAMPLES=OFF`。
 
 ~~~sh
 cmake -S . -B build/debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON

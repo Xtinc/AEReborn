@@ -3,27 +3,11 @@
 
 #include "audio_types.h"
 #include <cassert>
-#include <stdexcept>
-#include <string>
 #include <type_traits>
 #include <utility>
 
 namespace aereborn
 {
-
-/// @brief Exception for AEReborn control-side validation and operation failures.
-class Error : public std::runtime_error
-{
-  public:
-    explicit Error(RetCode code) : std::runtime_error(code.what()), code_(code) {}
-    Error(RetCode code, const char *detail) : std::runtime_error(detail), code_(code) {}
-    Error(RetCode code, const std::string &detail) : std::runtime_error(detail), code_(code) {}
-
-    RetCode::Code code() const noexcept { return code_.code(); }
-
-  private:
-    RetCode code_;
-};
 
 /// @brief Throw Error if the operation did not return OK.
 inline void throw_if_error(RetCode code)

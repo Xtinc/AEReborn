@@ -20,12 +20,15 @@ std::size_t PullSink::pull(OBBlock output)
 {
     if (output.spec() != output_spec_)
         throw Error(RetCode::INVFMT, "PullSink output spec mismatch");
-    const auto total_frames = output.frames();
-    if (!total_frames)
-        return 0;
+    const auto frames = output.frames();
     auto *bytes = output.byte_view().data();
-    if (!bytes)
+    if (frames && !bytes)
         throw Error(RetCode::EPARAM, "PullSink output data is null");
+    return transfer_pcm(bytes, frames);
+}
+
+std::size_t PullSink::transfer_pcm(std::uint8_t *bytes, std::size_t total_frames) noexcept
+{
     if (!running())
         return 0;
 

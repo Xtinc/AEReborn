@@ -28,14 +28,14 @@ class DeviceLog
   public:
     void subscribe(AudioCenter &audio)
     {
-        check(audio.set_device_callback([](NodeId node, const char *device, bool online, RetCode error, void *data) {
+        audio.set_device_callback([](NodeId node, const char *device, bool online, RetCode error, void *data) {
             auto &log = *static_cast<DeviceLog *>(data);
             {
                 const std::lock_guard<std::mutex> lock(log.mutex_);
                 log.events_.push_back({node, device, online, error});
             }
             log.ready_.notify_one();
-        }, this) == RetCode::OK, "Register the hardware notification callback");
+        }, this);
     }
 
     std::string expect(NodeId node, bool online, const char *failure)
@@ -61,12 +61,11 @@ NodeId start_slot(AudioCenter &audio, const DevConfig &config, bool capture, dou
 {
     const auto flags = DevFlags::HOTPLUG | DevFlags::MEMCPY;
     const auto slot = capture ? audio.create_idev(config, flags) : audio.create_odev(config, flags);
-    check(static_cast<bool>(slot), AudioCenter::last_error().what());
     const PortSpec pcm{config.bandwidth, config.channels, SampleFormat::F32LE};
     if (capture)
     {
         const auto sink = audio.create_opull(pcm);
-        check(sink && audio.connect(slot, sink) == RetCode::OK, "Connect the USB capture slot");
+        audio.connect(slot, sink);
     }
     else
     {
@@ -86,9 +85,9 @@ NodeId start_slot(AudioCenter &audio, const DevConfig &config, bool capture, dou
                     phase -= turn;
             }
         }, &phase);
-        check(source && audio.connect(source, slot) == RetCode::OK, "Send a quiet test tone to the USB playback slot");
+        audio.connect(source, slot);
     }
-    check(audio.start() == RetCode::OK, "Start the USB slot graph");
+    audio.start();
     return slot;
 }
 
@@ -139,12 +138,12 @@ void exercise_hotplug(bool capture)
 #if WINDOWS_OS_ENVIRONMENT
         if (config.name != id)
         {
-            check(audio.stop() == RetCode::OK, "Stop the friendly-name endpoint before removal");
+            audio.stop();
             std::cout << "Unplug the device again while stopped." << std::endl;
             wait_for([&] { return WasapiBackend::resolve_device_id(config.name, capture).empty(); },
                      "Windows did not report the friendly-name endpoint unplugged", 15s);
             std::this_thread::sleep_for(500ms);
-            check(audio.start() == RetCode::OK, "Restart the stopped slot after removal");
+            audio.start();
             check(audio.dump_json().find("\"device_status\":{\"state\":\"waiting\",\"error\":\"OK\"") != std::string::npos,
                   "Removing the endpoint by ID clears the saved friendly-name target");
             return;
@@ -176,7 +175,8 @@ void exercise_incompatible_arrival()
     wait_for([&] {
         return audio.dump_json().find("\"device_status\":{\"state\":\"waiting\",\"error\":\"INVFMT\"") != std::string::npos;
     }, "The new playback device did not report a channel mismatch", 15s);
-    check(audio.stop() == RetCode::OK && audio.start() == RetCode::OK, "Restart the slot");
+    audio.stop();
+    audio.start();
     check(audio.dump_json().find(waiting_for_saved) != std::string::npos,
           "The slot still attempts to open the original saved device");
 }
@@ -192,20 +192,22 @@ void exercise_direction_isolation()
     microphone.channels = 1;
     const auto input = audio.create_idev(microphone, DevFlags::HOTPLUG | DevFlags::MEMCPY);
     const auto sink = audio.create_opull({microphone.bandwidth, microphone.channels, SampleFormat::F32LE});
-    check(input && sink && audio.connect(input, sink) == RetCode::OK, "Connect the mono USB capture slot");
+    audio.connect(input, sink);
     const auto output = start_slot(audio, hardware_config(), false, phase);
 
     std::cout << "Plug in the playback-only USB device." << std::endl;
     const auto speaker = log.expect(output, true, "The playback device did not come online");
     std::cout << "Plug in the capture-only USB microphone. Check that the test tone continues." << std::endl;
     const auto mic = log.expect(input, true, "The microphone did not come online");
-    check(audio.set_paused(output, true) == RetCode::OK && audio.commit() == RetCode::OK, "Pause playback");
+    audio.set_paused(output, true);
+    audio.commit();
 
     std::cout << "Unplug the microphone while playback is paused." << std::endl;
     check(log.expect(input, false, "The microphone removal was not reported") == mic, "Match the microphone ID");
     std::cout << "Plug the microphone back in." << std::endl;
     check(log.expect(input, true, "The microphone did not return") == mic, "Keep the original microphone ID");
-    check(audio.set_paused(output, false) == RetCode::OK && audio.commit() == RetCode::OK, "Resume playback");
+    audio.set_paused(output, false);
+    audio.commit();
     check(log.expect(output, true, "Playback did not resume on the original device") == speaker,
           "A capture-only arrival leaves the paused playback target intact");
 }

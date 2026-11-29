@@ -1,6 +1,7 @@
 #ifndef AEREBORN_TESTS_TEST_COMMON_H
 #define AEREBORN_TESTS_TEST_COMMON_H
 
+#include "audio_types.h"
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -9,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace aereborn
@@ -22,6 +24,20 @@ inline void check(bool condition, const char *message)
     {
         throw std::runtime_error(message);
     }
+}
+
+template <class Fn> void expect_error(RetCode::Code expected, Fn &&fn)
+{
+    try
+    {
+        std::forward<Fn>(fn)();
+    }
+    catch (const Error &error)
+    {
+        check(error.code() == expected, error.what());
+        return;
+    }
+    check(false, "Expected aereborn::Error was not thrown");
 }
 
 struct TestCase

@@ -109,6 +109,12 @@ void endpoint_ownership_and_restart()
     source.start();
     sink.start();
     expect_error(RetCode::BUSY, [&] { source.start(); });
+    const PortSpec mismatched(rate, 1, SampleFormat::S16LE);
+    std::uint8_t buffer[4]{};
+    expect_error(RetCode::INVFMT, [&] { source.push({buffer, mismatched, 1}); });
+    expect_error(RetCode::INVFMT, [&] { sink.pull({buffer, mismatched, 1}); });
+    expect_error(RetCode::EPARAM, [&] { source.push({nullptr, pcm, 1}); });
+    expect_error(RetCode::EPARAM, [&] { sink.pull({nullptr, pcm, 1}); });
     const std::uint8_t sample[4]{0, 0, 0x80, 0x3e};
     check(source.push({sample, pcm, 1}) == 1 && QueueState::queued(source) == 1, "Capture queues external PCM");
     source.stop();

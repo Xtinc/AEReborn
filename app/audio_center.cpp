@@ -7,10 +7,10 @@
 #include "core/command_queue.h"
 #include "device_service.h"
 #include "graph_service.h"
+#include <cassert>
 #include <functional>
 #include <limits>
 #include <mutex>
-#include <new>
 #include <utility>
 
 namespace aereborn
@@ -18,47 +18,12 @@ namespace aereborn
 namespace
 {
 
-thread_local RetCode thread_last_error;
-
-template <class Fn> auto invoke(Fn &&fn) noexcept -> decltype(fn())
-{
-    try
-    {
-        return fn();
-    }
-    catch (const Error &error)
-    {
-        thread_last_error = error.code();
-    }
-    catch (const std::bad_alloc &)
-    {
-        thread_last_error = RetCode::TOOLARGE;
-    }
-    catch (...)
-    {
-        thread_last_error = RetCode::FAILED;
-    }
-    return decltype(fn())();
-}
-
-template <class Fn> auto dispatch(CommandQueue &commands, Fn &&fn) noexcept -> decltype(fn())
-{
-    thread_last_error = RetCode::OK;
-    return invoke([&] { return commands.sync(fn); });
-}
-
-template <class Fn> RetCode call_status(CommandQueue &commands, Fn &&fn) noexcept
-{
-    dispatch(commands, fn);
-    return thread_last_error;
-}
+constexpr std::chrono::milliseconds wav_io_period{10};
 
 template <class Endpoint, class Driver> void bind_driver(Driver &driver, Node &node)
 {
-    auto *endpoint = dynamic_cast<Endpoint *>(&node);
-    if (!endpoint)
-        throw Error(RetCode::ETYPE);
-    driver.bind(*endpoint);
+    assert(dynamic_cast<Endpoint *>(&node));
+    driver.bind(static_cast<Endpoint &>(node));
 }
 
 template <class Endpoint, class Driver>
@@ -108,18 +73,13 @@ struct PassiveBinding final : NodeBinding
 
     Driver driver;
 
-    template <class Byte, class Block>
-    Result<std::size_t> transfer(Byte *data, std::size_t frames, std::size_t (Driver::*operation)(Block))
+    template <class Byte> std::size_t transfer(Byte *data, std::size_t frames) noexcept
     {
-        if (frames && !data)
-            return RetCode::EPARAM;
         if (frames > max_frames_)
-            return RetCode::TOOLARGE;
+            return 0;
 
         const std::lock_guard<std::mutex> lock(mutex_);
-        if (!driver.running())
-            return driver.bound() ? RetCode::ESTATE : RetCode::ENODE;
-        return (driver.*operation)({data, driver.device_spec(), frames});
+        return driver.transfer_pcm(data, frames);
     }
 
   private:
@@ -144,22 +104,14 @@ NodeId add_pcm_endpoint(GraphService &graph, PortSpec spec, std::chrono::microse
     return graph.add_endpoint(std::move(endpoint), std::move(binding));
 }
 
-template <class Binding> bool matches(const NodeBinding &binding) noexcept
+template <class Binding, class Byte>
+std::size_t transfer_pcm(GraphService &graph, NodeId node, Byte *data, std::size_t frames) noexcept
 {
-    return dynamic_cast<const Binding *>(&binding) != nullptr;
-}
-
-template <class Binding, class Driver, class Byte, class Block>
-std::size_t transfer_pcm(GraphService &graph, NodeId node, Byte *data, std::size_t frames,
-                         std::size_t (Driver::*operation)(Block)) noexcept
-{
-    return invoke([&] {
-        const auto endpoint = graph.find_binding(node, matches<Binding>);
-        const auto result = endpoint ? static_cast<Binding &>(*endpoint.value()).transfer(data, frames, operation)
-                                     : Result<std::size_t>(endpoint.ret_code());
-        thread_last_error = result.ret_code();
-        return result ? result.value() : 0;
-    });
+    if (!data || !frames)
+        return 0;
+    const auto binding = graph.find_binding(node);
+    auto *endpoint = dynamic_cast<Binding *>(binding.get());
+    return endpoint ? endpoint->transfer(data, frames) : 0;
 }
 
 } // namespace
@@ -169,13 +121,12 @@ AudioCenter::AudioCenter(BlockPeriod period)
 {
     commands_->sync([&] {
         auto graph = std::make_unique<GraphService>(*commands_, period);
-        auto devices = std::make_unique<DeviceService>(*commands_, *graph);
+        devices_ = std::make_unique<DeviceService>(*commands_, *graph);
         graph_ = std::move(graph);
-        devices_ = std::move(devices);
     });
 }
 
-AudioCenter::~AudioCenter()
+AudioCenter::~AudioCenter() noexcept
 {
     const auto shutdown = [this]() noexcept {
         devices_->shutdown();
@@ -187,39 +138,38 @@ AudioCenter::~AudioCenter()
 
 NodeId AudioCenter::create_idev(const DevConfig &config, DevFlags flags)
 {
-    return dispatch(*commands_, [&] { return devices_->create_idev(config, flags); });
+    return commands_->sync([&] { return devices_->create_idev(config, flags); });
 }
 
 NodeId AudioCenter::create_odev(const DevConfig &config, DevFlags flags)
 {
-    return dispatch(*commands_, [&] { return devices_->create_odev(config, flags); });
+    return commands_->sync([&] { return devices_->create_odev(config, flags); });
 }
 
-RetCode AudioCenter::set_device_callback(DeviceNotifyCallback callback, void *user_data)
+void AudioCenter::set_device_callback(DeviceNotifyCallback callback, void *user_data)
 {
-    return call_status(*commands_, [&] { devices_->set_callback(callback, user_data); });
+    commands_->sync([&] { devices_->set_callback(callback, user_data); });
 }
 
-NodeId AudioCenter::create_iwav(const std::string &path, int repeat, std::chrono::microseconds io_period)
+NodeId AudioCenter::create_iwav(const std::string &path, int repeat)
 {
-    return dispatch(*commands_, [&] {
+    return commands_->sync([&] {
         using Binding = ActiveBinding<Capture, WavCapture>;
         auto binding = repeat > 0 ? std::make_shared<Binding>(path, WavCapture::Repeat{static_cast<std::size_t>(repeat)})
                                   : std::make_shared<Binding>(path, repeat < 0);
         const auto spec = binding->driver.probe().value_or_throw();
-        auto endpoint = std::make_unique<Capture>(spec.bandwidth, spec.channels, io_period);
+        auto endpoint = std::make_unique<Capture>(spec.bandwidth, spec.channels, wav_io_period);
         return graph_->add_endpoint(std::move(endpoint), std::move(binding));
     });
 }
 
-NodeId AudioCenter::create_owav(const std::string &path, PortSpec spec, std::chrono::seconds segment_duration,
-                               std::chrono::microseconds io_period)
+NodeId AudioCenter::create_owav(const std::string &path, PortSpec spec, std::chrono::seconds segment_duration)
 {
-    return dispatch(*commands_, [&] {
+    return commands_->sync([&] {
         if (!spec.valid())
             throw Error(RetCode::EPARAM);
         throw_if_error(WavFile::max_write_frames(spec).ret_code());
-        auto endpoint = std::make_unique<Playback>(spec.bandwidth, spec.channels, io_period);
+        auto endpoint = std::make_unique<Playback>(spec.bandwidth, spec.channels, wav_io_period);
         auto binding = std::make_shared<ActiveBinding<Playback, WavPlayback>>(path, spec.format, segment_duration,
                                                                              WavFile::WriteMode::Exclusive);
         return graph_->add_endpoint(std::move(endpoint), std::move(binding));
@@ -229,7 +179,7 @@ NodeId AudioCenter::create_owav(const std::string &path, PortSpec spec, std::chr
 NodeId AudioCenter::create_icallback(PortSpec spec, AudioCallback callback, void *user_data,
                                     std::chrono::microseconds io_period)
 {
-    return dispatch(*commands_, [&] {
+    return commands_->sync([&] {
         if (!callback)
             throw Error(RetCode::EPARAM);
         const auto transfer = [callback, user_data](OBBlock block) noexcept {
@@ -243,7 +193,7 @@ NodeId AudioCenter::create_icallback(PortSpec spec, AudioCallback callback, void
 NodeId AudioCenter::create_ocallback(PortSpec spec, AudioCallback callback, void *user_data,
                                     std::chrono::microseconds io_period)
 {
-    return dispatch(*commands_, [&] {
+    return commands_->sync([&] {
         if (!callback)
             throw Error(RetCode::EPARAM);
         const auto transfer = [callback, user_data](IBBlock block) noexcept {
@@ -256,7 +206,7 @@ NodeId AudioCenter::create_ocallback(PortSpec spec, AudioCallback callback, void
 
 NodeId AudioCenter::create_ipush(PortSpec spec, std::chrono::microseconds io_period)
 {
-    return dispatch(*commands_, [&] {
+    return commands_->sync([&] {
         auto binding = std::make_shared<PushBinding>(spec);
         return add_pcm_endpoint<Capture>(*graph_, spec, io_period, std::move(binding));
     });
@@ -264,7 +214,7 @@ NodeId AudioCenter::create_ipush(PortSpec spec, std::chrono::microseconds io_per
 
 NodeId AudioCenter::create_opull(PortSpec spec, std::chrono::microseconds io_period)
 {
-    return dispatch(*commands_, [&] {
+    return commands_->sync([&] {
         auto binding = std::make_shared<PullBinding>(spec);
         return add_pcm_endpoint<Playback>(*graph_, spec, io_period, std::move(binding));
     });
@@ -272,23 +222,22 @@ NodeId AudioCenter::create_opull(PortSpec spec, std::chrono::microseconds io_per
 
 std::size_t AudioCenter::push(NodeId node, const void *data, std::size_t frames) noexcept
 {
-    return transfer_pcm<PushBinding>(*graph_, node, static_cast<const std::uint8_t *>(data), frames, &PushSource::push);
+    return transfer_pcm<PushBinding>(*graph_, node, static_cast<const std::uint8_t *>(data), frames);
 }
 
 std::size_t AudioCenter::pull(NodeId node, void *data, std::size_t frames) noexcept
 {
-    return transfer_pcm<PullBinding>(*graph_, node, static_cast<std::uint8_t *>(data), frames, &PullSink::pull);
+    return transfer_pcm<PullBinding>(*graph_, node, static_cast<std::uint8_t *>(data), frames);
 }
 
 NodeId AudioCenter::create_mixer(BandWidth bandwidth, std::size_t channels, std::size_t inputs)
 {
-    return dispatch(*commands_, [&] { return graph_->create_mixer(bandwidth, channels, inputs); });
+    return commands_->sync([&] { return graph_->create_mixer(bandwidth, channels, inputs); });
 }
 
 NodeId AudioCenter::create_matrix(BandWidth bandwidth, const ChannelMap &map, float gain)
 {
-    return dispatch(*commands_, [&] {
-        throw_if_error(map.status());
+    return commands_->sync([&] {
         const auto &coefficients = map.coefficients();
         return graph_->create_matrix(bandwidth, map.input_channels(), map.output_channels(),
                                      {coefficients.data(), coefficients.size()}, gain);
@@ -297,83 +246,78 @@ NodeId AudioCenter::create_matrix(BandWidth bandwidth, const ChannelMap &map, fl
 
 NodeId AudioCenter::create_convert(PortSpec input, PortSpec output)
 {
-    return dispatch(*commands_, [&] { return graph_->create_convert(input, output); });
+    return commands_->sync([&] { return graph_->create_convert(input, output); });
 }
 
 PortSpec AudioCenter::output_spec(NodeId port) const
 {
-    return dispatch(*commands_, [&] { return graph_->port_spec(port, true); });
+    return commands_->sync([&] { return graph_->output_spec(port); });
 }
 
-RetCode AudioCenter::connect(NodeId from, NodeId to)
+void AudioCenter::connect(NodeId from, NodeId to)
 {
-    return call_status(*commands_, [&] { graph_->connect(from, to); });
+    commands_->sync([&] { graph_->connect(from, to); });
 }
 
-RetCode AudioCenter::disconnect(NodeId from, NodeId to)
+void AudioCenter::disconnect(NodeId from, NodeId to)
 {
-    return call_status(*commands_, [&] { graph_->disconnect(from, to); });
+    commands_->sync([&] { graph_->disconnect(from, to); });
 }
 
-RetCode AudioCenter::disconnect(NodeId to)
+void AudioCenter::disconnect(NodeId to)
 {
-    return call_status(*commands_, [&] { graph_->disconnect(to); });
+    commands_->sync([&] { graph_->disconnect(to); });
 }
 
-RetCode AudioCenter::remove(NodeId node)
+void AudioCenter::remove(NodeId node)
 {
-    return call_status(*commands_, [&] { graph_->remove(node); });
+    commands_->sync([&] { graph_->remove(node); });
 }
 
-RetCode AudioCenter::commit()
+void AudioCenter::commit()
 {
-    return call_status(*commands_, [&] {
+    commands_->sync([&] {
         graph_->commit();
         devices_->publish_starts();
     });
 }
 
-RetCode AudioCenter::start()
+void AudioCenter::start()
 {
-    return call_status(*commands_, [&] {
+    commands_->sync([&] {
         graph_->start();
         devices_->publish_starts();
     });
 }
 
-RetCode AudioCenter::stop() noexcept
+void AudioCenter::stop() noexcept
 {
-    return call_status(*commands_, [&] { graph_->stop(); });
+    commands_->sync([&]() noexcept { graph_->stop(); });
 }
 
-RetCode AudioCenter::set_paused(NodeId node, bool paused)
+void AudioCenter::set_paused(NodeId node, bool paused)
 {
-    return call_status(*commands_, [&] { graph_->set_paused(node, paused); });
+    commands_->sync([&] { graph_->set_paused(node, paused); });
 }
 
-RetCode AudioCenter::set_gain(NodeId matrix, float gain)
+void AudioCenter::set_gain(NodeId matrix, float gain)
 {
-    return call_status(*commands_, [&] { graph_->set_gain(matrix, gain); });
+    commands_->sync([&] { graph_->set_gain(matrix, gain); });
 }
 
-RetCode AudioCenter::set_muted(NodeId mixer_port, bool muted)
+void AudioCenter::set_muted(NodeId mixer_port, bool muted)
 {
-    return call_status(*commands_, [&] { graph_->set_muted(mixer_port, muted); });
+    commands_->sync([&] { graph_->set_muted(mixer_port, muted); });
 }
 
-RetCode AudioCenter::set_high_priority(NodeId mixer_port, bool high)
+void AudioCenter::set_high_priority(NodeId mixer_port, bool high)
 {
-    return call_status(*commands_, [&] { graph_->set_high_priority(mixer_port, high); });
+    commands_->sync([&] { graph_->set_high_priority(mixer_port, high); });
 }
 
 std::string AudioCenter::dump_json() const
 {
-    return dispatch(*commands_, [&] { return graph_->dump_json(); });
-}
-
-RetCode AudioCenter::last_error() noexcept
-{
-    return thread_last_error;
+    return commands_->sync([&] { return graph_->dump_json(); });
 }
 
 } // namespace aereborn

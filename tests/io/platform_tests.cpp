@@ -34,17 +34,14 @@ void exercise_device(bool capture, const DevConfig &config, DevFlags flags = Dev
 {
     AudioCenter audio;
     const auto device = capture ? audio.create_idev(config, flags) : audio.create_odev(config, flags);
-    const auto status = AudioCenter::last_error();
-    check(static_cast<bool>(device), status.what());
     NodeId monitor;
     if (capture)
     {
         const PortSpec spec(config.bandwidth, config.channels, SampleFormat::F32LE);
         monitor = audio.create_opull(spec);
-        check(monitor && audio.connect(device, monitor) == RetCode::OK, "Route capture through the public graph");
+        audio.connect(device, monitor);
     }
-    const auto started = audio.start();
-    check(started == RetCode::OK, started.what());
+    audio.start();
     wait_for([&] {
         const auto json = audio.dump_json();
         return json.find("\"device_status\":{\"state\":\"online\"") != std::string::npos &&
@@ -55,7 +52,7 @@ void exercise_device(bool capture, const DevConfig &config, DevFlags flags = Dev
         std::vector<float> samples(frames * config.channels);
         wait_for([&] { return audio.pull(monitor, samples.data(), frames) > 0; }, "Public capture supplies frames");
     }
-    check(audio.stop() == RetCode::OK, "Stop the public device graph");
+    audio.stop();
 }
 
 class MonitoredDuplex
@@ -149,8 +146,7 @@ void alsa_public_endpoints()
     const DevConfig missing{"AERebornNoCard"};
     const auto directions = AlsaBackend::probe_directions(AlsaBackend::normalize_device_name(missing.name, 0));
     check(!directions.capture && !directions.playback, "An absent card exposes neither PCM direction");
-    check(!audio.create_idev(missing) && AudioCenter::last_error() == RetCode::DEVLOST,
-          "An absent bare card fails to open without recovery");
+    expect_error(RetCode::DEVLOST, [&] { audio.create_idev(missing); });
     check(static_cast<bool>(audio.create_odev(missing, DevFlags::RECOVERSOFT)), "The absent card can wait offline");
 }
 #endif
@@ -189,20 +185,26 @@ void wasapi_rebind_after_open_error()
 void wasapi_device_names()
 {
     AudioCenter audio;
-    check(!audio.create_idev({std::string(1, static_cast<char>(0xff))}, DevFlags::RECOVERSOFT) &&
-              AudioCenter::last_error() == RetCode::EPARAM,
-          "An invalid UTF-8 name fails before device enumeration");
-    check(!audio.create_odev({"aereborn-missing-render"}) && AudioCenter::last_error() == RetCode::DEVLOST,
-          "A missing friendly name cannot select the default device");
-    check(!audio.create_odev({"{0.0.0.00000000}.{11223344-1234-4567-9876-0123456789AB}"}) &&
-              AudioCenter::last_error() == RetCode::DEVLOST,
-          "An unrecognized endpoint ID cannot select the default device");
-    const auto implicit = audio.create_odev({}, DevFlags::RECOVERSOFT);
-    const auto implicit_status = AudioCenter::last_error();
-    const auto explicit_default = audio.create_odev({"default"}, DevFlags::RECOVERSOFT);
-    check(static_cast<bool>(implicit) == static_cast<bool>(explicit_default) &&
-              AudioCenter::last_error() == implicit_status,
-          "Empty and literal default names use the same selection rule");
+    expect_error(RetCode::EPARAM, [&] {
+        audio.create_idev({std::string(1, static_cast<char>(0xff))}, DevFlags::RECOVERSOFT);
+    });
+    expect_error(RetCode::DEVLOST, [&] { audio.create_odev({"aereborn-missing-render"}); });
+    expect_error(RetCode::DEVLOST, [&] {
+        audio.create_odev({"{0.0.0.00000000}.{11223344-1234-4567-9876-0123456789AB}"});
+    });
+    const auto create_default = [&](const char *name) {
+        try
+        {
+            audio.create_odev({name}, DevFlags::RECOVERSOFT);
+            return RetCode::OK;
+        }
+        catch (const Error &error)
+        {
+            return error.code();
+        }
+    };
+    const auto implicit = create_default("");
+    check(create_default("default") == implicit, "Empty and literal default names use the same selection rule");
 }
 
 std::wstring selected_device(bool capture)
@@ -271,31 +273,42 @@ void wasapi_device(bool input, const std::wstring &id)
     check(!endpoint_id.empty(), "Resolve the configured endpoint ID without opening a stream");
     exercise_device(input, config, DevFlags::MEMCPY);
     AudioCenter audio;
-    const auto wrong_direction = input ? audio.create_odev(config) : audio.create_idev(config);
-    check(!wrong_direction && AudioCenter::last_error() == RetCode::EPARAM,
-          "An endpoint ID must match the requested stream direction");
+    expect_error(RetCode::EPARAM, [&] { input ? audio.create_odev(config) : audio.create_idev(config); });
     if (friendly.empty())
         return;
     const auto create_named = [&] {
         config.name = utf8(friendly);
         return input ? audio.create_idev(config) : audio.create_odev(config);
     };
-    const auto named = create_named();
-    check(named || AudioCenter::last_error() == RetCode::EPARAM, "A friendly name resolves or reports ambiguity");
+    NodeId named;
+    try
+    {
+        named = create_named();
+    }
+    catch (const Error &error)
+    {
+        check(error.code() == RetCode::EPARAM, "A friendly name resolves or reports ambiguity");
+    }
     if (named)
     {
         check(WasapiBackend::resolve_device_id(config.name, input) == endpoint_id &&
                   audio.dump_json().find("\"device\":\"" + endpoint_id + '"') != std::string::npos,
               "The name lookup and the bound endpoint report the same ID");
-        check(audio.remove(named) == RetCode::OK, "Release the endpoint resolved by name");
+        audio.remove(named);
     }
     if (friendly.size() > 1 && friendly.back() <= 0x7f)
     {
         friendly.pop_back();
-        const auto partial = create_named();
         // A shorter name may match a different endpoint exactly, with a different channel count.
-        check(partial || AudioCenter::last_error() == RetCode::EPARAM || AudioCenter::last_error() == RetCode::INVFMT,
-              "A friendly-name substring reaches device selection");
+        try
+        {
+            create_named();
+        }
+        catch (const Error &error)
+        {
+            check(error.code() == RetCode::EPARAM || error.code() == RetCode::INVFMT,
+                  "A friendly-name substring reaches device selection");
+        }
     }
 }
 #endif

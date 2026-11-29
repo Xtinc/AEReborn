@@ -5,11 +5,13 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <functional>
-#include <future>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -59,7 +61,7 @@ class CommandQueue
     /// @tparam Fn Callable invoked as an lvalue without copying or moving it.
     /// @return Result of fn. The caller is responsible for the lifetime of any returned reference.
     /// @throws Error RetCode::ESTATE if an external submission finds the queue stopped or stopping.
-    /// @note Exceptions from fn propagate to the caller.
+    /// @note Submitting and waiting for accepted work requires no heap allocation. Exceptions from fn propagate.
     /// @note Executes inline without queueing if already on the worker thread (including inside on_stop).
     template <class Fn> auto sync(Fn &&fn) -> decltype(fn())
     {
@@ -67,11 +69,30 @@ class CommandQueue
             return fn();
 
         using R = decltype(fn());
-        auto task = std::make_shared<std::packaged_task<R()>>(std::ref(fn));
-        auto future = task->get_future();
-        if (!post([task]() noexcept { (*task)(); }))
-            throw Error(RetCode::ESTATE);
-        return future.get();
+        struct Call final : SyncTask
+        {
+            explicit Call(Fn &callable) noexcept : fn(callable) {}
+
+            Fn &fn;
+            SyncResult<R> result;
+            std::exception_ptr error;
+
+            void run() noexcept override
+            {
+                try
+                {
+                    result.invoke(fn);
+                }
+                catch (...)
+                {
+                    error = std::current_exception();
+                }
+            }
+        } call(fn);
+        submit_sync(call);
+        if (call.error)
+            std::rethrow_exception(call.error);
+        return call.result.take();
     }
 
     /// @brief Submit an asynchronous command without waiting for execution to finish.
@@ -100,6 +121,49 @@ class CommandQueue
     void cancel(TimerId id) noexcept;
 
   private:
+    template <class R, class = void> struct SyncResult
+    {
+        template <class Fn> void invoke(Fn &fn) { value = ::new (&storage) R(fn()); }
+        R &&take() noexcept { return std::move(*value); }
+        ~SyncResult()
+        {
+            if (value)
+                value->~R();
+        }
+
+        typename std::aligned_storage<sizeof(R), alignof(R)>::type storage;
+        R *value = nullptr;
+    };
+
+    template <class R> struct SyncResult<R, typename std::enable_if<std::is_reference<R>::value>::type>
+    {
+        template <class Fn> void invoke(Fn &fn)
+        {
+            auto &&reference = fn();
+            value = std::addressof(reference);
+        }
+        R take() const noexcept { return static_cast<R>(*value); }
+
+        typename std::remove_reference<R>::type *value = nullptr;
+    };
+
+    template <class R> struct SyncResult<R, typename std::enable_if<std::is_void<R>::value>::type>
+    {
+        template <class Fn> void invoke(Fn &fn) { fn(); }
+        void take() const noexcept {}
+    };
+
+    struct SyncTask
+    {
+        virtual void run() noexcept = 0;
+        SyncTask *next = nullptr;
+        std::size_t preceding_posts = 0;
+        bool done = false;
+
+      protected:
+        ~SyncTask() = default;
+    };
+
     struct Timer
     {
         TimerId id = 0;
@@ -120,11 +184,16 @@ class CommandQueue
     std::vector<Timer>::iterator find_timer(TimerId id) noexcept;
     std::vector<Timer>::iterator earliest_timer() noexcept;
     void erase_timer(std::vector<Timer>::iterator it) noexcept;
+    void submit_sync(SyncTask &task);
+    void run_batch(std::vector<Task> &batch, SyncTask *sync) noexcept;
     void run() noexcept;
 
     std::mutex mutex_;
     std::condition_variable cv_;
+    std::condition_variable sync_cv_;
     std::vector<Task> queue_;
+    SyncTask *sync_head_ = nullptr;
+    SyncTask *sync_tail_ = nullptr;
     std::vector<Timer> timers_;
     Task on_stop_;
     TimerId next_timer_id_ = 1;

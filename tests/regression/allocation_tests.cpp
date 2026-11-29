@@ -10,6 +10,7 @@
 #include "plugins/mixer.h"
 #include "tests/support/io_fixture.h"
 #include "tests/support/test_backend.h"
+#include <atomic>
 #include <cstdlib>
 #include <future>
 #include <memory>
@@ -25,6 +26,7 @@ int main()
 namespace heap
 {
 thread_local int fail_after = -1;
+std::atomic<bool> fail_all_threads{false};
 thread_local bool measuring = false;
 thread_local std::size_t operations = 0;
 std::atomic<std::size_t> worker_operations{0};
@@ -34,7 +36,7 @@ void *operator new(std::size_t size)
 {
     if (heap::measuring)
         ++heap::operations;
-    if (heap::fail_after == 0)
+    if (heap::fail_after == 0 || heap::fail_all_threads.load(std::memory_order_relaxed))
         throw std::bad_alloc();
     if (heap::fail_after > 0)
         --heap::fail_after;
@@ -149,16 +151,66 @@ void commit_allocation_rollback()
     check(false, "All graph preparation allocations were visited");
 }
 
-void channel_map_allocation_status()
+void channel_map_allocation_failure()
 {
-    ChannelMap empty, dense;
     const std::vector<float> coefficients{1.0f, 0.0f};
-    check(!allocation_fails(0, [&] { empty = ChannelMap(2, 1); }),
-          "Construction reports allocation failure through the map");
-    check(!allocation_fails(0, [&] { dense = ChannelMap::dense(2, 1, coefficients); }),
-          "Dense construction catches allocation failure when copying the coefficients");
-    check(empty.route(10, 10).status() == RetCode::TOOLARGE && dense.status() == RetCode::TOOLARGE,
-          "Allocation failure is retained as the first error");
+    check(allocation_fails(0, [] { ChannelMap(2, 1); }), "Construction propagates bad_alloc");
+    check(allocation_fails(0, [&] { ChannelMap::dense(2, 1, coefficients); }),
+          "Dense construction propagates bad_alloc when copying coefficients");
+    auto map = ChannelMap::identity(1);
+    const auto larger = ChannelMap::dense(2, 1, coefficients);
+    check(allocation_fails(0, [&] { map = larger; }), "Copy assignment propagates bad_alloc");
+    check(map.input_channels() == 1 && map.output_channels() == 1 && map.weight(0, 0) == 1.0f,
+          "A failed copy leaves the original dimensions and coefficients intact");
+}
+
+void command_queue_sync_without_heap()
+{
+    CommandQueue queue;
+    int result = 0;
+    bool invoked = false;
+    queue.sync([] { heap::fail_after = 0; });
+    const auto failed = allocation_fails(0, [&] {
+        result = queue.sync([] { return 42; });
+        queue.sync([&]() noexcept { invoked = true; });
+    });
+    queue.sync([] { heap::fail_after = -1; });
+    check(!failed && result == 42 && invoked, "Sync with and without a result works with allocation disabled");
+}
+
+void audio_center_stop_without_heap()
+{
+    static_assert(noexcept(std::declval<AudioCenter &>().stop()), "Stop must be noexcept");
+
+    AudioCenter audio;
+    const auto source = audio.create_ipush(pcm);
+    const auto sink = audio.create_ocallback(pcm, [](const void *, void *, std::size_t, PortSpec, void *) {});
+    audio.connect(source, sink);
+    audio.start();
+    float frame = 0.5f;
+    check(audio.push(source, &frame, 1) == 1, "Start a passive source and active sink before stopping");
+
+    bool allocation_propagated = false;
+    {
+        const auto restore = []() noexcept { heap::fail_all_threads = false; };
+        ScopeExit<decltype(restore)> reset(restore);
+        heap::fail_all_threads = true;
+        try
+        {
+            audio.create_mixer(rate, 1, 1);
+        }
+        catch (const std::bad_alloc &)
+        {
+            allocation_propagated = true;
+        }
+        audio.stop();
+        audio.stop();
+    }
+
+    check(allocation_propagated, "AudioCenter propagates allocation failures from the control thread");
+    check(audio.push(source, &frame, 1) == 0, "Stop takes effect when allocations are disabled");
+    audio.start();
+    check(audio.push(source, &frame, 1) == 1, "The same route can restart after stopping");
 }
 
 struct WavOutputBinding final : NodeBinding
@@ -496,11 +548,13 @@ int main(int argc, char **argv)
         argc, argv,
         {{"commit_allocation_rollback", commit_allocation_rollback},
          {"backend_allocation_rollback", backend_allocation_rollback},
-         {"channel_map_allocation_status", channel_map_allocation_status},
+         {"channel_map_allocation_failure", channel_map_allocation_failure},
          {"graph_service_binding_rollback", graph_service_binding_rollback},
          {"graph_service_allocation_rollback", graph_service_allocation_rollback},
          {"graph_service_live_commit_failure", graph_service_live_commit_failure},
          {"command_queue_timer_allocation_rollback", command_queue_timer_allocation_rollback},
+         {"command_queue_sync_without_heap", command_queue_sync_without_heap},
+         {"audio_center_stop_without_heap", audio_center_stop_without_heap},
          {"render_and_passive_io_without_heap", render_and_passive_io_without_heap},
          {"active_workers_without_heap", active_workers_without_heap}});
 }
