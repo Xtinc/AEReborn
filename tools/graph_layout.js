@@ -294,7 +294,12 @@ async function automaticLayout(cards, connections, styles) {
             'elk.layered.considerModelOrder.components': 'MODEL_ORDER',
             'elk.layered.compaction.postCompaction.strategy': 'LEFT',
         },
-        children: cards.map(card => structuredClone(card.box)),
+        // ELK mutates its input, including the port objects and their options.
+        children: cards.map(({box}) => ({
+            ...box,
+            layoutOptions: {...box.layoutOptions},
+            ports: box.ports.map(port => ({...port, layoutOptions: {...port.layoutOptions}})),
+        })),
         edges: edges.map(edge => ({
             id: String(edge.id), sources: [outputKey(edge.id)], targets: [inputKey(...edge.to)],
             layoutOptions: {'elk.edge.thickness': String(styles.get(edge.id).width)},

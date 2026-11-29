@@ -231,6 +231,33 @@ node tools/render_graph.js build/graph-preview/complex_public_scene.json
 node tools/render_graph.js examples/sankey_reference.json build/graph-preview/reference-sankey.svg
 ```
 
+#### 独立程序
+
+Windows 产物是 `build/render_graph.exe`，Linux 产物是 `build/render_graph`。程序内置 QuickJS-ng，复制到对应系统和架构的电脑即可运行，无需安装 Node.js 或 npm。可用 `--help` 查看参数，用 `--licenses` 查看内置依赖的许可证。Windows 10 1903 及更新版本支持 Unicode 文件路径。
+
+```powershell
+.\build\render_graph.exe .\snapshot.json .\diagram.svg
+```
+
+打包时，下载适用于构建机系统和架构的 QuickJS-ng 0.18.0，并在 `qjs` 程序旁放置两份许可证。QuickJS-ng 的许可证保存为 `LICENSE`，mimalloc 的许可证保存为 `LICENSE.mimalloc`。[QuickJS-ng 0.18.0](https://github.com/quickjs-ng/quickjs/releases/tag/v0.18.0) · [QuickJS-ng 许可证](https://raw.githubusercontent.com/quickjs-ng/quickjs/v0.18.0/LICENSE) · [mimalloc 许可证](https://raw.githubusercontent.com/microsoft/mimalloc/main3/LICENSE)
+
+在 Windows 上使用装有 Node.js 和 npm 的 Visual Studio Developer PowerShell。从仓库根目录运行以下命令。构建用到 Windows SDK 的 `mt.exe`。
+
+```powershell
+cd tools
+npm.cmd ci
+npm.cmd run build:exe -- C:\path\to\qjs-windows-x86_64.exe
+```
+
+在 Linux 上使用 Node.js 和 npm，从仓库根目录运行以下命令。示例使用 x86-64 发行包，下载后先赋予执行权限。
+
+```sh
+chmod +x /path/to/qjs-linux-x86_64
+npm --prefix tools ci
+npm --prefix tools run build:exe -- /path/to/qjs-linux-x86_64
+./build/render_graph snapshot.json diagram.svg
+```
+
 ### AudioCenter
 
 应用通过 `include/audio_interface.h` 使用 `AudioCenter` 创建硬件、WAV、回调和主动推拉端点，以及 Mixer、Matrix 和 Convert。门面将图编辑、运行控制和诊断同步派发至控制线程，并在控制线程完成 WAV、回调和推拉端点的装配。PCM 推拉由调用线程直接执行。`GraphService` 管理图、节点表和计划切换，`DeviceService` 管理硬件设备与恢复。析构时先清空设备回调并停止硬件监听与定时器，再解绑图端点，最后销毁设备服务。所有调用线程须在实例析构前结束对实例的访问。控制方法返回 `RetCode`，创建失败返回空句柄，诊断失败返回空字符串。`AudioCenter::last_error()` 返回调用线程最近一次控制、诊断或推拉操作的状态。

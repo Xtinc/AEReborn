@@ -2,10 +2,14 @@
   "name": "aereborn-graph-renderer",
   "private": true,
   "scripts": {
+    "build:exe": "node build_exe.js",
     "test": "node --test graph_layout.test.js"
   },
   "dependencies": {
     "echarts": "6.0.0",
     "elkjs": "0.10.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
   }
 }

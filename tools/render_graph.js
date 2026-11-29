@@ -1,8 +1,6 @@
 #!/usr/bin/env node
 'use strict';
 
-const fs = require('node:fs');
-const path = require('node:path');
 const echarts = require('echarts');
 const {slotTop, portMarkHeight, nodeKey, ribbonWidth, inactive, cardBox, orderFanouts, arrangeGraph, occupiedAreas,
     planFlows, placeEdgeLabel} = require('./graph_layout');
@@ -547,27 +545,35 @@ async function render(snapshot) {
 `;
 }
 
-async function main() {
-    const usage = 'Usage: render_graph.js INPUT.json [OUTPUT.svg]';
-    const [input, output, ...extra] = process.argv.slice(2);
+async function runCli(program, args, files) {
+    const usage = `Usage: ${program} INPUT.json [OUTPUT.svg]`;
+    const [input, output, ...extra] = args;
     if (input === '--help' && !output) {
         console.log(usage);
         return;
     }
     if (!input || input.startsWith('--') || extra.length)
         throw new Error(usage);
-    const outputPath = output ?? path.join(path.dirname(input), `${path.parse(input).name}.svg`);
-    if (path.resolve(input) === path.resolve(outputPath))
+    const outputPath = output ?? files.defaultOutput(input);
+    if (files.samePath(input, outputPath))
         throw new Error('Input and output files must be different.');
-    const snapshot = JSON.parse(fs.readFileSync(input, 'utf8'));
-    fs.writeFileSync(outputPath, await render(snapshot), 'utf8');
+    const snapshot = JSON.parse(files.read(input));
+    files.write(outputPath, await render(snapshot));
 }
 
 if (require.main === module) {
-    main().catch(error => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const files = {
+        defaultOutput: input => path.join(path.dirname(input), `${path.parse(input).name}.svg`),
+        samePath: (input, output) => path.resolve(input) === path.resolve(output),
+        read: file => fs.readFileSync(file, 'utf8'),
+        write: (file, text) => fs.writeFileSync(file, text, 'utf8'),
+    };
+    runCli(path.basename(process.argv[1]), process.argv.slice(2), files).catch(error => {
         console.error(error.message);
         process.exitCode = 1;
     });
 }
 
-module.exports = {render};
+module.exports = {render, runCli};
