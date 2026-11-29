@@ -1,5 +1,5 @@
 #include "app/graph_service.h"
-#include "audio_interface.h"
+#include "audio_plugins.h"
 #include "backend/null_backend.h"
 #include "backend/pull_playback.h"
 #include "backend/push_capture.h"
@@ -163,6 +163,9 @@ void channel_map_allocation_failure()
     check(allocation_fails(0, [&] { map = larger; }), "Copy assignment propagates bad_alloc");
     check(map.input_channels() == 1 && map.output_channels() == 1 && map.weight(0, 0) == 1.0f,
           "A failed copy leaves the original dimensions and coefficients intact");
+    map = larger;
+    check(map.input_channels() == 2 && map.output_channels() == 1 && map.coefficients() == coefficients,
+          "The same copy succeeds after allocation failure");
 }
 
 void command_queue_sync_without_heap()
@@ -241,12 +244,12 @@ void audio_center_stop_without_heap()
     static_assert(noexcept(std::declval<AudioCenter &>().stop()), "Stop must be noexcept");
 
     AudioCenter audio;
-    const auto source = audio.create_ipush(pcm);
-    const auto sink = audio.create_ocallback(pcm, [](const void *, void *, std::size_t, PortSpec, void *) {});
+    const auto source = create_ipush(audio, pcm);
+    const auto sink = create_ocallback(audio, pcm, [](const void *, void *, std::size_t, PortSpec, void *) {});
     audio.connect(source, sink);
     audio.start();
     float frame = 0.5f;
-    check(audio.push(source, &frame, 1) == 1, "Start a passive source and active sink before stopping");
+    check(push(audio, source, &frame, 1) == 1, "Start a passive source and active sink before stopping");
 
     bool allocation_propagated = false;
     {
@@ -255,7 +258,7 @@ void audio_center_stop_without_heap()
         heap::fail_all_threads = true;
         try
         {
-            audio.create_mixer(rate, 1, 1);
+            create_mixer(audio, rate, 1, 1);
         }
         catch (const std::bad_alloc &)
         {
@@ -266,9 +269,9 @@ void audio_center_stop_without_heap()
     }
 
     check(allocation_propagated, "AudioCenter propagates allocation failures from the control thread");
-    check(audio.push(source, &frame, 1) == 0, "Stop takes effect when allocations are disabled");
+    check(push(audio, source, &frame, 1) == 0, "Stop takes effect when allocations are disabled");
     audio.start();
-    check(audio.push(source, &frame, 1) == 1, "The same route can restart after stopping");
+    check(push(audio, source, &frame, 1) == 1, "The same route can restart after stopping");
 }
 
 struct WavOutputBinding final : NodeBinding
@@ -353,8 +356,7 @@ void graph_service_allocation_rollback()
         }
         check(static_cast<bool>(sink), "The same WAV path remains available for retry");
 
-        const auto source =
-            graph.create_matrix(BandWidth::Full, 2, 2, {ChannelMap::identity(2).coefficients().data(), 4}, 1.0f);
+        const auto source = graph.add_node(std::make_unique<Matrix>(BandWidth::Full, 2));
         graph.commit();
         for (int at = 0; at < 128; ++at)
         {

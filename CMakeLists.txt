@@ -28,6 +28,7 @@ add_library(aereborn STATIC
     backend/wav_file.cpp
     diag/graph_diagnostics.cpp
     app/audio_center.cpp
+    app/audio_plugins.cpp
     app/channel_map.cpp
     app/device_monitor.cpp
     app/device_service.cpp

@@ -1,7 +1,7 @@
 #ifndef AEREBORN_APP_DEVICE_SERVICE_H
 #define AEREBORN_APP_DEVICE_SERVICE_H
 
-#include "audio_interface.h"
+#include "audio_plugins.h"
 #include "core/command_queue.h"
 #include <map>
 #include <memory>

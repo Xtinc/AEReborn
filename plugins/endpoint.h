@@ -40,6 +40,8 @@ class Capture final : public NodeT<0, 1>
 
     /// @copydoc Node::type_name
     const char *type_name() const noexcept override { return "Capture"; }
+    /// @copydoc Node::inspect
+    void inspect(DiagWriter &out) const override;
 
     /// @brief Report whether a backend has claimed this endpoint.
     bool bound() const noexcept { return backend_bound_.load(std::memory_order_acquire); }
@@ -127,6 +129,8 @@ class Playback final : public NodeT<1, 0>
 
     /// @copydoc Node::type_name
     const char *type_name() const noexcept override { return "Playback"; }
+    /// @copydoc Node::inspect
+    void inspect(DiagWriter &out) const override;
 
     /// @brief Report whether a backend has claimed this endpoint.
     bool bound() const noexcept { return backend_bound_.load(std::memory_order_acquire); }

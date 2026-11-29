@@ -189,11 +189,6 @@ class Engine::Graph
         found->second.paused = paused;
     }
 
-    bool node_paused(NodeId id)
-    {
-        return find_node(id)->second.paused;
-    }
-
     Node *node(NodeId id)
     {
         const auto found = find_node(id);
@@ -236,6 +231,15 @@ class Engine::Graph
         const auto &destination = find_node(to.base())->second;
         const auto input = destination.inputs[checked_port_index(to, destination.inputs.size())];
         disconnect(input, from);
+    }
+
+    std::vector<DraftNodeInfo> draft_nodes() const
+    {
+        std::vector<DraftNodeInfo> result;
+        result.reserve(nodes_.size());
+        for (const auto &item : nodes_)
+            result.push_back({item.first, item.second.entry->node.get(), item.second.paused});
+        return result;
     }
 
     std::vector<Connection> draft_connections() const
@@ -752,13 +756,6 @@ void Engine::set_paused(NodeId id, bool paused)
     graph_->set_paused(id, paused);
 }
 
-bool Engine::node_paused(NodeId id) const
-{
-    require_control_thread();
-    require_base_node_id(id);
-    return graph_->node_paused(id);
-}
-
 Node *Engine::node(NodeId id)
 {
     require_control_thread();
@@ -788,6 +785,12 @@ void Engine::disconnect(NodeId to)
 {
     require_control_thread();
     graph_->disconnect_input(to, nullptr);
+}
+
+std::vector<Engine::DraftNodeInfo> Engine::draft_nodes() const
+{
+    require_control_thread();
+    return graph_->draft_nodes();
 }
 
 std::vector<Connection> Engine::draft_connections() const

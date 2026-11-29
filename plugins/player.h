@@ -24,6 +24,8 @@ class Player final : public NodeT<0, 2>
 
     /// @copydoc Node::type_name
     const char *type_name() const noexcept override { return "Player"; }
+    /// @copydoc Node::inspect
+    void inspect(DiagWriter &out) const override;
     /// @copydoc Node::prepare
     /// @note Changing the period requires a stopped render thread, closed slots, and no attached producer.
     void prepare(BlockPeriod period) override;

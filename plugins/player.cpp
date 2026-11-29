@@ -125,4 +125,27 @@ Player::SlotStatus Player::Slot::status() const noexcept
     return {state.open, (state.flags & graph_high) != 0};
 }
 
+void Player::inspect(DiagWriter &out) const
+{
+    out.begin_object("player");
+    out.field_uint("capacity", capacity());
+    out.begin_array("slots");
+    for (std::size_t i = 0; i < voice_count_; ++i)
+    {
+        const auto &voice = slot(i);
+        const auto status = voice.status();
+        std::size_t frames = 0;
+        out.begin_object();
+        out.field_bool("online", status.online);
+        out.field_bool("high", status.high_priority);
+        if (status.online && voice.estimate(frames))
+            out.field_uint("frames", frames);
+        else
+            out.field_null("frames");
+        out.end_object();
+    }
+    out.end_array();
+    out.end_object();
+}
+
 } // namespace aereborn

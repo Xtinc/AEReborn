@@ -1,4 +1,11 @@
-#include "audio_interface.h"
+#include "audio_plugins.h"
+
+#if defined(AEREBORN_APP_CENTER_ACCESS_H) || defined(AEREBORN_CORE_GRAPH_NODE_H) || \
+    defined(AEREBORN_CORE_AUDIO_BLOCK_H) || defined(AEREBORN_CORE_COMMAND_QUEUE_H) || \
+    defined(AEREBORN_PLUGINS_MIXER_H) || defined(AEREBORN_BACKEND_BACKEND_H)
+#error Plugin APIs must be usable with only public headers.
+#endif
+
 #include "test_common.h"
 #include <algorithm>
 #include <atomic>
@@ -22,8 +29,8 @@ using namespace std::chrono_literals;
 using Bytes = std::vector<unsigned char>;
 
 static_assert(!std::is_default_constructible<ChannelMap>::value, "Channel maps require dimensions");
-static_assert(noexcept(std::declval<AudioCenter &>().push({}, nullptr, 0)), "Push cannot throw");
-static_assert(noexcept(std::declval<AudioCenter &>().pull({}, nullptr, 0)), "Pull cannot throw");
+static_assert(noexcept(push(std::declval<AudioCenter &>(), {}, nullptr, 0)), "Push cannot throw");
+static_assert(noexcept(pull(std::declval<AudioCenter &>(), {}, nullptr, 0)), "Pull cannot throw");
 
 Bytes read_file(const std::string &path)
 {
@@ -241,29 +248,29 @@ void callback_parameters()
     expect_error(RetCode::EPARAM, [] { AudioCenter invalid(static_cast<BlockPeriod>(3)); });
     AudioCenter audio;
     const AudioCallback ignore = [](const void *, void *, std::size_t, PortSpec, void *) {};
-    using Factory = NodeId (AudioCenter::*)(PortSpec, AudioCallback, void *, std::chrono::microseconds);
-    for (Factory create : {&AudioCenter::create_icallback, &AudioCenter::create_ocallback})
+    using Factory = NodeId (*)(AudioCenter &, PortSpec, AudioCallback, void *, std::chrono::microseconds);
+    for (Factory create : {create_icallback, create_ocallback})
     {
         audio.commit();
         const auto before = audio.dump_json();
         for (const auto spec : {PortSpec{}, stereo_planar, PortSpec{BandWidth::Full, 0, SampleFormat::S16LE},
                                 PortSpec{BandWidth::Full, 2, static_cast<SampleFormat>(100)}})
         {
-            expect_error(RetCode::EPARAM, [&] { (audio.*create)(spec, ignore, nullptr, 10ms); });
+            expect_error(RetCode::EPARAM, [&] { create(audio, spec, ignore, nullptr, 10ms); });
         }
-        expect_error(RetCode::EPARAM, [&] { (audio.*create)(stereo_pcm, nullptr, nullptr, 10ms); });
+        expect_error(RetCode::EPARAM, [&] { create(audio, stereo_pcm, nullptr, nullptr, 10ms); });
         for (const auto period : {-1us, 0us, 20us})
         {
-            expect_error(RetCode::EPARAM, [&] { (audio.*create)(stereo_pcm, ignore, nullptr, period); });
+            expect_error(RetCode::EPARAM, [&] { create(audio, stereo_pcm, ignore, nullptr, period); });
         }
         expect_error(RetCode::TOOLARGE, [&] {
-            (audio.*create)(stereo_pcm, ignore, nullptr, std::chrono::microseconds::max());
+            create(audio, stereo_pcm, ignore, nullptr, std::chrono::microseconds::max());
         });
         check(audio.dump_json() == before, "Rejected callback parameters leave the graph unchanged");
         for (const auto format : {SampleFormat::S16LE, SampleFormat::S24_3LE, SampleFormat::S24LE,
                                  SampleFormat::S32LE, SampleFormat::F32LE})
         {
-            const auto id = (audio.*create)({BandWidth::Full, 2, format}, ignore, nullptr, 21us);
+            const auto id = create(audio, {BandWidth::Full, 2, format}, ignore, nullptr, 21us);
             check(static_cast<bool>(id), "Accept each interleaved format at the first whole-frame period");
             audio.remove(id);
         }
@@ -279,12 +286,12 @@ void callback_mix_and_diagnostics()
     CallbackSource source{stereo_pcm, 480, {4096, -4096}};
     CallbackSink sink(stereo_pcm, 480);
     AudioCenter audio;
-    const auto user = audio.create_icallback(stereo_pcm, CallbackSource::fill, &source);
-    const auto wave = audio.create_iwav(input, -1);
-    const auto mix = audio.create_mixer(BandWidth::Full, 2, 2);
-    const auto swap = audio.create_matrix(BandWidth::Full, ChannelMap::select(2, {1, 0}));
-    const auto callback = audio.create_ocallback(stereo_pcm, CallbackSink::receive, &sink);
-    const auto wav_sink = audio.create_owav(archive);
+    const auto user = create_icallback(audio, stereo_pcm, CallbackSource::fill, &source);
+    const auto wave = create_iwav(audio, input, -1);
+    const auto mix = create_mixer(audio, BandWidth::Full, 2, 2);
+    const auto swap = create_matrix(audio, BandWidth::Full, ChannelMap::select(2, {1, 0}));
+    const auto callback = create_ocallback(audio, stereo_pcm, CallbackSink::receive, &sink);
+    const auto wav_sink = create_owav(audio, archive);
     check(user && wave && mix && swap && callback && wav_sink, "Create the callback and WAV mix graph");
     check(audio.output_spec(user) == stereo_planar, "The callback source exposes planar float32 to the graph");
     audio.connect(user, mix[0]);
@@ -336,12 +343,12 @@ void callback_explicit_conversion()
     CallbackSource source{mono_pcm, 160, {8192, 0}};
     CallbackSink sink(cd_pcm, 441);
     AudioCenter audio;
-    const auto user = audio.create_icallback(mono_pcm, CallbackSource::fill, &source);
-    const auto matrix = audio.create_matrix(BandWidth::Wide, ChannelMap::dense(1, 2, {0.75f, -0.375f}));
-    const auto up = audio.create_convert(wide_stereo, stereo_planar);
-    const auto mix = audio.create_mixer(BandWidth::Full, 2, 1);
-    const auto down = audio.create_convert(stereo_planar, cd_stereo);
-    const auto callback = audio.create_ocallback(cd_pcm, CallbackSink::receive, &sink);
+    const auto user = create_icallback(audio, mono_pcm, CallbackSource::fill, &source);
+    const auto matrix = create_matrix(audio, BandWidth::Wide, ChannelMap::dense(1, 2, {0.75f, -0.375f}));
+    const auto up = create_convert(audio, wide_stereo, stereo_planar);
+    const auto mix = create_mixer(audio, BandWidth::Full, 2, 1);
+    const auto down = create_convert(audio, stereo_planar, cd_stereo);
+    const auto callback = create_ocallback(audio, cd_pcm, CallbackSink::receive, &sink);
     check(user && matrix && up && mix && down && callback, "Create the explicit channel and rate conversion graph");
     expect_error(RetCode::INVFMT, [&] { audio.connect(user, up); });
     expect_error(RetCode::INVFMT, [&] { audio.connect(matrix, mix); });
@@ -365,14 +372,14 @@ void callback_live_control()
     CallbackSource source{stereo_pcm, 480, {0, 0}};
     CallbackSink sink(stereo_pcm, 480);
     AudioCenter audio;
-    const auto high = audio.create_icallback(stereo_pcm, CallbackSource::fill, &source);
-    const auto normal = audio.create_iwav(input, -1);
-    const auto mix = audio.create_mixer(BandWidth::Full, 2, 2);
-    const auto callback = audio.create_ocallback(stereo_pcm, CallbackSink::receive, &sink);
+    const auto high = create_icallback(audio, stereo_pcm, CallbackSource::fill, &source);
+    const auto normal = create_iwav(audio, input, -1);
+    const auto mix = create_mixer(audio, BandWidth::Full, 2, 2);
+    const auto callback = create_ocallback(audio, stereo_pcm, CallbackSink::receive, &sink);
     check(high && normal && mix && callback, "Create the priority graph");
     audio.connect(normal, mix[1]);
     audio.connect(mix, callback);
-    audio.set_high_priority(mix[0], true);
+    set_high_priority(audio, mix[0], true);
     audio.start();
     sink.wait_for_levels(0, 8192, 8192);
     check(source.calls == 0, "An unconnected callback source has no worker in the plan");
@@ -417,9 +424,9 @@ void callback_isolation_and_drain()
     SlowSink slow;
     std::future<void> pause;
     AudioCenter audio;
-    const auto user = audio.create_icallback(stereo_pcm, CallbackSource::fill, &source);
-    const auto fast_sink = audio.create_ocallback(stereo_pcm, CallbackSink::receive, &fast);
-    const auto slow_sink = audio.create_ocallback(stereo_pcm, SlowSink::receive, &slow, 7ms);
+    const auto user = create_icallback(audio, stereo_pcm, CallbackSource::fill, &source);
+    const auto fast_sink = create_ocallback(audio, stereo_pcm, CallbackSink::receive, &fast);
+    const auto slow_sink = create_ocallback(audio, stereo_pcm, SlowSink::receive, &slow, 7ms);
     check(user && fast_sink && slow_sink, "Create two independent playback workers");
     audio.connect(user, fast_sink);
     audio.connect(user, slow_sink);
@@ -449,7 +456,7 @@ void callback_isolation_and_drain()
 
     CallbackSink tail(stereo_pcm, 480000);
     AudioCenter draining;
-    check(static_cast<bool>(draining.create_ocallback(stereo_pcm, CallbackSink::receive, &tail, 10s)),
+    check(static_cast<bool>(create_ocallback(draining, stereo_pcm, CallbackSink::receive, &tail, 10s)),
           "Create a sink whose batch exceeds the test run");
     draining.start();
     advance(draining, 3);
@@ -463,37 +470,37 @@ void callback_isolation_and_drain()
 void push_pull_parameters()
 {
     AudioCenter audio;
-    for (const auto create : {&AudioCenter::create_ipush, &AudioCenter::create_opull})
+    for (const auto create : {create_ipush, create_opull})
     {
         for (const auto spec : {stereo_planar, PortSpec{BandWidth::Unknown, 2, SampleFormat::S16LE},
                                 PortSpec{BandWidth::Full, 0, SampleFormat::S16LE}})
         {
-            expect_error(RetCode::EPARAM, [&] { (audio.*create)(spec, 10ms); });
+            expect_error(RetCode::EPARAM, [&] { create(audio, spec, 10ms); });
         }
         for (const auto period : {-1us, 0us, 20us})
         {
-            expect_error(RetCode::EPARAM, [&] { (audio.*create)(stereo_pcm, period); });
+            expect_error(RetCode::EPARAM, [&] { create(audio, stereo_pcm, period); });
         }
-        expect_error(RetCode::TOOLARGE, [&] { (audio.*create)(stereo_pcm, std::chrono::microseconds::max()); });
+        expect_error(RetCode::TOOLARGE, [&] { create(audio, stereo_pcm, std::chrono::microseconds::max()); });
         for (const auto format : {SampleFormat::S24LE, SampleFormat::S32LE})
         {
-            const auto node = (audio.*create)({BandWidth::Full, 2, format}, 21us);
+            const auto node = create(audio, {BandWidth::Full, 2, format}, 21us);
             check(static_cast<bool>(node), "Accept PCM in four-byte slots at the minimum valid period");
             audio.remove(node);
         }
     }
 
     TempWave files("push-pull-parameters");
-    const auto source = audio.create_ipush(stereo_pcm);
-    const auto sink = audio.create_opull(stereo_pcm);
-    const auto mixer = audio.create_mixer(BandWidth::Full, 2, 1);
-    const auto wav = audio.create_owav(files.path());
+    const auto source = create_ipush(audio, stereo_pcm);
+    const auto sink = create_opull(audio, stereo_pcm);
+    const auto mixer = create_mixer(audio, BandWidth::Full, 2, 1);
+    const auto wav = create_owav(audio, files.path());
     check(source && sink && mixer && wav, "Create the nodes used by the error checks");
     check(audio.output_spec(source) == stereo_planar, "A push source exposes the matching F32P graph port");
     unsigned char pcm[4]{};
     const auto verify = [&](NodeId push_id, NodeId pull_id, unsigned char *data, std::size_t frames) {
-        check(audio.push(push_id, data, frames) == 0, "Push returns zero frames");
-        check(audio.pull(pull_id, data, frames) == 0, "Pull returns zero frames");
+        check(push(audio, push_id, data, frames) == 0, "Push returns zero frames");
+        check(pull(audio, pull_id, data, frames) == 0, "Pull returns zero frames");
     };
     verify(source, sink, pcm, 1);
     audio.connect(source, sink);
@@ -540,17 +547,17 @@ void push_pull_pcm()
             }
         }
         AudioCenter audio;
-        const auto source = audio.create_ipush(spec, 40ms);
-        const auto mix = audio.create_mixer(BandWidth::Full, 2, 1);
-        const auto swap = audio.create_matrix(BandWidth::Full, ChannelMap::select(2, {1, 0}));
-        const auto sink = audio.create_opull(spec, 100ms);
+        const auto source = create_ipush(audio, spec, 40ms);
+        const auto mix = create_mixer(audio, BandWidth::Full, 2, 1);
+        const auto swap = create_matrix(audio, BandWidth::Full, ChannelMap::select(2, {1, 0}));
+        const auto sink = create_opull(audio, spec, 100ms);
         check(source && mix && swap && sink, "Create each same-rate PCM route");
         audio.connect(source, mix);
         audio.connect(mix, swap);
         audio.connect(swap, sink);
         audio.start();
         const auto offer = [&](std::size_t offset) {
-            return audio.push(source, pcm.data() + offset * frame_bytes, frames - offset);
+            return push(audio, source, pcm.data() + offset * frame_bytes, frames - offset);
         };
         auto sent = offer(0);
         check(sent > block && sent < frames, "A burst crosses scratch slices and stops at the queue limit");
@@ -586,8 +593,8 @@ void push_pull_pcm()
             std::size_t count;
             do
             {
-                std::fill(out.begin(), out.end(), 0xa5);
-                count = audio.pull(sink, out.data(), out.size() / frame_bytes);
+                std::fill(out.begin(), out.end(), static_cast<unsigned char>(0xa5));
+                count = pull(audio, sink, out.data(), out.size() / frame_bytes);
                 sliced_pull |= count > block;
                 check(std::all_of(out.begin() + count * frame_bytes, out.end(),
                                   [](unsigned char byte) { return byte == 0xa5; }), "Pull leaves the suffix intact");
@@ -619,13 +626,13 @@ void push_pull_conversion()
     const PortSpec mono{BandWidth::Wide, 1, SampleFormat::S16LE};
     const PortSpec wide_stereo{BandWidth::Wide, 2, SampleFormat::F32P};
     AudioCenter audio;
-    const auto push = audio.create_ipush(mono, 80ms);
-    const auto matrix = audio.create_matrix(BandWidth::Wide, ChannelMap::dense(1, 2, {1.0f, -1.0f}));
-    const auto convert = audio.create_convert(wide_stereo, stereo_planar);
-    const auto wav = audio.create_iwav(input, -1);
-    const auto mix = audio.create_mixer(BandWidth::Full, 2, 2);
-    const auto pull = audio.create_opull(stereo_pcm);
-    const auto writer = audio.create_owav(archive);
+    const auto push = create_ipush(audio, mono, 80ms);
+    const auto matrix = create_matrix(audio, BandWidth::Wide, ChannelMap::dense(1, 2, {1.0f, -1.0f}));
+    const auto convert = create_convert(audio, wide_stereo, stereo_planar);
+    const auto wav = create_iwav(audio, input, -1);
+    const auto mix = create_mixer(audio, BandWidth::Full, 2, 2);
+    const auto pull = create_opull(audio, stereo_pcm);
+    const auto writer = create_owav(audio, archive);
     check(push && matrix && convert && wav && mix && pull && writer, "Create the heterogeneous mix graph");
     expect_error(RetCode::INVFMT, [&] { audio.connect(push, convert); });
     expect_error(RetCode::INVFMT, [&] { audio.connect(matrix, mix); });
@@ -639,10 +646,10 @@ void push_pull_conversion()
     Bytes pcm(1600 * 2);
     for (std::size_t byte = 1; byte < pcm.size(); byte += 2)
         pcm[byte] = 0x10;
-    check(audio.push(push, pcm.data(), 1600) == 1600, "Queue 100 ms of mono PCM for conversion");
+    check(aereborn::push(audio, push, pcm.data(), 1600) == 1600, "Queue 100 ms of mono PCM for conversion");
     Bytes out(1920 * 4), steady;
     wait_for([&] {
-        const auto frames = audio.pull(pull, out.data(), out.size() / 4);
+        const auto frames = aereborn::pull(audio, pull, out.data(), out.size() / 4);
         for (std::size_t frame = 0; frame < frames; ++frame)
         {
             const auto offset = frame * 4;
@@ -669,26 +676,26 @@ void push_pull_priority()
 {
     CallbackSource normal{stereo_pcm, 480, {8192, 8192}};
     AudioCenter audio;
-    const auto voice = audio.create_ipush(stereo_pcm);
-    const auto background = audio.create_icallback(stereo_pcm, CallbackSource::fill, &normal);
-    const auto mix = audio.create_mixer(BandWidth::Full, 2, 2);
-    const auto sink = audio.create_opull(stereo_pcm, 40ms);
+    const auto voice = create_ipush(audio, stereo_pcm);
+    const auto background = create_icallback(audio, stereo_pcm, CallbackSource::fill, &normal);
+    const auto mix = create_mixer(audio, BandWidth::Full, 2, 2);
+    const auto sink = create_opull(audio, stereo_pcm, 40ms);
     check(voice && background && mix && sink, "Create the high-priority push route");
     audio.connect(voice, mix[0]);
     audio.connect(background, mix[1]);
     audio.connect(mix, sink);
-    audio.set_high_priority(mix[0], true);
+    set_high_priority(audio, mix[0], true);
     audio.start();
     advance(audio, 4);
     Bytes out(8 * 480 * 4);
-    while (audio.pull(sink, out.data(), out.size() / 4))
+    while (pull(audio, sink, out.data(), out.size() / 4))
     {
     }
     Bytes voice_pcm(2 * 480 * 4, 0);
-    check(audio.push(voice, voice_pcm.data(), 2 * 480) == 2 * 480, "Two intentional silent blocks enter the high-priority queue");
+    check(push(audio, voice, voice_pcm.data(), 2 * 480) == 2 * 480, "Two intentional silent blocks enter the high-priority queue");
     std::vector<int> levels;
     wait_for([&] {
-        const auto frames = audio.pull(sink, out.data(), out.size() / 4);
+        const auto frames = pull(audio, sink, out.data(), out.size() / 4);
         for (std::size_t frame = 0; frame < frames; ++frame)
             levels.push_back(CallbackSink::sample(out, frame * 4));
         return levels.size() >= 6 * 480;
@@ -710,9 +717,9 @@ void push_pull_priority()
 void push_pull_concurrency()
 {
     AudioCenter audio;
-    const auto source = audio.create_ipush(stereo_pcm);
-    const auto matrix = audio.create_matrix(BandWidth::Full, ChannelMap::identity(2));
-    const auto sink = audio.create_opull(stereo_pcm);
+    const auto source = create_ipush(audio, stereo_pcm);
+    const auto matrix = create_matrix(audio, BandWidth::Full, ChannelMap::identity(2));
+    const auto sink = create_opull(audio, stereo_pcm);
     check(source && matrix && sink, "Create the concurrent push/pull route");
     audio.connect(source, matrix);
     audio.connect(matrix, sink);
@@ -726,8 +733,8 @@ void push_pull_concurrency()
     Counts sent, received;
     std::atomic<bool> done{false};
     std::atomic<bool> removed{false};
-    const auto push = [&](void *pcm, std::size_t frames) { return audio.push(source, pcm, frames); };
-    const auto pull = [&](void *pcm, std::size_t frames) { return audio.pull(sink, pcm, frames); };
+    const auto push = [&](void *pcm, std::size_t frames) { return aereborn::push(audio, source, pcm, frames); };
+    const auto pull = [&](void *pcm, std::size_t frames) { return aereborn::pull(audio, sink, pcm, frames); };
     const auto run = [&](const auto &transfer, Counts &counts) {
         unsigned char pcm[4 * 247]{};
         while (!done)
@@ -757,8 +764,8 @@ void push_pull_concurrency()
     wait_for([&] { return sent.frames > 0 && received.frames > 0; }, "Both workers transfer frames");
     for (int iteration = 0; iteration < 8; ++iteration)
     {
-        audio.set_gain(matrix, iteration % 2 ? 0.5f : 1.0f);
-        const auto unrelated = audio.create_mixer(BandWidth::Full, 1, 1);
+        set_gain(audio, matrix, iteration % 2 ? 0.5f : 1.0f);
+        const auto unrelated = create_mixer(audio, BandWidth::Full, 1, 1);
         check(static_cast<bool>(unrelated), "An unrelated node can be created during transfers");
         audio.remove(unrelated);
         audio.disconnect(matrix);
@@ -814,25 +821,25 @@ void push_pull_during_control_wait()
     } gate;
     std::future<void> commit;
     AudioCenter audio;
-    const auto source = audio.create_ipush(stereo_pcm);
-    const auto sink = audio.create_opull(stereo_pcm);
-    const auto idle = audio.create_ipush(stereo_pcm);
-    const auto blocked = audio.create_ocallback(stereo_pcm, Gate::wait, &gate);
-    const auto mixer = audio.create_mixer(BandWidth::Full, 2, 1);
+    const auto source = create_ipush(audio, stereo_pcm);
+    const auto sink = create_opull(audio, stereo_pcm);
+    const auto idle = create_ipush(audio, stereo_pcm);
+    const auto blocked = create_ocallback(audio, stereo_pcm, Gate::wait, &gate);
+    const auto mixer = create_mixer(audio, BandWidth::Full, 2, 1);
     check(source && sink && idle && blocked && mixer, "Create independent passive and callback branches");
     audio.connect(source, sink);
     audio.start();
     unsigned char one_frame[4]{};
-    check(audio.push(idle, one_frame, 1) == 0, "An unused push source is excluded from the plan");
+    check(push(audio, idle, one_frame, 1) == 0, "An unused push source is excluded from the plan");
     wait_for([&] { return gate.entered.load(); }, "The callback holds its first playback batch");
     audio.set_paused(blocked, true);
     commit = std::async(std::launch::async, [&] { audio.commit(); });
     check(commit.wait_for(30ms) == std::future_status::timeout, "The commit waits for the callback");
-    check(audio.push(source, one_frame, 1) == 1, "Push proceeds while commit is held");
-    check(audio.pull(sink, one_frame, 1) == 1, "Pull proceeds while commit is held");
-    check(audio.push({}, one_frame, 1) == 0, "A missing handle is rejected while commit is held");
-    check(audio.push(mixer, one_frame, 1) == 0, "A mixer handle is rejected while commit is held");
-    check(audio.pull(blocked, one_frame, 1) == 0, "A callback handle is rejected while commit is held");
+    check(push(audio, source, one_frame, 1) == 1, "Push proceeds while commit is held");
+    check(pull(audio, sink, one_frame, 1) == 1, "Pull proceeds while commit is held");
+    check(push(audio, {}, one_frame, 1) == 0, "A missing handle is rejected while commit is held");
+    check(push(audio, mixer, one_frame, 1) == 0, "A mixer handle is rejected while commit is held");
+    check(pull(audio, blocked, one_frame, 1) == 0, "A callback handle is rejected while commit is held");
     check(commit.wait_for(0ms) == std::future_status::timeout, "Transfers and handle errors bypass the control queue");
     gate.release.set_value();
     commit.get();
@@ -900,12 +907,12 @@ void channel_map()
     const auto output = files.path("-output.wav");
     write_constant_stereo(input);
     AudioCenter audio;
-    expect_error(RetCode::EPARAM, [&] { audio.create_matrix(BandWidth::Full, moved_from); });
-    const auto source = audio.create_iwav(input, -1);
+    expect_error(RetCode::EPARAM, [&] { create_matrix(audio, BandWidth::Full, moved_from); });
+    const auto source = create_iwav(audio, input, -1);
     ChannelMap negative(2, 1);
     negative.route(0, 0, 2.0f).mix(std::vector<std::size_t>{0, 1}, 0, -1.0f);
-    const auto matrix = audio.create_matrix(BandWidth::Full, negative, 0.5f);
-    const auto sink = audio.create_owav(output, {BandWidth::Full, 1, SampleFormat::S16LE});
+    const auto matrix = create_matrix(audio, BandWidth::Full, negative, 0.5f);
+    const auto sink = create_owav(audio, output, {BandWidth::Full, 1, SampleFormat::S16LE});
     check(source && matrix && sink, "Create a two-to-one route from the map");
     audio.connect(source, matrix);
     audio.connect(matrix, sink);
@@ -928,18 +935,18 @@ void wav_routing_and_conversion()
     const PortSpec mono_graph{BandWidth::Full, 1, SampleFormat::F32P};
     const PortSpec cd_mono_graph{BandWidth::CDQuality, 1, SampleFormat::F32P};
     AudioCenter audio;
-    const auto source = audio.create_iwav(input);
-    const auto mixer = audio.create_mixer(BandWidth::Full, 2, 2);
-    const auto matrix = audio.create_matrix(BandWidth::Full, ChannelMap::identity(2));
-    const auto out_stereo = audio.create_owav(stereo);
-    const auto out_mono = audio.create_owav(mono, cd_mono);
+    const auto source = create_iwav(audio, input);
+    const auto mixer = create_mixer(audio, BandWidth::Full, 2, 2);
+    const auto matrix = create_matrix(audio, BandWidth::Full, ChannelMap::identity(2));
+    const auto out_stereo = create_owav(audio, stereo);
+    const auto out_mono = create_owav(audio, mono, cd_mono);
     check(source && mixer && matrix && out_stereo && out_mono, "Create all WAV routes");
     check(audio.output_spec(source) == stereo_graph, "WAV sources expose their graph-side specifications");
     expect_error(RetCode::EPORT, [&] { audio.output_spec(source[1]); });
-    expect_error(RetCode::EPARAM, [&] { audio.create_convert(stereo_graph, mono_graph); });
-    const auto downmix = audio.create_matrix(BandWidth::Full, ChannelMap::to_mono(2));
-    const auto downsample = audio.create_convert(mono_graph, cd_mono_graph);
-    const auto decode = audio.create_convert({BandWidth::Full, 2, SampleFormat::F32LE}, stereo_graph);
+    expect_error(RetCode::EPARAM, [&] { create_convert(audio, stereo_graph, mono_graph); });
+    const auto downmix = create_matrix(audio, BandWidth::Full, ChannelMap::to_mono(2));
+    const auto downsample = create_convert(audio, mono_graph, cd_mono_graph);
+    const auto decode = create_convert(audio, {BandWidth::Full, 2, SampleFormat::F32LE}, stereo_graph);
     check(downmix && downsample && decode, "Create explicit channel, rate and format converters");
     const auto before_rejected_links = audio.dump_json();
     expect_error(RetCode::INVFMT, [&] { audio.connect(matrix, decode); });
@@ -964,8 +971,8 @@ void wav_routing_and_conversion()
           "JSON exposes explicit converters, exact destination ports and WAV file names");
     wait_for([&] { return audio.dump_json().find("\"error\":\"EOS\"") != std::string::npos; },
              "The finite input reaches EOS", 4s);
-    const auto added_source = audio.create_iwav(input, -1);
-    const auto added_sink = audio.create_owav(added);
+    const auto added_source = create_iwav(audio, input, -1);
+    const auto added_sink = create_owav(audio, added);
     check(added_source && added_sink, "Create an independent branch while the engine is running");
     audio.connect(added_source, added_sink);
     audio.set_paused(out_stereo, true);
@@ -1001,10 +1008,10 @@ void wav_routing_and_conversion()
     check(has_signal(read_s16(mono, 44100, 1)), "Downmixed and resampled branch contains audio");
     check(has_signal(read_s16(added, 48000, 2)), "The branch added during runtime records audio");
 
-    const auto mono_source = audio.create_iwav(mono);
-    const auto stereo_sink = audio.create_owav(upmixed);
-    const auto upsample = audio.create_convert(cd_mono_graph, mono_graph);
-    const auto upmix = audio.create_matrix(BandWidth::Full, ChannelMap::select(1, {0, 0}));
+    const auto mono_source = create_iwav(audio, mono);
+    const auto stereo_sink = create_owav(audio, upmixed);
+    const auto upsample = create_convert(audio, cd_mono_graph, mono_graph);
+    const auto upmix = create_matrix(audio, BandWidth::Full, ChannelMap::select(1, {0, 0}));
     check(mono_source && stereo_sink && upsample && upmix, "Create the reverse specification route");
     audio.connect(mono_source, upsample);
     audio.connect(upsample, upmix);
@@ -1035,12 +1042,12 @@ void live_control_and_cleanup()
     const auto monitor = files.path("-monitor.wav");
     write_constant_stereo(input);
     AudioCenter audio;
-    const auto source = audio.create_iwav(input, -1);
-    const auto mix = audio.create_mixer(BandWidth::Full, 2, 2);
-    const auto gain = audio.create_matrix(BandWidth::Full, ChannelMap::identity(2));
-    const auto downstream = audio.create_matrix(BandWidth::Full, ChannelMap::identity(2));
-    const auto sink = audio.create_owav(output);
-    const auto monitor_sink = audio.create_owav(monitor);
+    const auto source = create_iwav(audio, input, -1);
+    const auto mix = create_mixer(audio, BandWidth::Full, 2, 2);
+    const auto gain = create_matrix(audio, BandWidth::Full, ChannelMap::identity(2));
+    const auto downstream = create_matrix(audio, BandWidth::Full, ChannelMap::identity(2));
+    const auto sink = create_owav(audio, output);
+    const auto monitor_sink = create_owav(audio, monitor);
     check(source && mix && gain && downstream && sink && monitor_sink, "Create the live graph");
     audio.connect(source, mix);
     audio.connect(source, mix[1]);
@@ -1061,18 +1068,18 @@ void live_control_and_cleanup()
     audio.connect(gain, sink);
     audio.connect(source, monitor_sink);
     expect_error(RetCode::EPORT, [&] { audio.remove(mix[1]); });
-    expect_error(RetCode::ETYPE, [&] { audio.set_gain(mix, 0.5f); });
-    expect_error(RetCode::EPORT, [&] { audio.set_muted(mix[2], true); });
+    expect_error(RetCode::ETYPE, [&] { set_gain(audio, mix, 0.5f); });
+    expect_error(RetCode::EPORT, [&] { set_muted(audio, mix[2], true); });
     audio.start();
     advance(audio, 8);
-    audio.set_high_priority(mix[1], true);
+    set_high_priority(audio, mix[1], true);
     advance(audio, 8);
-    audio.set_gain(gain, 0.5f);
+    set_gain(audio, gain, 0.5f);
     advance(audio, 8);
-    audio.set_muted(mix, true);
-    audio.set_muted(mix[1], true);
+    set_muted(audio, mix, true);
+    set_muted(audio, mix[1], true);
     advance(audio, 8);
-    audio.set_muted(mix[1], false);
+    set_muted(audio, mix[1], false);
     advance(audio, 8);
     check(audio.dump_json().find("\"high\":true,\"muted\":false") != std::string::npos,
           "Report the live priority setting");
@@ -1112,7 +1119,7 @@ void live_control_and_cleanup()
     audio.commit();
     audio.remove(monitor_sink);
     find_steady_level(read_s16(monitor, 48000, 2), 0, 8192);
-    expect_error(RetCode::IOFAILED, [&] { audio.create_iwav(output + ".missing"); });
+    expect_error(RetCode::IOFAILED, [&] { create_iwav(audio, output + ".missing"); });
 }
 
 void concurrency_and_teardown()
@@ -1124,22 +1131,22 @@ void concurrency_and_teardown()
     write_file(input, original);
     {
         AudioCenter audio;
-        const auto source = audio.create_iwav(input, -1);
-        expect_error(RetCode::BUSY, [&] { audio.create_owav(input); });
-        const auto matrix = audio.create_matrix(BandWidth::Full, ChannelMap::identity(2));
-        const auto mixer = audio.create_mixer(BandWidth::Full, 2, 2);
-        const auto sink = audio.create_owav(output);
+        const auto source = create_iwav(audio, input, -1);
+        expect_error(RetCode::BUSY, [&] { create_owav(audio, input); });
+        const auto matrix = create_matrix(audio, BandWidth::Full, ChannelMap::identity(2));
+        const auto mixer = create_mixer(audio, BandWidth::Full, 2, 2);
+        const auto sink = create_owav(audio, output);
         check(source && matrix && mixer && sink, "Create the teardown graph");
         audio.connect(source, matrix);
         audio.connect(matrix, mixer);
         audio.connect(mixer, sink);
         audio.start();
-        expect_error(RetCode::ENODE, [&] { audio.set_gain({}, 1.0f); });
+        expect_error(RetCode::ENODE, [&] { set_gain(audio, {}, 1.0f); });
         auto control = std::async(std::launch::async, [&] {
             for (int i = 0; i < 10; ++i)
             {
-                audio.set_gain(matrix, 0.5f);
-                audio.set_muted(mixer[1], i % 2 != 0);
+                set_gain(audio, matrix, 0.5f);
+                set_muted(audio, mixer[1], i % 2 != 0);
             }
         });
         auto diagnostics = std::async(std::launch::async, [&] {
@@ -1148,7 +1155,7 @@ void concurrency_and_teardown()
                 check(!audio.dump_json().empty(), "Concurrent diagnostics are available");
                 audio.commit();
             }
-            expect_error(RetCode::ETYPE, [&] { audio.set_gain(mixer, 0.5f); });
+            expect_error(RetCode::ETYPE, [&] { set_gain(audio, mixer, 0.5f); });
         });
         control.get();
         diagnostics.get();
@@ -1156,6 +1163,23 @@ void concurrency_and_teardown()
     }
     check(original == read_file(input), "Existing input is byte-for-byte unchanged");
     check(has_signal(read_s16(output, 48000, 2)), "Destruction finalizes the active recording");
+}
+
+void device_and_player_entry_points()
+{
+    AudioCenter audio;
+    set_device_callback(audio, nullptr);
+    const auto invalid_flags = DevFlags::RECOVERSOFT | DevFlags::RECOVERHARD;
+    expect_error(RetCode::EPARAM, [&] { create_idev(audio, {}, invalid_flags); });
+    expect_error(RetCode::EPARAM, [&] { create_odev(audio, {}, invalid_flags); });
+
+    const auto player = create_player(audio);
+    const std::string path("offline.wav");
+    expect_error(RetCode::ESTATE, [&] { play(audio, player, path); });
+    stop_play(audio, player, path);
+    stop_play(audio, player);
+    stop_play(audio, path);
+    set_player_gain(audio, 0.5f);
 }
 
 } // namespace
@@ -1177,5 +1201,6 @@ int main(int argc, char **argv)
                       {"push_pull_conversion", push_pull_conversion},
                       {"push_pull_priority", push_pull_priority},
                       {"push_pull_concurrency", push_pull_concurrency},
-                      {"push_pull_during_control_wait", push_pull_during_control_wait}});
+                      {"push_pull_during_control_wait", push_pull_during_control_wait},
+                      {"device_and_player_entry_points", device_and_player_entry_points}});
 }

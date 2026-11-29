@@ -2,9 +2,6 @@
 
 #include "backend/wasapi_backend.h"
 #include "backend/wav_backend.h"
-#include "plugins/matrix.h"
-#include "plugins/mixer.h"
-#include "plugins/player.h"
 #include <cmath>
 #include <iomanip>
 #include <limits>
@@ -118,20 +115,64 @@ void write_json_ports(std::ostream &out, View<const PortSpec> ports)
     out << ']';
 }
 
-template <class Endpoint>
-void write_json_queue(std::ostream &out, const Endpoint &endpoint, const char *loss, std::size_t lost)
+class JsonDiagWriter final : public DiagWriter
 {
-    const auto online = endpoint.online();
-    const auto capacity = endpoint.capacity();
-    std::size_t frames = 0;
-    out << ",\"queue\":{\"bound\":" << endpoint.bound() << ",\"online\":" << online
-        << ",\"steady\":" << (online && endpoint.steady()) << ",\"capacity\":" << capacity << ",\"frames\":";
-    if (capacity && endpoint.estimate_queued_frames(frames))
-        out << frames;
-    else
-        out << "null";
-    out << ",\"" << loss << "\":" << lost << '}';
-}
+  public:
+    explicit JsonDiagWriter(std::ostream &out) : out_(out) {}
+
+    void field_bool(const char *key, bool value) override { prefix(key); out_ << value; }
+    void field_int(const char *key, std::int64_t value) override { prefix(key); out_ << value; }
+    void field_uint(const char *key, std::uint64_t value) override { prefix(key); out_ << value; }
+    void field_double(const char *key, double value) override
+    {
+        prefix(key);
+        if (std::isfinite(value))
+            out_ << value;
+        else
+            out_ << "null";
+    }
+    void field_string(const char *key, const char *value) override
+    {
+        prefix(key);
+        write_json_string(out_, value);
+    }
+    void field_null(const char *key) override { prefix(key); out_ << "null"; }
+
+    void begin_object(const char *key) override { begin(key, '{'); }
+    void end_object() override { end('}'); }
+    void begin_array(const char *key) override { begin(key, '['); }
+    void end_array() override { end(']'); }
+
+  private:
+    void prefix(const char *key)
+    {
+        if (!first_)
+            out_ << ',';
+        first_ = false;
+        if (key)
+        {
+            write_json_string(out_, key);
+            out_ << ':';
+        }
+    }
+
+    void begin(const char *key, char delimiter)
+    {
+        prefix(key);
+        out_ << delimiter;
+        first_ = true;
+    }
+
+    void end(char delimiter)
+    {
+        // The closed value already occupies an entry in the enclosing container.
+        first_ = false;
+        out_ << delimiter;
+    }
+
+    std::ostream &out_;
+    bool first_ = false; // The node object already has common fields.
+};
 
 void write_json_node(std::ostream &out, const ConfiguredNode &entry, bool in_plan)
 {
@@ -142,44 +183,8 @@ void write_json_node(std::ostream &out, const ConfiguredNode &entry, bool in_pla
     write_json_ports(out, node.inputs());
     out << ",\"outputs\":";
     write_json_ports(out, node.outputs());
-    if (const auto *capture = dynamic_cast<const Capture *>(&node))
-        write_json_queue(out, *capture, "underrun", capture->underrun_frames());
-    else if (const auto *playback = dynamic_cast<const Playback *>(&node))
-        write_json_queue(out, *playback, "overflow", playback->overflow_frames());
-    else if (const auto *matrix = dynamic_cast<const Matrix *>(&node))
-        out << ",\"gain\":" << matrix->gain();
-    else if (const auto *mixer = dynamic_cast<const Mixer *>(&node))
-    {
-        out << ",\"slots\":[";
-        for (std::size_t i = 0; i < mixer->inputs().size(); ++i)
-        {
-            if (i)
-                out << ',';
-            out << "{\"high\":" << mixer->high_priority(i) << ",\"muted\":" << mixer->muted(i)
-                << ",\"suppressed\":" << mixer->suppressed(i) << '}';
-        }
-        out << ']';
-    }
-    else if (const auto *player = dynamic_cast<const Player *>(&node))
-    {
-        out << ",\"player\":{\"capacity\":" << player->capacity() << ",\"slots\":[";
-        for (std::size_t i = 0; i < player->voice_count(); ++i)
-        {
-            if (i)
-                out << ',';
-            const auto &slot = player->slot(i);
-            const auto status = slot.status();
-            std::size_t frames = 0;
-            out << "{\"online\":" << status.online << ",\"high\":" << status.high_priority
-                << ",\"frames\":";
-            if (status.online && slot.estimate(frames))
-                out << frames;
-            else
-                out << "null";
-            out << '}';
-        }
-        out << "]}";
-    }
+    JsonDiagWriter writer(out);
+    node.inspect(writer);
     if (entry.device.state)
     {
         out << ",\"device_status\":{\"state\":";

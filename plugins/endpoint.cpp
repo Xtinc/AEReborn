@@ -36,6 +36,24 @@ bool prefill_ready(const FrameRing &ring, std::atomic<bool> &primed, std::size_t
     primed.store(true, std::memory_order_release);
     return true;
 }
+template <class Endpoint>
+void inspect_endpoint_queue(DiagWriter &out, const Endpoint &endpoint, const char *loss_key, std::size_t lost)
+{
+    const auto online = endpoint.online();
+    const auto capacity = endpoint.capacity();
+    std::size_t frames = 0;
+    out.begin_object("queue");
+    out.field_bool("bound", endpoint.bound());
+    out.field_bool("online", online);
+    out.field_bool("steady", online && endpoint.steady());
+    out.field_uint("capacity", capacity);
+    if (capacity && endpoint.estimate_queued_frames(frames))
+        out.field_uint("frames", frames);
+    else
+        out.field_null("frames");
+    out.field_uint(loss_key, lost);
+    out.end_object();
+}
 } // namespace
 
 Capture::Capture(BandWidth rate, std::size_t channels, std::chrono::microseconds io_period)
@@ -132,6 +150,16 @@ void Playback::close() noexcept
 std::size_t Playback::read(OFBlock output) noexcept
 {
     return prefill_ready(ring_, primed_, target_frames()) ? ring_.read(output) : 0;
+}
+
+void Capture::inspect(DiagWriter &out) const
+{
+    inspect_endpoint_queue(out, *this, "underrun", underrun_frames());
+}
+
+void Playback::inspect(DiagWriter &out) const
+{
+    inspect_endpoint_queue(out, *this, "overflow", overflow_frames());
 }
 
 } // namespace aereborn

@@ -1,4 +1,4 @@
-#include "audio_interface.h"
+#include "audio_plugins.h"
 
 #include <chrono>
 #include <cstdio>
@@ -64,38 +64,38 @@ int main(int argc, char *argv[])
         // =====================================================================
         // 1. 创建节点。示例总线使用 48 kHz 双声道，输入 WAV 循环播放。
         // =====================================================================
-        const auto src_bgm = audio.create_iwav(bgm_path, -1);
-        const auto src_voice = audio.create_iwav(voice_path, -1);
-        const auto src_extra = audio.create_iwav(extra_path, -1);
+        const auto src_bgm = create_iwav(audio, bgm_path, -1);
+        const auto src_voice = create_iwav(audio, voice_path, -1);
+        const auto src_extra = create_iwav(audio, extra_path, -1);
         const PortSpec stereo{BandWidth::Full, 2, SampleFormat::F32P};
         for (const auto source : {src_bgm, src_voice, src_extra})
             if (audio.output_spec(source) != stereo)
                 throw std::runtime_error("wave_test expects 48 kHz stereo input WAV files");
 
         // 子总线（48kHz 2ch）+ 自定义 ChannelMap（左右互换并衰减右声道）
-        const auto sub_mix = audio.create_mixer(BandWidth::Full, 2, 2);
+        const auto sub_mix = create_mixer(audio, BandWidth::Full, 2, 2);
         const auto sub_map = ChannelMap::select(2, {1, 0}).scale_output(1, 0.85f);
-        const auto sub_fx = audio.create_matrix(BandWidth::Full, sub_map, 0.90f);
+        const auto sub_fx = create_matrix(audio, BandWidth::Full, sub_map, 0.90f);
 
         // 主总线（48kHz 2ch，4 路输入，slot 3 留空）
-        const auto main_mix = audio.create_mixer(BandWidth::Full, 2, 4);
-        const auto master_gain = audio.create_matrix(BandWidth::Full, ChannelMap::identity(2), 0.60f);
+        const auto main_mix = create_mixer(audio, BandWidth::Full, 2, 4);
+        const auto master_gain = create_matrix(audio, BandWidth::Full, ChannelMap::identity(2), 0.60f);
 
         // 显式单声道混缩矩阵
-        const auto mono_down = audio.create_matrix(BandWidth::Full, ChannelMap::to_mono(2));
+        const auto mono_down = create_matrix(audio, BandWidth::Full, ChannelMap::to_mono(2));
         const auto monitor_convert =
-            audio.create_convert({BandWidth::Full, 1, SampleFormat::F32P}, {BandWidth::Wide, 1, SampleFormat::F32P});
-        const auto segment_convert = audio.create_convert(stereo, {BandWidth::CDQuality, 2, SampleFormat::F32P});
+            create_convert(audio, {BandWidth::Full, 1, SampleFormat::F32P}, {BandWidth::Wide, 1, SampleFormat::F32P});
+        const auto segment_convert = create_convert(audio, stereo, {BandWidth::CDQuality, 2, SampleFormat::F32P});
 
         // 4 路异构输出（标准录盘 / 16k 单声道监听 / 44.1k 分段录盘 / 可暂停支路）
         // 单文件 create_owav 独占打开，输入检查通过后清理旧输出。
         for (const auto &p : {out_master_path, out_monitor_path, out_paused_path})
             std::remove(p.c_str());
-        const auto rec_master = audio.create_owav(out_master_path, PortSpec(BandWidth::Full, 2, SampleFormat::S16LE));
-        const auto rec_monitor = audio.create_owav(out_monitor_path, PortSpec(BandWidth::Wide, 1, SampleFormat::S16LE));
-        const auto rec_segment = audio.create_owav(
+        const auto rec_master = create_owav(audio, out_master_path, PortSpec(BandWidth::Full, 2, SampleFormat::S16LE));
+        const auto rec_monitor = create_owav(audio, out_monitor_path, PortSpec(BandWidth::Wide, 1, SampleFormat::S16LE));
+        const auto rec_segment = create_owav(audio,
             out_segment_path, PortSpec(BandWidth::CDQuality, 2, SampleFormat::F32LE), std::chrono::seconds(2));
-        const auto rec_paused = audio.create_owav(out_paused_path, PortSpec(BandWidth::Full, 2, SampleFormat::S24_3LE));
+        const auto rec_paused = create_owav(audio, out_paused_path, PortSpec(BandWidth::Full, 2, SampleFormat::S24_3LE));
         // =====================================================================
         // 2. 连接同规格端口。监听和分段录制经过上面显式创建的转换节点。
         // =====================================================================
@@ -122,8 +122,8 @@ int main(int argc, char *argv[])
         bool extra_muted = true;
         bool branch_paused = true;
 
-        audio.set_high_priority(main_mix[1], voice_high);
-        audio.set_muted(main_mix[2], extra_muted);
+        set_high_priority(audio, main_mix[1], voice_high);
+        set_muted(audio, main_mix[2], extra_muted);
 
         audio.start(); // Plan #1 启动
 
@@ -165,7 +165,7 @@ int main(int argc, char *argv[])
                 }
                 try
                 {
-                    audio.set_gain(master_gain, g);
+                    set_gain(audio, master_gain, g);
                     std::cout << "Gain set to " << g << '\n';
                 }
                 catch (const Error &error)
@@ -176,13 +176,13 @@ int main(int argc, char *argv[])
             else if (cmd == "high")
             {
                 voice_high = !voice_high;
-                audio.set_high_priority(main_mix[1], voice_high);
+                set_high_priority(audio, main_mix[1], voice_high);
                 std::cout << "voice high_priority=" << (voice_high ? "true" : "false") << '\n';
             }
             else if (cmd == "mute")
             {
                 extra_muted = !extra_muted;
-                audio.set_muted(main_mix[2], extra_muted);
+                set_muted(audio, main_mix[2], extra_muted);
                 std::cout << "extra muted=" << (extra_muted ? "true" : "false") << '\n';
             }
             else if (cmd == "pause")

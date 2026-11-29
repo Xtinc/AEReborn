@@ -1,4 +1,4 @@
-#include "audio_interface.h"
+#include "audio_plugins.h"
 #include "tests/support/test_common.h"
 #if WINDOWS_OS_ENVIRONMENT
 #include "backend/wasapi_backend.h"
@@ -28,7 +28,7 @@ class DeviceLog
   public:
     void subscribe(AudioCenter &audio)
     {
-        audio.set_device_callback([](NodeId node, const char *device, bool online, RetCode error, void *data) {
+        set_device_callback(audio, [](NodeId node, const char *device, bool online, RetCode error, void *data) {
             auto &log = *static_cast<DeviceLog *>(data);
             {
                 const std::lock_guard<std::mutex> lock(log.mutex_);
@@ -60,16 +60,16 @@ class DeviceLog
 NodeId start_slot(AudioCenter &audio, const DevConfig &config, bool capture, double &phase)
 {
     const auto flags = DevFlags::HOTPLUG | DevFlags::MEMCPY;
-    const auto slot = capture ? audio.create_idev(config, flags) : audio.create_odev(config, flags);
+    const auto slot = capture ? create_idev(audio, config, flags) : create_odev(audio, config, flags);
     const PortSpec pcm{config.bandwidth, config.channels, SampleFormat::F32LE};
     if (capture)
     {
-        const auto sink = audio.create_opull(pcm);
+        const auto sink = create_opull(audio, pcm);
         audio.connect(slot, sink);
     }
     else
     {
-        const auto source = audio.create_icallback(pcm, [](const void *, void *output, std::size_t frames, PortSpec spec,
+        const auto source = create_icallback(audio, pcm, [](const void *, void *output, std::size_t frames, PortSpec spec,
                                                           void *data) {
             auto &phase = *static_cast<double *>(data);
             auto *samples = static_cast<float *>(output);
@@ -190,8 +190,8 @@ void exercise_direction_isolation()
     log.subscribe(audio);
     DevConfig microphone;
     microphone.channels = 1;
-    const auto input = audio.create_idev(microphone, DevFlags::HOTPLUG | DevFlags::MEMCPY);
-    const auto sink = audio.create_opull({microphone.bandwidth, microphone.channels, SampleFormat::F32LE});
+    const auto input = create_idev(audio, microphone, DevFlags::HOTPLUG | DevFlags::MEMCPY);
+    const auto sink = create_opull(audio, {microphone.bandwidth, microphone.channels, SampleFormat::F32LE});
     audio.connect(input, sink);
     const auto output = start_slot(audio, hardware_config(), false, phase);
 
@@ -236,7 +236,7 @@ void exercise_default_isolation()
     AudioCenter audio;
     log.subscribe(audio);
     const auto config = hardware_config();
-    const auto fixed = audio.create_odev(config, DevFlags::RECOVERSOFT);
+    const auto fixed = create_odev(audio, config, DevFlags::RECOVERSOFT);
     check(static_cast<bool>(fixed), "Create the fixed default playback endpoint");
     const auto output = start_slot(audio, config, false, phase);
     const auto previous = log.expect(fixed, true, "The original Windows default playback did not come online");

@@ -76,10 +76,6 @@ class Engine
     /// @throws Error RetCode::EPORT for a nonzero port, or RetCode::ENODE for an absent node.
     void set_paused(NodeId node_id, bool paused);
 
-    /// @brief Read a node's pause flag in the draft graph.
-    /// @throws Error RetCode::EPORT for a nonzero port, or RetCode::ENODE for an absent node.
-    bool node_paused(NodeId node_id) const;
-
     /// @brief Look up a node in the draft graph.
     /// @param node_id ID of the node to look up.
     /// @return A borrowed node pointer.
@@ -123,6 +119,18 @@ class Engine
     /// @brief Remove the connection feeding the given input in the draft graph.
     /// @throws Error RetCode::ENODE or RetCode::EPORT for an invalid input, or RetCode::ECONN when unconnected.
     void disconnect(NodeId to);
+
+    /// @brief Draft node and pause flag borrowed for a control-side snapshot.
+    struct DraftNodeInfo
+    {
+        NodeId id;
+        const Node *node;
+        bool paused;
+    };
+
+    /// @brief List draft nodes in ID order, including those outside the current plan.
+    /// @note The pointers are valid until removal, replacement, or Engine destruction.
+    std::vector<DraftNodeInfo> draft_nodes() const;
 
     /// @brief Copy the configured connections in ID order, including those outside the current plan.
     std::vector<Connection> draft_connections() const;

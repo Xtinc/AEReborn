@@ -1,4 +1,4 @@
-#include "audio_interface.h"
+#include "audio_plugins.h"
 #include "app/device_service.h"
 #include "app/graph_service.h"
 #include "tests/support/test_backend.h"
@@ -188,22 +188,22 @@ void device_parameters()
     AudioCenter audio;
     auto invalid = config;
     invalid.bandwidth = BandWidth::Unknown;
-    expect_error(RetCode::EPARAM, [&] { audio.create_idev(invalid); });
+    expect_error(RetCode::EPARAM, [&] { create_idev(audio, invalid); });
     invalid = config;
     invalid.period = static_cast<BlockPeriod>(3);
-    expect_error(RetCode::EPARAM, [&] { audio.create_odev(invalid); });
+    expect_error(RetCode::EPARAM, [&] { create_odev(audio, invalid); });
     invalid = config;
     invalid.channels = 0;
-    expect_error(RetCode::EPARAM, [&] { audio.create_idev(invalid); });
-    expect_error(RetCode::EPARAM, [&] { audio.create_odev(config, static_cast<DevFlags>(16)); });
-    expect_error(RetCode::EPARAM, [&] { audio.create_idev(config, DevFlags::RECOVERSOFT | DevFlags::RECOVERHARD); });
+    expect_error(RetCode::EPARAM, [&] { create_idev(audio, invalid); });
+    expect_error(RetCode::EPARAM, [&] { create_odev(audio, config, static_cast<DevFlags>(16)); });
+    expect_error(RetCode::EPARAM, [&] { create_idev(audio, config, DevFlags::RECOVERSOFT | DevFlags::RECOVERHARD); });
     for (const auto recovery : {DevFlags::RECOVERSOFT, DevFlags::RECOVERHARD})
-        expect_error(RetCode::EPARAM, [&] { audio.create_idev(config, recovery | DevFlags::HOTPLUG); });
+        expect_error(RetCode::EPARAM, [&] { create_idev(audio, config, recovery | DevFlags::HOTPLUG); });
     auto named = config;
     named.name = "default";
-    expect_error(RetCode::EPARAM, [&] { audio.create_odev(named, DevFlags::HOTPLUG); });
+    expect_error(RetCode::EPARAM, [&] { create_odev(audio, named, DevFlags::HOTPLUG); });
 #if !defined(AEREBORN_HAS_ALSA) && !WINDOWS_OS_ENVIRONMENT
-    expect_error(RetCode::IOFAILED, [&] { audio.create_odev(config, DevFlags::RECOVERHARD); });
+    expect_error(RetCode::IOFAILED, [&] { create_odev(audio, config, DevFlags::RECOVERHARD); });
 #endif
 }
 
@@ -217,18 +217,18 @@ void device_usb_slots()
     std::atomic<int> calls{0};
     {
         AudioCenter audio(BlockPeriod::INR_05MS);
-        audio.set_device_callback(count_status, &calls);
+        set_device_callback(audio, count_status, &calls);
         NodeId input;
         try
         {
-            input = audio.create_idev(config, DevFlags::HOTPLUG | DevFlags::MEMCPY);
+            input = create_idev(audio, config, DevFlags::HOTPLUG | DevFlags::MEMCPY);
         }
         catch (const Error &error)
         {
             check(error.code() == RetCode::IOFAILED, "An unavailable monitor rejects an empty USB slot");
             auto named = config;
             named.name = "hw:CARD=AERebornNoCard,DEV=0";
-            expect_error(RetCode::IOFAILED, [&] { audio.create_odev(named, DevFlags::HOTPLUG); });
+            expect_error(RetCode::IOFAILED, [&] { create_odev(audio, named, DevFlags::HOTPLUG); });
             check(audio.dump_json().find("\"device_status\":") == std::string::npos,
                   "Failed USB slot creation leaves no hardware nodes");
             return;
@@ -236,23 +236,23 @@ void device_usb_slots()
 #if !WINDOWS_OS_ENVIRONMENT && (!defined(AEREBORN_HAS_ALSA) || !defined(AEREBORN_HAS_UDEV))
         check(false, "A build without the platform audio backend or monitor cannot create USB slots");
 #endif
-        const auto output = audio.create_odev(config, DevFlags::HOTPLUG);
+        const auto output = create_odev(audio, config, DevFlags::HOTPLUG);
         check(input && output, "Create one empty USB slot per direction");
-        expect_error(RetCode::BUSY, [&] { audio.create_idev(config, DevFlags::HOTPLUG); });
-        expect_error(RetCode::BUSY, [&] { audio.create_odev(config, DevFlags::HOTPLUG); });
-        const auto monitor = audio.create_opull({BandWidth::Full, 1, SampleFormat::F32LE}, 5ms);
+        expect_error(RetCode::BUSY, [&] { create_idev(audio, config, DevFlags::HOTPLUG); });
+        expect_error(RetCode::BUSY, [&] { create_odev(audio, config, DevFlags::HOTPLUG); });
+        const auto monitor = create_opull(audio, {BandWidth::Full, 1, SampleFormat::F32LE}, 5ms);
         audio.connect(input, output);
         audio.connect(input, monitor);
         audio.start();
         std::array<float, 240> samples;
         samples.fill(1.0f);
-        wait_for([&] { return audio.pull(monitor, samples.data(), samples.size()) == samples.size(); },
+        wait_for([&] { return pull(audio, monitor, samples.data(), samples.size()) == samples.size(); },
                  "The downstream monitor keeps receiving frames");
         check(std::all_of(samples.begin(), samples.end(), [](float sample) { return sample == 0.0f; }),
               "The empty capture slot supplies silence");
         audio.stop();
         audio.remove(input);
-        check(static_cast<bool>(audio.create_idev(config, DevFlags::HOTPLUG)),
+        check(static_cast<bool>(create_idev(audio, config, DevFlags::HOTPLUG)),
               "Removal releases the slot for reuse");
     }
     check(calls == 0, "Empty slots and planned shutdown emit no notifications");
@@ -317,20 +317,20 @@ void device_offline_recovery()
     VirtualPcm pcm(false);
     std::atomic<bool> default_reported{false};
     AudioCenter audio(BlockPeriod::INR_05MS);
-    audio.set_device_callback([](NodeId, const char *name, bool online, RetCode, void *data) {
+    set_device_callback(audio, [](NodeId, const char *name, bool online, RetCode, void *data) {
         if (online)
             *static_cast<std::atomic<bool> *>(data) = std::strcmp(name, "default") == 0;
     }, &default_reported);
-    expect_error(RetCode::DEVLOST, [&] { audio.create_idev(config, DevFlags::MEMCPY); });
-    const auto input = audio.create_idev(config, DevFlags::RECOVERSOFT | DevFlags::MEMCPY);
-    const auto output = audio.create_odev(config, DevFlags::RECOVERHARD | DevFlags::MEMCPY);
-    const auto monitor = audio.create_opull({BandWidth::Full, 1, SampleFormat::F32LE}, 5ms);
+    expect_error(RetCode::DEVLOST, [&] { create_idev(audio, config, DevFlags::MEMCPY); });
+    const auto input = create_idev(audio, config, DevFlags::RECOVERSOFT | DevFlags::MEMCPY);
+    const auto output = create_odev(audio, config, DevFlags::RECOVERHARD | DevFlags::MEMCPY);
+    const auto monitor = create_opull(audio, {BandWidth::Full, 1, SampleFormat::F32LE}, 5ms);
     check(input && output && monitor, "Create offline hardware endpoints and a monitor");
     audio.connect(input, output);
     audio.connect(input, monitor);
     float sample = 0.0f;
-    check(audio.push(input, &sample, 1) == 0, "Hardware capture rejects passive push");
-    check(audio.pull(output, &sample, 1) == 0, "Hardware playback rejects passive pull");
+    check(push(audio, input, &sample, 1) == 0, "Hardware capture rejects passive push");
+    check(pull(audio, output, &sample, 1) == 0, "Hardware playback rejects passive pull");
     audio.start();
     const auto started = std::chrono::steady_clock::now();
     check(device_has_state(audio, input, "waiting", "DEVLOST") &&
@@ -341,7 +341,7 @@ void device_offline_recovery()
 
     std::array<float, 240> samples;
     samples.fill(1.0f);
-    wait_for([&] { return audio.pull(monitor, samples.data(), samples.size()) == samples.size(); },
+    wait_for([&] { return pull(audio, monitor, samples.data(), samples.size()) == samples.size(); },
              "The monitor receives a complete graph block");
     check(std::all_of(samples.begin(), samples.end(), [](float sample) { return sample == 0.0f; }),
           "Offline capture supplies silence");
@@ -368,8 +368,8 @@ void device_callback_registration()
     std::atomic<int> second{0};
     {
         AudioCenter audio;
-        const auto output = audio.create_odev(named, DevFlags::MEMCPY);
-        audio.set_device_callback(count_status, &first);
+        const auto output = create_odev(audio, named, DevFlags::MEMCPY);
+        set_device_callback(audio, count_status, &first);
         audio.start();
         check(first == 1 && device_has_state(audio, output, "online") &&
                   audio.dump_json().find("\"device\":\"named:playback\"") != std::string::npos,
@@ -377,21 +377,21 @@ void device_callback_registration()
         audio.set_paused(output, true);
         audio.commit();
         check(first == 1, "A committed pause emits no notification");
-        audio.set_device_callback(count_status, &second);
+        set_device_callback(audio, count_status, &second);
         audio.set_paused(output, false);
         audio.commit();
         check(first == 1 && second == 1, "Resuming uses the replacement callback and caller data");
         audio.stop();
         audio.start();
         check(second == 2, "A planned stop is silent and the next start reports online");
-        audio.set_device_callback(nullptr, &second);
+        set_device_callback(audio, nullptr, &second);
         audio.stop();
         audio.start();
         check(second == 2, "Clearing the callback suppresses future calls");
-        audio.set_device_callback(count_status, &second);
+        set_device_callback(audio, count_status, &second);
         audio.remove(output);
         check(second == 2, "Removing an online endpoint emits no notification");
-        audio.create_odev(named, DevFlags::MEMCPY);
+        create_odev(audio, named, DevFlags::MEMCPY);
         audio.commit();
         check(second == 3, "A live commit reports the new endpoint online");
     }
@@ -410,7 +410,7 @@ void device_manual_restart()
     {
         pcm.configure(faulty);
         AudioCenter audio;
-        const auto output = audio.create_odev(named, recovery | DevFlags::MEMCPY);
+        const auto output = create_odev(audio, named, recovery | DevFlags::MEMCPY);
         audio.start();
         const auto state = recovery == DevFlags::NONE ? "failed" : "waiting";
         wait_for([&] { return device_has_state(audio, output, state, "IOFAILED"); }, "The worker reports the write failure");
@@ -427,7 +427,7 @@ void device_manual_restart()
     AudioCenter audio;
     auto defaults = config;
     defaults.name = "default";
-    const auto output = audio.create_odev(defaults, DevFlags::MEMCPY);
+    const auto output = create_odev(audio, defaults, DevFlags::MEMCPY);
     audio.start();
     audio.stop();
     pcm.set_available(false);

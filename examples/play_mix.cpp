@@ -1,4 +1,4 @@
-#include "audio_interface.h"
+#include "audio_plugins.h"
 
 #include <atomic>
 #include <chrono>
@@ -34,13 +34,13 @@ int main()
         const DevConfig device;
 
         AudioCenter audio;
-        const auto player = audio.create_player(device.bandwidth, device.channels, 1);
-        const auto mix = audio.create_mixer(device.bandwidth, device.channels, 2);
-        const auto output = audio.create_odev(device);
+        const auto player = create_player(audio, device.bandwidth, device.channels, 1);
+        const auto mix = create_mixer(audio, device.bandwidth, device.channels, 2);
+        const auto output = create_odev(audio, device);
 
         audio.connect(player[0], mix[0]);
         audio.connect(player[1], mix[1]);
-        audio.set_high_priority(mix[1], true);
+        set_high_priority(audio, mix[1], true);
         audio.connect(mix, output);
 
         std::signal(SIGINT, on_interrupt);
@@ -55,10 +55,10 @@ int main()
             if (interrupted.load(std::memory_order_relaxed))
                 return;
 
-            audio.play(player, path, -1, high_priority);
+            play(audio, player, path, -1, high_priority);
             std::cout << "Playing " << path << (high_priority ? " (high priority)" : " (normal priority)") << std::endl;
             std::this_thread::sleep_for(std::chrono::seconds(2));
-            audio.stop_play(player, path);
+            stop_play(audio, player, path);
             std::cout << "Stopped " << path << std::endl;
             if (!interrupted.load(std::memory_order_relaxed))
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));

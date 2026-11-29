@@ -181,4 +181,18 @@ void Mixer::process(const ProcessContext &context) noexcept
     was_suppressed_ = suppress;
     context.set_output_active(0, emitted);
 }
+void Mixer::inspect(DiagWriter &out) const
+{
+    out.begin_array("slots");
+    for (std::size_t i = 0; i < inputs_.size(); ++i)
+    {
+        out.begin_object();
+        out.field_bool("high", high_priority(i));
+        out.field_bool("muted", muted(i));
+        out.field_bool("suppressed", suppressed(i));
+        out.end_object();
+    }
+    out.end_array();
+}
+
 } // namespace aereborn

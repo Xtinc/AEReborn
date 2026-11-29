@@ -146,4 +146,9 @@ void Matrix::process(const ProcessContext &context) noexcept
     }
     gain_ = target;
 }
+void Matrix::inspect(DiagWriter &out) const
+{
+    out.field_double("gain", gain());
+}
+
 } // namespace aereborn

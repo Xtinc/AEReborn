@@ -1,9 +1,6 @@
 #include "graph_service.h"
 #include "core/command_queue.h"
 #include "diag/graph_diagnostics.h"
-#include "plugins/convert.h"
-#include "plugins/matrix.h"
-#include "plugins/mixer.h"
 #include <algorithm>
 #include <cassert>
 #include <utility>
@@ -35,25 +32,15 @@ GraphService::~GraphService()
 {
     assert(commands_.on_thread());
     // External calls have already returned, so teardown can unbind directly.
-    for (auto it = nodes_.rbegin(); it != nodes_.rend(); ++it)
-        if (const auto &endpoint = it->second)
-            endpoint->unbind();
+    for (auto it = bindings_.rbegin(); it != bindings_.rend(); ++it)
+        it->second->unbind();
     engine_.stop();
 }
 
 NodeId GraphService::add_node(std::unique_ptr<Node> node)
 {
     assert(commands_.on_thread());
-    return insert_node(std::move(node))->first;
-}
-
-GraphService::NodeMap::iterator GraphService::insert_node(std::unique_ptr<Node> node)
-{
-    const auto id = engine_.add_node(std::move(node));
-    auto rollback = make_scope_exit([&]() noexcept { engine_.remove_node(id); });
-    const auto entry = nodes_.emplace(id, nullptr).first;
-    rollback.dismiss();
-    return entry;
+    return engine_.add_node(std::move(node));
 }
 
 NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::shared_ptr<NodeBinding> binding)
@@ -63,13 +50,13 @@ NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::shared_pt
         throw Error(RetCode::EPARAM);
     auto &node = *endpoint;
     node.prepare(engine_.block_period());
-    // Reserve the table entry before bind() can create a file, then publish after binding.
-    const auto entry = insert_node(std::move(endpoint));
-    const auto id = entry->first;
-    auto rollback = make_scope_exit([&]() noexcept {
+    const auto id = engine_.add_node(std::move(endpoint));
+    auto remove_node = make_scope_exit([&]() noexcept { engine_.remove_node(id); });
+    // Reserve the binding entry before bind() can create a file.
+    const auto entry = bindings_.emplace(id, nullptr).first;
+    auto unbind = make_scope_exit([&]() noexcept {
         binding->unbind();
-        nodes_.erase(entry);
-        engine_.remove_node(id);
+        bindings_.erase(entry);
     });
     binding->bind(node);
     if (binding->caller_driven())
@@ -78,7 +65,8 @@ NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::shared_pt
         transfers_.emplace(id, binding);
     }
     entry->second = std::move(binding);
-    rollback.dismiss();
+    unbind.dismiss();
+    remove_node.dismiss();
     return id;
 }
 
@@ -91,34 +79,16 @@ std::shared_ptr<NodeBinding> GraphService::find_transfer_binding(NodeId node) no
 
 NodeBinding *GraphService::binding(NodeId node)
 {
-    return find_node(node)->second.get();
+    assert(commands_.on_thread());
+    if (auto *found = find_binding(node))
+        return found;
+    engine_.node(node); // Distinguish an unbound node from an invalid handle.
+    return nullptr;
 }
 
-NodeId GraphService::create_mixer(BandWidth bandwidth, std::size_t channels, std::size_t inputs)
-{
-    return add_node(std::make_unique<Mixer>(bandwidth, channels, inputs));
-}
-
-NodeId GraphService::create_matrix(BandWidth bandwidth, std::size_t input_channels, std::size_t output_channels,
-                                   View<const float> coefficients, float gain)
-{
-    return add_node(std::make_unique<Matrix>(bandwidth, input_channels, output_channels, coefficients, gain));
-}
-
-NodeId GraphService::create_convert(PortSpec input, PortSpec output)
-{
-    return add_node(std::make_unique<Convert>(input, output));
-}
-
-GraphService::NodeMap::iterator GraphService::find_node(NodeId node)
+void GraphService::assert_on_thread() const noexcept
 {
     assert(commands_.on_thread());
-    if (node.port() != 0)
-        throw Error(RetCode::EPORT);
-    const auto entry = nodes_.find(node);
-    if (entry == nodes_.end())
-        throw Error(RetCode::ENODE);
-    return entry;
 }
 
 PortSpec GraphService::output_spec(NodeId port)
@@ -150,55 +120,54 @@ void GraphService::disconnect(NodeId to)
 
 void GraphService::remove(NodeId node)
 {
-    const auto entry = find_node(node);
-    if (const auto &endpoint = entry->second)
+    assert(commands_.on_thread());
+    const auto entry = bindings_.find(node);
+    if (entry != bindings_.end())
     {
+        const auto &endpoint = entry->second;
         if (endpoint->caller_driven())
         {
             const std::lock_guard<std::mutex> lock(transfers_mutex_);
             transfers_.erase(node);
         }
         endpoint->unbind();
+        bindings_.erase(entry);
     }
-    nodes_.erase(entry);
     engine_.remove_node(node);
 }
 
-NodeBinding *GraphService::find_endpoint(NodeId node) noexcept
+NodeBinding *GraphService::find_binding(NodeId node) const noexcept
 {
-    assert(commands_.on_thread());
-    const auto entry = nodes_.find(node);
-    return entry == nodes_.end() ? nullptr : entry->second.get();
+    const auto entry = bindings_.find(node);
+    return entry == bindings_.end() ? nullptr : entry->second.get();
 }
 
 void GraphService::commit()
 {
     assert(commands_.on_thread());
+    if (engine_.state() != Engine::State::Running)
+    {
+        engine_.commit();
+        return;
+    }
     if (!engine_.dirty())
         return;
 
-    const auto running = engine_.state() == Engine::State::Running;
+    const auto plan = engine_.plan_nodes();
     std::vector<NodeId> previous;
-    if (running)
-    {
-        const auto plan = engine_.plan_nodes();
-        if (!plan.empty())
-            previous.assign(plan.begin(), plan.end());
-    }
+    if (!plan.empty())
+        previous.assign(plan.begin(), plan.end());
 
     engine_.commit();
-    if (!running)
-        return;
-
     const auto current = engine_.plan_nodes();
     const View<const NodeId> old_plan{previous.data(), previous.size()};
     auto rollback = make_scope_exit([this]() noexcept { stop(); });
     for (auto it = previous.rbegin(); it != previous.rend(); ++it)
-        if (auto *endpoint = find_endpoint(*it))
+        if (auto *endpoint = find_binding(*it))
             if (!contains_node(current, *it))
                 endpoint->stop();
     for (const auto id : current)
-        if (auto *endpoint = find_endpoint(id))
+        if (auto *endpoint = find_binding(id))
             if (!contains_node(old_plan, id))
                 endpoint->start();
     rollback.dismiss();
@@ -213,7 +182,7 @@ void GraphService::start()
     engine_.commit();
     auto rollback = make_scope_exit([this]() noexcept { stop(); });
     for (const auto id : engine_.plan_nodes())
-        if (auto *endpoint = find_endpoint(id))
+        if (auto *endpoint = find_binding(id))
             endpoint->start();
     engine_.start();
     rollback.dismiss();
@@ -222,17 +191,16 @@ void GraphService::start()
 
 void GraphService::notify_started(View<const NodeId> current, View<const NodeId> previous) noexcept
 {
-    for (const auto &entry : nodes_)
-        if (entry.second && contains_node(current, entry.first) && !contains_node(previous, entry.first))
+    for (const auto &entry : bindings_)
+        if (contains_node(current, entry.first) && !contains_node(previous, entry.first))
             entry.second->on_started();
 }
 
 void GraphService::stop() noexcept
 {
     assert(commands_.on_thread());
-    for (auto it = nodes_.rbegin(); it != nodes_.rend(); ++it)
-        if (const auto &endpoint = it->second)
-            endpoint->stop();
+    for (auto it = bindings_.rbegin(); it != bindings_.rend(); ++it)
+        it->second->stop();
     engine_.stop();
 }
 
@@ -242,41 +210,24 @@ void GraphService::set_paused(NodeId node, bool paused)
     engine_.set_paused(node, paused);
 }
 
-void GraphService::set_gain(NodeId matrix, float gain)
-{
-    assert(commands_.on_thread());
-    engine_.node<Matrix>(matrix)->set_gain(gain);
-}
-
-void GraphService::set_muted(NodeId mixer_port, bool muted)
-{
-    assert(commands_.on_thread());
-    engine_.node<Mixer>(mixer_port.base())->set_muted(mixer_port.port(), muted);
-}
-
-void GraphService::set_high_priority(NodeId mixer_port, bool high)
-{
-    assert(commands_.on_thread());
-    engine_.node<Mixer>(mixer_port.base())->set_high_priority(mixer_port.port(), high);
-}
-
 std::string GraphService::dump_json()
 {
     assert(commands_.on_thread());
     std::vector<const Backend *> drivers;
     std::vector<ConfiguredNode> nodes;
+    const auto draft = engine_.draft_nodes();
     const auto connections = engine_.draft_connections();
-    nodes.reserve(nodes_.size());
-    for (const auto &entry : nodes_)
+    nodes.reserve(draft.size());
+    for (const auto &entry : draft)
     {
         DeviceStatus status{};
-        if (const auto &endpoint = entry.second)
+        if (const auto *endpoint = find_binding(entry.id))
         {
             status = endpoint->device_status();
             if (const auto *backend = endpoint->backend())
                 drivers.push_back(backend);
         }
-        nodes.push_back({entry.first, engine_.node(entry.first), engine_.node_paused(entry.first), status});
+        nodes.push_back({entry.id, entry.node, entry.paused, status});
     }
     return aereborn::dump_json(engine_, {nodes.data(), nodes.size()}, {connections.data(), connections.size()},
                               {drivers.data(), drivers.size()});

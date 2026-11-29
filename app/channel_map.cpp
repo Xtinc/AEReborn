@@ -1,4 +1,4 @@
-#include "audio_interface.h"
+#include "audio_plugins.h"
 
 #include <algorithm>
 #include <cmath>
@@ -32,6 +32,20 @@ ChannelMap::ChannelMap(std::size_t inputs, std::size_t outputs, const float *coe
         !std::all_of(coefficients, coefficients + count, [](float weight) { return std::isfinite(weight); }))
         throw Error(RetCode::EPARAM);
     coefficients_.assign(coefficients, coefficients + count);
+}
+
+ChannelMap &ChannelMap::operator=(const ChannelMap &other)
+{
+    if (other.coefficients_.size() > coefficients_.capacity())
+    {
+        auto coefficients = other.coefficients_;
+        coefficients_.swap(coefficients);
+    }
+    else
+        coefficients_ = other.coefficients_;
+    input_channels_ = other.input_channels_;
+    output_channels_ = other.output_channels_;
+    return *this;
 }
 
 ChannelMap ChannelMap::identity(std::size_t channels)

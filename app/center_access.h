@@ -1,0 +1,68 @@
+#ifndef AEREBORN_APP_CENTER_ACCESS_H
+#define AEREBORN_APP_CENTER_ACCESS_H
+
+#include "audio_center.h"
+#include "core/command_queue.h"
+#include "graph_service.h"
+#include <cassert>
+#include <memory>
+#include <utility>
+
+namespace aereborn
+{
+
+class DeviceService;
+class PlayerService;
+
+struct AudioCenter::State
+{
+    explicit State(BlockPeriod period);
+    ~State() noexcept;
+
+    CommandQueue commands_;
+    std::unique_ptr<GraphService> graph_;
+    std::unique_ptr<DeviceService> devices_;
+    std::unique_ptr<PlayerService> players_;
+};
+
+/// @brief Give library plugins and tests access to AudioCenter's internal services.
+struct CenterAccess
+{
+    /// @brief Execute fn synchronously on the control thread.
+    template <class Fn>
+    static auto sync(const AudioCenter &center, Fn &&fn) -> decltype(fn())
+    {
+        return center.state_->commands_.sync(std::forward<Fn>(fn));
+    }
+
+    /// @brief Borrow the graph service on the control thread.
+    static GraphService &graph(AudioCenter &center) noexcept
+    {
+        assert(center.state_->commands_.on_thread());
+        return *center.state_->graph_;
+    }
+
+    /// @brief Borrow the device service on the control thread.
+    static DeviceService &devices(AudioCenter &center) noexcept
+    {
+        assert(center.state_->commands_.on_thread());
+        return *center.state_->devices_;
+    }
+
+    /// @brief Borrow the player service on the control thread.
+    static PlayerService &players(AudioCenter &center) noexcept
+    {
+        assert(center.state_->commands_.on_thread());
+        return *center.state_->players_;
+    }
+
+    /// @brief Retain a caller-driven transfer binding from any application thread.
+    static std::shared_ptr<NodeBinding> find_transfer_binding(AudioCenter &center, NodeId node) noexcept
+    {
+        return center.state_->graph_->find_transfer_binding(node);
+    }
+};
+
+} // namespace aereborn
+
+#endif // AEREBORN_APP_CENTER_ACCESS_H

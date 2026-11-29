@@ -3,9 +3,39 @@
 
 #include "audio_primitives.h"
 #include <array>
+#include <cstdint>
 
 namespace aereborn
 {
+
+/// @brief Receive structured diagnostic fields on the control thread.
+class DiagWriter
+{
+  public:
+    virtual ~DiagWriter() = default;
+
+    /// @brief Emit a boolean field.
+    virtual void field_bool(const char *key, bool value) = 0;
+    /// @brief Emit a signed integer field.
+    virtual void field_int(const char *key, std::int64_t value) = 0;
+    /// @brief Emit an unsigned integer field.
+    virtual void field_uint(const char *key, std::uint64_t value) = 0;
+    /// @brief Emit a floating-point field, using null for a nonfinite value.
+    virtual void field_double(const char *key, double value) = 0;
+    /// @brief Emit a string field.
+    virtual void field_string(const char *key, const char *value) = 0;
+    /// @brief Emit a null field.
+    virtual void field_null(const char *key) = 0;
+
+    /// @brief Start a named object field, or an array element when key is null.
+    virtual void begin_object(const char *key = nullptr) = 0;
+    /// @brief Close the current nested object.
+    virtual void end_object() = 0;
+    /// @brief Start a named array of objects.
+    virtual void begin_array(const char *key) = 0;
+    /// @brief Close the current nested array.
+    virtual void end_array() = 0;
+};
 
 /// @brief Graph execution unit with immutable input and output port layouts.
 /// @pre Port descriptors stay valid and unchanged while the engine owns the node.
@@ -19,6 +49,10 @@ class Node
 
     /// @brief Return a static diagnostic type name. May be called during processing.
     virtual const char *type_name() const noexcept { return "Node"; }
+
+    /// @brief Emit node-specific fields on the control thread.
+    /// @note May run concurrently with process(). Balance all nested objects and arrays before returning.
+    virtual void inspect(DiagWriter & /*out*/) const {}
 
     /// @brief Describe the input ports.
     /// @return A read-only view of the input port specifications in port index order.

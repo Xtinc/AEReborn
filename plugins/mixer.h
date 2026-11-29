@@ -16,6 +16,8 @@ class Mixer final : public Node
 
     /// @copydoc Node::type_name
     const char *type_name() const noexcept override { return "Mixer"; }
+    /// @copydoc Node::inspect
+    void inspect(DiagWriter &out) const override;
 
     /// @brief Construct a mixer with all inputs unmuted at normal priority.
     /// @param rate Sample rate of every port.

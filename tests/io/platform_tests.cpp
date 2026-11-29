@@ -1,5 +1,5 @@
 #include "tests/support/io_fixture.h"
-#include "audio_interface.h"
+#include "audio_plugins.h"
 #include "backend/alsa_backend.h"
 #include "backend/null_backend.h"
 #include "backend/pull_playback.h"
@@ -33,12 +33,12 @@ const PortSpec pcm(rate, 1, SampleFormat::F32LE);
 void exercise_device(bool capture, const DevConfig &config, DevFlags flags = DevFlags::NONE)
 {
     AudioCenter audio;
-    const auto device = capture ? audio.create_idev(config, flags) : audio.create_odev(config, flags);
+    const auto device = capture ? create_idev(audio, config, flags) : create_odev(audio, config, flags);
     NodeId monitor;
     if (capture)
     {
         const PortSpec spec(config.bandwidth, config.channels, SampleFormat::F32LE);
-        monitor = audio.create_opull(spec);
+        monitor = create_opull(audio, spec);
         audio.connect(device, monitor);
     }
     audio.start();
@@ -50,7 +50,7 @@ void exercise_device(bool capture, const DevConfig &config, DevFlags flags = Dev
     if (capture)
     {
         std::vector<float> samples(frames * config.channels);
-        wait_for([&] { return audio.pull(monitor, samples.data(), frames) > 0; }, "Public capture supplies frames");
+        wait_for([&] { return pull(audio, monitor, samples.data(), frames) > 0; }, "Public capture supplies frames");
     }
     audio.stop();
 }
@@ -146,8 +146,8 @@ void alsa_public_endpoints()
     const DevConfig missing{"AERebornNoCard"};
     const auto directions = AlsaBackend::probe_directions(AlsaBackend::normalize_device_name(missing.name, 0));
     check(!directions.capture && !directions.playback, "An absent card exposes neither PCM direction");
-    expect_error(RetCode::DEVLOST, [&] { audio.create_idev(missing); });
-    check(static_cast<bool>(audio.create_odev(missing, DevFlags::RECOVERSOFT)), "The absent card can wait offline");
+    expect_error(RetCode::DEVLOST, [&] { create_idev(audio, missing); });
+    check(static_cast<bool>(create_odev(audio, missing, DevFlags::RECOVERSOFT)), "The absent card can wait offline");
 }
 #endif
 
@@ -186,16 +186,16 @@ void wasapi_device_names()
 {
     AudioCenter audio;
     expect_error(RetCode::EPARAM, [&] {
-        audio.create_idev({std::string(1, static_cast<char>(0xff))}, DevFlags::RECOVERSOFT);
+        create_idev(audio, {std::string(1, static_cast<char>(0xff))}, DevFlags::RECOVERSOFT);
     });
-    expect_error(RetCode::DEVLOST, [&] { audio.create_odev({"aereborn-missing-render"}); });
+    expect_error(RetCode::DEVLOST, [&] { create_odev(audio, {"aereborn-missing-render"}); });
     expect_error(RetCode::DEVLOST, [&] {
-        audio.create_odev({"{0.0.0.00000000}.{11223344-1234-4567-9876-0123456789AB}"});
+        create_odev(audio, {"{0.0.0.00000000}.{11223344-1234-4567-9876-0123456789AB}"});
     });
     const auto create_default = [&](const char *name) {
         try
         {
-            audio.create_odev({name}, DevFlags::RECOVERSOFT);
+            create_odev(audio, {name}, DevFlags::RECOVERSOFT);
             return RetCode::OK;
         }
         catch (const Error &error)
@@ -273,12 +273,12 @@ void wasapi_device(bool input, const std::wstring &id)
     check(!endpoint_id.empty(), "Resolve the configured endpoint ID without opening a stream");
     exercise_device(input, config, DevFlags::MEMCPY);
     AudioCenter audio;
-    expect_error(RetCode::EPARAM, [&] { input ? audio.create_odev(config) : audio.create_idev(config); });
+    expect_error(RetCode::EPARAM, [&] { input ? create_odev(audio, config) : create_idev(audio, config); });
     if (friendly.empty())
         return;
     const auto create_named = [&] {
         config.name = utf8(friendly);
-        return input ? audio.create_idev(config) : audio.create_odev(config);
+        return input ? create_idev(audio, config) : create_odev(audio, config);
     };
     NodeId named;
     try

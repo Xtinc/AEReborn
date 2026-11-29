@@ -18,6 +18,11 @@ target_link_libraries(aereborn_public_types PRIVATE aereborn::aereborn)
 add_test(NAME core.public_types COMMAND aereborn_public_types)
 set_tests_properties(core.public_types PROPERTIES LABELS core TIMEOUT 20)
 
+add_executable(aereborn_public_audio_host public/audio_host_tests.cpp)
+target_link_libraries(aereborn_public_audio_host PRIVATE aereborn::aereborn)
+add_test(NAME public.audio_host COMMAND aereborn_public_audio_host)
+set_tests_properties(public.audio_host PROPERTIES LABELS public TIMEOUT 20)
+
 add_executable(aereborn_public_audio_center public/audio_center_tests.cpp)
 target_link_libraries(aereborn_public_audio_center PRIVATE aereborn::aereborn)
 target_include_directories(aereborn_public_audio_center PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/support")
@@ -25,10 +30,18 @@ target_compile_definitions(aereborn_public_audio_center PRIVATE AEREBORN_TEST_DA
 foreach(case channel_map wav_routing_and_conversion live_control_and_cleanup concurrency_and_teardown
     callback_parameters callback_mix_and_diagnostics callback_explicit_conversion callback_live_control
     callback_isolation_and_drain push_pull_parameters push_pull_pcm push_pull_conversion
-    push_pull_priority push_pull_concurrency push_pull_during_control_wait)
+    push_pull_priority push_pull_concurrency push_pull_during_control_wait device_and_player_entry_points)
     add_test(NAME public.audio_center_${case} COMMAND aereborn_public_audio_center ${case})
     set_tests_properties(public.audio_center_${case} PROPERTIES LABELS public TIMEOUT 20)
 endforeach()
+if(MSVC)
+    target_compile_options(aereborn_public_audio_host PRIVATE /W4 /WX)
+    target_compile_options(aereborn_public_audio_center PRIVATE /W4 /WX)
+else()
+    target_compile_options(aereborn_public_audio_host PRIVATE -Wall -Wextra -Werror)
+    target_compile_options(aereborn_public_audio_center PRIVATE -Wall -Wextra -Werror)
+endif()
+aereborn_test_group(public custom_node_tests.cpp aereborn::aereborn custom_node)
 
 set(device_tests device_parameters device_usb_slots device_worker_notifications device_reopen_deadlines)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ALSA_FOUND)
