@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <utility>
+#include <vector>
 
 namespace aereborn
 {
@@ -76,6 +77,10 @@ class Engine
     /// @throws Error RetCode::EPORT for a nonzero port, or RetCode::ENODE for an absent node.
     void set_paused(NodeId node_id, bool paused);
 
+    /// @brief Read a node's pause flag in the draft graph.
+    /// @throws Error RetCode::EPORT for a nonzero port, or RetCode::ENODE for an absent node.
+    bool node_paused(NodeId node_id) const;
+
     /// @brief Look up a node in the draft graph.
     /// @param node_id ID of the node to look up.
     /// @return A borrowed node pointer.
@@ -111,6 +116,17 @@ class Engine
     /// @param conn_id ID returned by connect().
     /// @throws Error RetCode::ECONN if the connection is absent.
     void disconnect(ConnId conn_id);
+
+    /// @brief Remove the connection from the given output to the given input in the draft graph.
+    /// @throws Error RetCode::ENODE or RetCode::EPORT for invalid ports, or RetCode::ECONN for an absent connection.
+    void disconnect(NodeId from, NodeId to);
+
+    /// @brief Remove the connection feeding the given input in the draft graph.
+    /// @throws Error RetCode::ENODE or RetCode::EPORT for an invalid input, or RetCode::ECONN when unconnected.
+    void disconnect(NodeId to);
+
+    /// @brief Copy the configured connections in ID order, including those outside the current plan.
+    std::vector<Connection> draft_connections() const;
 
     /// @brief Prepare the draft and make it the current render plan.
     /// @note Skips an unchanged draft. Validation or preparation failure leaves the current plan in place.

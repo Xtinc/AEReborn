@@ -166,21 +166,53 @@ struct WavOutputBinding final : NodeBinding
     WavOutputBinding(const std::string &path, SampleFormat format)
         : driver(path, format, 0s, WavFile::WriteMode::Exclusive) {}
 
+    void bind(Node &node) override
+    {
+        auto *endpoint = dynamic_cast<Playback *>(&node);
+        if (!endpoint)
+            throw Error(RetCode::ETYPE);
+        driver.bind(*endpoint);
+        if (fail_after_bind)
+            throw Error(RetCode::FAILED);
+    }
     const Backend *backend() const noexcept override { return &driver; }
     void start() override { driver.start(); }
     void stop() noexcept override { driver.stop(); }
     void unbind() noexcept override { driver.unbind(); }
 
     WavPlayback driver;
+    bool fail_after_bind = false;
 };
 
 NodeId add_wav_output(GraphService &graph, const std::string &path, PortSpec spec)
 {
     auto endpoint = std::make_unique<Playback>(spec.bandwidth, spec.channels, 10ms);
     auto binding = std::make_shared<WavOutputBinding>(path, spec.format);
-    auto *node = endpoint.get();
-    auto *driver = &binding->driver;
-    return graph.add_endpoint(std::move(endpoint), std::move(binding), [node, driver] { driver->bind(*node); });
+    return graph.add_endpoint(std::move(endpoint), std::move(binding));
+}
+
+void graph_service_binding_rollback()
+{
+    TempWave files("graph-binding-rollback");
+    CommandQueue queue;
+    queue.sync([&] {
+        GraphService graph(queue, period);
+        const auto binding = std::make_shared<WavOutputBinding>(files.path(), pcm.format);
+        const auto make_endpoint = [] { return std::make_unique<Playback>(pcm.bandwidth, pcm.channels, 10ms); };
+        expect_error(RetCode::EPARAM, [&] { graph.add_endpoint({}, binding); });
+        expect_error(RetCode::EPARAM, [&] { graph.add_endpoint(make_endpoint(), {}); });
+        expect_error(RetCode::ETYPE, [&] {
+            graph.add_endpoint(std::make_unique<Capture>(pcm.bandwidth, pcm.channels, 10ms), binding);
+        });
+        check(graph.dump_json().find("\"type\":\"Capture\"") == std::string::npos,
+              "A node with an incompatible type is not published");
+
+        binding->fail_after_bind = true;
+        expect_error(RetCode::FAILED, [&] { graph.add_endpoint(make_endpoint(), binding); });
+        check(!binding->driver.bound(), "Rollback unbinds the backend even when another owner retains it");
+        check(graph.dump_json().find("\"type\":\"Playback\"") == std::string::npos,
+              "The failed endpoint is removed from the graph");
+    });
 }
 
 void graph_service_allocation_rollback()
@@ -465,6 +497,7 @@ int main(int argc, char **argv)
         {{"commit_allocation_rollback", commit_allocation_rollback},
          {"backend_allocation_rollback", backend_allocation_rollback},
          {"channel_map_allocation_status", channel_map_allocation_status},
+         {"graph_service_binding_rollback", graph_service_binding_rollback},
          {"graph_service_allocation_rollback", graph_service_allocation_rollback},
          {"graph_service_live_commit_failure", graph_service_live_commit_failure},
          {"command_queue_timer_allocation_rollback", command_queue_timer_allocation_rollback},

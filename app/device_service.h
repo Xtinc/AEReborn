@@ -11,7 +11,6 @@ namespace aereborn
 
 class DeviceMonitor;
 class GraphService;
-struct DeviceStatus;
 enum class RawDeviceAction;
 struct RawDeviceEvent;
 
@@ -30,8 +29,6 @@ class DeviceService
     /// @brief Publish hardware starts after a successful graph start or commit.
     void publish_starts() noexcept;
 
-    /// @brief Query hardware status or return an empty status for other nodes.
-    DeviceStatus status_of(NodeId node) const noexcept;
     /// @brief Disable notifications and stop device event delivery.
     /// @pre The command queue is executing its stop hook.
     void shutdown() noexcept;

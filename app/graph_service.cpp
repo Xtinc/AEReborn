@@ -21,6 +21,11 @@ bool contains_node(View<const NodeId> nodes, NodeId id) noexcept
 
 } // namespace
 
+DeviceStatus NodeBinding::device_status() const noexcept
+{
+    return {};
+}
+
 GraphService::GraphService(CommandQueue &commands, BlockPeriod period)
     : commands_(commands), engine_(period)
 {
@@ -61,21 +66,23 @@ std::shared_ptr<NodeBinding> GraphService::detach_node(NodeMap::iterator entry)
     return endpoint;
 }
 
-NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::shared_ptr<NodeBinding> binding,
-                                 const std::function<void()> &bind)
+NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::shared_ptr<NodeBinding> binding)
 {
     assert(commands_.on_thread());
-    endpoint->prepare(engine_.block_period());
+    if (!endpoint || !binding)
+        throw Error(RetCode::EPARAM);
+    auto &node = *endpoint;
+    node.prepare(engine_.block_period());
     // Reserve the table entry before bind() can create a file, then publish after binding.
     const auto entry = insert_node(std::move(endpoint), /*published=*/false);
     const auto id = entry->first;
     const auto cleanup = [&]() noexcept {
-        binding.reset(); // Destroy the unpublished backend before removing the node it borrows.
+        binding->unbind();
         detach_node(entry);
         engine_.remove_node(id);
     };
     ScopeExit<decltype(cleanup)> rollback(cleanup);
-    bind();
+    binding->bind(node);
     {
         const std::lock_guard<std::mutex> lock(nodes_mutex_);
         entry->second.endpoint = std::move(binding);
@@ -85,7 +92,7 @@ NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::shared_pt
     return id;
 }
 
-Result<std::shared_ptr<NodeBinding>> GraphService::find_binding(NodeId node, BindingMatcher matches) noexcept
+Result<std::shared_ptr<NodeBinding>> GraphService::find_binding(NodeId node, BindingMatcher &matches) noexcept
 {
     if (node.port() != 0)
         return RetCode::EPORT;
@@ -129,9 +136,9 @@ GraphService::NodeMap::iterator GraphService::find_node(NodeId node)
 
 PortSpec GraphService::port_spec(NodeId port, bool output)
 {
-    find_node(port.base());
-    const auto *node = engine_.node(port.base());
-    const auto ports = output ? node->outputs() : node->inputs();
+    assert(commands_.on_thread());
+    const auto &node = *engine_.node(port.base());
+    const auto ports = output ? node.outputs() : node.inputs();
     if (port.port() >= ports.size())
         throw Error(RetCode::EPORT);
     return ports[port.port()];
@@ -140,60 +147,31 @@ PortSpec GraphService::port_spec(NodeId port, bool output)
 void GraphService::connect(NodeId from, NodeId to)
 {
     assert(commands_.on_thread());
-    // Reserve bookkeeping before editing the draft, so an allocation failure leaves it untouched.
-    const auto found = links_.lower_bound(to);
-    const bool insert = found == links_.end() || found->first != to;
-    const auto entry = insert ? links_.emplace_hint(found, to, Connection{}) : found;
-    const auto cleanup = [&]() noexcept {
-        if (insert)
-            links_.erase(entry);
-    };
-    ScopeExit<decltype(cleanup)> rollback(cleanup);
-    entry->second = {engine_.connect(from, to), from, to};
-    rollback.dismiss();
+    engine_.connect(from, to);
 }
 
 void GraphService::disconnect(NodeId from, NodeId to)
 {
-    disconnect_input(to, &from);
+    assert(commands_.on_thread());
+    engine_.disconnect(from, to);
 }
 
 void GraphService::disconnect(NodeId to)
 {
-    disconnect_input(to, nullptr);
-}
-
-void GraphService::disconnect_input(NodeId to, const NodeId *from)
-{
     assert(commands_.on_thread());
-    const auto link = links_.find(to);
-    if (link == links_.end() || (from && link->second.from != *from))
-    {
-        if (from)
-            port_spec(*from, true);
-        port_spec(to, false);
-        throw Error(RetCode::ECONN);
-    }
-    engine_.disconnect(link->second.id);
-    links_.erase(link);
+    engine_.disconnect(to);
 }
 
 void GraphService::remove(NodeId node)
 {
     if (const auto endpoint = detach_node(find_node(node)))
         endpoint->unbind();
-    for (auto it = links_.begin(); it != links_.end();)
-    {
-        if (it->first.base() == node || it->second.from.base() == node)
-            it = links_.erase(it);
-        else
-            ++it;
-    }
     engine_.remove_node(node);
 }
 
 NodeBinding *GraphService::find_endpoint(NodeId node) noexcept
 {
+    assert(commands_.on_thread());
     const auto entry = nodes_.find(node);
     return entry == nodes_.end() ? nullptr : entry->second.endpoint.get();
 }
@@ -258,48 +236,43 @@ void GraphService::stop() noexcept
 
 void GraphService::set_paused(NodeId node, bool paused)
 {
-    const auto entry = find_node(node);
+    assert(commands_.on_thread());
     engine_.set_paused(node, paused);
-    entry->second.paused = paused;
 }
 
 void GraphService::set_gain(NodeId matrix, float gain)
 {
-    find_node(matrix);
+    assert(commands_.on_thread());
     engine_.node<Matrix>(matrix)->set_gain(gain);
 }
 
 void GraphService::set_muted(NodeId mixer_port, bool muted)
 {
-    find_node(mixer_port.base());
+    assert(commands_.on_thread());
     engine_.node<Mixer>(mixer_port.base())->set_muted(mixer_port.port(), muted);
 }
 
 void GraphService::set_high_priority(NodeId mixer_port, bool high)
 {
-    find_node(mixer_port.base());
+    assert(commands_.on_thread());
     engine_.node<Mixer>(mixer_port.base())->set_high_priority(mixer_port.port(), high);
 }
 
-std::string GraphService::dump_json(const DeviceStatusFn &device_status)
+std::string GraphService::dump_json()
 {
     assert(commands_.on_thread());
     std::vector<const Backend *> drivers;
     std::vector<ConfiguredNode> nodes;
-    std::vector<Connection> connections;
+    const auto connections = engine_.draft_connections();
     nodes.reserve(nodes_.size());
-    connections.reserve(links_.size());
     for (const auto &entry : nodes_)
     {
         const auto &endpoint = entry.second.endpoint;
-        nodes.push_back({entry.first, engine_.node(entry.first), entry.second.paused,
-                         device_status ? device_status(entry.first) : DeviceStatus{}});
+        nodes.push_back({entry.first, engine_.node(entry.first), engine_.node_paused(entry.first),
+                         endpoint ? endpoint->device_status() : DeviceStatus{}});
         if (const auto *backend = endpoint ? endpoint->backend() : nullptr)
             drivers.push_back(backend);
     }
-    for (const auto &entry : links_)
-        connections.push_back(entry.second);
-    std::sort(connections.begin(), connections.end(), [](const auto &a, const auto &b) { return a.id < b.id; });
     return aereborn::dump_json(engine_, {nodes.data(), nodes.size()}, {connections.data(), connections.size()},
                               {drivers.data(), drivers.size()});
 }

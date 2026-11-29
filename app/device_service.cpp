@@ -64,15 +64,12 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     void attach(NodeId id) noexcept { id_ = id; }
 
-    void bind(Capture &node)
+    void bind(Node &node) override
     {
-        capture_ = &node;
-        bind_initial();
-    }
-
-    void bind(Playback &node)
-    {
-        playback_ = &node;
+        capture_ = dynamic_cast<Capture *>(&node);
+        playback_ = dynamic_cast<Playback *>(&node);
+        if (!capture_ && !playback_)
+            throw Error(RetCode::ETYPE);
         bind_initial();
     }
 
@@ -85,7 +82,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
     bool online() const noexcept { return status_ == Status::Online; }
     bool uses_default() const noexcept { return config_.name.empty() || config_.name == "default"; }
 
-    DeviceStatus device_status() const noexcept
+    DeviceStatus device_status() const noexcept override
     {
         auto status = status_;
         auto error = last_error_;
@@ -141,6 +138,8 @@ struct DeviceService::DeviceBinding final : NodeBinding
             id_ = {};
         }
         driver_.reset();
+        capture_ = nullptr;
+        playback_ = nullptr;
     }
 
     bool needs_poll() const noexcept
@@ -447,9 +446,8 @@ template <class Endpoint> NodeId DeviceService::create_device(const DevConfig &c
         throw Error(RetCode::IOFAILED, "USB hotplug requires a device event subscription");
 
     auto binding = std::make_shared<DeviceBinding>(*this, config, flags);
-    auto *node = endpoint.get();
     auto *device = binding.get();
-    const auto id = graph_.add_endpoint(std::move(endpoint), std::move(binding), [device, node] { device->bind(*node); });
+    const auto id = graph_.add_endpoint(std::move(endpoint), std::move(binding));
     const auto cleanup = [&]() noexcept { graph_.remove(id); };
     ScopeExit<decltype(cleanup)> rollback(cleanup);
     devices_.emplace(id, device);
@@ -620,12 +618,6 @@ void DeviceService::publish_starts() noexcept
 {
     for (const auto &entry : devices_)
         entry.second->publish_start();
-}
-
-DeviceStatus DeviceService::status_of(NodeId node) const noexcept
-{
-    const auto device = devices_.find(node);
-    return device == devices_.end() ? DeviceStatus{} : device->second->device_status();
 }
 
 void DeviceService::ensure_poll()

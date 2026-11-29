@@ -81,5 +81,5 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Windows" OR
 endif()
 aereborn_test_group(regression allocation_tests.cpp aereborn::aereborn
     commit_allocation_rollback backend_allocation_rollback command_queue_timer_allocation_rollback
-    channel_map_allocation_status graph_service_allocation_rollback graph_service_live_commit_failure
+    channel_map_allocation_status graph_service_binding_rollback graph_service_allocation_rollback graph_service_live_commit_failure
     render_and_passive_io_without_heap active_workers_without_heap)

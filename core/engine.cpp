@@ -147,7 +147,7 @@ class Engine::Graph
                     throw Error(RetCode::EPARAM);
         }
 
-        std::vector<NodeId> links(inputs.size());
+        std::vector<ConnId> links(inputs.size());
         const auto id = NodeId::make(next_identifier());
         auto entry = std::make_shared<NodeEntry>(id, std::move(instance), inputs, outputs);
         nodes_.emplace(id, DraftNode{std::move(entry), std::move(links)});
@@ -189,6 +189,11 @@ class Engine::Graph
         found->second.paused = paused;
     }
 
+    bool node_paused(NodeId id)
+    {
+        return find_node(id)->second.paused;
+    }
+
     Node *node(NodeId id)
     {
         const auto found = find_node(id);
@@ -205,23 +210,41 @@ class Engine::Graph
             throw Error(RetCode::INVFMT);
         auto &input = destination.inputs[input_index];
         if (input)
-            throw Error(input == from ? RetCode::DUPLICATE : RetCode::INPUTBUSY);
+            throw Error(source_of(input) == from ? RetCode::DUPLICATE : RetCode::INPUTBUSY);
         if (would_cycle(source.id, destination.entry->id))
             throw Error(RetCode::CYCLE);
         const ConnId id{next_identifier()};
         connections_.emplace(id, ConnectionPorts{from, to});
-        input = from;
+        input = id;
         dirty_ = true;
         return id;
     }
 
-    void disconnect(ConnId id)
+    void disconnect(ConnId id, const NodeId *from = nullptr)
     {
         const auto found = connections_.find(id);
-        if (found == connections_.end())
+        if (found == connections_.end() || (from && found->second.from != *from))
             throw Error(RetCode::ECONN);
         erase_connection(found);
         dirty_ = true;
+    }
+
+    void disconnect_input(NodeId to, const NodeId *from)
+    {
+        if (from)
+            checked_port_index(*from, find_node(from->base())->second.entry->outputs.size());
+        const auto &destination = find_node(to.base())->second;
+        const auto input = destination.inputs[checked_port_index(to, destination.inputs.size())];
+        disconnect(input, from);
+    }
+
+    std::vector<Connection> draft_connections() const
+    {
+        std::vector<Connection> result;
+        result.reserve(connections_.size());
+        for (const auto &item : connections_)
+            result.push_back({item.first, item.second.from, item.second.to});
+        return result;
     }
 
     Topology resolve() const
@@ -267,7 +290,7 @@ class Engine::Graph
     struct DraftNode
     {
         std::shared_ptr<NodeEntry> entry;
-        std::vector<NodeId> inputs;
+        std::vector<ConnId> inputs;
         bool paused = false;
     };
     struct ConnectionPorts
@@ -286,6 +309,11 @@ class Engine::Graph
         return found;
     }
 
+    NodeId source_of(ConnId id) const noexcept
+    {
+        return id ? connections_.find(id)->second.from : NodeId{};
+    }
+
     bool would_cycle(NodeId from, NodeId to) const
     {
         std::vector<NodeId> stack{from};
@@ -298,7 +326,7 @@ class Engine::Graph
                 return true;
             for (const auto input : nodes_.find(id)->second.inputs)
             {
-                const auto upstream = input.base();
+                const auto upstream = source_of(input).base();
                 if (upstream && visited.insert(upstream).second)
                     stack.push_back(upstream);
             }
@@ -322,7 +350,7 @@ class Engine::Graph
         for (const auto input : draft.inputs)
             if (input)
             {
-                const auto &source = nodes_.find(input.base())->second;
+                const auto &source = nodes_.find(source_of(input).base())->second;
                 if (!source.paused)
                     visit(source, topology, node_index);
             }
@@ -333,8 +361,9 @@ class Engine::Graph
         // An absent source is unconnected or was excluded by pause.
         for (const auto input : draft.inputs)
         {
-            const auto source = input ? node_index.find(input.base()) : node_index.end();
-            topology.links.push_back(source == node_index.end() ? Link{} : Link{source->second, input.port()});
+            const auto from = source_of(input);
+            const auto source = from ? node_index.find(from.base()) : node_index.end();
+            topology.links.push_back(source == node_index.end() ? Link{} : Link{source->second, from.port()});
         }
     }
 
@@ -725,6 +754,13 @@ void Engine::set_paused(NodeId id, bool paused)
     graph_->set_paused(id, paused);
 }
 
+bool Engine::node_paused(NodeId id) const
+{
+    require_control_thread();
+    require_base_node_id(id);
+    return graph_->node_paused(id);
+}
+
 Node *Engine::node(NodeId id)
 {
     require_control_thread();
@@ -742,6 +778,24 @@ void Engine::disconnect(ConnId id)
 {
     require_control_thread();
     graph_->disconnect(id);
+}
+
+void Engine::disconnect(NodeId from, NodeId to)
+{
+    require_control_thread();
+    graph_->disconnect_input(to, &from);
+}
+
+void Engine::disconnect(NodeId to)
+{
+    require_control_thread();
+    graph_->disconnect_input(to, nullptr);
+}
+
+std::vector<Connection> Engine::draft_connections() const
+{
+    require_control_thread();
+    return graph_->draft_connections();
 }
 
 void Engine::commit()

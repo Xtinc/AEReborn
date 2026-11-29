@@ -112,7 +112,7 @@ Engine 停止会等待图处理退出。后端停止时唤醒阻塞的异步 I/O
 
 ## 5. 外部资源与恢复
 
-逻辑端点可跨设备切换复用。后端独占借用已经准备的端点，并持有设备句柄。`DeviceService` 在控制线程创建、切换和恢复硬件后端，`GraphService` 持有绑定并按已提交计划启停。固定端点创建和重连时按原配置选择设备，配置为 `default` 时解析当时的系统默认设备。
+逻辑端点可跨设备切换复用。后端独占借用已经准备的端点，并持有设备句柄。`NodeBinding` 负责绑定、启停、解绑和查询硬件状态。`GraphService` 在控制线程准备端点、预留句柄表项，绑定成功后发布句柄，并按已提交计划启停后端。`DeviceService` 在控制线程创建、切换和恢复硬件后端。固定端点创建和重连时按原配置选择设备，配置为 `default` 时解析当时的系统默认设备。
 
 ```text
 逻辑意图：Running / Paused / Stopped
@@ -205,7 +205,7 @@ Tone / BUS（48k F32P）
 
 ### 运行态诊断
 
-`AudioCenter::dump_json()` 导出版本化诊断快照，供桑基风格的 SVG 脚本读取。GraphService 提供当前配置和端口规格，`in_plan` 表示节点或连线已生效，`plan_order` 按实际执行顺序列出已提交计划的节点 ID。引擎显示 `DIRTY` 时，图包含待提交的配置，`plan_order` 继续反映当前生效的计划。已提交的暂停支路仍可见，暂存的暂停用 `PAUSE PENDING` 标记。仓库内的目标可在串行控制侧通过 `diag/inspect.h` 调用 `dump_json(engine)` 导出已提交计划。
+`AudioCenter::dump_json()` 导出版本化诊断快照，供桑基风格的 SVG 脚本读取。草稿中的节点规格、暂停状态和连接由 Engine 提供，硬件状态由绑定提供。`in_plan` 表示节点或连线已生效，`plan_order` 按实际执行顺序列出已提交计划的节点 ID。引擎显示 `DIRTY` 时，图包含待提交的配置，`plan_order` 继续反映当前生效的计划。已提交的暂停支路仍可见，暂存的暂停用 `PAUSE PENDING` 标记。仓库内的目标可在串行控制侧通过 `diag/inspect.h` 调用 `dump_json(engine)` 导出已提交计划。
 
 队列水位为近似值，`underrun` 和 `overflow` 分别累计图侧采集缺帧和播放丢帧。`missed_periods` 是时钟跳过的周期数，`tick_us` 是最近一拍含时钟收尾的估计耗时。WAV 后端只导出文件名。
 

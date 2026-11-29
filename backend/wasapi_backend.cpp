@@ -174,7 +174,8 @@ Result<Interface<IMMDevice>> resolve_device(const std::string &selection,
                           : devices.GetDevice(wide.c_str(), &device_ptr);
     if (FAILED(rc))
     {
-        if (!use_default && rc == HRESULT_FROM_WIN32(ERROR_NOT_FOUND))
+        // GetDevice can reject a friendly name as an invalid endpoint ID.
+        if (!use_default && (rc == E_INVALIDARG || rc == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)))
             return find_friendly_name(devices, wide, direction, failure);
         return record_failure(failure, use_default ? "GetDefaultAudioEndpoint" : "GetDevice", rc);
     }

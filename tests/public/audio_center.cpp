@@ -1078,6 +1078,7 @@ void live_control_and_cleanup()
     expect(audio.connect(source, mix), RetCode::DUPLICATE);
     expect(audio.disconnect({}, sink), RetCode::ENODE);
     expect(audio.disconnect(gain[1], sink), RetCode::EPORT);
+    expect(audio.disconnect(source, sink), RetCode::ECONN);
     expect(audio.disconnect(gain, sink));
     expect(audio.disconnect(sink), RetCode::ECONN);
     expect(audio.connect(gain, sink));

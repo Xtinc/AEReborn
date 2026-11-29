@@ -145,7 +145,7 @@ struct ConnId
     }
 };
 
-/// @brief Directed connection in a committed render plan.
+/// @brief Directed connection between an output and an input port.
 struct Connection
 {
     ConnId id;
