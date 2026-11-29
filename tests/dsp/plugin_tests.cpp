@@ -2,6 +2,7 @@
 #include "plugins/convert.h"
 #include "plugins/matrix.h"
 #include "plugins/mixer.h"
+#include "plugins/player.h"
 #include <array>
 #include <limits>
 
@@ -9,6 +10,57 @@ namespace
 {
 using namespace aereborn;
 using namespace aereborn::test;
+
+void player_slots()
+{
+    using namespace std::chrono_literals;
+    expect_error(RetCode::EPARAM, [] { Player invalid(BandWidth::Unknown, 2); });
+    expect_error(RetCode::EPARAM, [] { Player invalid(rate, 0); });
+    expect_error(RetCode::EPARAM, [] { Player invalid(rate, 2, 0); });
+    expect_error(RetCode::EPARAM, [] { Player invalid(rate, 2, 6, 0us); });
+    expect_error(RetCode::TOOLARGE, [] { Player invalid(rate, 2, 65); });
+    Player oversized(rate, 2, 1, std::chrono::microseconds::max());
+    expect_error(RetCode::TOOLARGE, [&] { oversized.prepare(period); });
+
+    Player player(rate, 2, 3);
+    expect_error(RetCode::EPARAM, [&] { player.prepare(static_cast<BlockPeriod>(3)); });
+    player.prepare(period);
+    check(player.capacity() == 1920, "Player capacity accounts for the graph block and I/O budget");
+    const float samples[]{1, 2, 3, 4, 5, 6};
+    const IFBlock audio(samples, 2, 3, 3);
+    float normal[8]{}, high[8]{};
+    const OBBlock outputs[]{{reinterpret_cast<std::uint8_t *>(normal), player.spec(), 4},
+                            {reinterpret_cast<std::uint8_t *>(high), player.spec(), 4}};
+    std::uint8_t activity[2]{};
+    const ProcessContext context{period, 0, {}, {outputs, 2}, {}, {activity, 2}};
+    check(player.write_slot(0, audio) == 3, "The producer can prefill a closed graph gate");
+    player.process(context);
+    check(!activity[0] && !activity[1] && player.slot_available(0) == 3, "Priming does not consume staged frames");
+    player.open_slot(0, false);
+    player.open_slot(1, true);
+    player.open_slot(2, true);
+    expect_error(RetCode::BUSY, [&] { player.prepare(BlockPeriod::INR_10MS); });
+    check(player.write_slot(1, audio) == 3 && player.write_slot(2, audio) == 3, "High-priority slots accept audio");
+    player.prepare(period);
+    player.process(context);
+    check(activity[0] && activity[1], "A partial last block stays active on both outputs");
+    for (std::size_t ch = 0; ch < 2; ++ch)
+    {
+        for (std::size_t frame = 0; frame < 3; ++frame)
+        {
+            const auto sample = samples[ch * 3 + frame];
+            check(normal[ch * 4 + frame] == sample && high[ch * 4 + frame] == 2 * sample,
+                  "Slots are summed independently into the two output ports");
+        }
+        check(normal[ch * 4 + 3] == 0 && high[ch * 4 + 3] == 0, "Each partial block is zero-padded");
+    }
+    player.process(context);
+    check(!activity[0] && !activity[1] && normal[0] == 0 && high[0] == 0,
+          "The first block without samples clears activity and output");
+    for (std::size_t slot = 0; slot < 3; ++slot)
+        player.close_slot(slot);
+    player.prepare(BlockPeriod::INR_10MS);
+}
 
 void pcm_byte_values()
 {
@@ -424,6 +476,7 @@ void fractional_rate_and_antialias()
 int main(int argc, char **argv)
 {
     return aereborn::test::run_tests(argc, argv, {{"pcm_byte_values", pcm_byte_values},
+                                                {"player_slots", player_slots},
                                                 {"float_channel_bits", float_channel_bits},
                                                 {"matrix_and_mix_contracts", matrix_and_mix_contracts},
                                                 {"matrix_and_mix_activity", matrix_and_mix_activity},

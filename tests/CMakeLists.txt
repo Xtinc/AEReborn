@@ -35,6 +35,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ALSA_FOUND)
     list(APPEND device_tests device_offline_recovery device_callback_registration device_manual_restart)
 endif()
 aereborn_test_group(public device_recovery.cpp aereborn::aereborn ${device_tests})
+aereborn_test_group(public player.cpp aereborn::aereborn
+    player_validation_and_lifecycle player_formats_and_repeat player_priority_and_gain player_recycles_files)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ALSA_FOUND AND UDEV_INCLUDE_DIR AND UDEV_LIBRARY)
     target_compile_definitions(aereborn_public_device_recovery PRIVATE AEREBORN_HAS_UDEV=1)
 endif()
@@ -56,7 +58,7 @@ aereborn_test_group(core command_queue.cpp aereborn_test_plugins
 aereborn_test_group(dsp plugin_tests.cpp aereborn::aereborn
     pcm_byte_values float_channel_bits matrix_and_mix_contracts matrix_and_mix_activity
     mixer_priority_limits mixer_priority_transitions mixer_priority_single_frame_and_reset
-    fractional_rate_and_antialias convert_activity_and_tail)
+    fractional_rate_and_antialias convert_activity_and_tail player_slots)
 aereborn_test_group(io backend_tests.cpp aereborn::aereborn
     endpoint_ownership_and_restart user_capture_contract user_capture_samples_and_restart
     device_worker_errors device_worker_ignores_timeouts wav_seek_and_padding sample_clock_drift)
@@ -83,4 +85,4 @@ aereborn_test_group(regression allocation_tests.cpp aereborn::aereborn
     commit_allocation_rollback backend_allocation_rollback command_queue_timer_allocation_rollback
     channel_map_allocation_failure graph_service_binding_rollback graph_service_allocation_rollback graph_service_live_commit_failure
     command_queue_sync_without_heap audio_center_stop_without_heap
-    render_and_passive_io_without_heap active_workers_without_heap)
+    render_and_passive_io_without_heap active_workers_without_heap player_render_without_heap)

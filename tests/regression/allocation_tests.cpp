@@ -8,6 +8,7 @@
 #include "plugins/convert.h"
 #include "plugins/matrix.h"
 #include "plugins/mixer.h"
+#include "plugins/player.h"
 #include "tests/support/io_fixture.h"
 #include "tests/support/test_backend.h"
 #include <atomic>
@@ -499,6 +500,32 @@ void render_and_passive_io_without_heap()
           "DSP, render buffers and passive backend I/O reuse prepared memory");
 }
 
+void player_render_without_heap()
+{
+    Player player(rate, 1);
+    player.prepare(period);
+    float samples[240], normal[240]{}, high[240]{};
+    std::fill_n(samples, 240, 0.25f);
+    const IFBlock input(samples, 1, 240, 240);
+    const OBBlock outputs[]{{reinterpret_cast<std::uint8_t *>(normal), planar, 240},
+                            {reinterpret_cast<std::uint8_t *>(high), planar, 240}};
+    const ProcessContext context{period, 0, {}, {outputs, 2}};
+    for (std::size_t slot = 0; slot < player.voice_count(); ++slot)
+    {
+        player.open_slot(slot, slot % 2 != 0);
+        check(player.write_slot(slot, input) == 240, "Fill a full block in every player slot");
+    }
+    heap::operations = 0;
+    heap::measuring = true;
+    player.process(context);
+    heap::measuring = false;
+    check(normal[239] == 0.75f && high[239] == 0.75f, "All six voices contribute to the render block");
+    heap::measuring = true;
+    player.process(context);
+    heap::measuring = false;
+    check(normal[239] == 0 && high[239] == 0 && heap::operations == 0, "Full and empty player renders avoid the heap");
+}
+
 void active_workers_without_heap()
 {
     Capture capture(rate, 1, 5ms);
@@ -556,6 +583,7 @@ int main(int argc, char **argv)
          {"command_queue_sync_without_heap", command_queue_sync_without_heap},
          {"audio_center_stop_without_heap", audio_center_stop_without_heap},
          {"render_and_passive_io_without_heap", render_and_passive_io_without_heap},
+         {"player_render_without_heap", player_render_without_heap},
          {"active_workers_without_heap", active_workers_without_heap}});
 }
 #endif

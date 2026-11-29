@@ -15,6 +15,7 @@ namespace aereborn
 class CommandQueue;
 class GraphService;
 class DeviceService;
+class PlayerService;
 
 /// @brief Hardware endpoint options. RECOVERSOFT, RECOVERHARD, and HOTPLUG are mutually exclusive.
 enum class DevFlags : std::uint32_t
@@ -174,6 +175,44 @@ class AudioCenter
     /// @note Restarting resumes at the next frame to read. Recreate the node to rewind.
     NodeId create_iwav(const std::string &path, int repeat = 0);
 
+    /// @brief Create an F32P WAV player with normal (port 0) and high-priority (port 1) outputs.
+    /// @param bandwidth Graph-side sample rate of both outputs.
+    /// @param channels Channel count of both outputs and of WAV files played on this node.
+    /// @param voices Maximum concurrent WAV files on this player, in [1, 64].
+    /// @param io_period Ring sizing budget, at least one frame at bandwidth.
+    /// @return A node handle. Use connect() to route either or both outputs before starting playback.
+    /// @throws Error RetCode::EPARAM for an invalid spec, zero voices or a sub-frame I/O period.
+    /// @throws Error RetCode::TOOLARGE if the voice count or ring capacity exceeds its limit.
+    NodeId create_player(BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2, std::size_t voices = 6,
+                         std::chrono::microseconds io_period = std::chrono::milliseconds(10));
+
+    /// @brief Schedule a WAV voice in the running graph without committing draft changes.
+    /// @param player Handle from create_player(), with port index zero.
+    /// @param path Readable WAV file with the same channel count as the player.
+    /// @param repeat Zero plays once, positive values add passes, and negative values loop indefinitely.
+    /// @param high_priority True routes to port 1, false to port 0. Configure downstream Mixer priority separately.
+    /// @param gain Finite linear gain. A negative value follows the gain set by set_player_gain().
+    /// @throws Error RetCode::EPORT, RetCode::ENODE or RetCode::ETYPE for an invalid player handle.
+    /// @throws Error RetCode::ESTATE unless the player is in the running plan.
+    /// @throws Error RetCode::IOFAILED or RetCode::INVFMT for an unreadable or incompatible WAV.
+    /// @throws Error RetCode::BUSY when the path is already playing on this player or all voices are occupied.
+    /// @throws Error RetCode::EPARAM for nonfinite gain, an empty path or a path containing NUL.
+    void play(NodeId player, const std::string &path, int repeat = 0, bool high_priority = false, float gain = -1.0f);
+
+    /// @brief Stop playback of path on the given player. No-op if the path is idle.
+    /// @throws Error RetCode::EPORT, RetCode::ENODE or RetCode::ETYPE for an invalid player handle.
+    void stop_play(NodeId player, const std::string &path);
+    /// @brief Stop all voices on this player. No-op if idle.
+    /// @throws Error RetCode::EPORT, RetCode::ENODE or RetCode::ETYPE for an invalid player handle.
+    void stop_play(NodeId player);
+    /// @brief Stop playback of path across all players. No-op if the path is idle.
+    void stop_play(const std::string &path);
+
+    /// @brief Set the global linear gain (initially 1) for voices that inherit it.
+    /// @note Playing voices ramp to the target over the next slice prepared by the reader.
+    /// @throws Error RetCode::EPARAM for negative or nonfinite gain.
+    void set_player_gain(float gain);
+
     /// @brief Create a WAV output and open its file without overwriting an existing file.
     /// @param spec WAV sample rate, channels, and one of S16LE, S24_3LE, S32LE, or F32LE.
     /// @param segment_duration Positive values select numbered files of this audio duration.
@@ -270,7 +309,7 @@ class AudioCenter
     /// @brief Commit pending edits, start the backends in the plan, and start the clock.
     void start();
     /// @brief Stop the backends and clock. WAV and callback outputs drain and pull sinks discard queued audio.
-    /// @note WAV files stay open.
+    /// @note Player voices close their WAV files. Fixed WAV endpoints retain their open files.
     void stop() noexcept;
 
     /// @brief Stage a node pause or resume for the next commit. The handle must select port zero.
@@ -290,6 +329,7 @@ class AudioCenter
     std::unique_ptr<CommandQueue> commands_;
     std::unique_ptr<GraphService> graph_;
     std::unique_ptr<DeviceService> devices_;
+    std::unique_ptr<PlayerService> players_;
 };
 
 } // namespace aereborn

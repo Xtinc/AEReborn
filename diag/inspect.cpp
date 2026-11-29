@@ -4,6 +4,7 @@
 #include "backend/wav_backend.h"
 #include "plugins/matrix.h"
 #include "plugins/mixer.h"
+#include "plugins/player.h"
 #include <cmath>
 #include <iomanip>
 #include <limits>
@@ -158,6 +159,25 @@ void write_json_node(std::ostream &out, const ConfiguredNode &entry, bool in_pla
                 << ",\"suppressed\":" << mixer->suppressed(i) << '}';
         }
         out << ']';
+    }
+    else if (const auto *player = dynamic_cast<const Player *>(&node))
+    {
+        out << ",\"player\":{\"capacity\":" << player->capacity() << ",\"slots\":[";
+        for (std::size_t i = 0; i < player->voice_count(); ++i)
+        {
+            if (i)
+                out << ',';
+            const auto slot = player->slot_status(i);
+            std::size_t frames = 0;
+            out << "{\"online\":" << slot.online << ",\"high\":" << slot.high_priority
+                << ",\"frames\":";
+            if (slot.online && player->estimate_slot_frames(i, frames))
+                out << frames;
+            else
+                out << "null";
+            out << '}';
+        }
+        out << "]}";
     }
     if (entry.device.state)
     {

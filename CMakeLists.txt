@@ -17,6 +17,7 @@ add_library(aereborn STATIC
     plugins/endpoint.cpp
     plugins/matrix.cpp
     plugins/mixer.cpp
+    plugins/player.cpp
     backend/backend.cpp
     backend/null_backend.cpp
     backend/pull_sink.cpp
@@ -31,6 +32,7 @@ add_library(aereborn STATIC
     app/device_monitor.cpp
     app/device_service.cpp
     app/graph_service.cpp
+    app/player_service.cpp
 )
 add_library(aereborn::aereborn ALIAS aereborn)
 

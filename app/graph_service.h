@@ -72,6 +72,10 @@ class GraphService
     /// @return The binding, or nullptr if the handle does not refer to a bound endpoint.
     std::shared_ptr<NodeBinding> find_binding(NodeId node) noexcept;
 
+    /// @brief Borrow a node's binding on the control thread, or return nullptr for an unbound node.
+    /// @throws Error RetCode::EPORT or RetCode::ENODE for an invalid handle.
+    NodeBinding *binding(NodeId node);
+
     std::string dump_json();
 
   private:

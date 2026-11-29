@@ -101,6 +101,11 @@ std::shared_ptr<NodeBinding> GraphService::find_binding(NodeId node) noexcept
     return entry == nodes_.end() ? nullptr : entry->second;
 }
 
+NodeBinding *GraphService::binding(NodeId node)
+{
+    return find_node(node)->second.get();
+}
+
 NodeId GraphService::create_mixer(BandWidth bandwidth, std::size_t channels, std::size_t inputs)
 {
     return add_node(std::make_unique<Mixer>(bandwidth, channels, inputs));

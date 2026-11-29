@@ -7,6 +7,7 @@
 #include "core/command_queue.h"
 #include "device_service.h"
 #include "graph_service.h"
+#include "player_service.h"
 #include <cassert>
 #include <functional>
 #include <limits>
@@ -121,7 +122,10 @@ AudioCenter::AudioCenter(BlockPeriod period)
 {
     commands_->sync([&] {
         auto graph = std::make_unique<GraphService>(*commands_, period);
-        devices_ = std::make_unique<DeviceService>(*commands_, *graph);
+        auto devices = std::make_unique<DeviceService>(*commands_, *graph);
+        auto players = std::make_unique<PlayerService>(*commands_, *graph);
+        devices_ = std::move(devices);
+        players_ = std::move(players);
         graph_ = std::move(graph);
     });
 }
@@ -130,7 +134,9 @@ AudioCenter::~AudioCenter() noexcept
 {
     const auto shutdown = [this]() noexcept {
         devices_->shutdown();
+        players_->shutdown();
         graph_.reset();
+        players_.reset();
         devices_.reset();
     };
     commands_->stop(std::cref(shutdown)); // stop() joins before the borrowed callable goes out of scope.
@@ -149,6 +155,37 @@ NodeId AudioCenter::create_odev(const DevConfig &config, DevFlags flags)
 void AudioCenter::set_device_callback(DeviceNotifyCallback callback, void *user_data)
 {
     commands_->sync([&] { devices_->set_callback(callback, user_data); });
+}
+
+NodeId AudioCenter::create_player(BandWidth bandwidth, std::size_t channels, std::size_t voices,
+                                  std::chrono::microseconds io_period)
+{
+    return commands_->sync([&] { return players_->create_player(bandwidth, channels, voices, io_period); });
+}
+
+void AudioCenter::play(NodeId player, const std::string &path, int repeat, bool high_priority, float gain)
+{
+    commands_->sync([&] { players_->play(player, path, repeat, high_priority, gain); });
+}
+
+void AudioCenter::stop_play(NodeId player, const std::string &path)
+{
+    commands_->sync([&] { players_->stop_play(player, path); });
+}
+
+void AudioCenter::stop_play(NodeId player)
+{
+    commands_->sync([&] { players_->stop_play(player); });
+}
+
+void AudioCenter::stop_play(const std::string &path)
+{
+    commands_->sync([&] { players_->stop_play(path); });
+}
+
+void AudioCenter::set_player_gain(float gain)
+{
+    commands_->sync([&] { players_->set_gain(gain); });
 }
 
 NodeId AudioCenter::create_iwav(const std::string &path, int repeat)
