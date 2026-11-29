@@ -21,11 +21,13 @@ void configure_audio_thread(const char *name) noexcept
 #if LINUX_OS_ENVIRONMENT || defined(__APPLE__)
     const auto thread = pthread_self();
 #if LINUX_OS_ENVIRONMENT
-    pthread_setname_np(thread, name);
+    if (name && *name)
+        pthread_setname_np(thread, name);
     constexpr auto policy = SCHED_RR;
     const auto priority = sched_get_priority_max(policy) - 1;
 #else
-    pthread_setname_np(name);
+    if (name && *name)
+        pthread_setname_np(name);
     constexpr auto policy = SCHED_FIFO;
     const auto priority = sched_get_priority_min(policy);
 #endif

@@ -7,7 +7,6 @@
 #include <cerrno>
 #include <limits>
 #include <memory>
-#include <new>
 #include <utility>
 
 namespace aereborn
@@ -49,7 +48,7 @@ try
     };
     return {supports(SND_PCM_STREAM_CAPTURE), supports(SND_PCM_STREAM_PLAYBACK)};
 }
-catch (const std::bad_alloc &)
+catch (...)
 {
     return {};
 }
