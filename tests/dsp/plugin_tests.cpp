@@ -385,7 +385,8 @@ void check_convert_tail(BandWidth from, BandWidth to, std::uint64_t flush_blocks
         std::uint8_t output_flag = input_flag;
         convert.process({tick_period, tick, {&in, 1}, {&out, 1}, {&input_flag, 1}, {&output_flag, 1}});
         reference.process_tick(source, ref, tick_period, tick);
-        check(output_flag == expected_active, "Convert stays active through the last flush block");
+        check(output_flag == static_cast<std::uint8_t>(expected_active),
+              "Convert stays active through the last flush block");
         check(std::memcmp(bytes.data(), expected.data(), bytes.size()) == 0,
               "Convert matches uninterrupted resampling across the gap and on return");
     };

@@ -1,4 +1,5 @@
 #include "player_service.h"
+#include "core/audio_message.h"
 #include "backend/wav_file.h"
 #include "core/command_queue.h"
 #include "core/sinc_resampler.h"
@@ -129,7 +130,10 @@ Result<std::size_t> PlayerService::Voice::read_frames() noexcept
     const auto spec = file.spec();
     const auto read = file.read_looping({pcm.data(), spec, chunk_input}, repeat);
     if (!read)
+    {
+        AUDIO_ERROR_PRINT("path=\"%s\" read failed: %s", path.c_str(), read.ret_code().what());
         return read;
+    }
     const auto frames = read.value();
     decode_pcm({pcm.data(), spec, frames}, resampler.needs_fir() ? input.block(frames) : output.block(frames));
     if (at_end())
@@ -220,21 +224,21 @@ struct PlayerService::PlayerBinding final : NodeBinding
     void stop_voices(std::unique_lock<std::mutex> lock) noexcept
     {
         using Phase = Voice::Phase;
-        for (auto &slot : voices)
-            slot.phase = Phase::Idle;
+        for (auto &voice : voices)
+            voice.phase = Phase::Idle;
         service.reader_cv_.wait(lock, [&] { return !service.reading_ || &service.reading_->player != player; });
         lock.unlock();
-        for (auto &slot : voices)
-            if (!slot.path.empty())
-                slot.reset_stream();
+        for (auto &voice : voices)
+            if (!voice.path.empty())
+                voice.reset_stream();
     }
 
     void stop_path(const std::string &path) noexcept
     {
-        for (auto &slot : voices)
-            if (slot.path == path)
+        for (auto &voice : voices)
+            if (voice.path == path)
             {
-                service.stop_voice(slot);
+                service.stop_voice(voice);
                 return;
             }
     }
@@ -259,7 +263,7 @@ struct PlayerService::PlayerBinding final : NodeBinding
     PlayerService &service;
     Player *player = nullptr;
     std::deque<Voice> voices;
-    // The control thread writes under reader_mutex_; the reader only inspects online players' slots.
+    // The control thread writes under reader_mutex_; the reader only inspects online players' voices.
     bool online = false;
 };
 
@@ -290,32 +294,34 @@ void PlayerService::play(GraphService &graph, NodeId player, const std::string &
     if (!binding.online)
         throw Error(RetCode::ESTATE);
 
-    auto &slot = find_free_voice(binding, path);
-    throw_if_error(slot.file.open_read(path));
-    auto rollback = make_scope_exit([&slot]() noexcept {
-        slot.file.close();
-        slot.path.clear();
+    auto &voice = find_free_voice(binding, path);
+    throw_if_error(voice.file.open_read(path));
+    auto rollback = make_scope_exit([&voice]() noexcept {
+        voice.file.close();
+        voice.path.clear();
     });
-    const auto spec = slot.file.spec();
+    const auto spec = voice.file.spec();
     if (spec.channels != binding.player->spec().channels)
         throw Error(RetCode::INVFMT);
-    if (!slot.file.frame_count())
+    if (!voice.file.frame_count())
         return;
 
-    slot.prepare_stream(spec);
-    slot.path = path;
-    slot.high_priority = high_priority;
-    slot.repeat = repeat;
-    slot.requested_gain = gain;
-    slot.applied_gain = gain < 0.0f ? gain_.load(std::memory_order_relaxed) : gain;
+    voice.prepare_stream(spec);
+    voice.path = path;
+    voice.high_priority = high_priority;
+    voice.repeat = repeat;
+    voice.requested_gain = gain;
+    voice.applied_gain = gain < 0.0f ? gain_.load(std::memory_order_relaxed) : gain;
     if (!reader_.joinable())
         reader_ = std::thread(&PlayerService::read_loop, this);
 
     {
         const std::lock_guard<std::mutex> lock(reader_mutex_);
-        slot.phase = Voice::Phase::Priming;
+        voice.phase = Voice::Phase::Priming;
     }
     rollback.dismiss();
+    AUDIO_INFO_PRINT("player=%llu path=\"%s\" repeat=%d high=%d",
+                     static_cast<unsigned long long>(player.node()), path.c_str(), repeat, high_priority);
     reader_cv_.notify_one();
 }
 
@@ -324,33 +330,33 @@ PlayerService::Voice &PlayerService::find_free_voice(PlayerBinding &binding, con
     using Phase = Voice::Phase;
     const std::lock_guard<std::mutex> lock(reader_mutex_);
     Voice *free = nullptr;
-    for (auto &slot : binding.voices)
+    for (auto &voice : binding.voices)
     {
-        if (slot.phase == Phase::Draining && !slot.slot.available())
+        if (voice.phase == Phase::Draining && !voice.slot.available())
         {
-            slot.reset_stream();
-            slot.phase = Phase::Idle;
+            voice.reset_stream();
+            voice.phase = Phase::Idle;
         }
-        if (slot.path == path)
+        if (voice.path == path)
             throw Error(RetCode::BUSY);
-        if (slot.phase == Phase::Idle && !free)
-            free = &slot;
+        if (voice.phase == Phase::Idle && !free)
+            free = &voice;
     }
     if (!free)
         throw Error(RetCode::BUSY);
     return *free;
 }
 
-void PlayerService::stop_voice(Voice &slot) noexcept
+void PlayerService::stop_voice(Voice &voice) noexcept
 {
     using Phase = Voice::Phase;
     {
         std::unique_lock<std::mutex> lock(reader_mutex_);
-        // Cancel refills. The control thread can reuse the slot once reset_stream() returns.
-        slot.phase = Phase::Idle;
-        reader_cv_.wait(lock, [&] { return reading_ != &slot; });
+        // Cancel refills. The control thread can reuse the voice once reset_stream() returns.
+        voice.phase = Phase::Idle;
+        reader_cv_.wait(lock, [&] { return reading_ != &voice; });
     }
-    slot.reset_stream();
+    voice.reset_stream();
 }
 
 void PlayerService::stop_play(GraphService &graph, NodeId player, const std::string &path)
@@ -402,7 +408,7 @@ void PlayerService::read_loop() noexcept
 {
     using Phase = Voice::Phase;
     std::size_t next_player = 0;
-    std::size_t next_slot = 0;
+    std::size_t next_voice = 0;
     std::unique_lock<std::mutex> lock(reader_mutex_);
     while (!stopping_)
     {
@@ -413,29 +419,29 @@ void PlayerService::read_loop() noexcept
             if (next_player >= count)
                 next_player = 0;
             const auto &first = *reader_players_[next_player];
-            if (!first.online || next_slot >= first.voices.size())
-                next_slot = 0;
+            if (!first.online || next_voice >= first.voices.size())
+                next_voice = 0;
             const auto start_player = next_player;
-            const auto start_slot = next_slot;
+            const auto start_voice = next_voice;
             do
             {
                 auto &binding = *reader_players_[next_player];
-                auto *slot = binding.online ? &binding.voices[next_slot] : nullptr;
-                if (!slot || ++next_slot == binding.voices.size())
+                auto *voice = binding.online ? &binding.voices[next_voice] : nullptr;
+                if (!voice || ++next_voice == binding.voices.size())
                 {
                     if (++next_player == count)
                         next_player = 0;
-                    next_slot = 0;
+                    next_voice = 0;
                 }
-                if (!slot || (slot->phase != Phase::Priming && slot->phase != Phase::Playing))
+                if (!voice || (voice->phase != Phase::Priming && voice->phase != Phase::Playing))
                     continue;
                 pending = true;
-                if (slot->can_pump())
+                if (voice->can_pump())
                 {
-                    reading_ = slot;
+                    reading_ = voice;
                     break;
                 }
-            } while (next_player != start_player || next_slot != start_slot);
+            } while (next_player != start_player || next_voice != start_voice);
         }
         if (!reading_)
         {
@@ -447,13 +453,13 @@ void PlayerService::read_loop() noexcept
         }
 
         // Unbind removes the player from the registry and waits for this borrow to end.
-        auto &slot = *reading_;
+        auto &voice = *reading_;
         lock.unlock();
-        const auto finished = slot.pump(gain_);
+        const auto finished = voice.pump(gain_);
         lock.lock();
-        const bool cancelled = slot.phase == Phase::Idle;
+        const bool cancelled = voice.phase == Phase::Idle;
         if (!cancelled)
-            slot.finish_slice(finished);
+            voice.finish_slice(finished);
         reading_ = nullptr;
         if (cancelled)
             reader_cv_.notify_one();

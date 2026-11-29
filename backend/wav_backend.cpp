@@ -1,4 +1,5 @@
 #include "wav_backend.h"
+#include "core/audio_message.h"
 
 #include <algorithm>
 #include <limits>
@@ -174,6 +175,7 @@ RetCode WavPlayback::on_write(IBBlock input) noexcept
             const auto opened = open_file(spec);
             if (!opened)
                 return opened;
+            AUDIO_INFO_PRINT("rotated segment=\"%s\"", segment_path_.c_str());
         }
         const auto count = std::min(input.frames() - written, segment_frames_ - file_.frame_count());
         const auto code = file_.write({bytes + written * width, spec, count});

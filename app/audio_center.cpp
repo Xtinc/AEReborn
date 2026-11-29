@@ -1,5 +1,6 @@
 #include "audio_center.h"
 #include "center_access.h"
+#include "core/audio_message.h"
 #include "device_service.h"
 #include "player_service.h"
 #include <functional>
@@ -18,6 +19,7 @@ AudioCenter::State::State(BlockPeriod period)
         players_ = std::move(players);
         graph_ = std::move(graph);
     });
+    AUDIO_INFO_PRINT("audio center created period=%ums", static_cast<unsigned>(period));
 }
 
 AudioCenter::State::~State() noexcept
@@ -28,6 +30,7 @@ AudioCenter::State::~State() noexcept
         graph_.reset();
         players_.reset();
         devices_.reset();
+        AUDIO_INFO_PRINT("audio center shutdown");
     };
     commands_.stop(std::cref(shutdown)); // stop() joins before the borrowed callable goes out of scope.
 }

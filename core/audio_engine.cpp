@@ -1,4 +1,5 @@
 #include "audio_engine.h"
+#include "audio_message.h"
 
 #include <algorithm>
 #include <cassert>
@@ -810,6 +811,8 @@ void Engine::commit()
     graph_->mark_clean();
     if (state_ == State::Unprepared)
         state_ = State::Ready;
+    AUDIO_INFO_PRINT("plan=%llu nodes=%zu conns=%zu", static_cast<unsigned long long>(plan_generation_),
+                     runner_->nodes().size(), runner_->connections().size());
 }
 
 void Engine::start()
@@ -821,6 +824,8 @@ void Engine::start()
         throw Error(RetCode::ESTATE);
     clock_->start(*this);
     state_ = State::Running;
+    AUDIO_INFO_PRINT("engine started period=%ums plan=%llu", static_cast<unsigned>(period_),
+                     static_cast<unsigned long long>(plan_generation_));
 }
 
 void Engine::stop()
@@ -830,6 +835,8 @@ void Engine::stop()
     {
         clock_->stop();
         state_ = State::Ready;
+        AUDIO_INFO_PRINT("engine stopped ticks=%llu missed=%llu", static_cast<unsigned long long>(tick_position()),
+                         static_cast<unsigned long long>(missed_periods()));
     }
 }
 

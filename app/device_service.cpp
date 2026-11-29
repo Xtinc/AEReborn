@@ -1,5 +1,6 @@
 #include "device_service.h"
 #include "backend/backend.h"
+#include "core/audio_message.h"
 #include "device_monitor.h"
 #include "diag/graph_diagnostics.h"
 #include "graph_service.h"
@@ -269,6 +270,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
             if (!managed() || !device_unavailable(error.code()))
                 throw;
             last_error_ = error.code();
+            AUDIO_INFO_PRINT("device=\"%s\" initially offline: %s", config_.name.c_str(), error.what());
         }
     }
 
@@ -314,21 +316,17 @@ struct DeviceService::DeviceBinding final : NodeBinding
         }
         catch (const Error &error)
         {
-            fail(error.code());
-            if (!managed())
-                throw;
+            fail_start(name, error.code(), error.what());
         }
         catch (const std::bad_alloc &)
         {
-            fail(RetCode::TOOLARGE);
-            if (!managed())
-                throw;
+            constexpr RetCode error = RetCode::TOOLARGE;
+            fail_start(name, error, error.what());
         }
         catch (...)
         {
-            fail(RetCode::FAILED);
-            if (!managed())
-                throw;
+            constexpr RetCode error = RetCode::FAILED;
+            fail_start(name, error, error.what());
         }
         return last_error_;
     }
@@ -351,11 +349,17 @@ struct DeviceService::DeviceBinding final : NodeBinding
                    ? Status::Waiting : Status::Failed;
     }
 
-    void fail(RetCode error) noexcept
+    // Called from a start_driver() catch handler so unmanaged devices rethrow the original exception.
+    void fail_start(const std::string &name, RetCode error, const char *message)
     {
         driver_.reset();
         last_error_ = error;
         status_ = failure_status(error);
+        if (!managed())
+        {
+            AUDIO_ERROR_PRINT("device=\"%s\" start failed: %s", name.c_str(), message);
+            throw;
+        }
     }
 
     void go_offline(RetCode error) noexcept
@@ -371,6 +375,21 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     void notify(bool online) const noexcept
     {
+        if (online)
+        {
+            const auto logical = driver_->logical_spec();
+            const auto device = driver_->device_spec();
+            AUDIO_INFO_PRINT("node=%llu online device=\"%s\" type=%s logical=%uHz/%zuch dev=%uHz/%zuch/fmt=%u "
+                             "max_frames=%zu async=%d fir=%d",
+                             static_cast<unsigned long long>(id_.node()), device_.c_str(), driver_->type_name(),
+                             static_cast<unsigned>(logical.bandwidth), logical.channels,
+                             static_cast<unsigned>(device.bandwidth), device.channels,
+                             static_cast<unsigned>(device.format), driver_->device_max_frames(),
+                             driver_->is_async(), driver_->uses_resampler());
+        }
+        else
+            AUDIO_ERROR_PRINT("node=%llu offline device=\"%s\" err=%s",
+                              static_cast<unsigned long long>(id_.node()), device_.c_str(), last_error_.what());
         service_.notify(id_, device_, online, last_error_);
     }
 

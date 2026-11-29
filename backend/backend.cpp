@@ -1,4 +1,5 @@
 #include "backend.h"
+#include "core/audio_message.h"
 
 #include "audio_types.h"
 #include "core/error_handling.h"
@@ -289,6 +290,12 @@ template <class Endpoint> void ActiveBackend::bind_endpoint(Endpoint &endpoint)
     complete_binding(device);
     last_error_.store({}, std::memory_order_release);
     rollback.dismiss();
+    // DeviceService logs its bindings once the device has started.
+    if (!exit_signal_)
+        AUDIO_INFO_PRINT("type=%s logical=%uHz/%zuch dev=%uHz/%zuch/fmt=%u max_frames=%zu async=%d fir=%d",
+                         type_name(), static_cast<unsigned>(logical.bandwidth), logical.channels,
+                         static_cast<unsigned>(device.bandwidth), device.channels, static_cast<unsigned>(device.format),
+                         frames, async_, uses_resampler());
 }
 
 bool ActiveBackend::running() const noexcept
@@ -361,8 +368,12 @@ void ActiveBackend::start()
     wait_cv_.wait(lock, [&] { return start_done; });
     lock.unlock();
     if (!start_result)
+    {
         worker_.join();
-    throw_if_error(start_result);
+        if (!exit_signal_)
+            AUDIO_ERROR_PRINT("type=%s start failed: %s", type_name(), start_result.what());
+        throw Error(start_result);
+    }
 }
 
 void ActiveBackend::stop() noexcept
@@ -412,8 +423,18 @@ void ActiveBackend::go_offline(RetCode error) noexcept
 
 void ActiveBackend::record_io_error(RetCode error) noexcept
 {
-    if (!error && error != RetCode::CANCELLED)
-        last_error_.store(error, std::memory_order_release);
+    if (error || error == RetCode::CANCELLED)
+        return;
+
+    // Finalization can report the same failure as the transfer that ended the stream.
+    const auto previous = last_error_.exchange(error, std::memory_order_release);
+    if (exit_signal_ || previous == error)
+        return;
+
+    if (error == RetCode::EOS)
+        AUDIO_INFO_PRINT("type=%s end of stream", type_name());
+    else
+        AUDIO_ERROR_PRINT("type=%s I/O failed: %s", type_name(), error.what());
 }
 
 Result<std::size_t> ActiveBackend::on_read(OBBlock) noexcept

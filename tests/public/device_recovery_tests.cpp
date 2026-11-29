@@ -69,6 +69,7 @@ class SimulatedDevices
     std::unique_ptr<GraphService> graph;
     std::unique_ptr<DeviceService> devices;
     TestBackend *current = nullptr;
+    RetCode start_result;
     unsigned online = 0;
     unsigned offline = 0;
     unsigned attempts = 0;
@@ -85,6 +86,7 @@ class SimulatedDevices
             throw Error(RetCode::DEVLOST);
         auto driver = std::make_unique<TestBackend>(PortSpec(BandWidth::Full, 1, SampleFormat::S16LE), 240);
         driver->gated = true;
+        driver->start_result = fixture.start_result;
         fixture.current = driver.get();
         return driver;
     }
@@ -154,7 +156,17 @@ void device_reopen_deadlines()
         });
         wait_for([&] { return fixture.queue.sync([&] { return fixture.attempts >= 3; }); },
                  "Only a waiting device schedules retries");
-        fixture.queue.sync([&] { fixture.available = true; });
+        const auto previous_attempts = fixture.queue.sync([&] {
+            fixture.available = true;
+            fixture.start_result = RetCode::IOFAILED;
+            return fixture.attempts;
+        });
+        wait_for([&] { return fixture.queue.sync([&] { return fixture.attempts >= previous_attempts + 2; }); },
+                 "A device that binds but fails to start keeps retrying");
+        fixture.queue.sync([&] {
+            check(fixture.online == 0 && fixture.offline == 0, "Failed retries publish no device transitions");
+            fixture.start_result = {};
+        });
         fixture.await_online(1);
         const auto attempts = fixture.queue.sync([&] { return fixture.attempts; });
         std::this_thread::sleep_for(100ms);

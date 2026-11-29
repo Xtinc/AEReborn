@@ -1,4 +1,5 @@
 #include "alsa_backend.h"
+#include "core/audio_message.h"
 
 #include <alsa/asoundlib.h>
 #include <sys/eventfd.h>
@@ -182,7 +183,10 @@ RetCode AlsaBackend::on_start() noexcept
     while (bytes < 0 && errno == EINTR);
     if (bytes < 0 && errno != EAGAIN)
         return RetCode::IOFAILED;
-    return prepare_stream();
+    const auto prepared = prepare_stream();
+    if (prepared && use_mmap_ && !mmap_)
+        AUDIO_INFO_PRINT("device=\"%s\" mmap unsupported, fallback to rw", device_.c_str());
+    return prepared;
 }
 
 RetCode AlsaBackend::prepare_stream() noexcept
@@ -231,7 +235,10 @@ RetCode AlsaBackend::recover(int error) noexcept
         {
             const auto resumed = snd_pcm_resume(pcm_);
             if (resumed >= 0)
+            {
+                AUDIO_ERROR_PRINT("device=\"%s\" alsa recover: %s", device_.c_str(), snd_strerror(error));
                 return {};
+            }
             if (resumed == -ENODEV || resumed == -ENXIO)
                 return RetCode::DEVLOST;
             if (resumed != -EAGAIN || attempt == resume_attempts)
@@ -251,7 +258,10 @@ RetCode AlsaBackend::recover(int error) noexcept
     }
     else if (error != -EPIPE)
         return alsa_error(error);
-    return prepare_stream();
+    const auto prepared = prepare_stream();
+    if (prepared)
+        AUDIO_ERROR_PRINT("device=\"%s\" alsa recover: %s", device_.c_str(), snd_strerror(error));
+    return prepared;
 }
 
 RetCode AlsaBackend::wait_ready() noexcept

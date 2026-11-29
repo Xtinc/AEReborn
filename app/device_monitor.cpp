@@ -1,4 +1,5 @@
 #include "device_monitor.h"
+#include "core/audio_message.h"
 #include "core/command_queue.h"
 #include <cstdint>
 #include <memory>
@@ -70,6 +71,13 @@ struct DeviceMonitor::Events
             }
         }
 #endif
+        deliver(std::move(event));
+    }
+
+    void deliver(RawDeviceEvent &&event) noexcept
+    {
+        AUDIO_INFO_PRINT("action=%u dir=%u usb=%d device_id=\"%s\"", static_cast<unsigned>(event.action),
+                         static_cast<unsigned>(event.direction), event.is_usb, event.device_id.c_str());
         sink(std::move(event));
     }
 
@@ -123,7 +131,7 @@ struct DeviceMonitor::Events
             event.direction = RawDeviceDirection::Playback;
         else if (!directions.playback)
             event.direction = RawDeviceDirection::Capture;
-        sink(std::move(event));
+        deliver(std::move(event));
     }
 
     std::map<std::string, Arrival> pending;
@@ -139,14 +147,20 @@ bool DeviceMonitor::start(CommandQueue &commands, EventSink sink)
                     events->receive(std::move(event));
             });
         }))
+    {
+        AUDIO_ERROR_PRINT("device monitor subscription unavailable");
         return false;
+    }
     events_ = std::move(events);
+    AUDIO_INFO_PRINT("device monitor started");
     return true;
 }
 
 DeviceMonitor::~DeviceMonitor()
 {
     stop_subscription();
+    if (events_)
+        AUDIO_INFO_PRINT("device monitor stopped");
 }
 
 #if LINUX_OS_ENVIRONMENT
