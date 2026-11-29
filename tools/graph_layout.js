@@ -20,7 +20,7 @@ function ribbonWidth(channels) {
 }
 const inactive = node => !node.in_plan;
 
-function cardBox(node, width, minHeight, sideWidth, queueHeight, hub, firstSlot, outgoing, styles) {
+function cardBox(node, width, minHeight, queueHeight, hub, firstSlot, outgoing, styles) {
     const slotPorts = hub ? (node.inputs.length ? node.inputs : node.outputs) : [];
     const outputs = node.outputs.map((_, port) => ({port, span: 0, branches: []}));
     for (const edge of outgoing) {
@@ -40,12 +40,11 @@ function cardBox(node, width, minHeight, sideWidth, queueHeight, hub, firstSlot,
         portHeight) : portHeight;
     if (outputRows)
         firstSlot = Math.max(firstSlot, rowHeight / 2 + 3);
-    const left = node.inputs.length ? 0 : sideWidth;
     const slotBottom = outputRows ? rowHeight / 2 + 3 : 10;
     const height = Math.ceil(Math.max(minHeight,
         slotPorts.length ? firstSlot + (slotPorts.length - 1) * rowHeight + slotBottom : 0, outputSpan + 6));
     const box = {
-        id: nodeKey(node.id), width: width + sideWidth, height: height + queueHeight,
+        id: nodeKey(node.id), width, height: height + queueHeight,
         layoutOptions: {
             'elk.portConstraints': 'FIXED_POS',
             'elk.layered.layering.layerConstraint': node.inputs.length ? 'NONE' : 'FIRST',
@@ -62,13 +61,13 @@ function cardBox(node, width, minHeight, sideWidth, queueHeight, hub, firstSlot,
             y = firstSlot + output.port * rowHeight - output.span / 2;
         output.top = y;
         for (const branch of output.branches) {
-            box.ports.push({id: outputKey(branch.id), x: width + sideWidth, y: y + branch.span / 2,
+            box.ports.push({id: outputKey(branch.id), x: width, y: y + branch.span / 2,
                 width: 0, height: 0, layoutOptions: {'elk.port.side': 'EAST'}});
             y += branch.span;
         }
         y = output.top + output.span + outputPortGap;
     }
-    return {height, left, box, firstSlot, rowHeight, outputs};
+    return {height, box, firstSlot, rowHeight, outputs};
 }
 
 // The ECharts curve with 0.5 curvature is monotone on both axes.
@@ -116,12 +115,12 @@ function curvedRoute(points, width, obstacles) {
 }
 
 function placedLayout(cards, connections, positions, routed = new Map()) {
-    const children = cards.map(({node, box, left}) => {
+    const children = cards.map(({node, box}) => {
         const position = positions[node.id];
         if (!Array.isArray(position) || ![2, 4].includes(position.length) || !position.every(Number.isFinite)
             || position.slice(2).some(size => size <= 0))
             throw new Error(`Expected [x, y] or [x, y, width, height] for node #${node.id}`);
-        return {...box, x: position[0] - left, y: position[1]};
+        return {...box, x: position[0], y: position[1]};
     });
     const left = Math.min(0, ...children.map(box => box.x));
     const top = Math.min(0, ...children.map(box => box.y - 8));
@@ -225,13 +224,6 @@ function placeEdgeLabel(labelWidth, {points}, width, boxes, wires, used) {
     return null;
 }
 
-function occupiedAreas(layout, cardsById) {
-    return (layout.children || []).map(box => {
-        const card = cardsById.get(box.id);
-        return card.backend ? box : {...box, x: box.x + card.left, width: card.width};
-    });
-}
-
 function planFlows(layout, boxes, connections, styles, positioned) {
     const edgesById = new Map(connections.map(edge => [edge.id, edge]));
     return (layout.edges || []).flatMap(route => {
@@ -319,18 +311,15 @@ async function automaticLayout(cards, connections, styles) {
         return primary;
     const draft = await run(cards, connections);
     const draftPositions = new Map(draft.children.map(box => [box.id, box]));
-    const owners = new Map(cards.map(card => [card.box.id, card]));
-    const positions = Object.fromEntries((primary.children || []).map(box => {
-        const card = owners.get(box.id);
-        return [card.node.id, [box.x + card.left, box.y]];
-    }));
+    const nodeIds = new Map(cards.map(card => [card.box.id, card.node.id]));
+    const positions = Object.fromEntries((primary.children || []).map(box => [nodeIds.get(box.id), [box.x, box.y]]));
     const bottom = active.length ? primary.height + rowGap : 12;
     let cursor = 12;
     const idle = cards.filter(card => inactive(card.node)).sort((a, b) => draftPositions.get(a.box.id).x
         - draftPositions.get(b.box.id).x || a.node.id - b.node.id);
     for (const card of idle) {
         const x = Math.max(cursor, draftPositions.get(card.box.id).x);
-        positions[card.node.id] = [x + card.left, bottom];
+        positions[card.node.id] = [x, bottom];
         cursor = x + card.box.width + rowGap;
     }
     const routed = new Map((primary.edges || []).map(edge => [Number(edge.id), edge.sections]));
@@ -346,19 +335,11 @@ function orderFanouts(outgoing, anchors) {
 }
 
 async function arrangeGraph(cards, connections, styles, positions) {
-    const sourceGutter = cards.reduce((width, card) => Math.max(width, card.left), 0);
-    for (const card of cards.filter(card => !card.node.inputs.length)) {
-        const padding = sourceGutter - card.left;
-        card.left = sourceGutter;
-        card.box.width += padding;
-        for (const port of card.box.ports)
-            port.x += padding;
-    }
     const layout = positions ? placedLayout(cards, connections, positions) : await automaticLayout(cards, connections, styles);
     return {layout, positioned: !!positions};
 }
 
 module.exports = {
-    slotTop, portMarkHeight, nodeKey, ribbonWidth, inactive, cardBox, orderFanouts, arrangeGraph, occupiedAreas,
+    slotTop, portMarkHeight, nodeKey, ribbonWidth, inactive, cardBox, orderFanouts, arrangeGraph,
     planFlows, placeEdgeLabel,
 };

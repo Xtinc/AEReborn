@@ -1,38 +1,74 @@
 #include "audio_interface.h"
 
+#include <atomic>
+#include <chrono>
+#include <csignal>
 #include <exception>
 #include <iostream>
+#include <string>
+#include <thread>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 using namespace aereborn;
+
+namespace
+{
+static_assert(ATOMIC_BOOL_LOCK_FREE == 2, "The interrupt flag must be lock-free");
+std::atomic<bool> interrupted{false};
+
+void on_interrupt(int)
+{
+    interrupted.store(true, std::memory_order_relaxed);
+}
+} // namespace
 
 int main()
 {
     try
     {
+        const std::string dukou = AEREBORN_TEST_DATA "/dukou_excerpt.wav";
+        const std::string california = AEREBORN_TEST_DATA "/california_hotel_excerpt.wav";
+        const DevConfig device;
+
         AudioCenter audio;
-        const auto dukou = audio.create_iwav(AEREBORN_TEST_DATA "/dukou.wav", -1);
-        const auto california = audio.create_iwav(AEREBORN_TEST_DATA "/CaliforniaHotel.wav", -1);
-
-        const PortSpec mix_spec{BandWidth::CDQuality, 2, SampleFormat::F32P};
-        DevConfig device; // An empty name selects the system default.
-        device.bandwidth = BandWidth::CDQuality;
-        const PortSpec playback_spec{device.bandwidth, device.channels, SampleFormat::F32P};
-
-        const auto mix = audio.create_mixer(mix_spec.bandwidth, mix_spec.channels, 2);
-        // The mixer sums both inputs. Halve the level before sending the mix to playback.
-        const auto gain = audio.create_matrix(mix_spec.bandwidth, ChannelMap::identity(mix_spec.channels), 0.5f);
-        const auto convert = audio.create_convert(mix_spec, playback_spec);
+        const auto player = audio.create_player(device.bandwidth, device.channels, 1);
+        const auto mix = audio.create_mixer(device.bandwidth, device.channels, 2);
         const auto output = audio.create_odev(device);
 
-        audio.connect(dukou, mix[0]);
-        audio.connect(california, mix[1]);
-        audio.connect(mix, gain);
-        audio.connect(gain, convert);
-        audio.connect(convert, output);
+        audio.connect(player[0], mix[0]);
+        audio.connect(player[1], mix[1]);
+        audio.set_high_priority(mix[1], true);
+        audio.connect(mix, output);
 
+        std::signal(SIGINT, on_interrupt);
+#ifdef _WIN32
+        // A Windows launcher can pass its Ctrl+C ignore setting to this process.
+        SetConsoleCtrlHandler(nullptr, FALSE);
+#endif
         audio.start();
-        std::cout << "Playing both WAV excerpts on the default device. Press Enter to stop." << std::endl;
-        std::cin.get();
+        std::cout << "Alternating WAV excerpts on the default device. Press Ctrl+C to stop." << std::endl;
+
+        const auto play_then_stop = [&](const std::string &path, bool high_priority) {
+            if (interrupted.load(std::memory_order_relaxed))
+                return;
+
+            audio.play(player, path, -1, high_priority);
+            std::cout << "Playing " << path << (high_priority ? " (high priority)" : " (normal priority)") << std::endl;
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+            audio.stop_play(player, path);
+            std::cout << "Stopped " << path << std::endl;
+            if (!interrupted.load(std::memory_order_relaxed))
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        };
+
+        while (!interrupted.load(std::memory_order_relaxed))
+        {
+            play_then_stop(dukou, false);
+            play_then_stop(california, true);
+        }
         std::cout << audio.dump_json();
         audio.stop();
         return 0;

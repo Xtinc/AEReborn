@@ -224,12 +224,12 @@ mkdir -p build/graph-preview
 node tools/render_graph.js build/graph-preview/complex_public_scene.json
 ```
 
-`examples/sankey_reference.json` 是示意快照。`positions` 支持 `[x, y]` 和 `[x, y, width, height]`，坐标对应卡片左上角。每个输入和输出都有标记，空端口显示浅色轮廓。Mixer 的每个输入对齐对应 Slot。同一输出端口的多条流带从卡片边缘并排引出，共用一个标记。悬停标记可查看端口编号、规格和连接数。
+`tools/fixtures/sankey_reference.json` 是示意快照。`positions` 支持 `[x, y]` 和 `[x, y, width, height]`，坐标对应卡片左上角。每个输入和输出都有标记，空端口显示浅色轮廓。Mixer 的每个输入对齐对应 Slot。同一输出端口的多条流带从卡片边缘并排引出，共用一个标记。悬停标记可查看端口编号、规格和连接数。
 
-1、2、4、8、16 声道流带分别宽 7、16、20、24、32 px。暂停支路用灰色虚线显示。Mixer 用 `[HIGH]` 标记高优端口，用 `[SUPP]` 和琥珀色虚线标记被压制的普通端口及其入边。后端完整错误说明和漂移数据放在悬停标题中。
+1、2、4、8、16 声道流带分别宽 7、16、20、24、32 px。暂停支路用灰色虚线显示。Mixer 用 `[HIGH]` 标记高优端口，用 `[SUPP]` 和琥珀色虚线标记被压制的普通端口及其入边。已绑定端点的卡片以 `WasapiPlayback` 等后端类型为标题，直接显示图侧和设备侧规格、ASRC ppm、文件名和错误等诊断信息。
 
 ```sh
-node tools/render_graph.js examples/sankey_reference.json build/graph-preview/reference-sankey.svg
+node tools/render_graph.js tools/fixtures/sankey_reference.json build/graph-preview/reference-sankey.svg
 ```
 
 #### 独立程序
@@ -240,24 +240,24 @@ Windows 产物是 `build/render_graph.exe`，Linux 产物是 `build/render_graph
 .\build\render_graph.exe .\snapshot.json .\diagram.svg
 ```
 
-打包时，下载适用于构建机系统和架构的 QuickJS-ng 0.18.0，并在 `qjs` 程序旁放置两份许可证。QuickJS-ng 的许可证保存为 `LICENSE`，mimalloc 的许可证保存为 `LICENSE.mimalloc`。[QuickJS-ng 0.18.0](https://github.com/quickjs-ng/quickjs/releases/tag/v0.18.0) · [QuickJS-ng 许可证](https://raw.githubusercontent.com/quickjs-ng/quickjs/v0.18.0/LICENSE) · [mimalloc 许可证](https://raw.githubusercontent.com/microsoft/mimalloc/main3/LICENSE)
+首次打包会按构建环境的系统和架构下载 QuickJS-ng 0.18.0 及许可证，校验 SHA-256 后缓存到 `build/quickjs-ng-0.18.0/`。后续打包自动复用通过校验的缓存。[QuickJS-ng 0.18.0 发行包](https://github.com/quickjs-ng/quickjs/releases/expanded_assets/v0.18.0)
 
-在 Windows 上使用装有 Node.js 和 npm 的 Visual Studio Developer PowerShell。从仓库根目录运行以下命令。构建用到 Windows SDK 的 `mt.exe`。
+在 Windows 上安装 Node.js、npm 和 Windows SDK 后，从仓库根目录运行以下命令。脚本会从 PATH 或 SDK 的默认安装目录查找 `mt.exe`。
 
 ```powershell
-cd tools
-npm.cmd ci
-npm.cmd run build:exe -- C:\path\to\qjs-windows-x86_64.exe
+npm.cmd --prefix tools ci
+npm.cmd --prefix tools run build:exe
 ```
 
-在 Linux 上使用 Node.js 和 npm，从仓库根目录运行以下命令。示例使用 x86-64 发行包，下载后先赋予执行权限。
+在 Linux 上使用 Node.js 和 npm，从仓库根目录运行以下命令。
 
 ```sh
-chmod +x /path/to/qjs-linux-x86_64
 npm --prefix tools ci
-npm --prefix tools run build:exe -- /path/to/qjs-linux-x86_64
+npm --prefix tools run build:exe
 ./build/render_graph snapshot.json diagram.svg
 ```
+
+也可以在打包命令后附加 `-- PATH_TO_QJS`，传入本地 QuickJS-ng 0.18.0 的绝对路径。该程序所在目录需同时包含 `LICENSE` 和 `LICENSE.mimalloc`。
 
 ### AudioCenter
 

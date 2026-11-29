@@ -2,7 +2,7 @@
 'use strict';
 
 const echarts = require('echarts');
-const {slotTop, portMarkHeight, nodeKey, ribbonWidth, inactive, cardBox, orderFanouts, arrangeGraph, occupiedAreas,
+const {slotTop, portMarkHeight, nodeKey, ribbonWidth, inactive, cardBox, orderFanouts, arrangeGraph,
     planFlows, placeEdgeLabel} = require('./graph_layout');
 
 const colors = {
@@ -16,7 +16,6 @@ const ribbonPaint = {
 };
 const margin = 16;
 const headerHeight = 32;
-const backendGap = 24;
 const tagHeight = 15;
 const value = number => Number(number.toFixed(2));
 const xml = text => String(text).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/gu, '\ufffd')
@@ -74,6 +73,10 @@ function nodeStatus(node) {
         return node.in_plan ? ['PAUSE PENDING', 'warn'] : ['PAUSED', 'off'];
     if (inactive(node))
         return ['OFFLINE', 'off'];
+    if (node.device_status?.state === 'waiting')
+        return ['WAITING', 'warn'];
+    if (node.device_status?.state === 'failed')
+        return ['FAILED', 'error'];
     if (node.queue) {
         if (!node.queue.online)
             return ['OFFLINE', 'off'];
@@ -97,20 +100,31 @@ function queueDetails(queue) {
     return lines;
 }
 
-function backendLabel(backend) {
-    const name = Array.from(backend.file || '');
-    const file = name.length ? `("${name.length > 30 ? name.slice(0, 27).join('') + '...' : backend.file}")` : '';
-    const error = backend.error && backend.error !== 'OK' ? `ERR: ${backend.error}` : '';
-    return {backend, file, error, nameWidth: textWidth(backend.type, 10), fileWidth: textWidth(file, 10),
-        errorWidth: error ? tagWidth(error) : 0};
+function backendDetails(backend, showRunning = false) {
+    const asrc = backend.async && (Number.isFinite(backend.drift_ppm) ? `ASRC ${value(backend.drift_ppm)} ppm` : 'ASRC');
+    const processing = [asrc, backend.fir && 'FIR'].filter(Boolean).join(' · ');
+    const error = backend.error && backend.error !== 'OK' && backend.error;
+    const message = error && backend.error_message !== error && backend.error_message;
+    const failure = backend.operation && `${backend.operation}${Number.isInteger(backend.hresult)
+        ? ` · HRESULT 0x${backend.hresult.toString(16)}` : ''}`;
+    return [backend.device?.channels && `Device ${specText(backend.device)}`, processing,
+        backend.max_frames > 0 && `Max batch ${backend.max_frames}f`, backend.file,
+        backend.state && (showRunning || backend.state !== 'Running') && `State ${backend.state}`,
+        error && `Error ${error}`, message, failure].filter(Boolean);
 }
 
 function makeCard(node, backend, incoming, outgoing, styles, running, position) {
-    const title = node.name ? `${node.type} (${node.name})` : node.type;
+    const type = backend?.type || node.type;
+    const title = node.name && node.name !== node.type && node.name !== type ? `${type} (${node.name})` : type;
     const status = nodeStatus(node);
     const details = nodeDetails(node);
     if (details.length && node.type !== 'Convert' && node.type !== 'Matrix')
-        details[0] = `#${node.id} [${details[0]}]`;
+        details[0] = backend ? `#${node.id} Graph ${details[0]}` : `#${node.id} [${details[0]}]`;
+    if (backend)
+        details.push(...backendDetails(backend));
+    const deviceError = node.device_status?.error;
+    if (deviceError && deviceError !== 'OK' && deviceError !== backend?.error)
+        details.push(`Device error ${deviceError}`);
     const queue = queueDetails(node.queue);
     const hub = !!node.slots || node.inputs.length > 1 || node.outputs.length > 1;
     const output = !node.inputs.length;
@@ -147,7 +161,6 @@ function makeCard(node, backend, incoming, outgoing, styles, running, position) 
             badges.push(['ONLINE', 'on']);
         }
     }
-    const sideWidth = backend ? backendGap + Math.max(backend.nameWidth, backend.fileWidth, backend.errorWidth) : 0;
     const badgeSpan = badges.reduce((span, [label]) => span + tagWidth(label) + 3, 0);
     const width = Math.ceil(Math.max(position?.[2] ?? (node.queue ? 112 : 91), textWidth(title, 12) + 16, badgeSpan + 12,
         ...details.map(line => textWidth(line, 10) + 16),
@@ -155,8 +168,8 @@ function makeCard(node, backend, incoming, outgoing, styles, running, position) 
     const minHeight = Math.max(position?.[3] ?? 0, node.queue ? 74 : 42, 38 + Math.max(0, details.length - 1) * 12);
     const queueHeight = queue.length ? queue.length * 13 + 5 : 0;
     const firstSlot = Math.max(slotTop, 43 + Math.max(0, details.length - 1) * 12);
-    const geometry = cardBox(node, width, minHeight, sideWidth, queueHeight, hub, firstSlot, outgoing, styles);
-    return {node, backend, width, title, details, badges, queue, hub, slots, incoming, ...geometry};
+    const geometry = cardBox(node, width, minHeight, queueHeight, hub, firstSlot, outgoing, styles);
+    return {node, width, title, details, badges, queue, hub, slots, incoming, ...geometry};
 }
 
 function wireStyle(edge, source, target) {
@@ -172,34 +185,6 @@ function wireStyle(edge, source, target) {
     if (queueWarning(target.queue))
         return {width, palette: 'warm'};
     return {width, palette: slot?.high || channels === 1 ? 'ordinary' : 'flow'};
-}
-
-function backendTitle(backend) {
-    const lines = [backend.type, backend.file, `State: ${backend.state}`, `Device: ${specText(backend.device)}`,
-        `Max batch: ${backend.max_frames ?? 0} frames`, `Mode: ${backend.async ? 'async' : backend.active ? 'sync' : 'passive'}`,
-        `FIR: ${backend.fir ? 'yes' : 'no'}`, `Error: ${backend.error}${backend.error_message ? ` - ${backend.error_message}` : ''}`];
-    if (backend.drift_ppm !== undefined)
-        lines.push(`Drift: ${backend.drift_ppm} ppm`);
-    if (backend.operation)
-        lines.push(`${backend.operation} (HRESULT 0x${backend.hresult?.toString(16) ?? 'unknown'})`);
-    return lines.filter(Boolean).join('\n');
-}
-
-function drawBackend({backend: {backend, file, error, errorWidth}, left, width, height}) {
-    const before = left > 0;
-    const y = height / 2;
-    const end = before ? left - 2 : width + backendGap - 9;
-    const start = before ? left - backendGap + 8 : width + 2;
-    const labelX = before ? left - backendGap : width + backendGap;
-    const labelY = y + (file || error ? -2 : 3);
-    const anchor = before ? 'end' : 'start';
-    return `<g class="backend">
-        <title>${xml(backendTitle(backend))}</title>
-        <path d="M${start} ${y} H${end}" class="backend-link" marker-end="url(#arrow)"/>
-        ${text(labelX, labelY, backend.type, `class="backend-label" text-anchor="${anchor}"`)}
-        ${file ? text(labelX, labelY + 12, file, `class="backend-file" text-anchor="${anchor}"`) : ''}
-        ${error ? tag(labelX - (before ? errorWidth : 0), labelY + (file ? 16 : 4), error, 'error') : ''}
-    </g>`;
 }
 
 function nodeTitle(node, title, queue) {
@@ -260,7 +245,7 @@ function drawOutputPorts({node, width, height, outputs}, rows) {
 }
 
 function drawCard(card, position) {
-    const {node, width, height, left, title, details, badges, queue, hub, slots, firstSlot, rowHeight} = card;
+    const {node, width, height, title, details, badges, queue, hub, slots, firstSlot, rowHeight} = card;
     const endpoint = node.queue;
     const quiet = inactive(node) || (endpoint && !endpoint.online) || node.gain === 0;
     const fraction = endpoint && !quiet ? queueFraction(endpoint) : 0;
@@ -274,16 +259,17 @@ function drawCard(card, position) {
         ...details.map((label, i) => ({label, size: 10, baseline: 32 + i * 12, className: 'detail'})),
         ...slots.map(({label, tone}, i) => ({label, size: 10, baseline: firstSlot + i * rowHeight + 3.5,
             className: `slot ${tone}`}))];
-    const waterLineStart = fraction > 0 ? rows.reduce((start, {label, size, baseline}) =>
-        waterY >= baseline - size && waterY <= baseline + 2
-            ? Math.max(start, Math.min(width - 10, 12 + textWidth(label, size))) : start, 0) : 0;
+    const lineStart = y => rows.reduce((start, {label, size, baseline}) =>
+        y >= baseline - size && y <= baseline + 2
+            ? Math.max(start, Math.min(width - 10, 12 + textWidth(label, size))) : start, 0);
+    const targetY = height / 2;
     const clip = `water-${node.id}`;
     const water = endpoint ? `<clipPath id="${clip}"><rect width="${width}" height="${height}" rx="${radius}"/></clipPath>
         <g clip-path="url(#${clip})">
             ${fraction > 0 ? `<rect y="${value(waterY)}" width="${width}" height="${value(height - waterY)}"
                 fill="${warning ? '#FDE68A' : '#99F6E4'}" fill-opacity="0.58"/>` : ''}
-            ${endpoint.capacity ? `<path d="M0 ${height / 2} H${width}" class="target"/>` : ''}
-            ${fraction > 0 ? `<path d="M${waterLineStart} ${value(Math.max(0.5, waterY))} H${width}"
+            ${endpoint.capacity ? `<path d="M${lineStart(targetY)} ${targetY} H${width}" class="target"/>` : ''}
+            ${fraction > 0 ? `<path d="M${lineStart(waterY)} ${value(Math.max(0.5, waterY))} H${width}"
                 class="water-line" stroke="${border}"/>` : ''}
         </g>` : '';
     let badgeX = 7;
@@ -294,38 +280,29 @@ function drawCard(card, position) {
     }).join('');
     return `<g id="${nodeKey(node.id)}" transform="translate(${value(position.x)} ${value(position.y)})">
         <title>${xml(nodeTitle(node, title, queue))}</title>
-        <g transform="translate(${left} 0)">
-            <rect width="${width}" height="${height}" rx="${radius}" fill="${fill}"/>
-            ${water}
-            <rect class="card" width="${width}" height="${height}" rx="${radius}" stroke="${border}"/>
-            ${rows.map(({label, baseline, className}) => text(8, baseline, label, `class="${className}"`)).join('')}
-            ${drawInputPorts(card)}
-            ${drawOutputPorts(card, rows)}
-            ${queue.map((line, i) => text(width / 2, height + 13 + i * 13, line,
-                `text-anchor="middle" class="queue ${i ? 'warn-text' : ''}"`)).join('')}
-            ${badge}
-        </g>
+        <rect width="${width}" height="${height}" rx="${radius}" fill="${fill}"/>
+        ${water}
+        <rect class="card" width="${width}" height="${height}" rx="${radius}" stroke="${border}"/>
+        ${rows.map(({label, baseline, className}) => text(8, baseline, label, `class="${className}"`)).join('')}
+        ${drawInputPorts(card)}
+        ${drawOutputPorts(card, rows)}
+        ${queue.map((line, i) => text(width / 2, height + 13 + i * 13, line,
+            `text-anchor="middle" class="queue ${i ? 'warn-text' : ''}"`)).join('')}
+        ${badge}
     </g>`;
 }
 
-const definitions = `<defs>
-    <marker id="arrow" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="5" markerHeight="5" orient="auto">
-        <path d="M0 0 L8 4 L0 8 Z" fill="${colors.border}"/>
-    </marker>
-</defs>
-<style>
+const definitions = `<style>
     text {font-family: Inter, "Segoe UI", Arial, sans-serif; fill: ${colors.ink}}
     .brand {font-size:13px;font-weight:700}
     .node-title {font-size:12px;font-weight:700}
-    .detail,.queue,.slot,.backend-file {font-size:10px;font-weight:400}
+    .detail,.queue,.slot {font-size:10px;font-weight:400}
     .detail {fill:${colors.secondary}}
     .edge-label {font-size:9px;font-weight:500;fill:${colors.secondary}}
     .backend-label,.section-title {font-size:10px;font-weight:700}
-    .backend-file {fill:${colors.secondary}}
     .card {fill:none;stroke-width:1.3}
     .target {fill:none;stroke:#94A3B8;stroke-width:1;stroke-dasharray:4 3}
     .water-line {fill:none;stroke-width:1}
-    .backend-link {fill:none;stroke:${colors.border};stroke-width:1}
     .port.connected {fill:#8BA4B2}
     .port.empty {fill:#F8FAFC;stroke:#94A3B8;stroke-width:0.8}
     .tag {stroke-width:0.7}
@@ -433,21 +410,22 @@ function detachedSection(backends, width, y) {
         return {markup: '', height: 0};
     const rows = [];
     let x = 12;
-    let row = 0;
-    for (const {backend, error, file, nameWidth, width: itemWidth} of backends) {
+    let rowY = 33;
+    let rowHeight = 0;
+    for (const {type, details, width: itemWidth} of backends) {
         if (x > 12 && x + itemWidth > width - 12) {
             x = 12;
-            row++;
+            rowY += rowHeight + 20;
+            rowHeight = 0;
         }
-        const rowY = 33 + row * 34;
-        rows.push(`<g class="detached-backend"><title>${xml(backendTitle(backend))}</title>
-            ${text(x, rowY, backend.type, 'class="backend-label"')}
-            ${file ? text(x, rowY + 13, file, 'class="backend-file"') : ''}
-            ${error ? tag(x + nameWidth + 7, rowY - 10.5, error, 'error') : ''}
+        rows.push(`<g class="detached-backend">
+            ${text(x, rowY, type, 'class="backend-label"')}
+            ${details.map((line, i) => text(x, rowY + (i + 1) * 12, line, 'class="detail"')).join('')}
         </g>`);
-        x += itemWidth + backendGap;
+        rowHeight = Math.max(rowHeight, details.length * 12);
+        x += itemWidth + 24;
     }
-    const height = 58 + row * 34;
+    const height = rowY + rowHeight + 12;
     return {height, markup: `<g id="detached-backends" transform="translate(${margin} ${y})">
         <rect width="${width}" height="${height}" rx="6" fill="#FFFFFF" stroke="#CBD5E1" stroke-dasharray="4 4"/>
         ${text(12, 16, 'Detached Backends', 'class="section-title"')}
@@ -463,12 +441,12 @@ async function render(snapshot) {
     const backendByNode = new Map();
     const detached = [];
     for (const backend of backends) {
-        const label = backendLabel(backend);
         if (nodeById.has(backend.node)) {
-            backendByNode.set(backend.node, label);
+            backendByNode.set(backend.node, backend);
         } else {
-            label.width = Math.max(label.nameWidth + (label.error ? label.errorWidth + 7 : 0), label.fileWidth);
-            detached.push(label);
+            const details = backendDetails(backend, true);
+            const width = Math.max(...[backend.type, ...details].map(line => textWidth(line, 10)));
+            detached.push({type: backend.type, details, width});
         }
     }
     const routes = new Map(nodes.map(node => [node.id, {incoming: new Map(), outgoing: []}]));
@@ -489,14 +467,10 @@ async function render(snapshot) {
     });
     const {layout, positioned} = await arrangeGraph(cards, connections, styles, anchors);
     const cardsById = new Map(cards.map(card => [card.box.id, card]));
-    const boxes = occupiedAreas(layout, cardsById);
+    const boxes = layout.children || [];
     const flows = planFlows(layout, boxes, connections, styles, positioned);
     const wires = renderFlows(layout, boxes, flows, cardsById);
-    const positions = new Map((layout.children || []).map(node => [node.id, node]));
-    const external = cards.filter(card => card.backend).map(card => {
-        const {x, y} = positions.get(card.box.id);
-        return `<g transform="translate(${value(x)} ${value(y)})">${drawBackend(card)}</g>`;
-    }).join('');
+    const positions = new Map(boxes.map(box => [box.id, box]));
     const body = cards.length ? wires + cards.map(card => drawCard(card, positions.get(card.box.id))).join('')
         : text(0, 22, 'No graph nodes', 'class="detail"');
     const state = engine.state.toUpperCase();
@@ -539,7 +513,7 @@ async function render(snapshot) {
         ${text(metricsX, 19.5, metrics, 'class="detail"')}
         ${right}
     </g>
-    <g id="topology" transform="translate(${margin} ${headerHeight + margin})">${body}<g id="external-backends">${external}</g></g>
+    <g id="topology" transform="translate(${margin} ${headerHeight + margin})">${body}</g>
     ${footer.markup}
 </svg>
 `;

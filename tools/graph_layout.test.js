@@ -2,9 +2,9 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const {arrangeGraph, cardBox, inactive, nodeKey, occupiedAreas, planFlows, ribbonWidth, slotTop} = require('./graph_layout');
+const {arrangeGraph, cardBox, inactive, nodeKey, planFlows, ribbonWidth, slotTop} = require('./graph_layout');
 const {render} = require('./render_graph');
-const reference = require('../examples/sankey_reference.json');
+const reference = require('./fixtures/sankey_reference.json');
 const {nodes, connections} = reference;
 
 test('inactive nodes move below the active graph without displacing its routes', async () => {
@@ -14,7 +14,7 @@ test('inactive nodes move below the active graph without displacing its routes',
     }]));
     const cards = nodes.map(node => {
         const outgoing = connections.filter(edge => edge.from[0] === node.id);
-        const dimensions = cardBox(node, 128, 74, 0, 0, !!node.slots, slotTop, outgoing, styles);
+        const dimensions = cardBox(node, 128, 74, 0, !!node.slots, slotTop, outgoing, styles);
         return {node, width: 128, ...dimensions};
     });
     const {layout} = await arrangeGraph(cards, connections, styles);
@@ -52,6 +52,21 @@ test('the SVG includes every physical port, including empty mixer inputs and unu
     assert.match(svg, /id="output-1-0">\s*<title>Out 0:[^\n]*\n2 connections<\/title>/);
 });
 
+test('a bound backend supplies the endpoint title and visible diagnostics', async () => {
+    const playback = {...nodes.find(node => node.id === 13), name: 'Playback',
+        device_status: {state: 'waiting', error: 'DEVLOST'}};
+    const backend = {node: playback.id, type: 'WasapiPlayback', device: {rate: 44100, channels: 2, format: 'F32LE'},
+        async: true, fir: true, drift_ppm: -43.5683975, max_frames: 441, state: 'Stopped', error: 'DEVLOST',
+        error_message: 'Device disconnected', operation: 'GetBuffer', hresult: 0x88890004};
+    const svg = await render({version: 1, engine: reference.engine, nodes: [playback], connections: [], backends: [backend]});
+    const card = svg.slice(svg.indexOf('id="node-13"'));
+    const labels = [...card.matchAll(/<text\b[^>]*>([^<]*)<\/text>/g)].map(match => match[1]);
+    assert.deepEqual(labels, ['WasapiPlayback', '#13 Graph 48k/2ch/F32P', 'Device 44.1k/2ch/F32LE',
+        'ASRC -43.57 ppm · FIR', 'Max batch 441f', 'State Stopped', 'Error DEVLOST', 'Device disconnected',
+        'GetBuffer · HRESULT 0x88890004', 'Queue 1440/1920 (75%)', 'WAITING']);
+    assert.doesNotMatch(svg, /external-backends|backend-link/);
+});
+
 test('parallel ribbons share an output span and preserve distinct mixer input slots', async () => {
     const stereo = {channels: 2};
     const nodes = [
@@ -67,12 +82,12 @@ test('parallel ribbons share an output span and preserve distinct mixer input sl
     const active = {width: ribbonWidth(2), palette: 'flow'};
     const styles = new Map([[1, active], [2, {width: 1.5, paused: true}], [3, active]]);
     const cards = nodes.map(node => ({
-        node, width: 96, ...cardBox(node, 96, 74, 0, 0, node.id !== 3, slotTop,
+        node, width: 96, ...cardBox(node, 96, 74, 0, node.id !== 3, slotTop,
             edges.filter(edge => edge.from[0] === node.id), styles),
     }));
     const {layout} = await arrangeGraph(cards, edges, styles, {1: [0, 8], 2: [210, 8], 3: [210, 155]});
     const cardsById = new Map(cards.map(card => [card.box.id, card]));
-    const flows = planFlows(layout, occupiedAreas(layout, cardsById), edges, styles, true);
+    const flows = planFlows(layout, layout.children, edges, styles, true);
     const [first, second] = cards[0].outputs;
     assert.deepEqual(first.branches.map(branch => branch.id), [1, 2]);
     assert.deepEqual(second.branches.map(branch => branch.id), [3]);
