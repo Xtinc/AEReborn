@@ -1,17 +1,15 @@
-#ifndef AEREBORN_CORE_GRAPH_H
-#define AEREBORN_CORE_GRAPH_H
+#ifndef AEREBORN_CORE_GRAPH_NODE_H
+#define AEREBORN_CORE_GRAPH_NODE_H
 
-#include "types.h"
+#include "audio_primitives.h"
 #include <array>
 
 namespace aereborn
 {
 
 /// @brief Graph execution unit with immutable input and output port layouts.
-///
-/// Keep the port descriptors and their storage valid and unchanged for as long as
-/// the engine owns the node.
-/// Defer any requests to control the owning engine and return without waiting for them.
+/// @pre Port descriptors stay valid and unchanged while the engine owns the node.
+/// @note Defer requests to control the owning engine without waiting for them.
 class Node
 {
   public:
@@ -33,7 +31,6 @@ class Node
     /// @brief Prepare the node's processing resources on the control thread.
     /// @param period Block period validated by the engine.
     /// @throws Error If preparation fails.
-    /// @note The default implementation succeeds without preparing any resources.
     /// @note The engine may retry after a failure.
     virtual void prepare(BlockPeriod /*period*/) {}
 
@@ -41,10 +38,9 @@ class Node
     /// @param context Current period, tick position, port blocks, and per-port activity flags.
     /// @pre Preparation has succeeded.
     /// @note Sources default to active. Other nodes' outputs default to the logical OR of their inputs.
-    /// Mark an output active if it produces audio with all inputs inactive. Inactive outputs must be filled with zero bytes.
-    /// @note The context and its views are valid only during this call. Keep processing
-    /// free of heap allocation and deallocation, blocking I/O, and logging.
-    /// Avoid lock waits where possible.
+    ///       Mark an output active if it produces audio with all inputs inactive. Zero-fill inactive outputs.
+    /// @note The context and views are valid only during this call.
+    /// @note The render path must avoid heap allocation and deallocation, blocking I/O, and logging.
     virtual void process(const ProcessContext &context) noexcept = 0;
 
     /// @brief Reset the node's processing state.
@@ -85,4 +81,4 @@ template <std::size_t I, std::size_t O> class NodeT : public Node
 
 } // namespace aereborn
 
-#endif // AEREBORN_CORE_GRAPH_H
+#endif // AEREBORN_CORE_GRAPH_NODE_H

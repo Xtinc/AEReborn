@@ -1,7 +1,7 @@
 #ifndef AEREBORN_CORE_COMMAND_QUEUE_H
 #define AEREBORN_CORE_COMMAND_QUEUE_H
 
-#include "retcode.h"
+#include "error_handling.h"
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>

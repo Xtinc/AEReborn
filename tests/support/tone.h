@@ -1,6 +1,6 @@
 #ifndef AEREBORN_TESTS_TONE_H
 #define AEREBORN_TESTS_TONE_H
-#include "core/graph.h"
+#include "core/graph_node.h"
 namespace aereborn
 {
 class Tone final : public NodeT<0, 1>

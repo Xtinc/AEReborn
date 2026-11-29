@@ -53,11 +53,11 @@ constexpr bool has_flag(DevFlags flags, DevFlags flag) noexcept
 ///       ALSA hw: applies that constraint to the hardware. ALSA PCM plugins can convert below the stream.
 struct DevConfig
 {
-    std::string name;
-    unsigned int device = 0;
-    BandWidth bandwidth = BandWidth::Full;
+    std::string name;                            ///< Platform device selector.
+    unsigned int device = 0;                     ///< ALSA PCM device number when expanding a bare card name.
+    BandWidth bandwidth = BandWidth::Full;        ///< Graph-side sample rate.
     BlockPeriod period = BlockPeriod::INR_10MS; ///< Device batch and queue budget in milliseconds.
-    std::size_t channels = 2;
+    std::size_t channels = 2;                     ///< Number of channels required from the opened stream.
 };
 
 /// @brief Notify hardware endpoint status changes on AudioCenter's control thread.
@@ -77,39 +77,64 @@ class ChannelMap
 {
   public:
     /// @brief Construct a silent map with the given input and output channel counts.
+    /// @param input_channels Number of input channels.
+    /// @param output_channels Number of output channels.
     explicit ChannelMap(std::size_t input_channels, std::size_t output_channels);
 
     /// @brief Route every input to the corresponding output at unity gain.
     static ChannelMap identity(std::size_t channels);
     /// @brief Pick inputs in output order. An input may appear more than once.
+    /// @param input_channels Number of input channels.
+    /// @param sources Input index for each output channel.
     static ChannelMap select(std::size_t input_channels, const std::vector<std::size_t> &sources);
     /// @copydoc select(std::size_t, const std::vector<std::size_t>&)
     static ChannelMap select(std::size_t input_channels, std::initializer_list<std::size_t> sources);
-    /// @brief Pick count consecutive input channels starting at first.
+    /// @brief Route a consecutive range of inputs to the outputs.
+    /// @param input_channels Number of input channels.
+    /// @param first First input index in the range.
+    /// @param count Number of output channels to select.
     static ChannelMap slice(std::size_t input_channels, std::size_t first, std::size_t count);
     /// @brief Average the input channels into a single output.
     static ChannelMap to_mono(std::size_t input_channels);
     /// @brief Copy one input channel to every output.
     static ChannelMap from_mono(std::size_t output_channels);
     /// @brief Copy row-major coefficients, one row of input weights per output.
+    /// @param input_channels Number of columns.
+    /// @param output_channels Number of rows.
+    /// @param coefficients Finite coefficients in output-major order, borrowed for the duration of the call.
     static ChannelMap dense(std::size_t input_channels, std::size_t output_channels,
                             const std::vector<float> &coefficients);
     /// @copydoc dense(std::size_t, std::size_t, const std::vector<float>&)
     static ChannelMap dense(std::size_t input_channels, std::size_t output_channels,
                             std::initializer_list<float> coefficients);
 
-    /// @brief Set the weight from one input to one output. Zero disconnects that route.
+    /// @brief Set the weight from one input to one output.
+    /// @param from Input channel index.
+    /// @param to Output channel index.
+    /// @param weight Finite linear coefficient. Zero disconnects the route.
+    /// @return This map.
     ChannelMap &route(std::size_t from, std::size_t to, float weight = 1.0f);
     /// @brief Replace an output's weights with gain divided equally among distinct inputs.
+    /// @param from Nonempty list of distinct input channel indices.
+    /// @param to Output channel index.
+    /// @param gain Finite total linear gain.
+    /// @return This map.
     ChannelMap &mix(const std::vector<std::size_t> &from, std::size_t to, float gain = 1.0f);
     /// @copydoc mix(const std::vector<std::size_t>&, std::size_t, float)
     ChannelMap &mix(std::initializer_list<std::size_t> from, std::size_t to, float gain = 1.0f);
     /// @brief Multiply the weights feeding one output by factor.
+    /// @param to Output channel index.
+    /// @param factor Finite linear multiplier.
+    /// @return This map.
     ChannelMap &scale_output(std::size_t to, float factor);
 
+    /// @brief Return the input channel count.
     std::size_t input_channels() const noexcept { return input_channels_; }
+    /// @brief Return the output channel count.
     std::size_t output_channels() const noexcept { return output_channels_; }
     /// @brief Return a routing weight, or zero for an out-of-range index or a moved-from map.
+    /// @param from Input channel index.
+    /// @param to Output channel index.
     float weight(std::size_t from, std::size_t to) const noexcept;
     /// @brief Borrow row-major coefficients until the map is edited, moved, or destroyed.
     const std::vector<float> &coefficients() const noexcept { return coefficients_; }
@@ -125,18 +150,19 @@ class ChannelMap
     std::size_t output_channels_;
 };
 
-/// @brief Control a graph of hardware, WAV, callback, and push/pull endpoints, mixers, and channel matrices.
+/// @brief Configure and run an audio graph.
 /// @note Control calls serialize on a control thread and may block. They report validation
 ///       and operation failures through Error. Allocation and thread creation exceptions propagate.
-/// @pre All external calls must return before destruction begins.
 class AudioCenter
 {
   public:
     /// @brief Construct a graph with the given software clock period.
+    /// @param period Duration of one engine tick.
     /// @throws Error RetCode::EPARAM if the period is unsupported.
     explicit AudioCenter(BlockPeriod period = BlockPeriod::INR_10MS);
 
     /// @brief Unbind all endpoints, finalize recordings, and stop the software clock.
+    /// @pre All external calls on this instance have returned.
     ~AudioCenter() noexcept;
 
     AudioCenter(const AudioCenter &) = delete;
@@ -163,13 +189,16 @@ class AudioCenter
     /// @note At most one HOTPLUG playback slot per center. Device selection follows create_idev().
     NodeId create_odev(const DevConfig &config = {}, DevFlags flags = DevFlags::NONE);
 
-    /// @brief Register, replace, or clear the hardware device status callback (pass nullptr to clear).
+    /// @brief Register, replace, or clear the hardware device status callback.
+    /// @param callback Function invoked on the control thread, or nullptr to clear it.
+    /// @param user_data Caller context borrowed until the callback is replaced or cleared, or this AudioCenter is destroyed.
     /// @note Reports successful starts, reconnects, and switches, and runtime device failures.
     ///       Planned stops, pauses, removals, and destruction emit no offline notification.
     ///       On success the previous callback and user_data are no longer used.
     void set_device_callback(DeviceNotifyCallback callback, void *user_data = nullptr);
 
     /// @brief Probe an existing WAV file and create a source for its sample rate and channels.
+    /// @param path Path to a readable WAV file.
     /// @param repeat Zero plays once, a positive value adds passes, and a negative value loops.
     /// @return A valid node handle.
     /// @note Restarting resumes at the next frame to read. Recreate the node to rewind.
@@ -199,23 +228,29 @@ class AudioCenter
     /// @throws Error RetCode::EPARAM for nonfinite gain, an empty path or a path containing NUL.
     void play(NodeId player, const std::string &path, int repeat = 0, bool high_priority = false, float gain = -1.0f);
 
-    /// @brief Stop playback of path on the given player. No-op if the path is idle.
+    /// @brief Stop playback of a file on one player.
+    /// @param player Handle from create_player(), with port index zero.
+    /// @param path Path originally passed to play(). An idle path has no effect.
     /// @throws Error RetCode::EPORT, RetCode::ENODE or RetCode::ETYPE for an invalid player handle.
     void stop_play(NodeId player, const std::string &path);
-    /// @brief Stop all voices on this player. No-op if idle.
+    /// @brief Stop all voices on a player.
+    /// @param player Handle from create_player(), with port index zero.
     /// @throws Error RetCode::EPORT, RetCode::ENODE or RetCode::ETYPE for an invalid player handle.
     void stop_play(NodeId player);
-    /// @brief Stop playback of path across all players. No-op if the path is idle.
+    /// @brief Stop playback of a file across all players.
+    /// @param path Path originally passed to play(). An idle path has no effect.
     void stop_play(const std::string &path);
 
     /// @brief Set the global linear gain (initially 1) for voices that inherit it.
+    /// @param gain Finite nonnegative linear gain.
     /// @note Playing voices ramp to the target over the next slice prepared by the reader.
     /// @throws Error RetCode::EPARAM for negative or nonfinite gain.
     void set_player_gain(float gain);
 
     /// @brief Create a WAV output and open its file without overwriting an existing file.
+    /// @param path Target file path, used as the base name for numbered segments.
     /// @param spec WAV sample rate, channels, and one of S16LE, S24_3LE, S32LE, or F32LE.
-    /// @param segment_duration Positive values select numbered files of this audio duration.
+    /// @param segment_duration Zero selects one file. Positive values select numbered segments of this audio duration.
     /// @return A valid node handle.
     /// @throws Error RetCode::BUSY if the target single file already exists.
     /// @note Stop drains buffered audio. Removal and destruction finalize the open file.
@@ -274,37 +309,52 @@ class AudioCenter
     std::size_t pull(NodeId node, void *data, std::size_t frames) noexcept;
 
     /// @brief Create an F32P mixer with 1 to 64 inputs.
+    /// @param bandwidth Shared input and output sample rate.
+    /// @param channels Channel count per port.
+    /// @param inputs Number of input ports.
+    /// @return Handle of the mixer node, also its output port.
     NodeId create_mixer(BandWidth bandwidth, std::size_t channels, std::size_t inputs);
     /// @brief Create a node by copying a channel map and applying the given linear gain.
+    /// @param bandwidth Shared sample rate of the input and output.
+    /// @param map Channel weights, borrowed until the call returns.
+    /// @param gain Finite linear gain applied to the mapped output.
     /// @return A valid node handle.
-    /// @note Use ChannelMap::identity(channels) for a gain-only node. Keep the map available for reading until this call returns.
+    /// @note Use ChannelMap::identity(channels) for a gain-only node.
     NodeId create_matrix(BandWidth bandwidth, const ChannelMap &map, float gain = 1.0f);
 
-    /// @brief Create a sample rate and format converter. Input and output must have the same channel count.
+    /// @brief Create a sample rate and format converter.
+    /// @param input Source port specification.
+    /// @param output Destination port specification with the same channel count as input.
     /// @return A valid node handle.
     /// @note Use create_matrix() to change the channel count.
     NodeId create_convert(PortSpec input, PortSpec output);
 
     /// @brief Read the graph-side specification of an output port.
-    /// @return The port specification.
+    /// @param port Handle selecting the source output port.
     PortSpec output_spec(NodeId port) const;
 
     /// @brief Stage a connection between ports with identical sample rate, channel count and sample format.
+    /// @param from Source output port.
+    /// @param to Destination input port.
     /// @throws Error RetCode::INVFMT if the port specifications differ.
     void connect(NodeId from, NodeId to);
     /// @brief Stage removal of the given connection.
+    /// @param from Source output port.
+    /// @param to Destination input port.
     void disconnect(NodeId from, NodeId to);
     /// @brief Stage removal of the connection at the destination input.
+    /// @param to Destination input port.
     /// @note After commit, unpaused outputs without a source receive silence while the graph runs.
     void disconnect(NodeId to);
-    /// @brief Remove a node and its connections from the draft. The handle must select port zero.
+    /// @brief Remove a node and its connections from the draft.
+    /// @param node Handle with port index zero.
     /// @note Endpoint removal unbinds immediately, including when an old plan still contains it.
     void remove(NodeId node);
 
     /// @brief Publish the draft and reconcile backend starts and stops while running.
     /// @note Graph preparation failure retains the current plan. If a backend fails to start
-    /// after publication, the new plan remains current and the graph stops. Hardware endpoints
-    /// with recovery enabled handle their start failures locally.
+    ///       after publication, the new plan remains current and the graph stops. Hardware endpoints
+    ///       with recovery enabled handle their start failures locally.
     void commit();
     /// @brief Commit pending edits, start the backends in the plan, and start the clock.
     void start();
@@ -312,17 +362,24 @@ class AudioCenter
     /// @note Player voices close their WAV files. Fixed WAV endpoints retain their open files.
     void stop() noexcept;
 
-    /// @brief Stage a node pause or resume for the next commit. The handle must select port zero.
+    /// @brief Stage a node pause or resume for the next commit.
+    /// @param node Handle with port index zero.
+    /// @param paused True to pause, false to resume.
     void set_paused(NodeId node, bool paused);
-    /// @brief Set a matrix's linear gain target. The handle must select port zero.
+    /// @brief Set a matrix's linear gain target.
+    /// @param matrix Matrix handle with port index zero.
+    /// @param gain Finite linear gain target.
     void set_gain(NodeId matrix, float gain);
     /// @brief Set a mixer's mute flag for the given input port.
+    /// @param mixer_port Handle selecting the mixer input.
+    /// @param muted True to mute the input.
     void set_muted(NodeId mixer_port, bool muted);
     /// @brief Set a mixer's high-priority flag for the given input port.
+    /// @param mixer_port Handle selecting the mixer input.
+    /// @param high True to give the input high priority.
     void set_high_priority(NodeId mixer_port, bool high);
 
     /// @brief Describe the configured graph as JSON with live backend metrics and committed execution order.
-    /// @return The JSON snapshot.
     std::string dump_json() const;
 
   private:

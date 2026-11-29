@@ -1,6 +1,6 @@
 #ifndef AEREBORN_PLUGINS_MIXER_H
 #define AEREBORN_PLUGINS_MIXER_H
-#include "core/graph.h"
+#include "core/graph_node.h"
 #include <atomic>
 #include <cstdint>
 #include <vector>

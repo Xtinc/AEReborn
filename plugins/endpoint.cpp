@@ -1,6 +1,6 @@
 #include "endpoint.h"
 
-#include "core/resampler.h"
+#include "core/sinc_resampler.h"
 
 namespace aereborn
 {

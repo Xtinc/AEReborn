@@ -1,7 +1,7 @@
-#ifndef AEREBORN_CORE_BLOCK_H
-#define AEREBORN_CORE_BLOCK_H
+#ifndef AEREBORN_CORE_AUDIO_BLOCK_H
+#define AEREBORN_CORE_AUDIO_BLOCK_H
 
-#include "retcode.h"
+#include "error_handling.h"
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
@@ -198,4 +198,4 @@ class Buffer
 
 } // namespace aereborn
 
-#endif // AEREBORN_CORE_BLOCK_H
+#endif // AEREBORN_CORE_AUDIO_BLOCK_H

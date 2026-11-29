@@ -1,7 +1,7 @@
-#ifndef AEREBORN_CORE_RESAMPLER_H
-#define AEREBORN_CORE_RESAMPLER_H
+#ifndef AEREBORN_CORE_SINC_RESAMPLER_H
+#define AEREBORN_CORE_SINC_RESAMPLER_H
 
-#include "types.h"
+#include "audio_primitives.h"
 #include <cstddef>
 #include <cstdint>
 #include <vector>

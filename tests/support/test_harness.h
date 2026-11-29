@@ -2,7 +2,7 @@
 #define AEREBORN_TESTS_TEST_HARNESS_H
 
 #include "test_common.h"
-#include "core/retcode.h"
+#include "core/error_handling.h"
 #include <utility>
 
 namespace aereborn

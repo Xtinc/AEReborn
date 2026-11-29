@@ -1,6 +1,6 @@
 #include "tests/support/audio_fixture.h"
 #include "tests/support/tone.h"
-#include "core/fring.h"
+#include "core/frame_ring.h"
 #include "plugins/matrix.h"
 #include "plugins/mixer.h"
 #include <future>

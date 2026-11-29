@@ -1,8 +1,8 @@
 #ifndef AEREBORN_PLUGINS_ENDPOINT_H
 #define AEREBORN_PLUGINS_ENDPOINT_H
 
-#include "core/fring.h"
-#include "core/graph.h"
+#include "core/frame_ring.h"
+#include "core/graph_node.h"
 #include "core/graph_gate.h"
 #include <atomic>
 #include <chrono>
@@ -27,8 +27,8 @@ class Capture final : public NodeT<0, 1>
 
     /// @brief Prepare the queue for the graph period on the control side.
     /// @param period Graph block period.
-    /// @throws Error RetCode::EPARAM for an unsupported period, RetCode::BUSY if changing it while bound, or RetCode::TOOLARGE if the
-    /// queue exceeds its capacity limit.
+    /// @throws Error RetCode::EPARAM for an unsupported period, RetCode::BUSY if changing it while bound,
+    ///               or RetCode::TOOLARGE if the queue exceeds its capacity limit.
     void prepare(BlockPeriod period) override;
 
     /// @copydoc Node::process
@@ -114,8 +114,8 @@ class Playback final : public NodeT<1, 0>
 
     /// @brief Prepare the queue for the graph period on the control side.
     /// @param period Graph block period.
-    /// @throws Error RetCode::EPARAM for an unsupported period, RetCode::BUSY if changing it while bound, or RetCode::TOOLARGE if the
-    /// queue exceeds its capacity limit.
+    /// @throws Error RetCode::EPARAM for an unsupported period, RetCode::BUSY if changing it while bound,
+    ///               or RetCode::TOOLARGE if the queue exceeds its capacity limit.
     void prepare(BlockPeriod period) override;
 
     /// @copydoc Node::process

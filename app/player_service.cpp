@@ -1,7 +1,7 @@
 #include "player_service.h"
 #include "backend/wav_file.h"
 #include "core/command_queue.h"
-#include "core/resampler.h"
+#include "core/sinc_resampler.h"
 #include "graph_service.h"
 #include "plugins/player.h"
 #include <algorithm>

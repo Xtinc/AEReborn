@@ -1,8 +1,8 @@
 #ifndef AEREBORN_PLUGINS_CONVERT_H
 #define AEREBORN_PLUGINS_CONVERT_H
 
-#include "core/graph.h"
-#include "core/resampler.h"
+#include "core/graph_node.h"
+#include "core/sinc_resampler.h"
 
 namespace aereborn
 {

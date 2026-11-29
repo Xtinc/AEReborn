@@ -1,5 +1,5 @@
 #include "audio_interface.h"
-#include "core/resampler.h"
+#include "core/sinc_resampler.h"
 #include "tests/support/io_fixture.h"
 #include <array>
 #include <fstream>

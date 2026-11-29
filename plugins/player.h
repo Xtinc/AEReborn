@@ -1,8 +1,8 @@
 #ifndef AEREBORN_PLUGINS_PLAYER_H
 #define AEREBORN_PLUGINS_PLAYER_H
 
-#include "core/fring.h"
-#include "core/graph.h"
+#include "core/frame_ring.h"
+#include "core/graph_node.h"
 #include "core/graph_gate.h"
 #include <chrono>
 #include <deque>

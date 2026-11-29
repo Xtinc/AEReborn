@@ -4,7 +4,7 @@ function(aereborn_test_group group source libraries)
     add_executable(${target} ${group}/${source})
     target_link_libraries(${target} PRIVATE ${libraries})
     target_include_directories(${target} PRIVATE "${PROJECT_SOURCE_DIR}")
-    if(group STREQUAL "bus" AND suite STREQUAL "wave_tests")
+    if(group STREQUAL "bus" AND suite STREQUAL "wav_tests")
         target_compile_definitions(${target} PRIVATE AEREBORN_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/data")
     endif()
     foreach(case IN LISTS ARGN)
@@ -13,12 +13,12 @@ function(aereborn_test_group group source libraries)
     endforeach()
 endfunction()
 
-add_executable(aereborn_public_types core/public_types.cpp)
+add_executable(aereborn_public_types core/audio_types_tests.cpp)
 target_link_libraries(aereborn_public_types PRIVATE aereborn::aereborn)
 add_test(NAME core.public_types COMMAND aereborn_public_types)
 set_tests_properties(core.public_types PROPERTIES LABELS core TIMEOUT 20)
 
-add_executable(aereborn_public_audio_center public/audio_center.cpp)
+add_executable(aereborn_public_audio_center public/audio_center_tests.cpp)
 target_link_libraries(aereborn_public_audio_center PRIVATE aereborn::aereborn)
 target_include_directories(aereborn_public_audio_center PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/support")
 target_compile_definitions(aereborn_public_audio_center PRIVATE AEREBORN_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/data")
@@ -34,14 +34,14 @@ set(device_tests device_parameters device_usb_slots device_worker_notifications 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ALSA_FOUND)
     list(APPEND device_tests device_offline_recovery device_callback_registration device_manual_restart)
 endif()
-aereborn_test_group(public device_recovery.cpp aereborn::aereborn ${device_tests})
-aereborn_test_group(public player.cpp aereborn::aereborn
+aereborn_test_group(public device_recovery_tests.cpp aereborn::aereborn ${device_tests})
+aereborn_test_group(public wav_player_tests.cpp aereborn::aereborn
     player_validation_and_lifecycle player_formats_and_repeat player_priority_and_gain player_recycles_files)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ALSA_FOUND AND UDEV_INCLUDE_DIR AND UDEV_LIBRARY)
-    target_compile_definitions(aereborn_public_device_recovery PRIVATE AEREBORN_HAS_UDEV=1)
+    target_compile_definitions(aereborn_public_device_recovery_tests PRIVATE AEREBORN_HAS_UDEV=1)
 endif()
 
-aereborn_test_group(bus wave_tests.cpp aereborn_test_plugins
+aereborn_test_group(bus wav_tests.cpp aereborn_test_plugins
     four_channel_song_archive repeated_tracks_and_segments three_output_specs)
 aereborn_test_group(bus routing_tests.cpp aereborn_test_plugins
     subgroup_and_monitor parallel_pcm_algorithm live_input_switch)
@@ -49,10 +49,10 @@ aereborn_test_group(bus stream_tests.cpp aereborn_test_plugins
     slow_callback_parallel_archive irregular_push_and_pull capture_gaps_keep_playback_timeline priority_mixer_silent_packets
     device_loss_and_rebind restart_shared_outputs)
 
-aereborn_test_group(core engine_tests.cpp aereborn_test_plugins
+aereborn_test_group(core audio_engine_tests.cpp aereborn_test_plugins
     graph_constraints composite_node_id port_activity commit_failure_and_retry clock_boundary_barriers
     fractional_frames_and_ring_wrap)
-aereborn_test_group(core command_queue.cpp aereborn_test_plugins
+aereborn_test_group(core command_queue_tests.cpp aereborn_test_plugins
     command_queue_sync_and_post command_queue_timers command_queue_stop_and_concurrency
     command_queue_engine_control scope_exit_move)
 aereborn_test_group(dsp plugin_tests.cpp aereborn::aereborn
@@ -75,7 +75,7 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ALSA_FOUND)
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Windows" OR
    (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ALSA_FOUND AND UDEV_INCLUDE_DIR AND UDEV_LIBRARY))
-    add_executable(aereborn_io_usb_hotplug_hardware io/usb_hotplug_hardware.cpp)
+    add_executable(aereborn_io_usb_hotplug_hardware io/usb_hotplug_tests.cpp)
     target_link_libraries(aereborn_io_usb_hotplug_hardware PRIVATE aereborn::aereborn)
     target_include_directories(aereborn_io_usb_hotplug_hardware PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME io.usb_hotplug_hardware COMMAND aereborn_io_usb_hotplug_hardware)

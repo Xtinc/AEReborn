@@ -1,5 +1,5 @@
 #include "core/command_queue.h"
-#include "core/engine.h"
+#include "core/audio_engine.h"
 #include "plugins/matrix.h"
 #include "tests/support/test_harness.h"
 #include "tests/support/tone.h"

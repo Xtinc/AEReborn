@@ -10,9 +10,9 @@ find_package(Threads REQUIRED)
 
 add_library(aereborn STATIC
     core/command_queue.cpp
-    core/engine.cpp
-    core/resampler.cpp
-    core/types.cpp
+    core/audio_engine.cpp
+    core/sinc_resampler.cpp
+    core/audio_primitives.cpp
     plugins/convert.cpp
     plugins/endpoint.cpp
     plugins/matrix.cpp
@@ -20,13 +20,13 @@ add_library(aereborn STATIC
     plugins/player.cpp
     backend/backend.cpp
     backend/null_backend.cpp
-    backend/pull_sink.cpp
-    backend/push_source.cpp
-    backend/usr_capture.cpp
-    backend/usr_playback.cpp
+    backend/pull_playback.cpp
+    backend/push_capture.cpp
+    backend/callback_capture.cpp
+    backend/callback_playback.cpp
     backend/wav_backend.cpp
     backend/wav_file.cpp
-    diag/inspect.cpp
+    diag/graph_diagnostics.cpp
     app/audio_center.cpp
     app/channel_map.cpp
     app/device_monitor.cpp

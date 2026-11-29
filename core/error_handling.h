@@ -1,5 +1,5 @@
-#ifndef AEREBORN_CORE_RETCODE_H
-#define AEREBORN_CORE_RETCODE_H
+#ifndef AEREBORN_CORE_ERROR_HANDLING_H
+#define AEREBORN_CORE_ERROR_HANDLING_H
 
 #include "audio_types.h"
 #include <cassert>
@@ -108,4 +108,4 @@ auto make_scope_exit(Cleanup &&cleanup) noexcept(std::is_nothrow_constructible<
 
 } // namespace aereborn
 
-#endif // AEREBORN_CORE_RETCODE_H
+#endif // AEREBORN_CORE_ERROR_HANDLING_H

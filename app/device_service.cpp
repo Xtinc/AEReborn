@@ -1,7 +1,7 @@
 #include "device_service.h"
 #include "backend/backend.h"
 #include "device_monitor.h"
-#include "diag/inspect.h"
+#include "diag/graph_diagnostics.h"
 #include "graph_service.h"
 #include "plugins/endpoint.h"
 #if defined(AEREBORN_HAS_ALSA)

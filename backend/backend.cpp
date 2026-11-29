@@ -1,8 +1,8 @@
 #include "backend.h"
 
 #include "audio_types.h"
-#include "core/retcode.h"
-#include "core/types.h"
+#include "core/error_handling.h"
+#include "core/audio_primitives.h"
 #include <algorithm>
 #include <cassert>
 #include <cmath>

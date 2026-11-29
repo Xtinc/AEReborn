@@ -1,18 +1,19 @@
-#ifndef AEREBORN_CORE_TYPES_H
-#define AEREBORN_CORE_TYPES_H
+#ifndef AEREBORN_CORE_AUDIO_PRIMITIVES_H
+#define AEREBORN_CORE_AUDIO_PRIMITIVES_H
 
 #include "audio_types.h"
-#include "block.h"
+#include "audio_block.h"
 #include <cstdint>
 
 namespace aereborn
 {
 
 /// @brief Request the platform's audio scheduling settings for the calling worker.
-/// @param name Null-terminated UTF-8 thread name of at most 15 bytes, used on Linux and macOS.
+/// @param name Optional null-terminated UTF-8 thread name, at most 15 bytes on Linux and macOS.
 /// @note A successful Windows timer resolution request is released when the thread exits.
 void configure_audio_thread(const char *name) noexcept;
 
+/// @brief Check whether the sample rate is supported.
 constexpr bool is_bandwidth(BandWidth bandwidth) noexcept
 {
     switch (bandwidth)
@@ -33,11 +34,13 @@ constexpr bool is_bandwidth(BandWidth bandwidth) noexcept
     }
     return false;
 }
+/// @brief Check whether the engine supports this tick duration.
 constexpr bool is_block_period(BlockPeriod period) noexcept
 {
     return period == BlockPeriod::INR_02MS || period == BlockPeriod::INR_05MS || period == BlockPeriod::INR_10MS ||
            period == BlockPeriod::INR_20MS || period == BlockPeriod::INR_40MS;
 }
+/// @brief Return the sample bit depth, or zero for an unsupported format.
 constexpr unsigned int sample_bits(SampleFormat format) noexcept
 {
     switch (format)
@@ -54,6 +57,7 @@ constexpr unsigned int sample_bits(SampleFormat format) noexcept
     }
     return 0;
 }
+/// @brief Return the number of storage bytes per sample, including padding.
 constexpr std::size_t sample_bytes(SampleFormat format) noexcept
 {
     return format == SampleFormat::S24LE ? 4 : sample_bits(format) / 8;
@@ -65,6 +69,7 @@ constexpr bool is_interleaved_pcm(SampleFormat format) noexcept
     return format != SampleFormat::F32P && sample_bytes(format) != 0;
 }
 
+/// @brief Check the sample rate, channel count, and interleaved PCM format.
 inline bool valid_pcm_spec(PortSpec spec) noexcept
 {
     return spec.format != SampleFormat::F32P && spec.valid();
@@ -72,10 +77,7 @@ inline bool valid_pcm_spec(PortSpec spec) noexcept
 
 /// @brief Borrow audio through a byte view carrying the port specification and frame count.
 /// @tparam Byte Use std::uint8_t for writable bytes or const std::uint8_t for read-only bytes.
-/// @note The port specification determines how to interpret the samples.
-///
-/// The render plan owns the storage provided to a node. Use its views only for the
-/// duration of the process call.
+/// @note The render plan owns node buffers. Their views are valid only during process().
 template <class Byte> class ByteBlock
 {
     template <class> friend class ByteBlock;
@@ -96,18 +98,23 @@ template <class Byte> class ByteBlock
     ByteBlock(ByteBlock<OtherByte> other) noexcept : data_(other.data_), spec_(other.spec_), frames_(other.frames_)
     {
     }
+    /// @brief Return the layout of the borrowed buffer.
     PortSpec spec() const noexcept
     {
         return spec_;
     }
+    /// @brief Return the number of frames represented by the block.
     std::size_t frames() const noexcept
     {
         return frames_;
     }
+    /// @brief Borrow all bytes represented by the block in its declared format.
     View<Byte> byte_view() const noexcept
     {
         return {data_, frames_ * spec_.channels * sample_bytes(spec_.format)};
     }
+    /// @brief Borrow the block as contiguous planar float32 channels.
+    /// @pre The declared format is F32P.
     FloatBlock<Float> f32p_view() const noexcept
     {
         assert(spec_.format == SampleFormat::F32P);

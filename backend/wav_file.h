@@ -1,7 +1,7 @@
 #ifndef AEREBORN_BACKEND_WAV_FILE_H
 #define AEREBORN_BACKEND_WAV_FILE_H
 
-#include "core/types.h"
+#include "core/audio_primitives.h"
 #include <cstdio>
 #include <string>
 

@@ -1,8 +1,8 @@
 #include "tests/support/io_fixture.h"
 #include "tests/support/test_backend.h"
-#include "backend/pull_sink.h"
-#include "backend/push_source.h"
-#include "backend/usr_capture.h"
+#include "backend/pull_playback.h"
+#include "backend/push_capture.h"
+#include "backend/callback_capture.h"
 #include <fstream>
 
 namespace

@@ -1,8 +1,8 @@
 #ifndef AEREBORN_BACKEND_BACKEND_H
 #define AEREBORN_BACKEND_BACKEND_H
 
-#include "core/resampler.h"
-#include "core/retcode.h"
+#include "core/sinc_resampler.h"
+#include "core/error_handling.h"
 #include "plugins/endpoint.h"
 #include <algorithm>
 #include <atomic>
@@ -17,8 +17,8 @@ namespace aereborn
 {
 
 /// @brief Owns endpoint occupation and the PCM workspace for external I/O.
-/// @note Unbind or destroy the backend before removing its endpoint or destroying Engine.
-/// Serialize diagnostic queries with backend lifecycle calls and destruction.
+/// @pre Unbind or destroy the backend before removing its endpoint or destroying Engine.
+/// @note Serialize diagnostic queries with backend lifecycle calls and destruction.
 class Backend
 {
   public:

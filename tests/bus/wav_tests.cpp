@@ -1,6 +1,6 @@
 #include "tests/support/io_fixture.h"
-#include "backend/pull_sink.h"
-#include "backend/usr_playback.h"
+#include "backend/pull_playback.h"
+#include "backend/callback_playback.h"
 #include "backend/wav_backend.h"
 #include "plugins/convert.h"
 #include "plugins/matrix.h"

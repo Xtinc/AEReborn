@@ -1,7 +1,7 @@
 #ifndef AEREBORN_APP_GRAPH_SERVICE_H
 #define AEREBORN_APP_GRAPH_SERVICE_H
 
-#include "core/engine.h"
+#include "core/audio_engine.h"
 #include <map>
 #include <memory>
 #include <mutex>

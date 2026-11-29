@@ -54,20 +54,22 @@ class RetCode
         CANCELLED,    ///< Blocking I/O operation was cancelled
         TIMEOUT,      ///< Async I/O operation timed out
 
-        // Non-error status
         OK = 0,       ///< Success
         NOACTION = 1  ///< Idempotent operation performed no action
     };
 
+    /// @brief Store a status code, defaulting to OK.
     constexpr RetCode(Code code = OK) noexcept : code_(code) {}
 
     /// @brief Check whether the operation returned OK.
     constexpr explicit operator bool() const noexcept { return code_ == OK; }
+    /// @brief Return the stored status code.
     constexpr Code code() const noexcept { return code_; }
 
     friend constexpr bool operator==(RetCode lhs, RetCode rhs) noexcept { return lhs.code_ == rhs.code_; }
     friend constexpr bool operator!=(RetCode lhs, RetCode rhs) noexcept { return lhs.code_ != rhs.code_; }
 
+    /// @brief Borrow a static message describing the status.
     constexpr const char *what() const noexcept
     {
         switch (code_)
@@ -106,10 +108,14 @@ static_assert(sizeof(RetCode) == 4, "RetCode must remain a 4-byte value");
 class Error : public std::runtime_error
 {
   public:
+    /// @brief Construct an error with the default message for the given code.
     explicit Error(RetCode code) : std::runtime_error(code.what()), code_(code) {}
+    /// @brief Construct an error with a caller-supplied message copied into the exception.
     Error(RetCode code, const char *detail) : std::runtime_error(detail), code_(code) {}
+    /// @copydoc Error(RetCode, const char *)
     Error(RetCode code, const std::string &detail) : std::runtime_error(detail), code_(code) {}
 
+    /// @brief Return the failure code.
     RetCode::Code code() const noexcept { return code_.code(); }
 
   private:
@@ -161,7 +167,10 @@ struct PortSpec
     /// @brief Construct an empty placeholder with no bandwidth or channels.
     constexpr PortSpec() noexcept = default;
 
-    /// @brief Specify the bandwidth in Hz, channels per frame and sample format.
+    /// @brief Describe a fixed audio port layout.
+    /// @param bandwidth Sample rate in Hz.
+    /// @param channels Samples per frame, one per channel.
+    /// @param format Sample layout and encoding.
     constexpr PortSpec(BandWidth bandwidth, std::size_t channels, SampleFormat format) noexcept
         : channels(channels), bandwidth(bandwidth), format(format)
     {
@@ -177,6 +186,7 @@ struct PortSpec
     bool valid() const noexcept;
 
     /// @brief Return the maximum frame count in one block for buffer sizing.
+    /// @pre The port and block period are valid.
     std::size_t max_frames(BlockPeriod period) const noexcept
     {
         const auto units = std::uint64_t{static_cast<std::uint32_t>(bandwidth)} * static_cast<std::uint32_t>(period);
@@ -184,6 +194,9 @@ struct PortSpec
     }
 
     /// @brief Return the actual frame count for a tick.
+    /// @param period Engine tick duration.
+    /// @param tick Zero-based engine tick.
+    /// @pre The port and block period are valid.
     std::size_t frames(BlockPeriod period, std::uint64_t tick) const noexcept
     {
         const auto units = std::uint64_t{static_cast<std::uint32_t>(bandwidth)} * static_cast<std::uint32_t>(period);
@@ -195,16 +208,19 @@ struct PortSpec
     }
 
     /// @brief Return the zero-based frame position at the start of a tick (fractional positions round up).
+    /// @param period Engine tick duration.
+    /// @param tick Zero-based engine tick.
+    /// @pre The port and block period are valid and the result fits in 64 bits.
     std::uint64_t frame_position(BlockPeriod period, std::uint64_t tick) const noexcept
     {
         const auto units = std::uint64_t{static_cast<std::uint32_t>(bandwidth)} * static_cast<std::uint32_t>(period);
-        // Split whole seconds from the remainder to avoid multiplying tick by the sample rate.
+        // Split ticks into groups of 1000 before converting the fractional frame count.
         return (tick / 1000) * units + ((tick % 1000) * units + 999) / 1000;
     }
 
-    std::size_t channels = 0;
-    BandWidth bandwidth = BandWidth::Unknown;
-    SampleFormat format{};
+    std::size_t channels = 0;                ///< Channel count, or zero for an empty specification.
+    BandWidth bandwidth = BandWidth::Unknown; ///< Sample rate.
+    SampleFormat format{};                  ///< Sample storage format.
 };
 
 /// @brief Exchange interleaved PCM with an AudioCenter callback endpoint.
@@ -214,7 +230,8 @@ struct PortSpec
 /// @param spec Fixed PCM specification declared at creation.
 /// @param user_data Opaque caller pointer supplied at creation.
 /// @note Each endpoint calls its callback on a dedicated backend worker thread.
-/// @note Buffers are borrowed for this call. Callbacks must return without throwing or calling AudioCenter control methods.
+/// @note The PCM buffers are valid only for the duration of the callback.
+/// @note Return without throwing or calling AudioCenter control methods.
 using AudioCallback = void (*)(const void *input, void *output, std::size_t frames, PortSpec spec, void *user_data);
 
 /// @brief Unified 64-bit node and port handle.
@@ -224,12 +241,12 @@ struct NodeId
 {
     static constexpr std::uint64_t port_mask = 0xFFFFu;
     static constexpr std::uint64_t max_node = 0xFFFFFFFFFFFFull;
-    static constexpr std::size_t invalid_port = static_cast<std::size_t>(port_mask);
+    static constexpr std::size_t invalid_port = static_cast<std::size_t>(port_mask); ///< Out-of-range port sentinel.
 
     std::uint64_t raw = 0;
 
     /// @brief Construct a handle from a 48-bit node identity and an optional port index.
-    /// @return An empty handle if the node identity is zero or exceeds 48 bits.
+    /// @return An empty handle if the node identity is zero or exceeds 48 bits. An out-of-range port selects invalid_port.
     static constexpr NodeId make(std::uint64_t node_id, std::size_t port_idx = 0) noexcept
     {
         if (node_id > max_node)
@@ -237,12 +254,17 @@ struct NodeId
         return NodeId{node_id << 16}[port_idx];
     }
 
+    /// @brief Check whether the handle contains a nonzero node identity.
     constexpr explicit operator bool() const noexcept { return node() != 0; }
+    /// @brief Return the node identity without the port index.
     constexpr std::uint64_t node() const noexcept { return raw >> 16; }
+    /// @brief Return the zero-based port index or invalid_port.
     constexpr std::size_t port() const noexcept { return static_cast<std::size_t>(raw & port_mask); }
+    /// @brief Return the handle for this node at port zero.
     constexpr NodeId base() const noexcept { return {raw & ~port_mask}; }
 
-    /// @brief Select a specific port on this node (e.g. mix[0], mix[1]).
+    /// @brief Select a port on this node.
+    /// @return An empty handle for an empty node or a handle with invalid_port for an out-of-range index.
     constexpr NodeId operator[](std::size_t port_idx) const noexcept
     {
         if (!*this)

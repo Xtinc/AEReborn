@@ -1,4 +1,4 @@
-#include "resampler.h"
+#include "sinc_resampler.h"
 
 #include <algorithm>
 #include <array>

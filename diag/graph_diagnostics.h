@@ -1,7 +1,7 @@
-#ifndef AEREBORN_DIAG_INSPECT_H
-#define AEREBORN_DIAG_INSPECT_H
+#ifndef AEREBORN_DIAG_GRAPH_DIAGNOSTICS_H
+#define AEREBORN_DIAG_GRAPH_DIAGNOSTICS_H
 
-#include "core/engine.h"
+#include "core/audio_engine.h"
 #include "backend/backend.h"
 #include <string>
 
@@ -13,6 +13,7 @@ namespace aereborn
 /// @note Metrics are sampled independently. WAV backends expose only the configured file name.
 std::string dump_json(const Engine &engine, View<const Backend *const> backends = {});
 
+/// @brief Hardware state borrowed for one diagnostic snapshot.
 struct DeviceStatus
 {
     const char *state = nullptr;
@@ -20,6 +21,7 @@ struct DeviceStatus
     const char *device = nullptr; ///< Borrowed active or last configured hardware name.
 };
 
+/// @brief Draft node metadata and a borrowed node for one diagnostic snapshot.
 struct ConfiguredNode
 {
     NodeId id;

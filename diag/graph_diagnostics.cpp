@@ -1,4 +1,4 @@
-#include "inspect.h"
+#include "graph_diagnostics.h"
 
 #include "backend/wasapi_backend.h"
 #include "backend/wav_backend.h"

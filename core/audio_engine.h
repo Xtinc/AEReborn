@@ -1,7 +1,7 @@
-#ifndef AEREBORN_CORE_ENGINE_H
-#define AEREBORN_CORE_ENGINE_H
+#ifndef AEREBORN_CORE_AUDIO_ENGINE_H
+#define AEREBORN_CORE_AUDIO_ENGINE_H
 
-#include "graph.h"
+#include "graph_node.h"
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -13,9 +13,9 @@ namespace aereborn
 
 /// @brief Owns an audio graph and advances it on an internal software clock.
 /// @note Serialize control calls, including node lookup, and destruction on the control side.
-/// Control calls from this engine's clock thread throw Error with code RetCode::BUSY.
-/// Node callbacks must defer control requests and return without waiting for them.
-/// block_period() and tick_position() may run concurrently while the Engine is alive.
+///       Control calls from the clock thread throw Error with code RetCode::BUSY.
+/// @note Node callbacks must defer control requests without waiting for them.
+/// @note block_period() and tick_position() may run concurrently while the Engine is alive.
 class Engine
 {
   public:
@@ -42,7 +42,7 @@ class Engine
     /// @param instance Node to transfer to the engine. The call consumes it on success or failure.
     /// @return The new node ID.
     /// @throws Error RetCode::EPARAM for a null node or invalid port layout, or RetCode::TOOLARGE
-    /// if the port count or identifier space exceeds capacity.
+    ///               if the port count or identifier space exceeds capacity.
     NodeId add_node(std::unique_ptr<Node> instance);
 
     /// @brief Construct a node and add it to the draft graph.
@@ -65,10 +65,9 @@ class Engine
     /// @brief Replace a draft node while preserving its ID and connections.
     /// @param node_id ID of the node to replace.
     /// @param replacement New instance with identical port specifications in the same order.
-    /// The call consumes it on success or failure.
+    ///                    The call consumes it on success or failure.
     /// @throws Error RetCode::EPORT for a nonzero port, RetCode::ENODE for an absent node,
-    /// RetCode::EPARAM for a null replacement,
-    /// or RetCode::INVFMT for a different port layout.
+    ///               RetCode::EPARAM for a null replacement, or RetCode::INVFMT for a different port layout.
     void replace_node(NodeId node_id, std::unique_ptr<Node> replacement);
 
     /// @brief Stage a local pause or resume for the next submitted plan.
@@ -86,7 +85,7 @@ class Engine
     /// @return A borrowed node pointer.
     /// @throws Error RetCode::EPORT for a nonzero port, or RetCode::ENODE for an absent node.
     /// @note The pointer is valid until removal, replacement, or Engine destruction.
-    /// Follow the node's own contract for concurrent access during rendering.
+    ///       Follow the node's contract for concurrent access during rendering.
     Node *node(NodeId node_id);
 
     /// @brief Look up a draft node as a requested type.
@@ -108,7 +107,7 @@ class Engine
     /// @param to Destination input port, which can have only one source.
     /// @return The new connection ID.
     /// @throws Error RetCode::EPORT if either port is unavailable in the requested direction,
-    /// or another status if graph validation fails.
+    ///               or another status if graph validation fails.
     /// @note Port specifications must match, and the connection must leave the graph acyclic.
     ConnId connect(NodeId from, NodeId to);
 
@@ -131,7 +130,7 @@ class Engine
     /// @brief Prepare the draft and make it the current render plan.
     /// @note Skips an unchanged draft. Validation or preparation failure leaves the current plan in place.
     /// @note While running, wait for block-boundary takeover and release the previous
-    /// plan on the calling thread.
+    ///       plan on the calling thread.
     void commit();
 
     /// @brief Start the software clock with the current plan and tick position.
@@ -213,4 +212,4 @@ class Engine
 
 } // namespace aereborn
 
-#endif // AEREBORN_CORE_ENGINE_H
+#endif // AEREBORN_CORE_AUDIO_ENGINE_H

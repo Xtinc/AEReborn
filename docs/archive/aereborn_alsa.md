@@ -47,7 +47,7 @@
 #ifndef AEREBORN_BACKEND_BACKEND_H
 #define AEREBORN_BACKEND_BACKEND_H
 
-#include "core/resampler.h"
+#include "core/sinc_resampler.h"
 #include "drift.h"
 #include "plugins/endpoint.h"
 #include <atomic>

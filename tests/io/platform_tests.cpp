@@ -2,7 +2,7 @@
 #include "audio_interface.h"
 #include "backend/alsa_backend.h"
 #include "backend/null_backend.h"
-#include "backend/pull_sink.h"
+#include "backend/pull_playback.h"
 #include "backend/wasapi_backend.h"
 #include "plugins/matrix.h"
 #include "plugins/mixer.h"

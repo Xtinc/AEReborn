@@ -1,7 +1,7 @@
 #ifndef AEREBORN_TESTS_CLOCKED_GRAPH_H
 #define AEREBORN_TESTS_CLOCKED_GRAPH_H
 
-#include "core/engine.h"
+#include "core/audio_engine.h"
 #include "test_harness.h"
 #include <chrono>
 #include <condition_variable>

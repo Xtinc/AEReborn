@@ -1,7 +1,7 @@
-#ifndef AEREBORN_CORE_FRING_H
-#define AEREBORN_CORE_FRING_H
+#ifndef AEREBORN_CORE_FRAME_RING_H
+#define AEREBORN_CORE_FRAME_RING_H
 
-#include "block.h"
+#include "audio_block.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>

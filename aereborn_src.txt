@@ -20,11 +20,12 @@
 - **名称反映实际的访问方式或数据格式。** `byte_view()` 表示按字节访问，`f32p_view()` 明确适用的样本格式。
 - **名字反映变量的用途。** `conn_count` 是数量，`conn_index` 是索引。短循环可以用 `i` 和 `ch`，跨多个步骤使用的变量写明角色，例如 `frame_offset`。
 - **沿用项目的拼写风格。** 局部变量、参数和函数用 `snake_case`，私有成员变量在末尾加 `_`，如 `frame_position_`。类型和采样率枚举值用 `PascalCase`，例如 `BandWidth::CDQuality`。状态、周期和 PCM 格式使用大写名称，例如 `RetCode::EPORT`、`BlockPeriod::INR_05MS` 和 `SampleFormat::S24_3LE`。
+- **源码文件用 `snake_case` 表达职责。** 文件名可比变量名更完整，例如 `frame_ring.h` 和 `graph_diagnostics.cpp`。同一组件的头文件与实现使用相同的主文件名，成对模块使用对称名称，测试源码统一以 `_tests.cpp` 结尾。
 
 ## 2. 类型与接口
 
 - 优先复用现有类型。只有在需要表达独立的含义、约束、所有权或生命周期时才引入新类型。单纯的数量和索引使用现有整数类型。
-- 一项规格只保留一个定义来源。`include/audio_types.h` 声明公共基础类型。`core/types.h` 提供内部校验和位宽计算，样本位深和存储字节数从 `SampleFormat` 推导。端口固定声明采样率、声道数和格式，Engine 只持有推进周期。普通 DSP 插件声明 F32P，特殊模块声明其实际格式，转换由 Convert 完成。
+- 一项规格只保留一个定义来源。`include/audio_types.h` 声明公共基础类型。`core/audio_primitives.h` 提供内部校验和位宽计算，样本位深和存储字节数从 `SampleFormat` 推导。端口固定声明采样率、声道数和格式，Engine 只持有推进周期。普通 DSP 插件声明 F32P，特殊模块声明其实际格式，转换由 Convert 完成。
 - 节点操作接收端口下标为零的 `NodeId`。连接保留两端的端口下标，图遍历按 `base()` 取得节点句柄。
 - 函数名和参数顺序应能直接说明调用方向。底层函数、辅助记录和临时状态放在使用它们的实现范围内。对外接口集中表达调用方需要配置、传递或查询的内容。
 - 类及其公开接口在声明处使用 `///` 格式的 Doxygen 注释。用 `@brief` 说明职责，按需用 `@param`、`@return`、`@pre` 和 `@note` 记录参数、结果、前置条件及调用约定。涉及借用数据或跨线程调用时，写明有效期和线程约束。
@@ -68,9 +69,9 @@ find_package(Threads REQUIRED)
 
 add_library(aereborn STATIC
     core/command_queue.cpp
-    core/engine.cpp
-    core/resampler.cpp
-    core/types.cpp
+    core/audio_engine.cpp
+    core/sinc_resampler.cpp
+    core/audio_primitives.cpp
     plugins/convert.cpp
     plugins/endpoint.cpp
     plugins/matrix.cpp
@@ -78,13 +79,13 @@ add_library(aereborn STATIC
     plugins/player.cpp
     backend/backend.cpp
     backend/null_backend.cpp
-    backend/pull_sink.cpp
-    backend/push_source.cpp
-    backend/usr_capture.cpp
-    backend/usr_playback.cpp
+    backend/pull_playback.cpp
+    backend/push_capture.cpp
+    backend/callback_capture.cpp
+    backend/callback_playback.cpp
     backend/wav_backend.cpp
     backend/wav_file.cpp
-    diag/inspect.cpp
+    diag/graph_diagnostics.cpp
     app/audio_center.cpp
     app/channel_map.cpp
     app/device_monitor.cpp
@@ -139,11 +140,11 @@ if(BUILD_EXAMPLES)
     add_subdirectory(examples)
 endif()
 
-===== core/block.h =====
-#ifndef AEREBORN_CORE_BLOCK_H
-#define AEREBORN_CORE_BLOCK_H
+===== core/audio_block.h =====
+#ifndef AEREBORN_CORE_AUDIO_BLOCK_H
+#define AEREBORN_CORE_AUDIO_BLOCK_H
 
-#include "retcode.h"
+#include "error_handling.h"
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
@@ -340,7 +341,7 @@ class Buffer
 
 } // namespace aereborn
 
-#endif // AEREBORN_CORE_BLOCK_H
+#endif // AEREBORN_CORE_AUDIO_BLOCK_H
 
 ===== core/command_queue.cpp =====
 #include "command_queue.h"
@@ -674,7 +675,7 @@ void CommandQueue::run() noexcept
 #ifndef AEREBORN_CORE_COMMAND_QUEUE_H
 #define AEREBORN_CORE_COMMAND_QUEUE_H
 
-#include "retcode.h"
+#include "error_handling.h"
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -894,8 +895,8 @@ class CommandQueue
 
 #endif // AEREBORN_CORE_COMMAND_QUEUE_H
 
-===== core/engine.cpp =====
-#include "engine.h"
+===== core/audio_engine.cpp =====
+#include "audio_engine.h"
 
 #include <algorithm>
 #include <cassert>
@@ -1789,11 +1790,11 @@ std::uint64_t Engine::tick_position() const noexcept
 
 } // namespace aereborn
 
-===== core/engine.h =====
-#ifndef AEREBORN_CORE_ENGINE_H
-#define AEREBORN_CORE_ENGINE_H
+===== core/audio_engine.h =====
+#ifndef AEREBORN_CORE_AUDIO_ENGINE_H
+#define AEREBORN_CORE_AUDIO_ENGINE_H
 
-#include "graph.h"
+#include "graph_node.h"
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -1805,9 +1806,9 @@ namespace aereborn
 
 /// @brief Owns an audio graph and advances it on an internal software clock.
 /// @note Serialize control calls, including node lookup, and destruction on the control side.
-/// Control calls from this engine's clock thread throw Error with code RetCode::BUSY.
-/// Node callbacks must defer control requests and return without waiting for them.
-/// block_period() and tick_position() may run concurrently while the Engine is alive.
+///       Control calls from the clock thread throw Error with code RetCode::BUSY.
+/// @note Node callbacks must defer control requests without waiting for them.
+/// @note block_period() and tick_position() may run concurrently while the Engine is alive.
 class Engine
 {
   public:
@@ -1834,7 +1835,7 @@ class Engine
     /// @param instance Node to transfer to the engine. The call consumes it on success or failure.
     /// @return The new node ID.
     /// @throws Error RetCode::EPARAM for a null node or invalid port layout, or RetCode::TOOLARGE
-    /// if the port count or identifier space exceeds capacity.
+    ///               if the port count or identifier space exceeds capacity.
     NodeId add_node(std::unique_ptr<Node> instance);
 
     /// @brief Construct a node and add it to the draft graph.
@@ -1857,10 +1858,9 @@ class Engine
     /// @brief Replace a draft node while preserving its ID and connections.
     /// @param node_id ID of the node to replace.
     /// @param replacement New instance with identical port specifications in the same order.
-    /// The call consumes it on success or failure.
+    ///                    The call consumes it on success or failure.
     /// @throws Error RetCode::EPORT for a nonzero port, RetCode::ENODE for an absent node,
-    /// RetCode::EPARAM for a null replacement,
-    /// or RetCode::INVFMT for a different port layout.
+    ///               RetCode::EPARAM for a null replacement, or RetCode::INVFMT for a different port layout.
     void replace_node(NodeId node_id, std::unique_ptr<Node> replacement);
 
     /// @brief Stage a local pause or resume for the next submitted plan.
@@ -1878,7 +1878,7 @@ class Engine
     /// @return A borrowed node pointer.
     /// @throws Error RetCode::EPORT for a nonzero port, or RetCode::ENODE for an absent node.
     /// @note The pointer is valid until removal, replacement, or Engine destruction.
-    /// Follow the node's own contract for concurrent access during rendering.
+    ///       Follow the node's contract for concurrent access during rendering.
     Node *node(NodeId node_id);
 
     /// @brief Look up a draft node as a requested type.
@@ -1900,7 +1900,7 @@ class Engine
     /// @param to Destination input port, which can have only one source.
     /// @return The new connection ID.
     /// @throws Error RetCode::EPORT if either port is unavailable in the requested direction,
-    /// or another status if graph validation fails.
+    ///               or another status if graph validation fails.
     /// @note Port specifications must match, and the connection must leave the graph acyclic.
     ConnId connect(NodeId from, NodeId to);
 
@@ -1923,7 +1923,7 @@ class Engine
     /// @brief Prepare the draft and make it the current render plan.
     /// @note Skips an unchanged draft. Validation or preparation failure leaves the current plan in place.
     /// @note While running, wait for block-boundary takeover and release the previous
-    /// plan on the calling thread.
+    ///       plan on the calling thread.
     void commit();
 
     /// @brief Start the software clock with the current plan and tick position.
@@ -2005,13 +2005,13 @@ class Engine
 
 } // namespace aereborn
 
-#endif // AEREBORN_CORE_ENGINE_H
+#endif // AEREBORN_CORE_AUDIO_ENGINE_H
 
-===== core/fring.h =====
-#ifndef AEREBORN_CORE_FRING_H
-#define AEREBORN_CORE_FRING_H
+===== core/frame_ring.h =====
+#ifndef AEREBORN_CORE_FRAME_RING_H
+#define AEREBORN_CORE_FRAME_RING_H
 
-#include "block.h"
+#include "audio_block.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -2150,21 +2150,19 @@ class FrameRing
 
 #endif
 
-===== core/graph.h =====
-#ifndef AEREBORN_CORE_GRAPH_H
-#define AEREBORN_CORE_GRAPH_H
+===== core/graph_node.h =====
+#ifndef AEREBORN_CORE_GRAPH_NODE_H
+#define AEREBORN_CORE_GRAPH_NODE_H
 
-#include "types.h"
+#include "audio_primitives.h"
 #include <array>
 
 namespace aereborn
 {
 
 /// @brief Graph execution unit with immutable input and output port layouts.
-///
-/// Keep the port descriptors and their storage valid and unchanged for as long as
-/// the engine owns the node.
-/// Defer any requests to control the owning engine and return without waiting for them.
+/// @pre Port descriptors stay valid and unchanged while the engine owns the node.
+/// @note Defer requests to control the owning engine without waiting for them.
 class Node
 {
   public:
@@ -2186,7 +2184,6 @@ class Node
     /// @brief Prepare the node's processing resources on the control thread.
     /// @param period Block period validated by the engine.
     /// @throws Error If preparation fails.
-    /// @note The default implementation succeeds without preparing any resources.
     /// @note The engine may retry after a failure.
     virtual void prepare(BlockPeriod /*period*/) {}
 
@@ -2194,10 +2191,9 @@ class Node
     /// @param context Current period, tick position, port blocks, and per-port activity flags.
     /// @pre Preparation has succeeded.
     /// @note Sources default to active. Other nodes' outputs default to the logical OR of their inputs.
-    /// Mark an output active if it produces audio with all inputs inactive. Inactive outputs must be filled with zero bytes.
-    /// @note The context and its views are valid only during this call. Keep processing
-    /// free of heap allocation and deallocation, blocking I/O, and logging.
-    /// Avoid lock waits where possible.
+    ///       Mark an output active if it produces audio with all inputs inactive. Zero-fill inactive outputs.
+    /// @note The context and views are valid only during this call.
+    /// @note The render path must avoid heap allocation and deallocation, blocking I/O, and logging.
     virtual void process(const ProcessContext &context) noexcept = 0;
 
     /// @brief Reset the node's processing state.
@@ -2238,7 +2234,7 @@ template <std::size_t I, std::size_t O> class NodeT : public Node
 
 } // namespace aereborn
 
-#endif // AEREBORN_CORE_GRAPH_H
+#endif // AEREBORN_CORE_GRAPH_NODE_H
 
 ===== core/graph_gate.h =====
 #ifndef AEREBORN_CORE_GRAPH_GATE_H
@@ -2325,8 +2321,8 @@ class GraphGate
 
 #endif
 
-===== core/resampler.cpp =====
-#include "resampler.h"
+===== core/sinc_resampler.cpp =====
+#include "sinc_resampler.h"
 
 #include <algorithm>
 #include <array>
@@ -2784,11 +2780,11 @@ std::size_t SincResampler::max_input_frames(BandWidth src_fs, BandWidth dst_fs, 
 
 } // namespace aereborn
 
-===== core/resampler.h =====
-#ifndef AEREBORN_CORE_RESAMPLER_H
-#define AEREBORN_CORE_RESAMPLER_H
+===== core/sinc_resampler.h =====
+#ifndef AEREBORN_CORE_SINC_RESAMPLER_H
+#define AEREBORN_CORE_SINC_RESAMPLER_H
 
-#include "types.h"
+#include "audio_primitives.h"
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -2879,9 +2875,9 @@ class SincResampler
 
 #endif
 
-===== core/retcode.h =====
-#ifndef AEREBORN_CORE_RETCODE_H
-#define AEREBORN_CORE_RETCODE_H
+===== core/error_handling.h =====
+#ifndef AEREBORN_CORE_ERROR_HANDLING_H
+#define AEREBORN_CORE_ERROR_HANDLING_H
 
 #include "audio_types.h"
 #include <cassert>
@@ -2990,10 +2986,10 @@ auto make_scope_exit(Cleanup &&cleanup) noexcept(std::is_nothrow_constructible<
 
 } // namespace aereborn
 
-#endif // AEREBORN_CORE_RETCODE_H
+#endif // AEREBORN_CORE_ERROR_HANDLING_H
 
-===== core/types.cpp =====
-#include "types.h"
+===== core/audio_primitives.cpp =====
+#include "audio_primitives.h"
 
 #include <algorithm>
 
@@ -3088,22 +3084,23 @@ bool PortSpec::valid() const noexcept
 
 } // namespace aereborn
 
-===== core/types.h =====
-#ifndef AEREBORN_CORE_TYPES_H
-#define AEREBORN_CORE_TYPES_H
+===== core/audio_primitives.h =====
+#ifndef AEREBORN_CORE_AUDIO_PRIMITIVES_H
+#define AEREBORN_CORE_AUDIO_PRIMITIVES_H
 
 #include "audio_types.h"
-#include "block.h"
+#include "audio_block.h"
 #include <cstdint>
 
 namespace aereborn
 {
 
 /// @brief Request the platform's audio scheduling settings for the calling worker.
-/// @param name Null-terminated UTF-8 thread name of at most 15 bytes, used on Linux and macOS.
+/// @param name Optional null-terminated UTF-8 thread name, at most 15 bytes on Linux and macOS.
 /// @note A successful Windows timer resolution request is released when the thread exits.
 void configure_audio_thread(const char *name) noexcept;
 
+/// @brief Check whether the sample rate is supported.
 constexpr bool is_bandwidth(BandWidth bandwidth) noexcept
 {
     switch (bandwidth)
@@ -3124,11 +3121,13 @@ constexpr bool is_bandwidth(BandWidth bandwidth) noexcept
     }
     return false;
 }
+/// @brief Check whether the engine supports this tick duration.
 constexpr bool is_block_period(BlockPeriod period) noexcept
 {
     return period == BlockPeriod::INR_02MS || period == BlockPeriod::INR_05MS || period == BlockPeriod::INR_10MS ||
            period == BlockPeriod::INR_20MS || period == BlockPeriod::INR_40MS;
 }
+/// @brief Return the sample bit depth, or zero for an unsupported format.
 constexpr unsigned int sample_bits(SampleFormat format) noexcept
 {
     switch (format)
@@ -3145,6 +3144,7 @@ constexpr unsigned int sample_bits(SampleFormat format) noexcept
     }
     return 0;
 }
+/// @brief Return the number of storage bytes per sample, including padding.
 constexpr std::size_t sample_bytes(SampleFormat format) noexcept
 {
     return format == SampleFormat::S24LE ? 4 : sample_bits(format) / 8;
@@ -3156,6 +3156,7 @@ constexpr bool is_interleaved_pcm(SampleFormat format) noexcept
     return format != SampleFormat::F32P && sample_bytes(format) != 0;
 }
 
+/// @brief Check the sample rate, channel count, and interleaved PCM format.
 inline bool valid_pcm_spec(PortSpec spec) noexcept
 {
     return spec.format != SampleFormat::F32P && spec.valid();
@@ -3163,10 +3164,7 @@ inline bool valid_pcm_spec(PortSpec spec) noexcept
 
 /// @brief Borrow audio through a byte view carrying the port specification and frame count.
 /// @tparam Byte Use std::uint8_t for writable bytes or const std::uint8_t for read-only bytes.
-/// @note The port specification determines how to interpret the samples.
-///
-/// The render plan owns the storage provided to a node. Use its views only for the
-/// duration of the process call.
+/// @note The render plan owns node buffers. Their views are valid only during process().
 template <class Byte> class ByteBlock
 {
     template <class> friend class ByteBlock;
@@ -3187,18 +3185,23 @@ template <class Byte> class ByteBlock
     ByteBlock(ByteBlock<OtherByte> other) noexcept : data_(other.data_), spec_(other.spec_), frames_(other.frames_)
     {
     }
+    /// @brief Return the layout of the borrowed buffer.
     PortSpec spec() const noexcept
     {
         return spec_;
     }
+    /// @brief Return the number of frames represented by the block.
     std::size_t frames() const noexcept
     {
         return frames_;
     }
+    /// @brief Borrow all bytes represented by the block in its declared format.
     View<Byte> byte_view() const noexcept
     {
         return {data_, frames_ * spec_.channels * sample_bytes(spec_.format)};
     }
+    /// @brief Borrow the block as contiguous planar float32 channels.
+    /// @pre The declared format is F32P.
     FloatBlock<Float> f32p_view() const noexcept
     {
         assert(spec_.format == SampleFormat::F32P);
@@ -3380,8 +3383,8 @@ void Convert::reset() noexcept
 #ifndef AEREBORN_PLUGINS_CONVERT_H
 #define AEREBORN_PLUGINS_CONVERT_H
 
-#include "core/graph.h"
-#include "core/resampler.h"
+#include "core/graph_node.h"
+#include "core/sinc_resampler.h"
 
 namespace aereborn
 {
@@ -3430,7 +3433,7 @@ class Convert final : public NodeT<1, 1>
 ===== plugins/endpoint.cpp =====
 #include "endpoint.h"
 
-#include "core/resampler.h"
+#include "core/sinc_resampler.h"
 
 namespace aereborn
 {
@@ -3570,8 +3573,8 @@ std::size_t Playback::read(OFBlock output) noexcept
 #ifndef AEREBORN_PLUGINS_ENDPOINT_H
 #define AEREBORN_PLUGINS_ENDPOINT_H
 
-#include "core/fring.h"
-#include "core/graph.h"
+#include "core/frame_ring.h"
+#include "core/graph_node.h"
 #include "core/graph_gate.h"
 #include <atomic>
 #include <chrono>
@@ -3596,8 +3599,8 @@ class Capture final : public NodeT<0, 1>
 
     /// @brief Prepare the queue for the graph period on the control side.
     /// @param period Graph block period.
-    /// @throws Error RetCode::EPARAM for an unsupported period, RetCode::BUSY if changing it while bound, or RetCode::TOOLARGE if the
-    /// queue exceeds its capacity limit.
+    /// @throws Error RetCode::EPARAM for an unsupported period, RetCode::BUSY if changing it while bound,
+    ///               or RetCode::TOOLARGE if the queue exceeds its capacity limit.
     void prepare(BlockPeriod period) override;
 
     /// @copydoc Node::process
@@ -3683,8 +3686,8 @@ class Playback final : public NodeT<1, 0>
 
     /// @brief Prepare the queue for the graph period on the control side.
     /// @param period Graph block period.
-    /// @throws Error RetCode::EPARAM for an unsupported period, RetCode::BUSY if changing it while bound, or RetCode::TOOLARGE if the
-    /// queue exceeds its capacity limit.
+    /// @throws Error RetCode::EPARAM for an unsupported period, RetCode::BUSY if changing it while bound,
+    ///               or RetCode::TOOLARGE if the queue exceeds its capacity limit.
     void prepare(BlockPeriod period) override;
 
     /// @copydoc Node::process
@@ -3920,7 +3923,7 @@ void Matrix::process(const ProcessContext &context) noexcept
 ===== plugins/matrix.h =====
 #ifndef AEREBORN_PLUGINS_MATRIX_H
 #define AEREBORN_PLUGINS_MATRIX_H
-#include "core/graph.h"
+#include "core/graph_node.h"
 #include <atomic>
 #include <initializer_list>
 #include <vector>
@@ -4180,7 +4183,7 @@ void Mixer::process(const ProcessContext &context) noexcept
 ===== plugins/mixer.h =====
 #ifndef AEREBORN_PLUGINS_MIXER_H
 #define AEREBORN_PLUGINS_MIXER_H
-#include "core/graph.h"
+#include "core/graph_node.h"
 #include <atomic>
 #include <cstdint>
 #include <vector>
@@ -4403,8 +4406,8 @@ Player::SlotStatus Player::Slot::status() const noexcept
 #ifndef AEREBORN_PLUGINS_PLAYER_H
 #define AEREBORN_PLUGINS_PLAYER_H
 
-#include "core/fring.h"
-#include "core/graph.h"
+#include "core/frame_ring.h"
+#include "core/graph_node.h"
 #include "core/graph_gate.h"
 #include <chrono>
 #include <deque>
@@ -4936,8 +4939,8 @@ class AlsaBackend final : public ActiveBackend
 #include "backend.h"
 
 #include "audio_types.h"
-#include "core/retcode.h"
-#include "core/types.h"
+#include "core/error_handling.h"
+#include "core/audio_primitives.h"
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -5610,8 +5613,8 @@ void ActiveBackend::run() noexcept
 #ifndef AEREBORN_BACKEND_BACKEND_H
 #define AEREBORN_BACKEND_BACKEND_H
 
-#include "core/resampler.h"
-#include "core/retcode.h"
+#include "core/sinc_resampler.h"
+#include "core/error_handling.h"
 #include "plugins/endpoint.h"
 #include <algorithm>
 #include <atomic>
@@ -5626,8 +5629,8 @@ namespace aereborn
 {
 
 /// @brief Owns endpoint occupation and the PCM workspace for external I/O.
-/// @note Unbind or destroy the backend before removing its endpoint or destroying Engine.
-/// Serialize diagnostic queries with backend lifecycle calls and destruction.
+/// @pre Unbind or destroy the backend before removing its endpoint or destroying Engine.
+/// @note Serialize diagnostic queries with backend lifecycle calls and destruction.
 class Backend
 {
   public:
@@ -5973,8 +5976,8 @@ class NullBackend final : public ActiveBackend
 
 #endif
 
-===== backend/pull_sink.cpp =====
-#include "pull_sink.h"
+===== backend/pull_playback.cpp =====
+#include "pull_playback.h"
 
 #include <algorithm>
 
@@ -6032,9 +6035,9 @@ std::size_t PullSink::transfer_pcm(std::uint8_t *bytes, std::size_t total_frames
 
 } // namespace aereborn
 
-===== backend/pull_sink.h =====
-#ifndef AEREBORN_BACKEND_PULL_SINK_H
-#define AEREBORN_BACKEND_PULL_SINK_H
+===== backend/pull_playback.h =====
+#ifndef AEREBORN_BACKEND_PULL_PLAYBACK_H
+#define AEREBORN_BACKEND_PULL_PLAYBACK_H
 
 #include "backend.h"
 
@@ -6073,8 +6076,8 @@ class PullSink final : public PassiveBackend
 
 #endif
 
-===== backend/push_source.cpp =====
-#include "push_source.h"
+===== backend/push_capture.cpp =====
+#include "push_capture.h"
 
 #include <algorithm>
 
@@ -6130,9 +6133,9 @@ std::size_t PushSource::transfer_pcm(const std::uint8_t *bytes, std::size_t tota
 
 } // namespace aereborn
 
-===== backend/push_source.h =====
-#ifndef AEREBORN_BACKEND_PUSH_SOURCE_H
-#define AEREBORN_BACKEND_PUSH_SOURCE_H
+===== backend/push_capture.h =====
+#ifndef AEREBORN_BACKEND_PUSH_CAPTURE_H
+#define AEREBORN_BACKEND_PUSH_CAPTURE_H
 
 #include "backend.h"
 
@@ -6173,8 +6176,8 @@ class PushSource final : public PassiveBackend
 
 #endif
 
-===== backend/usr_capture.cpp =====
-#include "usr_capture.h"
+===== backend/callback_capture.cpp =====
+#include "callback_capture.h"
 
 #include <cstring>
 #include <utility>
@@ -6210,9 +6213,9 @@ Result<std::size_t> UsrCapture::on_read(OBBlock output) noexcept
 
 } // namespace aereborn
 
-===== backend/usr_capture.h =====
-#ifndef AEREBORN_BACKEND_USR_CAPTURE_H
-#define AEREBORN_BACKEND_USR_CAPTURE_H
+===== backend/callback_capture.h =====
+#ifndef AEREBORN_BACKEND_CALLBACK_CAPTURE_H
+#define AEREBORN_BACKEND_CALLBACK_CAPTURE_H
 
 #include "backend.h"
 #include <functional>
@@ -6250,8 +6253,8 @@ class UsrCapture final : public ActiveBackend
 
 #endif
 
-===== backend/usr_playback.cpp =====
-#include "usr_playback.h"
+===== backend/callback_playback.cpp =====
+#include "callback_playback.h"
 
 #include <utility>
 
@@ -6284,9 +6287,9 @@ RetCode UsrPlayback::on_write(IBBlock input) noexcept
 
 } // namespace aereborn
 
-===== backend/usr_playback.h =====
-#ifndef AEREBORN_BACKEND_USR_PLAYBACK_H
-#define AEREBORN_BACKEND_USR_PLAYBACK_H
+===== backend/callback_playback.h =====
+#ifndef AEREBORN_BACKEND_CALLBACK_PLAYBACK_H
+#define AEREBORN_BACKEND_CALLBACK_PLAYBACK_H
 
 #include "backend.h"
 #include <functional>
@@ -7723,7 +7726,7 @@ RetCode WavFile::write(IBBlock input) noexcept
 #ifndef AEREBORN_BACKEND_WAV_FILE_H
 #define AEREBORN_BACKEND_WAV_FILE_H
 
-#include "core/types.h"
+#include "core/audio_primitives.h"
 #include <cstdio>
 #include <string>
 
@@ -7845,11 +7848,11 @@ constexpr bool has_flag(DevFlags flags, DevFlags flag) noexcept
 ///       ALSA hw: applies that constraint to the hardware. ALSA PCM plugins can convert below the stream.
 struct DevConfig
 {
-    std::string name;
-    unsigned int device = 0;
-    BandWidth bandwidth = BandWidth::Full;
+    std::string name;                            ///< Platform device selector.
+    unsigned int device = 0;                     ///< ALSA PCM device number when expanding a bare card name.
+    BandWidth bandwidth = BandWidth::Full;        ///< Graph-side sample rate.
     BlockPeriod period = BlockPeriod::INR_10MS; ///< Device batch and queue budget in milliseconds.
-    std::size_t channels = 2;
+    std::size_t channels = 2;                     ///< Number of channels required from the opened stream.
 };
 
 /// @brief Notify hardware endpoint status changes on AudioCenter's control thread.
@@ -7869,39 +7872,64 @@ class ChannelMap
 {
   public:
     /// @brief Construct a silent map with the given input and output channel counts.
+    /// @param input_channels Number of input channels.
+    /// @param output_channels Number of output channels.
     explicit ChannelMap(std::size_t input_channels, std::size_t output_channels);
 
     /// @brief Route every input to the corresponding output at unity gain.
     static ChannelMap identity(std::size_t channels);
     /// @brief Pick inputs in output order. An input may appear more than once.
+    /// @param input_channels Number of input channels.
+    /// @param sources Input index for each output channel.
     static ChannelMap select(std::size_t input_channels, const std::vector<std::size_t> &sources);
     /// @copydoc select(std::size_t, const std::vector<std::size_t>&)
     static ChannelMap select(std::size_t input_channels, std::initializer_list<std::size_t> sources);
-    /// @brief Pick count consecutive input channels starting at first.
+    /// @brief Route a consecutive range of inputs to the outputs.
+    /// @param input_channels Number of input channels.
+    /// @param first First input index in the range.
+    /// @param count Number of output channels to select.
     static ChannelMap slice(std::size_t input_channels, std::size_t first, std::size_t count);
     /// @brief Average the input channels into a single output.
     static ChannelMap to_mono(std::size_t input_channels);
     /// @brief Copy one input channel to every output.
     static ChannelMap from_mono(std::size_t output_channels);
     /// @brief Copy row-major coefficients, one row of input weights per output.
+    /// @param input_channels Number of columns.
+    /// @param output_channels Number of rows.
+    /// @param coefficients Finite coefficients in output-major order, borrowed for the duration of the call.
     static ChannelMap dense(std::size_t input_channels, std::size_t output_channels,
                             const std::vector<float> &coefficients);
     /// @copydoc dense(std::size_t, std::size_t, const std::vector<float>&)
     static ChannelMap dense(std::size_t input_channels, std::size_t output_channels,
                             std::initializer_list<float> coefficients);
 
-    /// @brief Set the weight from one input to one output. Zero disconnects that route.
+    /// @brief Set the weight from one input to one output.
+    /// @param from Input channel index.
+    /// @param to Output channel index.
+    /// @param weight Finite linear coefficient. Zero disconnects the route.
+    /// @return This map.
     ChannelMap &route(std::size_t from, std::size_t to, float weight = 1.0f);
     /// @brief Replace an output's weights with gain divided equally among distinct inputs.
+    /// @param from Nonempty list of distinct input channel indices.
+    /// @param to Output channel index.
+    /// @param gain Finite total linear gain.
+    /// @return This map.
     ChannelMap &mix(const std::vector<std::size_t> &from, std::size_t to, float gain = 1.0f);
     /// @copydoc mix(const std::vector<std::size_t>&, std::size_t, float)
     ChannelMap &mix(std::initializer_list<std::size_t> from, std::size_t to, float gain = 1.0f);
     /// @brief Multiply the weights feeding one output by factor.
+    /// @param to Output channel index.
+    /// @param factor Finite linear multiplier.
+    /// @return This map.
     ChannelMap &scale_output(std::size_t to, float factor);
 
+    /// @brief Return the input channel count.
     std::size_t input_channels() const noexcept { return input_channels_; }
+    /// @brief Return the output channel count.
     std::size_t output_channels() const noexcept { return output_channels_; }
     /// @brief Return a routing weight, or zero for an out-of-range index or a moved-from map.
+    /// @param from Input channel index.
+    /// @param to Output channel index.
     float weight(std::size_t from, std::size_t to) const noexcept;
     /// @brief Borrow row-major coefficients until the map is edited, moved, or destroyed.
     const std::vector<float> &coefficients() const noexcept { return coefficients_; }
@@ -7917,18 +7945,19 @@ class ChannelMap
     std::size_t output_channels_;
 };
 
-/// @brief Control a graph of hardware, WAV, callback, and push/pull endpoints, mixers, and channel matrices.
+/// @brief Configure and run an audio graph.
 /// @note Control calls serialize on a control thread and may block. They report validation
 ///       and operation failures through Error. Allocation and thread creation exceptions propagate.
-/// @pre All external calls must return before destruction begins.
 class AudioCenter
 {
   public:
     /// @brief Construct a graph with the given software clock period.
+    /// @param period Duration of one engine tick.
     /// @throws Error RetCode::EPARAM if the period is unsupported.
     explicit AudioCenter(BlockPeriod period = BlockPeriod::INR_10MS);
 
     /// @brief Unbind all endpoints, finalize recordings, and stop the software clock.
+    /// @pre All external calls on this instance have returned.
     ~AudioCenter() noexcept;
 
     AudioCenter(const AudioCenter &) = delete;
@@ -7955,13 +7984,16 @@ class AudioCenter
     /// @note At most one HOTPLUG playback slot per center. Device selection follows create_idev().
     NodeId create_odev(const DevConfig &config = {}, DevFlags flags = DevFlags::NONE);
 
-    /// @brief Register, replace, or clear the hardware device status callback (pass nullptr to clear).
+    /// @brief Register, replace, or clear the hardware device status callback.
+    /// @param callback Function invoked on the control thread, or nullptr to clear it.
+    /// @param user_data Caller context borrowed until the callback is replaced or cleared, or this AudioCenter is destroyed.
     /// @note Reports successful starts, reconnects, and switches, and runtime device failures.
     ///       Planned stops, pauses, removals, and destruction emit no offline notification.
     ///       On success the previous callback and user_data are no longer used.
     void set_device_callback(DeviceNotifyCallback callback, void *user_data = nullptr);
 
     /// @brief Probe an existing WAV file and create a source for its sample rate and channels.
+    /// @param path Path to a readable WAV file.
     /// @param repeat Zero plays once, a positive value adds passes, and a negative value loops.
     /// @return A valid node handle.
     /// @note Restarting resumes at the next frame to read. Recreate the node to rewind.
@@ -7991,23 +8023,29 @@ class AudioCenter
     /// @throws Error RetCode::EPARAM for nonfinite gain, an empty path or a path containing NUL.
     void play(NodeId player, const std::string &path, int repeat = 0, bool high_priority = false, float gain = -1.0f);
 
-    /// @brief Stop playback of path on the given player. No-op if the path is idle.
+    /// @brief Stop playback of a file on one player.
+    /// @param player Handle from create_player(), with port index zero.
+    /// @param path Path originally passed to play(). An idle path has no effect.
     /// @throws Error RetCode::EPORT, RetCode::ENODE or RetCode::ETYPE for an invalid player handle.
     void stop_play(NodeId player, const std::string &path);
-    /// @brief Stop all voices on this player. No-op if idle.
+    /// @brief Stop all voices on a player.
+    /// @param player Handle from create_player(), with port index zero.
     /// @throws Error RetCode::EPORT, RetCode::ENODE or RetCode::ETYPE for an invalid player handle.
     void stop_play(NodeId player);
-    /// @brief Stop playback of path across all players. No-op if the path is idle.
+    /// @brief Stop playback of a file across all players.
+    /// @param path Path originally passed to play(). An idle path has no effect.
     void stop_play(const std::string &path);
 
     /// @brief Set the global linear gain (initially 1) for voices that inherit it.
+    /// @param gain Finite nonnegative linear gain.
     /// @note Playing voices ramp to the target over the next slice prepared by the reader.
     /// @throws Error RetCode::EPARAM for negative or nonfinite gain.
     void set_player_gain(float gain);
 
     /// @brief Create a WAV output and open its file without overwriting an existing file.
+    /// @param path Target file path, used as the base name for numbered segments.
     /// @param spec WAV sample rate, channels, and one of S16LE, S24_3LE, S32LE, or F32LE.
-    /// @param segment_duration Positive values select numbered files of this audio duration.
+    /// @param segment_duration Zero selects one file. Positive values select numbered segments of this audio duration.
     /// @return A valid node handle.
     /// @throws Error RetCode::BUSY if the target single file already exists.
     /// @note Stop drains buffered audio. Removal and destruction finalize the open file.
@@ -8066,37 +8104,52 @@ class AudioCenter
     std::size_t pull(NodeId node, void *data, std::size_t frames) noexcept;
 
     /// @brief Create an F32P mixer with 1 to 64 inputs.
+    /// @param bandwidth Shared input and output sample rate.
+    /// @param channels Channel count per port.
+    /// @param inputs Number of input ports.
+    /// @return Handle of the mixer node, also its output port.
     NodeId create_mixer(BandWidth bandwidth, std::size_t channels, std::size_t inputs);
     /// @brief Create a node by copying a channel map and applying the given linear gain.
+    /// @param bandwidth Shared sample rate of the input and output.
+    /// @param map Channel weights, borrowed until the call returns.
+    /// @param gain Finite linear gain applied to the mapped output.
     /// @return A valid node handle.
-    /// @note Use ChannelMap::identity(channels) for a gain-only node. Keep the map available for reading until this call returns.
+    /// @note Use ChannelMap::identity(channels) for a gain-only node.
     NodeId create_matrix(BandWidth bandwidth, const ChannelMap &map, float gain = 1.0f);
 
-    /// @brief Create a sample rate and format converter. Input and output must have the same channel count.
+    /// @brief Create a sample rate and format converter.
+    /// @param input Source port specification.
+    /// @param output Destination port specification with the same channel count as input.
     /// @return A valid node handle.
     /// @note Use create_matrix() to change the channel count.
     NodeId create_convert(PortSpec input, PortSpec output);
 
     /// @brief Read the graph-side specification of an output port.
-    /// @return The port specification.
+    /// @param port Handle selecting the source output port.
     PortSpec output_spec(NodeId port) const;
 
     /// @brief Stage a connection between ports with identical sample rate, channel count and sample format.
+    /// @param from Source output port.
+    /// @param to Destination input port.
     /// @throws Error RetCode::INVFMT if the port specifications differ.
     void connect(NodeId from, NodeId to);
     /// @brief Stage removal of the given connection.
+    /// @param from Source output port.
+    /// @param to Destination input port.
     void disconnect(NodeId from, NodeId to);
     /// @brief Stage removal of the connection at the destination input.
+    /// @param to Destination input port.
     /// @note After commit, unpaused outputs without a source receive silence while the graph runs.
     void disconnect(NodeId to);
-    /// @brief Remove a node and its connections from the draft. The handle must select port zero.
+    /// @brief Remove a node and its connections from the draft.
+    /// @param node Handle with port index zero.
     /// @note Endpoint removal unbinds immediately, including when an old plan still contains it.
     void remove(NodeId node);
 
     /// @brief Publish the draft and reconcile backend starts and stops while running.
     /// @note Graph preparation failure retains the current plan. If a backend fails to start
-    /// after publication, the new plan remains current and the graph stops. Hardware endpoints
-    /// with recovery enabled handle their start failures locally.
+    ///       after publication, the new plan remains current and the graph stops. Hardware endpoints
+    ///       with recovery enabled handle their start failures locally.
     void commit();
     /// @brief Commit pending edits, start the backends in the plan, and start the clock.
     void start();
@@ -8104,17 +8157,24 @@ class AudioCenter
     /// @note Player voices close their WAV files. Fixed WAV endpoints retain their open files.
     void stop() noexcept;
 
-    /// @brief Stage a node pause or resume for the next commit. The handle must select port zero.
+    /// @brief Stage a node pause or resume for the next commit.
+    /// @param node Handle with port index zero.
+    /// @param paused True to pause, false to resume.
     void set_paused(NodeId node, bool paused);
-    /// @brief Set a matrix's linear gain target. The handle must select port zero.
+    /// @brief Set a matrix's linear gain target.
+    /// @param matrix Matrix handle with port index zero.
+    /// @param gain Finite linear gain target.
     void set_gain(NodeId matrix, float gain);
     /// @brief Set a mixer's mute flag for the given input port.
+    /// @param mixer_port Handle selecting the mixer input.
+    /// @param muted True to mute the input.
     void set_muted(NodeId mixer_port, bool muted);
     /// @brief Set a mixer's high-priority flag for the given input port.
+    /// @param mixer_port Handle selecting the mixer input.
+    /// @param high True to give the input high priority.
     void set_high_priority(NodeId mixer_port, bool high);
 
     /// @brief Describe the configured graph as JSON with live backend metrics and committed execution order.
-    /// @return The JSON snapshot.
     std::string dump_json() const;
 
   private:
@@ -8185,20 +8245,22 @@ class RetCode
         CANCELLED,    ///< Blocking I/O operation was cancelled
         TIMEOUT,      ///< Async I/O operation timed out
 
-        // Non-error status
         OK = 0,       ///< Success
         NOACTION = 1  ///< Idempotent operation performed no action
     };
 
+    /// @brief Store a status code, defaulting to OK.
     constexpr RetCode(Code code = OK) noexcept : code_(code) {}
 
     /// @brief Check whether the operation returned OK.
     constexpr explicit operator bool() const noexcept { return code_ == OK; }
+    /// @brief Return the stored status code.
     constexpr Code code() const noexcept { return code_; }
 
     friend constexpr bool operator==(RetCode lhs, RetCode rhs) noexcept { return lhs.code_ == rhs.code_; }
     friend constexpr bool operator!=(RetCode lhs, RetCode rhs) noexcept { return lhs.code_ != rhs.code_; }
 
+    /// @brief Borrow a static message describing the status.
     constexpr const char *what() const noexcept
     {
         switch (code_)
@@ -8237,10 +8299,14 @@ static_assert(sizeof(RetCode) == 4, "RetCode must remain a 4-byte value");
 class Error : public std::runtime_error
 {
   public:
+    /// @brief Construct an error with the default message for the given code.
     explicit Error(RetCode code) : std::runtime_error(code.what()), code_(code) {}
+    /// @brief Construct an error with a caller-supplied message copied into the exception.
     Error(RetCode code, const char *detail) : std::runtime_error(detail), code_(code) {}
+    /// @copydoc Error(RetCode, const char *)
     Error(RetCode code, const std::string &detail) : std::runtime_error(detail), code_(code) {}
 
+    /// @brief Return the failure code.
     RetCode::Code code() const noexcept { return code_.code(); }
 
   private:
@@ -8292,7 +8358,10 @@ struct PortSpec
     /// @brief Construct an empty placeholder with no bandwidth or channels.
     constexpr PortSpec() noexcept = default;
 
-    /// @brief Specify the bandwidth in Hz, channels per frame and sample format.
+    /// @brief Describe a fixed audio port layout.
+    /// @param bandwidth Sample rate in Hz.
+    /// @param channels Samples per frame, one per channel.
+    /// @param format Sample layout and encoding.
     constexpr PortSpec(BandWidth bandwidth, std::size_t channels, SampleFormat format) noexcept
         : channels(channels), bandwidth(bandwidth), format(format)
     {
@@ -8308,6 +8377,7 @@ struct PortSpec
     bool valid() const noexcept;
 
     /// @brief Return the maximum frame count in one block for buffer sizing.
+    /// @pre The port and block period are valid.
     std::size_t max_frames(BlockPeriod period) const noexcept
     {
         const auto units = std::uint64_t{static_cast<std::uint32_t>(bandwidth)} * static_cast<std::uint32_t>(period);
@@ -8315,6 +8385,9 @@ struct PortSpec
     }
 
     /// @brief Return the actual frame count for a tick.
+    /// @param period Engine tick duration.
+    /// @param tick Zero-based engine tick.
+    /// @pre The port and block period are valid.
     std::size_t frames(BlockPeriod period, std::uint64_t tick) const noexcept
     {
         const auto units = std::uint64_t{static_cast<std::uint32_t>(bandwidth)} * static_cast<std::uint32_t>(period);
@@ -8326,16 +8399,19 @@ struct PortSpec
     }
 
     /// @brief Return the zero-based frame position at the start of a tick (fractional positions round up).
+    /// @param period Engine tick duration.
+    /// @param tick Zero-based engine tick.
+    /// @pre The port and block period are valid and the result fits in 64 bits.
     std::uint64_t frame_position(BlockPeriod period, std::uint64_t tick) const noexcept
     {
         const auto units = std::uint64_t{static_cast<std::uint32_t>(bandwidth)} * static_cast<std::uint32_t>(period);
-        // Split whole seconds from the remainder to avoid multiplying tick by the sample rate.
+        // Split ticks into groups of 1000 before converting the fractional frame count.
         return (tick / 1000) * units + ((tick % 1000) * units + 999) / 1000;
     }
 
-    std::size_t channels = 0;
-    BandWidth bandwidth = BandWidth::Unknown;
-    SampleFormat format{};
+    std::size_t channels = 0;                ///< Channel count, or zero for an empty specification.
+    BandWidth bandwidth = BandWidth::Unknown; ///< Sample rate.
+    SampleFormat format{};                  ///< Sample storage format.
 };
 
 /// @brief Exchange interleaved PCM with an AudioCenter callback endpoint.
@@ -8345,7 +8421,8 @@ struct PortSpec
 /// @param spec Fixed PCM specification declared at creation.
 /// @param user_data Opaque caller pointer supplied at creation.
 /// @note Each endpoint calls its callback on a dedicated backend worker thread.
-/// @note Buffers are borrowed for this call. Callbacks must return without throwing or calling AudioCenter control methods.
+/// @note The PCM buffers are valid only for the duration of the callback.
+/// @note Return without throwing or calling AudioCenter control methods.
 using AudioCallback = void (*)(const void *input, void *output, std::size_t frames, PortSpec spec, void *user_data);
 
 /// @brief Unified 64-bit node and port handle.
@@ -8355,12 +8432,12 @@ struct NodeId
 {
     static constexpr std::uint64_t port_mask = 0xFFFFu;
     static constexpr std::uint64_t max_node = 0xFFFFFFFFFFFFull;
-    static constexpr std::size_t invalid_port = static_cast<std::size_t>(port_mask);
+    static constexpr std::size_t invalid_port = static_cast<std::size_t>(port_mask); ///< Out-of-range port sentinel.
 
     std::uint64_t raw = 0;
 
     /// @brief Construct a handle from a 48-bit node identity and an optional port index.
-    /// @return An empty handle if the node identity is zero or exceeds 48 bits.
+    /// @return An empty handle if the node identity is zero or exceeds 48 bits. An out-of-range port selects invalid_port.
     static constexpr NodeId make(std::uint64_t node_id, std::size_t port_idx = 0) noexcept
     {
         if (node_id > max_node)
@@ -8368,12 +8445,17 @@ struct NodeId
         return NodeId{node_id << 16}[port_idx];
     }
 
+    /// @brief Check whether the handle contains a nonzero node identity.
     constexpr explicit operator bool() const noexcept { return node() != 0; }
+    /// @brief Return the node identity without the port index.
     constexpr std::uint64_t node() const noexcept { return raw >> 16; }
+    /// @brief Return the zero-based port index or invalid_port.
     constexpr std::size_t port() const noexcept { return static_cast<std::size_t>(raw & port_mask); }
+    /// @brief Return the handle for this node at port zero.
     constexpr NodeId base() const noexcept { return {raw & ~port_mask}; }
 
-    /// @brief Select a specific port on this node (e.g. mix[0], mix[1]).
+    /// @brief Select a port on this node.
+    /// @return An empty handle for an empty node or a handle with invalid_port for an out-of-range index.
     constexpr NodeId operator[](std::size_t port_idx) const noexcept
     {
         if (!*this)
@@ -8393,8 +8475,8 @@ static_assert(sizeof(NodeId) == 8, "NodeId must remain an 8-byte value");
 
 #endif // AEREBORN_AUDIO_TYPES_H
 
-===== diag/inspect.cpp =====
-#include "inspect.h"
+===== diag/graph_diagnostics.cpp =====
+#include "graph_diagnostics.h"
 
 #include "backend/wasapi_backend.h"
 #include "backend/wav_backend.h"
@@ -8733,11 +8815,11 @@ std::string dump_json(const Engine &engine, View<const ConfiguredNode> nodes, Vi
 
 } // namespace aereborn
 
-===== diag/inspect.h =====
-#ifndef AEREBORN_DIAG_INSPECT_H
-#define AEREBORN_DIAG_INSPECT_H
+===== diag/graph_diagnostics.h =====
+#ifndef AEREBORN_DIAG_GRAPH_DIAGNOSTICS_H
+#define AEREBORN_DIAG_GRAPH_DIAGNOSTICS_H
 
-#include "core/engine.h"
+#include "core/audio_engine.h"
 #include "backend/backend.h"
 #include <string>
 
@@ -8749,6 +8831,7 @@ namespace aereborn
 /// @note Metrics are sampled independently. WAV backends expose only the configured file name.
 std::string dump_json(const Engine &engine, View<const Backend *const> backends = {});
 
+/// @brief Hardware state borrowed for one diagnostic snapshot.
 struct DeviceStatus
 {
     const char *state = nullptr;
@@ -8756,6 +8839,7 @@ struct DeviceStatus
     const char *device = nullptr; ///< Borrowed active or last configured hardware name.
 };
 
+/// @brief Draft node metadata and a borrowed node for one diagnostic snapshot.
 struct ConfiguredNode
 {
     NodeId id;
@@ -8775,10 +8859,10 @@ std::string dump_json(const Engine &engine, View<const ConfiguredNode> nodes, Vi
 
 ===== app/audio_center.cpp =====
 #include "audio_interface.h"
-#include "backend/pull_sink.h"
-#include "backend/push_source.h"
-#include "backend/usr_capture.h"
-#include "backend/usr_playback.h"
+#include "backend/pull_playback.h"
+#include "backend/push_capture.h"
+#include "backend/callback_capture.h"
+#include "backend/callback_playback.h"
 #include "backend/wav_backend.h"
 #include "core/command_queue.h"
 #include "device_service.h"
@@ -9932,7 +10016,7 @@ class DeviceMonitor
 #include "device_service.h"
 #include "backend/backend.h"
 #include "device_monitor.h"
-#include "diag/inspect.h"
+#include "diag/graph_diagnostics.h"
 #include "graph_service.h"
 #include "plugins/endpoint.h"
 #if defined(AEREBORN_HAS_ALSA)
@@ -10597,7 +10681,7 @@ class DeviceService
 ===== app/graph_service.cpp =====
 #include "graph_service.h"
 #include "core/command_queue.h"
-#include "diag/inspect.h"
+#include "diag/graph_diagnostics.h"
 #include "plugins/convert.h"
 #include "plugins/matrix.h"
 #include "plugins/mixer.h"
@@ -10885,7 +10969,7 @@ std::string GraphService::dump_json()
 #ifndef AEREBORN_APP_GRAPH_SERVICE_H
 #define AEREBORN_APP_GRAPH_SERVICE_H
 
-#include "core/engine.h"
+#include "core/audio_engine.h"
 #include <map>
 #include <memory>
 #include <mutex>
@@ -10993,7 +11077,7 @@ class GraphService
 #include "player_service.h"
 #include "backend/wav_file.h"
 #include "core/command_queue.h"
-#include "core/resampler.h"
+#include "core/sinc_resampler.h"
 #include "graph_service.h"
 #include "plugins/player.h"
 #include <algorithm>

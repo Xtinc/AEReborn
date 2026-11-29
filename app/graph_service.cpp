@@ -1,6 +1,6 @@
 #include "graph_service.h"
 #include "core/command_queue.h"
-#include "diag/inspect.h"
+#include "diag/graph_diagnostics.h"
 #include "plugins/convert.h"
 #include "plugins/matrix.h"
 #include "plugins/mixer.h"
