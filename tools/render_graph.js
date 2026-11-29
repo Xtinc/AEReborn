@@ -119,7 +119,7 @@ function makeCard(node, backend, incoming, outgoing, styles, running, position) 
     const status = nodeStatus(node);
     const details = nodeDetails(node);
     if (details.length && node.type !== 'Convert' && node.type !== 'Matrix')
-        details[0] = backend ? `#${node.id} Graph ${details[0]}` : `#${node.id} [${details[0]}]`;
+        details[0] = `#${node.id} [${details[0]}]`;
     if (backend)
         details.push(...backendDetails(backend));
     const deviceError = node.device_status?.error;

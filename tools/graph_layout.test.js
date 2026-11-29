@@ -61,7 +61,7 @@ test('a bound backend supplies the endpoint title and visible diagnostics', asyn
     const svg = await render({version: 1, engine: reference.engine, nodes: [playback], connections: [], backends: [backend]});
     const card = svg.slice(svg.indexOf('id="node-13"'));
     const labels = [...card.matchAll(/<text\b[^>]*>([^<]*)<\/text>/g)].map(match => match[1]);
-    assert.deepEqual(labels, ['WasapiPlayback', '#13 Graph 48k/2ch/F32P', 'Device 44.1k/2ch/F32LE',
+    assert.deepEqual(labels, ['WasapiPlayback', '#13 [48k/2ch/F32P]', 'Device 44.1k/2ch/F32LE',
         'ASRC -43.57 ppm · FIR', 'Max batch 441f', 'State Stopped', 'Error DEVLOST', 'Device disconnected',
         'GetBuffer · HRESULT 0x88890004', 'Queue 1440/1920 (75%)', 'WAITING']);
     assert.doesNotMatch(svg, /external-backends|backend-link/);
