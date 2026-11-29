@@ -13,13 +13,8 @@ constexpr auto segment_number_width = std::numeric_limits<std::uint32_t>::digits
 
 } // namespace
 
-WavCapture::WavCapture(std::string path, bool loop)
-    : ActiveBackend(false), path_(std::move(path)), loop_(loop)
-{
-}
-
-WavCapture::WavCapture(std::string path, Repeat repeats)
-    : ActiveBackend(false), path_(std::move(path)), repeats_(repeats.count)
+WavCapture::WavCapture(std::string path, int repeat)
+    : ActiveBackend(false), path_(std::move(path)), repeat_(repeat)
 {
 }
 
@@ -44,7 +39,7 @@ Result<PortSpec> WavCapture::on_open(bool capture, PortSpec, std::chrono::micros
     if (!count)
         return count.ret_code();
 
-    repeats_left_ = repeats_;
+    repeats_left_ = repeat_;
     set_device_max_frames(count.value());
     return spec;
 }
@@ -56,30 +51,10 @@ void WavCapture::on_close() noexcept
 
 Result<std::size_t> WavCapture::on_read(OBBlock output) noexcept
 {
-    const auto spec = output.spec();
-    const auto width = spec.channels * sample_bytes(spec.format);
-    auto *dest = output.byte_view().data();
-    std::size_t frames = 0;
-    while (frames < output.frames())
-    {
-        if (file_.tell() == file_.frame_count())
-        {
-            if (!file_.frame_count() || (!loop_ && !repeats_left_))
-                break;
-            const auto code = file_.seek(0);
-            if (!code)
-                return code;
-            if (!loop_)
-                --repeats_left_;
-        }
-        const auto read = file_.read({dest + frames * width, spec, output.frames() - frames});
-        if (!read)
-            return read;
-        frames += read.value();
-    }
-    if (!frames)
+    const auto read = file_.read_looping(output, repeats_left_);
+    if (read && !read.value())
         return RetCode::EOS;
-    return frames;
+    return read;
 }
 
 WavPlayback::WavPlayback(std::string path, SampleFormat format)

@@ -31,6 +31,7 @@ class CommandQueue
     using Duration = std::chrono::milliseconds;
     using Task = std::function<void()>;
     using TimerId = std::uint64_t;
+    using WakeHandler = void (*)(void *);
 
     /// @brief Construct the queue and launch its worker thread.
     /// @note Thread creation exceptions propagate without leaving a running worker.
@@ -100,6 +101,17 @@ class CommandQueue
     /// @return True if queued, false if task is empty or the queue is stopping.
     /// @note Always queues even when called from the worker thread. May briefly lock or allocate.
     bool post(Task task);
+
+    /// @brief Install or clear the queue's allocation-free wake handler on its control thread.
+    /// @note The caller owns the context. The handler runs on the control thread and must not throw.
+    void set_wake_handler(WakeHandler handler, void *context) noexcept;
+
+    /// @brief Signal the wake handler once for pending work without allocating a command.
+    /// @note May briefly lock. Calls after shutdown begins are ignored.
+    void wake() noexcept;
+
+    /// @brief Set the handler's next one-shot deadline from the control thread. Max clears it.
+    void wake_at(Clock::time_point deadline) noexcept;
 
     /// @brief Schedule a one-shot delayed command on the worker thread.
     /// @param delay Delay before execution (negative values are clamped to zero).
@@ -195,6 +207,10 @@ class CommandQueue
     SyncTask *sync_head_ = nullptr;
     SyncTask *sync_tail_ = nullptr;
     std::vector<Timer> timers_;
+    WakeHandler wake_handler_ = nullptr;
+    void *wake_context_ = nullptr;
+    Clock::time_point wake_deadline_ = Clock::time_point::max();
+    bool wake_pending_ = false;
     Task on_stop_;
     TimerId next_timer_id_ = 1;
     bool stopping_ = false;

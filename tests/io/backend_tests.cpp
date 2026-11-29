@@ -186,6 +186,7 @@ void wav_seek_and_padding()
     TempWave files("wav-seek");
     const auto path = files.path();
     const auto invalid = files.path("-invalid.wav");
+    const auto empty = files.path("-empty.wav");
     const PortSpec spec(rate, 1, SampleFormat::S24_3LE);
     const std::uint8_t original[]{1, 2, 3, 4, 5, 6, 7, 8, 9}, middle[]{10, 11, 12};
     WavFile file;
@@ -213,6 +214,19 @@ void wav_seek_and_padding()
           "The reader returns the complete payload and then EOF");
     const std::uint8_t expected[]{1, 2, 3, 10, 11, 12, 7, 8, 9};
     check(std::equal(std::begin(readback), std::end(readback), std::begin(expected)), "Seeking updates exactly one frame");
+
+    auto repeat = -1;
+    std::uint8_t looped[12]{};
+    check(file.read_looping({looped, spec, 4}, repeat).value_or_throw() == 4 && repeat == -1 &&
+              std::equal(std::begin(expected), std::end(expected), looped) &&
+              std::equal(std::begin(expected), std::begin(expected) + 3, looped + 9),
+          "Infinite looping fills a batch across a pass boundary");
+    throw_if_error(file.close());
+    throw_if_error(file.open_write(empty, spec, WavFile::WriteMode::Exclusive));
+    throw_if_error(file.close());
+    throw_if_error(file.open_read(empty));
+    check(file.read_looping({looped, spec, 4}, repeat).value_or_throw() == 0 && repeat == -1,
+          "An empty WAV ends without seeking even with infinite repeats");
 }
 
 class CrossingRate

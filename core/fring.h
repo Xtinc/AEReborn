@@ -4,10 +4,34 @@
 #include "block.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
+#include <limits>
 
 namespace aereborn
 {
+/// @brief Size an endpoint ring for graph ticks and I/O batches with the given clock margin.
+/// @pre The port, periods, and nonzero effective clock are validated by the caller.
+inline std::size_t endpoint_ring_capacity(PortSpec spec, BlockPeriod period, std::chrono::microseconds io_period,
+                                          std::uint64_t drift_ppm)
+{
+    const auto rate = static_cast<std::uint32_t>(spec.bandwidth);
+    const auto us = static_cast<std::uint64_t>(io_period.count());
+    if (us > std::numeric_limits<std::uint64_t>::max() / rate)
+        throw Error(RetCode::TOOLARGE);
+
+    constexpr auto micros_per_second = 1000000u;
+    assert(drift_ppm < micros_per_second);
+    const auto effective_second = micros_per_second - drift_ppm;
+    const auto units = us * rate;
+    const auto io_frames = units / effective_second + (units % effective_second != 0);
+    const auto graph_frames = spec.max_frames(period);
+    const auto graph_margin = 4 * graph_frames;
+    if (io_frames > (std::numeric_limits<std::size_t>::max() - graph_margin) / 2)
+        throw Error(RetCode::TOOLARGE);
+    return static_cast<std::size_t>(std::max<std::uint64_t>(2 * graph_margin, 2 * io_frames + graph_margin));
+}
+
 /// @brief SPSC storage for planar float frames.
 /// @note Call write() from one producer and read() from one consumer.
 /// @note Prepare and clear with both sides stopped. Query fill from either owning side.

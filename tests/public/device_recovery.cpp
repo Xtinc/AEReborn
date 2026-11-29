@@ -1,4 +1,7 @@
 #include "audio_interface.h"
+#include "app/device_service.h"
+#include "app/graph_service.h"
+#include "tests/support/test_backend.h"
 #include "tests/support/test_common.h"
 
 #include <algorithm>
@@ -18,6 +21,167 @@ using namespace aereborn::test;
 using namespace std::chrono_literals;
 
 const DevConfig config{"", 0, BandWidth::Full, BlockPeriod::INR_05MS, 1};
+
+class SimulatedDevices
+{
+  public:
+    explicit SimulatedDevices(DeviceService::Timing timing)
+    {
+        queue.sync([&] {
+            graph = std::make_unique<GraphService>(queue, config.period);
+            devices = std::make_unique<DeviceService>(queue, open, this, timing);
+            devices->set_callback(report, this);
+        });
+    }
+
+    ~SimulatedDevices()
+    {
+        const auto shutdown = [this]() noexcept {
+            devices->shutdown();
+            graph.reset();
+            devices.reset();
+        };
+        queue.stop(std::cref(shutdown));
+    }
+
+    NodeId add(DevFlags flags)
+    {
+        auto named = config;
+        named.name = "simulated";
+        return devices->create_odev(*graph, named, flags);
+    }
+
+    void fail_worker(RetCode error)
+    {
+        check(current->wait_for_io(), "The worker reached the gated transfer");
+        current->io_result = error;
+        check(!current->run_batch(), "The gated failure terminates the worker");
+        wait_for([&] { return !current->running(); }, "Worker publishes Stopped before signalling");
+        current->stop(); // Ensure the signal has reached the queue while control is still busy.
+    }
+
+    void await_online(unsigned count)
+    {
+        wait_for([&] { return queue.sync([&] { return online >= count; }); }, "The control thread reports online");
+    }
+
+    CommandQueue queue;
+    std::unique_ptr<GraphService> graph;
+    std::unique_ptr<DeviceService> devices;
+    TestBackend *current = nullptr;
+    unsigned online = 0;
+    unsigned offline = 0;
+    unsigned attempts = 0;
+    RetCode last_offline;
+    bool available = true;
+    bool control_callbacks = true;
+
+  private:
+    static std::unique_ptr<ActiveBackend> open(void *context, const std::string &, const DevConfig &, DevFlags)
+    {
+        auto &fixture = *static_cast<SimulatedDevices *>(context);
+        ++fixture.attempts;
+        if (!fixture.available)
+            throw Error(RetCode::DEVLOST);
+        auto driver = std::make_unique<TestBackend>(PortSpec(BandWidth::Full, 1, SampleFormat::S16LE), 240);
+        driver->gated = true;
+        fixture.current = driver.get();
+        return driver;
+    }
+
+    static void report(NodeId, const char *, bool online, RetCode error, void *context) noexcept
+    {
+        auto &fixture = *static_cast<SimulatedDevices *>(context);
+        fixture.control_callbacks = fixture.control_callbacks && fixture.queue.on_thread();
+        if (online)
+            ++fixture.online;
+        else
+        {
+            ++fixture.offline;
+            fixture.last_offline = error;
+        }
+    }
+
+};
+
+void device_worker_notifications()
+{
+    SimulatedDevices fixture({30s, 30s});
+    for (const auto error : {RetCode::DEVLOST, RetCode::IOFAILED, RetCode::TIMEOUT})
+    {
+        const auto node = fixture.queue.sync([&] {
+            const auto id = fixture.add(DevFlags::NONE);
+            fixture.graph->start();
+            fixture.fail_worker(error);
+            return id;
+        });
+        wait_for([&] { return fixture.queue.sync([&] { return fixture.last_offline == error; }); },
+                 "The worker exit wakes control with its error");
+        fixture.queue.sync([&] {
+            fixture.graph->stop();
+            fixture.graph->remove(node);
+        });
+    }
+    fixture.queue.sync([&] {
+        check(fixture.online == 3 && fixture.offline == 3, "Exactly one callback per transition");
+        fixture.add(DevFlags::NONE);
+        fixture.graph->start();
+        fixture.fail_worker(RetCode::DEVLOST);
+        fixture.graph->stop();
+        fixture.graph->start();
+        fixture.queue.wake();
+        check(fixture.current->running(), "Restart installs a healthy stream before the old signal runs");
+    });
+    fixture.queue.sync([&] {
+        check(fixture.offline == 3 && fixture.online == 5 && fixture.control_callbacks,
+              "Stale exits and active stops do not report a fault on a healthy stream");
+        fixture.graph->stop();
+        fixture.add(DevFlags::NONE);
+        fixture.current->start_result = RetCode::IOFAILED;
+        expect_error(RetCode::IOFAILED, [&] { fixture.graph->start(); });
+        check(fixture.online == 5 && fixture.offline == 3, "A failed graph start publishes no device notifications");
+    });
+}
+
+void device_reopen_deadlines()
+{
+    {
+        SimulatedDevices fixture({35ms, 30s});
+        fixture.queue.sync([&] {
+            fixture.available = false;
+            fixture.add(DevFlags::RECOVERSOFT);
+            fixture.graph->start();
+        });
+        wait_for([&] { return fixture.queue.sync([&] { return fixture.attempts >= 3; }); },
+                 "Only a waiting device schedules retries");
+        fixture.queue.sync([&] { fixture.available = true; });
+        fixture.await_online(1);
+        const auto attempts = fixture.queue.sync([&] { return fixture.attempts; });
+        std::this_thread::sleep_for(100ms);
+        fixture.queue.sync([&] {
+            check(fixture.attempts == attempts, "A successful retry disarms the reconnect deadline");
+            fixture.graph->stop();
+        });
+    }
+    {
+        SimulatedDevices fixture({30s, 100ms});
+        fixture.queue.sync([&] {
+            fixture.add(DevFlags::RECOVERHARD);
+            fixture.graph->start();
+        });
+        wait_for([&] { return fixture.queue.sync([&] { return fixture.attempts >= 2; }); },
+                 "A hard recovery deadline reopens the online driver");
+        fixture.queue.sync([&] {
+            check(fixture.online == 1 && fixture.offline == 0, "Successful scheduled reopen is silent");
+            fixture.graph->stop();
+        });
+        const auto attempts = fixture.queue.sync([&] { return fixture.attempts; });
+        std::this_thread::sleep_for(150ms);
+        fixture.queue.sync([&] {
+            check(fixture.attempts == attempts, "Stopping cancels the next hard recovery deadline");
+        });
+    }
+}
 
 void device_parameters()
 {
@@ -291,6 +455,8 @@ int main(int argc, char **argv)
 {
     return run_tests(argc, argv, {{"device_parameters", device_parameters},
                                  {"device_usb_slots", device_usb_slots},
+                                 {"device_worker_notifications", device_worker_notifications},
+                                 {"device_reopen_deadlines", device_reopen_deadlines},
 #if defined(AEREBORN_HAS_ALSA)
                                  {"device_offline_recovery", device_offline_recovery},
                                  {"device_callback_registration", device_callback_registration},

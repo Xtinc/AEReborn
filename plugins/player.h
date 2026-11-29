@@ -1,20 +1,14 @@
 #ifndef AEREBORN_PLUGINS_PLAYER_H
 #define AEREBORN_PLUGINS_PLAYER_H
 
-#include "backend/wav_file.h"
 #include "core/fring.h"
 #include "core/graph.h"
-#include "core/resampler.h"
-#include <atomic>
+#include "core/graph_gate.h"
 #include <chrono>
 #include <deque>
-#include <string>
-#include <vector>
 
 namespace aereborn
 {
-
-class PlayerService;
 
 /// @brief Sum planar playback slots into normal (port 0) and high-priority (port 1) outputs.
 /// @note Each slot has one producer. Serialize slot lifecycle and diagnostics with prepare().
@@ -31,7 +25,7 @@ class Player final : public NodeT<0, 2>
     /// @copydoc Node::type_name
     const char *type_name() const noexcept override { return "Player"; }
     /// @copydoc Node::prepare
-    /// @note Changing the period requires a stopped render thread, closed slots, and a stopped binding if bound.
+    /// @note Changing the period requires a stopped render thread, closed slots, and no attached producer.
     void prepare(BlockPeriod period) override;
     /// @copydoc Node::process
     void process(const ProcessContext &context) noexcept override;
@@ -42,12 +36,10 @@ class Player final : public NodeT<0, 2>
         bool high_priority;
     };
 
-    /// @brief One WAV voice and its queue to the render thread.
+    /// @brief One producer's queue to the render thread.
     class Slot
     {
       public:
-        explicit Slot(const Player &player) noexcept : player(player) {}
-
         /// @brief Let the graph read buffered frames from a prepared, closed slot.
         void open(bool high_priority) noexcept;
         /// @brief Close the graph gate, wait for an in-flight read and clear the ring.
@@ -64,40 +56,10 @@ class Player final : public NodeT<0, 2>
 
       private:
         friend class Player;
-        friend class PlayerService;
-
-        enum class Phase { Idle, Priming, Playing, Draining };
-
         std::size_t read(OFBlock output, std::size_t &port) noexcept;
-        void prepare_stream(PortSpec source);
-        bool can_pump() const noexcept { return available() <= fill_cap - chunk_output; }
-        bool at_end() const noexcept { return !repeat && file.tell() == file.frame_count(); }
-        Result<std::size_t> read_frames() noexcept;
-        bool pump(const std::atomic<float> &default_gain) noexcept;
-        void finish_slice(bool finished) noexcept;
-        void reset_stream() noexcept;
 
-        const Player &player;
         FrameRing ring;
-        std::atomic<unsigned> gate{0};
-
-        // The service mutex protects phase. The render thread only uses the ring and gate.
-        Phase phase = Phase::Idle;
-        std::string path;
-        WavFile file;
-        bool high_priority = false;
-        int repeat = 0;
-        std::size_t tail_remaining = 0;
-        float requested_gain = -1.0f;
-        float applied_gain = 1.0f;
-        BandWidth cached_rate = BandWidth::Unknown;
-        SincResampler resampler;
-        std::vector<std::uint8_t> pcm;
-        Buffer input;
-        Buffer output;
-        std::size_t chunk_input = 0;
-        std::size_t chunk_output = 0;
-        std::size_t fill_cap = 0;
+        GraphGate gate;
     };
 
     PortSpec spec() const noexcept { return outputs()[0]; }
@@ -108,14 +70,18 @@ class Player final : public NodeT<0, 2>
     /// @copydoc slot(std::size_t)
     const Slot &slot(std::size_t index) const noexcept { return slots_[index]; }
 
-  private:
-    friend class PlayerService;
-
+    /// @brief Pin prepared slots for one producer binding on the control thread.
+    void attach_producer() noexcept;
+    /// @brief Release pinned slots on the control thread after stopping all producer writes.
+    void detach_producer() noexcept;
+    std::chrono::microseconds io_period() const noexcept { return io_period_; }
     std::size_t max_block_frames() const noexcept { return spec().max_frames(period_); }
 
+  private:
     const std::chrono::microseconds io_period_;
     const std::size_t voice_count_;
     BlockPeriod period_{};
+    bool producer_attached_ = false;
     std::deque<Slot> slots_;
     Buffer scratch_;
 };

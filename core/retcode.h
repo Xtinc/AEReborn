@@ -69,13 +69,20 @@ template <class T> class Result
 /// @brief Run a non-throwing cleanup when leaving scope unless dismissed.
 template <class Cleanup> class ScopeExit
 {
+    static_assert(std::is_nothrow_move_constructible<Cleanup>::value, "Cleanup must be nothrow movable");
+
   public:
-    explicit ScopeExit(Cleanup cleanup) noexcept(std::is_nothrow_move_constructible<Cleanup>::value)
-        : cleanup_(std::move(cleanup))
+    explicit ScopeExit(Cleanup cleanup) noexcept : cleanup_(std::move(cleanup))
     {
     }
     ScopeExit(const ScopeExit &) = delete;
     ScopeExit &operator=(const ScopeExit &) = delete;
+
+    /// @brief Transfer cleanup responsibility to this guard.
+    ScopeExit(ScopeExit &&other) noexcept : cleanup_(std::move(other.cleanup_)), active_(other.active_)
+    {
+        other.dismiss();
+    }
 
     ~ScopeExit()
     {
@@ -89,6 +96,15 @@ template <class Cleanup> class ScopeExit
     Cleanup cleanup_;
     bool active_ = true;
 };
+
+/// @brief Create a scope guard for a non-throwing cleanup.
+template <class Cleanup>
+auto make_scope_exit(Cleanup &&cleanup) noexcept(std::is_nothrow_constructible<
+                                                typename std::decay<Cleanup>::type, Cleanup &&>::value)
+    -> ScopeExit<typename std::decay<Cleanup>::type>
+{
+    return ScopeExit<typename std::decay<Cleanup>::type>(std::forward<Cleanup>(cleanup));
+}
 
 } // namespace aereborn
 

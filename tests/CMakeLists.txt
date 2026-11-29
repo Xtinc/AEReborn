@@ -30,7 +30,7 @@ foreach(case channel_map wav_routing_and_conversion live_control_and_cleanup con
     set_tests_properties(public.audio_center_${case} PROPERTIES LABELS public TIMEOUT 20)
 endforeach()
 
-set(device_tests device_parameters device_usb_slots)
+set(device_tests device_parameters device_usb_slots device_worker_notifications device_reopen_deadlines)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ALSA_FOUND)
     list(APPEND device_tests device_offline_recovery device_callback_registration device_manual_restart)
 endif()
@@ -54,7 +54,7 @@ aereborn_test_group(core engine_tests.cpp aereborn_test_plugins
     fractional_frames_and_ring_wrap)
 aereborn_test_group(core command_queue.cpp aereborn_test_plugins
     command_queue_sync_and_post command_queue_timers command_queue_stop_and_concurrency
-    command_queue_engine_control)
+    command_queue_engine_control scope_exit_move)
 aereborn_test_group(dsp plugin_tests.cpp aereborn::aereborn
     pcm_byte_values float_channel_bits matrix_and_mix_contracts matrix_and_mix_activity
     mixer_priority_limits mixer_priority_transitions mixer_priority_single_frame_and_reset
@@ -83,6 +83,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Windows" OR
 endif()
 aereborn_test_group(regression allocation_tests.cpp aereborn::aereborn
     commit_allocation_rollback backend_allocation_rollback command_queue_timer_allocation_rollback
-    channel_map_allocation_failure graph_service_binding_rollback graph_service_allocation_rollback graph_service_live_commit_failure
+    channel_map_allocation_failure passive_registry_allocation_rollback graph_service_binding_rollback
+    graph_service_allocation_rollback graph_service_live_commit_failure
     command_queue_sync_without_heap audio_center_stop_without_heap
     render_and_passive_io_without_heap active_workers_without_heap player_render_without_heap)

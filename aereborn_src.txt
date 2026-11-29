@@ -75,6 +75,7 @@ add_library(aereborn STATIC
     plugins/endpoint.cpp
     plugins/matrix.cpp
     plugins/mixer.cpp
+    plugins/player.cpp
     backend/backend.cpp
     backend/null_backend.cpp
     backend/pull_sink.cpp
@@ -89,6 +90,7 @@ add_library(aereborn STATIC
     app/device_monitor.cpp
     app/device_service.cpp
     app/graph_service.cpp
+    app/player_service.cpp
 )
 add_library(aereborn::aereborn ALIAS aereborn)
 
@@ -417,6 +419,33 @@ bool CommandQueue::post(Task task)
     return true;
 }
 
+void CommandQueue::set_wake_handler(WakeHandler handler, void *context) noexcept
+{
+    assert(on_thread() && (!handler || !wake_handler_));
+    const std::lock_guard<std::mutex> lock(mutex_);
+    wake_handler_ = handler;
+    wake_context_ = context;
+    wake_deadline_ = Clock::time_point::max();
+    wake_pending_ = false;
+}
+
+void CommandQueue::wake() noexcept
+{
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (stopping_ || !wake_handler_ || wake_pending_)
+            return;
+        wake_pending_ = true;
+    }
+    cv_.notify_one();
+}
+
+void CommandQueue::wake_at(Clock::time_point deadline) noexcept
+{
+    assert(on_thread() && wake_handler_);
+    wake_deadline_ = deadline;
+}
+
 void CommandQueue::submit_sync(SyncTask &task)
 {
     std::unique_lock<std::mutex> lock(mutex_);
@@ -532,8 +561,7 @@ void CommandQueue::run_batch(std::vector<Task> &batch, SyncTask *sync) noexcept
 void CommandQueue::run() noexcept
 {
     current_queue = this;
-    const auto clear_thread = []() noexcept { current_queue = nullptr; };
-    ScopeExit<decltype(clear_thread)> clear_guard(clear_thread);
+    auto clear_guard = make_scope_exit([]() noexcept { current_queue = nullptr; });
 
     std::vector<Task> batch;
     std::vector<Timer> dropped_timers;
@@ -544,6 +572,7 @@ void CommandQueue::run() noexcept
     {
         Timer due{};
         SyncTask *sync = nullptr;
+        bool wake_due = false;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             for (;;)
@@ -556,16 +585,32 @@ void CommandQueue::run() noexcept
                     break;
                 }
 
-                // Give a due timer a turn after each immediate batch.
-                const auto timer = !stopping_ && (after_batch || !has_commands) ? earliest_timer() : timers_.end();
-                if (timer != timers_.end() && timer->deadline <= Clock::now())
+                // Give ready deadlines and wake signals a turn after each immediate batch.
+                const auto service_ready = !stopping_ && (after_batch || !has_commands);
+                const auto timer = service_ready ? earliest_timer() : timers_.end();
+                const auto never = Clock::time_point::max();
+                const auto timer_deadline = timer == timers_.end() ? never : timer->deadline;
+                const auto deadline = std::min(timer_deadline, wake_deadline_);
+                if (service_ready && (wake_pending_ || deadline != never))
                 {
-                    due.id = timer->id;
-                    due.interval = timer->interval;
-                    due.task.swap(timer->task);
-                    if (due.interval == Duration::zero())
-                        erase_timer(timer);
-                    break;
+                    const auto now = Clock::now();
+                    const auto wake_deadline = wake_pending_ ? std::min(now, wake_deadline_) : wake_deadline_;
+                    if (wake_deadline <= now && wake_deadline < timer_deadline)
+                    {
+                        wake_pending_ = false;
+                        wake_deadline_ = never;
+                        wake_due = true;
+                        break;
+                    }
+                    if (timer != timers_.end() && timer_deadline <= now)
+                    {
+                        due.id = timer->id;
+                        due.interval = timer->interval;
+                        due.task.swap(timer->task);
+                        if (due.interval == Duration::zero())
+                            erase_timer(timer);
+                        break;
+                    }
                 }
 
                 if (has_commands)
@@ -576,13 +621,10 @@ void CommandQueue::run() noexcept
                     break;
                 }
 
-                if (timer == timers_.end())
+                if (deadline == never)
                     cv_.wait(lock);
                 else
-                {
-                    const auto deadline = timer->deadline;
                     cv_.wait_until(lock, deadline);
-                }
             }
         }
 
@@ -590,6 +632,13 @@ void CommandQueue::run() noexcept
         {
             run_batch(batch, sync);
             after_batch = true;
+            continue;
+        }
+
+        if (wake_due)
+        {
+            wake_handler_(wake_context_);
+            after_batch = false;
             continue;
         }
 
@@ -655,6 +704,7 @@ class CommandQueue
     using Duration = std::chrono::milliseconds;
     using Task = std::function<void()>;
     using TimerId = std::uint64_t;
+    using WakeHandler = void (*)(void *);
 
     /// @brief Construct the queue and launch its worker thread.
     /// @note Thread creation exceptions propagate without leaving a running worker.
@@ -724,6 +774,17 @@ class CommandQueue
     /// @return True if queued, false if task is empty or the queue is stopping.
     /// @note Always queues even when called from the worker thread. May briefly lock or allocate.
     bool post(Task task);
+
+    /// @brief Install or clear the queue's allocation-free wake handler on its control thread.
+    /// @note The caller owns the context. The handler runs on the control thread and must not throw.
+    void set_wake_handler(WakeHandler handler, void *context) noexcept;
+
+    /// @brief Signal the wake handler once for pending work without allocating a command.
+    /// @note May briefly lock. Calls after shutdown begins are ignored.
+    void wake() noexcept;
+
+    /// @brief Set the handler's next one-shot deadline from the control thread. Max clears it.
+    void wake_at(Clock::time_point deadline) noexcept;
 
     /// @brief Schedule a one-shot delayed command on the worker thread.
     /// @param delay Delay before execution (negative values are clamped to zero).
@@ -819,6 +880,10 @@ class CommandQueue
     SyncTask *sync_head_ = nullptr;
     SyncTask *sync_tail_ = nullptr;
     std::vector<Timer> timers_;
+    WakeHandler wake_handler_ = nullptr;
+    void *wake_context_ = nullptr;
+    Clock::time_point wake_deadline_ = Clock::time_point::max();
+    bool wake_pending_ = false;
     Task on_stop_;
     TimerId next_timer_id_ = 1;
     bool stopping_ = false;
@@ -1949,10 +2014,34 @@ class Engine
 #include "block.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
+#include <limits>
 
 namespace aereborn
 {
+/// @brief Size an endpoint ring for graph ticks and I/O batches with the given clock margin.
+/// @pre The port, periods, and nonzero effective clock are validated by the caller.
+inline std::size_t endpoint_ring_capacity(PortSpec spec, BlockPeriod period, std::chrono::microseconds io_period,
+                                          std::uint64_t drift_ppm)
+{
+    const auto rate = static_cast<std::uint32_t>(spec.bandwidth);
+    const auto us = static_cast<std::uint64_t>(io_period.count());
+    if (us > std::numeric_limits<std::uint64_t>::max() / rate)
+        throw Error(RetCode::TOOLARGE);
+
+    constexpr auto micros_per_second = 1000000u;
+    assert(drift_ppm < micros_per_second);
+    const auto effective_second = micros_per_second - drift_ppm;
+    const auto units = us * rate;
+    const auto io_frames = units / effective_second + (units % effective_second != 0);
+    const auto graph_frames = spec.max_frames(period);
+    const auto graph_margin = 4 * graph_frames;
+    if (io_frames > (std::numeric_limits<std::size_t>::max() - graph_margin) / 2)
+        throw Error(RetCode::TOOLARGE);
+    return static_cast<std::size_t>(std::max<std::uint64_t>(2 * graph_margin, 2 * io_frames + graph_margin));
+}
+
 /// @brief SPSC storage for planar float frames.
 /// @note Call write() from one producer and read() from one consumer.
 /// @note Prepare and clear with both sides stopped. Query fill from either owning side.
@@ -2150,6 +2239,91 @@ template <std::size_t I, std::size_t O> class NodeT : public Node
 } // namespace aereborn
 
 #endif // AEREBORN_CORE_GRAPH_H
+
+===== core/graph_gate.h =====
+#ifndef AEREBORN_CORE_GRAPH_GATE_H
+#define AEREBORN_CORE_GRAPH_GATE_H
+
+#include <atomic>
+#include <cassert>
+#include <thread>
+
+namespace aereborn
+{
+
+/// @brief Gate one render thread's access to a queue and publish optional metadata with it.
+class GraphGate
+{
+    static constexpr unsigned open_bit = 1;
+    static constexpr unsigned active_bit = 2;
+    static constexpr unsigned gate_bits = open_bit | active_bit;
+
+  public:
+    /// @brief Gate and metadata observed in one snapshot.
+    struct Status
+    {
+        bool open;
+        unsigned flags;
+    };
+
+    /// @brief Read the current gate and metadata.
+    Status status() const noexcept
+    {
+        const auto state = state_.load(std::memory_order_acquire);
+        return {(state & open_bit) != 0, state & ~gate_bits};
+    }
+    /// @brief Report an open gate or in-flight render access.
+    bool busy() const noexcept { return state_.load(std::memory_order_acquire) != 0; }
+
+    /// @brief Publish a prepared queue. Serialize open and close on the external side.
+    void open(unsigned flags = 0) noexcept
+    {
+        assert(!(flags & gate_bits) && !busy());
+        state_.store(open_bit | flags, std::memory_order_release);
+    }
+
+    /// @brief Prevent new access and wait for any in-flight render access outside the render thread.
+    void close() noexcept
+    {
+        state_.fetch_and(active_bit, std::memory_order_acq_rel);
+        while (state_.load(std::memory_order_acquire) & active_bit)
+            std::this_thread::yield();
+    }
+
+    /// @brief Borrow queue access on the render thread until leaving scope.
+    class Guard
+    {
+      public:
+        explicit Guard(GraphGate &gate) noexcept : gate_(gate)
+        {
+            auto state = gate_.state_.load(std::memory_order_relaxed);
+            if ((state & gate_bits) == open_bit &&
+                gate_.state_.compare_exchange_strong(state, state | active_bit, std::memory_order_acquire,
+                                                      std::memory_order_relaxed))
+                state_ = state;
+        }
+        Guard(const Guard &) = delete;
+        Guard &operator=(const Guard &) = delete;
+        ~Guard()
+        {
+            if (state_)
+                gate_.state_.fetch_and(~active_bit, std::memory_order_release);
+        }
+        explicit operator bool() const noexcept { return state_ != 0; }
+        unsigned flags() const noexcept { return state_ & ~gate_bits; }
+
+      private:
+        GraphGate &gate_;
+        unsigned state_ = 0;
+    };
+
+  private:
+    std::atomic<unsigned> state_{0};
+};
+
+} // namespace aereborn
+
+#endif
 
 ===== core/resampler.cpp =====
 #include "resampler.h"
@@ -2777,13 +2951,20 @@ template <class T> class Result
 /// @brief Run a non-throwing cleanup when leaving scope unless dismissed.
 template <class Cleanup> class ScopeExit
 {
+    static_assert(std::is_nothrow_move_constructible<Cleanup>::value, "Cleanup must be nothrow movable");
+
   public:
-    explicit ScopeExit(Cleanup cleanup) noexcept(std::is_nothrow_move_constructible<Cleanup>::value)
-        : cleanup_(std::move(cleanup))
+    explicit ScopeExit(Cleanup cleanup) noexcept : cleanup_(std::move(cleanup))
     {
     }
     ScopeExit(const ScopeExit &) = delete;
     ScopeExit &operator=(const ScopeExit &) = delete;
+
+    /// @brief Transfer cleanup responsibility to this guard.
+    ScopeExit(ScopeExit &&other) noexcept : cleanup_(std::move(other.cleanup_)), active_(other.active_)
+    {
+        other.dismiss();
+    }
 
     ~ScopeExit()
     {
@@ -2797,6 +2978,15 @@ template <class Cleanup> class ScopeExit
     Cleanup cleanup_;
     bool active_ = true;
 };
+
+/// @brief Create a scope guard for a non-throwing cleanup.
+template <class Cleanup>
+auto make_scope_exit(Cleanup &&cleanup) noexcept(std::is_nothrow_constructible<
+                                                typename std::decay<Cleanup>::type, Cleanup &&>::value)
+    -> ScopeExit<typename std::decay<Cleanup>::type>
+{
+    return ScopeExit<typename std::decay<Cleanup>::type>(std::forward<Cleanup>(cleanup));
+}
 
 } // namespace aereborn
 
@@ -3241,16 +3431,11 @@ class Convert final : public NodeT<1, 1>
 #include "endpoint.h"
 
 #include "core/resampler.h"
-#include <algorithm>
-#include <limits>
 
 namespace aereborn
 {
 namespace
 {
-constexpr unsigned graph_open = 1u;
-constexpr unsigned graph_active = 2u;
-
 PortSpec endpoint_spec(BandWidth rate, std::size_t channels, std::chrono::microseconds io_period)
 {
     const PortSpec spec(rate, channels, SampleFormat::F32P);
@@ -3268,42 +3453,8 @@ void prepare_ring(FrameRing &ring, PortSpec spec, BlockPeriod period, std::chron
         return;
     if (in_use)
         throw Error(RetCode::BUSY);
-    const auto graph_frames = spec.max_frames(period);
-    const auto rate = static_cast<std::uint32_t>(spec.bandwidth);
-    const auto us = static_cast<std::uint64_t>(io_period.count());
-    if (us > std::numeric_limits<std::uint64_t>::max() / rate)
-        throw Error(RetCode::TOOLARGE);
-    // Round up at the slowest allowed device clock to cover the largest logical batch.
-    constexpr auto effective_second = 1000000 - max_clock_drift_ppm;
-    const auto units = us * rate;
-    const auto device_frames = units / effective_second + (units % effective_second != 0);
-    const auto capacity = std::max<std::uint64_t>(8 * graph_frames, 2 * device_frames + 4 * graph_frames);
-    if (capacity > std::numeric_limits<std::size_t>::max())
-        throw Error(RetCode::TOOLARGE);
-    ring.prepare(spec.channels, static_cast<std::size_t>(capacity));
+    ring.prepare(spec.channels, endpoint_ring_capacity(spec, period, io_period, max_clock_drift_ppm));
     prepared_period = period;
-}
-
-bool enter_graph(std::atomic<unsigned> &state) noexcept
-{
-    auto expected = graph_open;
-    return state.compare_exchange_strong(expected, graph_open | graph_active, std::memory_order_acquire,
-                                         std::memory_order_relaxed);
-}
-
-void close_graph_gate(std::atomic<unsigned> &state) noexcept
-{
-    state.fetch_and(~graph_open, std::memory_order_acq_rel);
-    // Only the caller outside the graph waits, until the current queue access ends.
-    while (state.load(std::memory_order_acquire) & graph_active)
-    {
-    }
-}
-
-void open_graph_gate(std::atomic<unsigned> &state, std::atomic<bool> &primed, bool prefill) noexcept
-{
-    primed.store(!prefill, std::memory_order_relaxed);
-    state.store(graph_open, std::memory_order_release);
 }
 
 bool prefill_ready(const FrameRing &ring, std::atomic<bool> &primed, std::size_t target_frames) noexcept
@@ -3331,7 +3482,7 @@ void Capture::process(const ProcessContext &context) noexcept
 {
     const auto output = context.outputs[0].f32p_view();
     std::size_t frames = 0;
-    if (enter_graph(graph_state_))
+    if (GraphGate::Guard guard{gate_})
     {
         if (prefill_ready(ring_, primed_, target_frames()))
         {
@@ -3339,7 +3490,6 @@ void Capture::process(const ProcessContext &context) noexcept
             if (frames < output.frames())
                 underrun_frames_.fetch_add(output.frames() - frames, std::memory_order_relaxed);
         }
-        graph_state_.fetch_and(~graph_active, std::memory_order_release);
     }
     output.subblock(frames, output.frames() - frames).clear();
     context.set_output_active(0, frames != 0);
@@ -3347,18 +3497,19 @@ void Capture::process(const ProcessContext &context) noexcept
 
 bool Capture::online() const noexcept
 {
-    return (graph_state_.load(std::memory_order_acquire) & graph_open) != 0;
+    return gate_.status().open;
 }
 
 void Capture::open(bool prefill) noexcept
 {
     underrun_frames_.store(0, std::memory_order_relaxed);
-    open_graph_gate(graph_state_, primed_, prefill);
+    primed_.store(!prefill, std::memory_order_relaxed);
+    gate_.open();
 }
 
 void Capture::close() noexcept
 {
-    close_graph_gate(graph_state_);
+    gate_.close();
     ring_.clear();
     primed_.store(false, std::memory_order_release);
 }
@@ -3375,30 +3526,30 @@ void Playback::prepare(BlockPeriod period)
 
 void Playback::process(const ProcessContext &context) noexcept
 {
-    if (enter_graph(graph_state_))
+    if (GraphGate::Guard guard{gate_})
     {
         const auto input = context.inputs[0].f32p_view();
         const auto written = ring_.write(input);
         if (written < input.frames())
             overflow_frames_.fetch_add(input.frames() - written, std::memory_order_relaxed);
-        graph_state_.fetch_and(~graph_active, std::memory_order_release);
     }
 }
 
 bool Playback::online() const noexcept
 {
-    return (graph_state_.load(std::memory_order_acquire) & graph_open) != 0;
+    return gate_.status().open;
 }
 
 void Playback::open(bool prefill) noexcept
 {
     overflow_frames_.store(0, std::memory_order_relaxed);
-    open_graph_gate(graph_state_, primed_, prefill);
+    primed_.store(!prefill, std::memory_order_relaxed);
+    gate_.open();
 }
 
 void Playback::close_graph() noexcept
 {
-    close_graph_gate(graph_state_);
+    gate_.close();
 }
 
 void Playback::close() noexcept
@@ -3421,6 +3572,7 @@ std::size_t Playback::read(OFBlock output) noexcept
 
 #include "core/fring.h"
 #include "core/graph.h"
+#include "core/graph_gate.h"
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -3512,7 +3664,7 @@ class Capture final : public NodeT<0, 1>
     BlockPeriod period_{};
     FrameRing ring_;
     std::atomic<bool> backend_bound_{false};
-    std::atomic<unsigned> graph_state_{0};
+    GraphGate gate_;
     std::atomic<bool> primed_{false};
     std::atomic<std::size_t> underrun_frames_{0};
 };
@@ -3605,7 +3757,7 @@ class Playback final : public NodeT<1, 0>
     BlockPeriod period_{};
     FrameRing ring_;
     std::atomic<bool> backend_bound_{false};
-    std::atomic<unsigned> graph_state_{0};
+    GraphGate gate_;
     std::atomic<bool> primed_{false};
     std::atomic<std::size_t> overflow_frames_{0};
 };
@@ -4116,6 +4268,229 @@ class Mixer final : public Node
 };
 } // namespace aereborn
 #endif
+
+===== plugins/player.cpp =====
+#include "player.h"
+#include <cassert>
+#include <utility>
+
+namespace aereborn
+{
+namespace
+{
+constexpr unsigned graph_high = 4u;
+constexpr auto micros_per_second = 1000000u;
+
+std::size_t checked_voices(PortSpec spec, std::size_t voices, std::chrono::microseconds io_period)
+{
+    if (!spec.valid() || !voices)
+        throw Error(RetCode::EPARAM);
+    const auto rate = static_cast<std::uint32_t>(spec.bandwidth);
+    if (io_period.count() < (micros_per_second + rate - 1) / rate)
+        throw Error(RetCode::EPARAM);
+    if (voices > Player::max_voices)
+        throw Error(RetCode::TOOLARGE);
+    return voices;
+}
+
+} // namespace
+
+Player::Player(BandWidth bandwidth, std::size_t channels, std::size_t voices, std::chrono::microseconds io_period)
+    : NodeT({}, {PortSpec(bandwidth, channels, SampleFormat::F32P), PortSpec(bandwidth, channels, SampleFormat::F32P)}),
+      io_period_(io_period), voice_count_(checked_voices(spec(), voices, io_period))
+{
+}
+
+void Player::prepare(BlockPeriod period)
+{
+    if (!is_block_period(period))
+        throw Error(RetCode::EPARAM);
+    if (period == period_)
+        return;
+    if (producer_attached_)
+        throw Error(RetCode::BUSY);
+    for (const auto &slot : slots_)
+        if (slot.gate.busy())
+            throw Error(RetCode::BUSY);
+
+    const auto graph_frames = spec().max_frames(period);
+    const auto capacity = endpoint_ring_capacity(spec(), period, io_period_, 0);
+
+    std::deque<Slot> slots;
+    for (std::size_t i = 0; i < voice_count_; ++i)
+    {
+        slots.emplace_back();
+        slots.back().ring.prepare(spec().channels, capacity);
+    }
+    Buffer scratch;
+    scratch.resize(spec().channels, graph_frames);
+    slots_.swap(slots);
+    scratch_ = std::move(scratch);
+    period_ = period;
+}
+
+void Player::attach_producer() noexcept
+{
+    assert(capacity() && !producer_attached_);
+    producer_attached_ = true;
+}
+
+void Player::detach_producer() noexcept
+{
+    assert(producer_attached_);
+    producer_attached_ = false;
+}
+
+void Player::process(const ProcessContext &context) noexcept
+{
+    const OFBlock outputs[]{context.outputs[0].f32p_view(), context.outputs[1].f32p_view()};
+    bool emitted[2]{};
+    outputs[0].clear();
+    outputs[1].clear();
+    const auto scratch = scratch_.block(outputs[0].frames());
+    for (auto &slot : slots_)
+    {
+        std::size_t port = 0;
+        const auto frames = slot.read(scratch, port);
+        if (!frames)
+            continue;
+
+        const auto output = outputs[port];
+        for (std::size_t ch = 0; ch < output.channels(); ++ch)
+        {
+            auto *dst = output.channel(ch);
+            const auto *src = scratch.channel(ch);
+            for (std::size_t frame = 0; frame < frames; ++frame)
+                dst[frame] += src[frame];
+        }
+        emitted[port] = true;
+    }
+    context.set_output_active(0, emitted[0]);
+    context.set_output_active(1, emitted[1]);
+}
+
+std::size_t Player::Slot::read(OFBlock output, std::size_t &port) noexcept
+{
+    GraphGate::Guard guard(gate);
+    if (!guard)
+        return 0;
+    const auto frames = ring.read(output);
+    port = (guard.flags() & graph_high) ? 1 : 0;
+    return frames;
+}
+
+void Player::Slot::open(bool high_priority) noexcept
+{
+    assert(ring.capacity());
+    gate.open(high_priority ? graph_high : 0u);
+}
+
+void Player::Slot::close() noexcept
+{
+    gate.close();
+    ring.clear();
+}
+
+Player::SlotStatus Player::Slot::status() const noexcept
+{
+    const auto state = gate.status();
+    return {state.open, (state.flags & graph_high) != 0};
+}
+
+} // namespace aereborn
+
+===== plugins/player.h =====
+#ifndef AEREBORN_PLUGINS_PLAYER_H
+#define AEREBORN_PLUGINS_PLAYER_H
+
+#include "core/fring.h"
+#include "core/graph.h"
+#include "core/graph_gate.h"
+#include <chrono>
+#include <deque>
+
+namespace aereborn
+{
+
+/// @brief Sum planar playback slots into normal (port 0) and high-priority (port 1) outputs.
+/// @note Each slot has one producer. Serialize slot lifecycle and diagnostics with prepare().
+class Player final : public NodeT<0, 2>
+{
+  public:
+    static constexpr std::size_t default_voices = 6;
+    static constexpr std::size_t max_voices = 64;
+
+    /// @brief Create a player with at least one voice and an I/O budget of at least one frame.
+    Player(BandWidth bandwidth, std::size_t channels, std::size_t voices = default_voices,
+           std::chrono::microseconds io_period = std::chrono::milliseconds(10));
+
+    /// @copydoc Node::type_name
+    const char *type_name() const noexcept override { return "Player"; }
+    /// @copydoc Node::prepare
+    /// @note Changing the period requires a stopped render thread, closed slots, and no attached producer.
+    void prepare(BlockPeriod period) override;
+    /// @copydoc Node::process
+    void process(const ProcessContext &context) noexcept override;
+
+    struct SlotStatus
+    {
+        bool online;
+        bool high_priority;
+    };
+
+    /// @brief One producer's queue to the render thread.
+    class Slot
+    {
+      public:
+        /// @brief Let the graph read buffered frames from a prepared, closed slot.
+        void open(bool high_priority) noexcept;
+        /// @brief Close the graph gate, wait for an in-flight read and clear the ring.
+        /// @pre The slot is prepared and the producer has stopped writing. Call outside the render thread.
+        void close() noexcept;
+        /// @brief Buffer frames from the producer, including while the graph gate is closed.
+        std::size_t write(IFBlock input) noexcept { return ring.write(input); }
+        /// @brief Read occupancy from the producer or after it has stopped.
+        std::size_t available() const noexcept { return ring.available(); }
+        /// @brief Sample occupancy for diagnostics during render and refills.
+        bool estimate(std::size_t &frames) const noexcept { return ring.estimate(frames); }
+        /// @brief Read the graph gate and published priority together.
+        SlotStatus status() const noexcept;
+
+      private:
+        friend class Player;
+        std::size_t read(OFBlock output, std::size_t &port) noexcept;
+
+        FrameRing ring;
+        GraphGate gate;
+    };
+
+    PortSpec spec() const noexcept { return outputs()[0]; }
+    std::size_t voice_count() const noexcept { return voice_count_; }
+    std::size_t capacity() const noexcept { return slots_.empty() ? 0 : slots_.front().ring.capacity(); }
+    /// @brief Borrow a prepared slot by index until the next successful period change or destruction.
+    Slot &slot(std::size_t index) noexcept { return slots_[index]; }
+    /// @copydoc slot(std::size_t)
+    const Slot &slot(std::size_t index) const noexcept { return slots_[index]; }
+
+    /// @brief Pin prepared slots for one producer binding on the control thread.
+    void attach_producer() noexcept;
+    /// @brief Release pinned slots on the control thread after stopping all producer writes.
+    void detach_producer() noexcept;
+    std::chrono::microseconds io_period() const noexcept { return io_period_; }
+    std::size_t max_block_frames() const noexcept { return spec().max_frames(period_); }
+
+  private:
+    const std::chrono::microseconds io_period_;
+    const std::size_t voice_count_;
+    BlockPeriod period_{};
+    bool producer_attached_ = false;
+    std::deque<Slot> slots_;
+    Buffer scratch_;
+};
+
+} // namespace aereborn
+
+#endif // AEREBORN_PLUGINS_PLAYER_H
 
 ===== backend/alsa_backend.cpp =====
 #include "alsa_backend.h"
@@ -4823,12 +5198,11 @@ void ActiveBackend::bind(Playback &endpoint)
 template <class Endpoint> void ActiveBackend::bind_endpoint(Endpoint &endpoint)
 {
     claim(endpoint);
-    const auto cleanup = [this]() noexcept {
+    auto rollback = make_scope_exit([this]() noexcept {
         reset_workspace();
         on_close();
         release_endpoint();
-    };
-    ScopeExit<decltype(cleanup)> rollback(cleanup);
+    });
 
     const auto logical = endpoint.spec();
     const auto period = endpoint_period();
@@ -4855,6 +5229,13 @@ template <class Endpoint> void ActiveBackend::bind_endpoint(Endpoint &endpoint)
 bool ActiveBackend::running() const noexcept
 {
     return state() != State::Stopped;
+}
+
+void ActiveBackend::set_exit_signal(void (*signal)(void *), void *context) noexcept
+{
+    assert(!worker_.joinable());
+    exit_signal_ = signal;
+    exit_context_ = context;
 }
 
 float ActiveBackend::drift_ppm() const noexcept
@@ -5218,7 +5599,9 @@ void ActiveBackend::run() noexcept
     if (worker_state_.load(std::memory_order_acquire) == State::Stopping)
         error = {};
     go_offline(error);
-    worker_state_.store(State::Stopped, std::memory_order_release);
+    const auto previous = worker_state_.exchange(State::Stopped, std::memory_order_acq_rel);
+    if (previous == State::Running && exit_signal_)
+        exit_signal_(exit_context_);
 }
 
 } // namespace aereborn
@@ -5354,8 +5737,7 @@ class PassiveBackend : public Backend
     template <class Endpoint> void bind_pcm(Endpoint &endpoint, PortSpec device)
     {
         claim(endpoint);
-        const auto cleanup = [this]() noexcept { release(); };
-        ScopeExit<decltype(cleanup)> rollback(cleanup);
+        auto rollback = make_scope_exit([this]() noexcept { release(); });
 
         // Bound scratch size and the queue threshold for large endpoints.
         const auto period = std::min(endpoint_period(), std::chrono::microseconds(10000));
@@ -5405,6 +5787,11 @@ class ActiveBackend : public Backend
 
     /// @brief Read the current I/O worker state.
     State state() const noexcept { return worker_state_.load(std::memory_order_acquire); }
+
+    /// @brief Install a signal invoked by the I/O thread after it exits on its own.
+    /// @pre The worker has not started or has been joined. Keep context alive until it is joined.
+    /// @note The signal runs after publishing Stopped and must not throw or wait for the control thread.
+    void set_exit_signal(void (*signal)(void *), void *context) noexcept;
 
     /// @brief Report whether the worker follows an independent device clock with ASRC.
     bool is_async() const noexcept { return async_; }
@@ -5503,6 +5890,8 @@ class ActiveBackend : public Backend
     std::thread worker_;
     std::atomic<State> worker_state_{State::Stopped};
     std::atomic<RetCode> last_error_{RetCode{}};
+    void (*exit_signal_)(void *) = nullptr;
+    void *exit_context_ = nullptr;
 };
 
 } // namespace aereborn
@@ -6613,13 +7002,8 @@ constexpr auto segment_number_width = std::numeric_limits<std::uint32_t>::digits
 
 } // namespace
 
-WavCapture::WavCapture(std::string path, bool loop)
-    : ActiveBackend(false), path_(std::move(path)), loop_(loop)
-{
-}
-
-WavCapture::WavCapture(std::string path, Repeat repeats)
-    : ActiveBackend(false), path_(std::move(path)), repeats_(repeats.count)
+WavCapture::WavCapture(std::string path, int repeat)
+    : ActiveBackend(false), path_(std::move(path)), repeat_(repeat)
 {
 }
 
@@ -6644,7 +7028,7 @@ Result<PortSpec> WavCapture::on_open(bool capture, PortSpec, std::chrono::micros
     if (!count)
         return count.ret_code();
 
-    repeats_left_ = repeats_;
+    repeats_left_ = repeat_;
     set_device_max_frames(count.value());
     return spec;
 }
@@ -6656,30 +7040,10 @@ void WavCapture::on_close() noexcept
 
 Result<std::size_t> WavCapture::on_read(OBBlock output) noexcept
 {
-    const auto spec = output.spec();
-    const auto width = spec.channels * sample_bytes(spec.format);
-    auto *dest = output.byte_view().data();
-    std::size_t frames = 0;
-    while (frames < output.frames())
-    {
-        if (file_.tell() == file_.frame_count())
-        {
-            if (!file_.frame_count() || (!loop_ && !repeats_left_))
-                break;
-            const auto code = file_.seek(0);
-            if (!code)
-                return code;
-            if (!loop_)
-                --repeats_left_;
-        }
-        const auto read = file_.read({dest + frames * width, spec, output.frames() - frames});
-        if (!read)
-            return read;
-        frames += read.value();
-    }
-    if (!frames)
+    const auto read = file_.read_looping(output, repeats_left_);
+    if (read && !read.value())
         return RetCode::EOS;
-    return frames;
+    return read;
 }
 
 WavPlayback::WavPlayback(std::string path, SampleFormat format)
@@ -6834,16 +7198,8 @@ class WavCapture final : public ActiveBackend
     /// @brief Borrow the configured WAV input path.
     const std::string &path() const noexcept { return path_; }
 
-    /// @brief Number of additional passes after the first one.
-    struct Repeat
-    {
-        std::size_t count;
-    };
-
-    /// @brief Play once or loop indefinitely.
-    explicit WavCapture(std::string path, bool loop);
-    /// @brief Play once and then repeat the requested number of times.
-    explicit WavCapture(std::string path, Repeat repeats);
+    /// @brief Play once plus repeat additional passes, or loop indefinitely if repeat is negative.
+    explicit WavCapture(std::string path, int repeat = 0);
     ~WavCapture() override { unbind(); }
 
     /// @brief Open the input to obtain its PCM specification. The next bind reuses the reader.
@@ -6859,10 +7215,9 @@ class WavCapture final : public ActiveBackend
     Result<std::size_t> on_read(OBBlock output) noexcept override;
 
     std::string path_;
-    bool loop_ = false;
-    std::size_t repeats_ = 0;
+    const int repeat_;
     WavFile file_;
-    std::size_t repeats_left_ = 0;
+    int repeats_left_ = 0;
 };
 
 /// @brief Graph-clocked RIFF/WAVE sink supporting S16LE, S24_3LE, S32LE and F32LE.
@@ -7316,6 +7671,31 @@ Result<std::size_t> WavFile::read(OBBlock output) noexcept
     return frames;
 }
 
+Result<std::size_t> WavFile::read_looping(OBBlock output, int &repeat) noexcept
+{
+    const auto first = read(output);
+    if (!first || first.value() == output.frames() || !repeat || !frame_count_)
+        return first;
+
+    const auto spec = output.spec();
+    const auto width = spec.channels * sample_bytes(spec.format);
+    auto *destination = output.byte_view().data();
+    auto frames = first.value();
+    do
+    {
+        const auto code = seek(0);
+        if (!code)
+            return code;
+        if (repeat > 0)
+            --repeat;
+        const auto next = read({destination + frames * width, spec, output.frames() - frames});
+        if (!next)
+            return next;
+        frames += next.value();
+    } while (frames < output.frames() && repeat);
+    return frames;
+}
+
 RetCode WavFile::write(IBBlock input) noexcept
 {
     if (!writing_)
@@ -7388,6 +7768,9 @@ class WavFile
     RetCode seek(std::size_t frame) noexcept;
     /// @brief Read up to output.frames() frames, returning zero at EOF.
     Result<std::size_t> read(OBBlock output) noexcept;
+    /// @brief Read across EOF, decrementing positive extra passes. Negative repeat loops indefinitely.
+    /// @return Frames read, including zero for an empty file or exhausted passes.
+    Result<std::size_t> read_looping(OBBlock output, int &repeat) noexcept;
     /// @brief Write an interleaved block at the current frame position.
     RetCode write(IBBlock input) noexcept;
 
@@ -7424,6 +7807,7 @@ namespace aereborn
 class CommandQueue;
 class GraphService;
 class DeviceService;
+class PlayerService;
 
 /// @brief Hardware endpoint options. RECOVERSOFT, RECOVERHARD, and HOTPLUG are mutually exclusive.
 enum class DevFlags : std::uint32_t
@@ -7579,22 +7963,56 @@ class AudioCenter
 
     /// @brief Probe an existing WAV file and create a source for its sample rate and channels.
     /// @param repeat Zero plays once, a positive value adds passes, and a negative value loops.
-    /// @param io_period External I/O batch duration used for queue sizing.
     /// @return A valid node handle.
     /// @note Restarting resumes at the next frame to read. Recreate the node to rewind.
-    NodeId create_iwav(const std::string &path, int repeat = 0,
-                       std::chrono::microseconds io_period = std::chrono::milliseconds(10));
+    NodeId create_iwav(const std::string &path, int repeat = 0);
+
+    /// @brief Create an F32P WAV player with normal (port 0) and high-priority (port 1) outputs.
+    /// @param bandwidth Graph-side sample rate of both outputs.
+    /// @param channels Channel count of both outputs and of WAV files played on this node.
+    /// @param voices Maximum concurrent WAV files on this player, in [1, 64].
+    /// @param io_period Ring sizing budget, at least one frame at bandwidth.
+    /// @return A node handle. Use connect() to route either or both outputs before starting playback.
+    /// @throws Error RetCode::EPARAM for an invalid spec, zero voices or a sub-frame I/O period.
+    /// @throws Error RetCode::TOOLARGE if the voice count or ring capacity exceeds its limit.
+    NodeId create_player(BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2, std::size_t voices = 6,
+                         std::chrono::microseconds io_period = std::chrono::milliseconds(10));
+
+    /// @brief Schedule a WAV voice in the running graph without committing draft changes.
+    /// @param player Handle from create_player(), with port index zero.
+    /// @param path Readable WAV file with the same channel count as the player.
+    /// @param repeat Zero plays once, positive values add passes, and negative values loop indefinitely.
+    /// @param high_priority True routes to port 1, false to port 0. Configure downstream Mixer priority separately.
+    /// @param gain Finite linear gain. A negative value follows the gain set by set_player_gain().
+    /// @throws Error RetCode::EPORT, RetCode::ENODE or RetCode::ETYPE for an invalid player handle.
+    /// @throws Error RetCode::ESTATE unless the player is in the running plan.
+    /// @throws Error RetCode::IOFAILED or RetCode::INVFMT for an unreadable or incompatible WAV.
+    /// @throws Error RetCode::BUSY when the path is already playing on this player or all voices are occupied.
+    /// @throws Error RetCode::EPARAM for nonfinite gain, an empty path or a path containing NUL.
+    void play(NodeId player, const std::string &path, int repeat = 0, bool high_priority = false, float gain = -1.0f);
+
+    /// @brief Stop playback of path on the given player. No-op if the path is idle.
+    /// @throws Error RetCode::EPORT, RetCode::ENODE or RetCode::ETYPE for an invalid player handle.
+    void stop_play(NodeId player, const std::string &path);
+    /// @brief Stop all voices on this player. No-op if idle.
+    /// @throws Error RetCode::EPORT, RetCode::ENODE or RetCode::ETYPE for an invalid player handle.
+    void stop_play(NodeId player);
+    /// @brief Stop playback of path across all players. No-op if the path is idle.
+    void stop_play(const std::string &path);
+
+    /// @brief Set the global linear gain (initially 1) for voices that inherit it.
+    /// @note Playing voices ramp to the target over the next slice prepared by the reader.
+    /// @throws Error RetCode::EPARAM for negative or nonfinite gain.
+    void set_player_gain(float gain);
 
     /// @brief Create a WAV output and open its file without overwriting an existing file.
     /// @param spec WAV sample rate, channels, and one of S16LE, S24_3LE, S32LE, or F32LE.
     /// @param segment_duration Positive values select numbered files of this audio duration.
-    /// @param io_period External I/O batch duration used for queue sizing.
     /// @return A valid node handle.
     /// @throws Error RetCode::BUSY if the target single file already exists.
     /// @note Stop drains buffered audio. Removal and destruction finalize the open file.
     NodeId create_owav(const std::string &path, PortSpec spec = {BandWidth::Full, 2, SampleFormat::S16LE},
-                       std::chrono::seconds segment_duration = std::chrono::seconds(0),
-                       std::chrono::microseconds io_period = std::chrono::milliseconds(10));
+                       std::chrono::seconds segment_duration = std::chrono::seconds(0));
 
     /// @brief Create a callback source with an F32P graph output at spec's sample rate and channel count.
     /// @param spec Fixed interleaved PCM specification (S16LE, S24_3LE, S24LE, S32LE, or F32LE).
@@ -7683,7 +8101,7 @@ class AudioCenter
     /// @brief Commit pending edits, start the backends in the plan, and start the clock.
     void start();
     /// @brief Stop the backends and clock. WAV and callback outputs drain and pull sinks discard queued audio.
-    /// @note WAV files stay open.
+    /// @note Player voices close their WAV files. Fixed WAV endpoints retain their open files.
     void stop() noexcept;
 
     /// @brief Stage a node pause or resume for the next commit. The handle must select port zero.
@@ -7703,6 +8121,7 @@ class AudioCenter
     std::unique_ptr<CommandQueue> commands_;
     std::unique_ptr<GraphService> graph_;
     std::unique_ptr<DeviceService> devices_;
+    std::unique_ptr<PlayerService> players_;
 };
 
 } // namespace aereborn
@@ -7981,6 +8400,7 @@ static_assert(sizeof(NodeId) == 8, "NodeId must remain an 8-byte value");
 #include "backend/wav_backend.h"
 #include "plugins/matrix.h"
 #include "plugins/mixer.h"
+#include "plugins/player.h"
 #include <cmath>
 #include <iomanip>
 #include <limits>
@@ -8135,6 +8555,26 @@ void write_json_node(std::ostream &out, const ConfiguredNode &entry, bool in_pla
                 << ",\"suppressed\":" << mixer->suppressed(i) << '}';
         }
         out << ']';
+    }
+    else if (const auto *player = dynamic_cast<const Player *>(&node))
+    {
+        out << ",\"player\":{\"capacity\":" << player->capacity() << ",\"slots\":[";
+        for (std::size_t i = 0; i < player->voice_count(); ++i)
+        {
+            if (i)
+                out << ',';
+            const auto &slot = player->slot(i);
+            const auto status = slot.status();
+            std::size_t frames = 0;
+            out << "{\"online\":" << status.online << ",\"high\":" << status.high_priority
+                << ",\"frames\":";
+            if (status.online && slot.estimate(frames))
+                out << frames;
+            else
+                out << "null";
+            out << '}';
+        }
+        out << "]}";
     }
     if (entry.device.state)
     {
@@ -8343,6 +8783,7 @@ std::string dump_json(const Engine &engine, View<const ConfiguredNode> nodes, Vi
 #include "core/command_queue.h"
 #include "device_service.h"
 #include "graph_service.h"
+#include "player_service.h"
 #include <cassert>
 #include <functional>
 #include <limits>
@@ -8353,6 +8794,8 @@ namespace aereborn
 {
 namespace
 {
+
+constexpr std::chrono::milliseconds wav_io_period{10};
 
 template <class Endpoint, class Driver> void bind_driver(Driver &driver, Node &node)
 {
@@ -8380,43 +8823,41 @@ struct PassiveBinding final : NodeBinding
 {
     // Constructing the driver validates the PCM spec before the frame limit is calculated.
     explicit PassiveBinding(PortSpec spec)
-        : driver(spec), max_frames_(std::numeric_limits<std::size_t>::max() / spec.channels / sample_bytes(spec.format))
+        : NodeBinding(true), driver_(spec),
+          max_frames_(std::numeric_limits<std::size_t>::max() / spec.channels / sample_bytes(spec.format))
     {
     }
 
-    void bind(Node &node) override { bind_driver<Endpoint>(driver, node); }
-    const Backend *backend() const noexcept override { return &driver; }
+    void bind(Node &node) override { bind_driver<Endpoint>(driver_, node); }
+    const Backend *backend() const noexcept override { return &driver_; }
+
+    template <class Byte> std::size_t transfer_pcm(Byte *data, std::size_t frames) noexcept
+    {
+        if (frames > max_frames_)
+            return 0;
+
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return driver_.transfer_pcm(data, frames);
+    }
 
     void start() override
     {
         const std::lock_guard<std::mutex> lock(mutex_);
-        driver.start();
+        driver_.start();
     }
-
     void stop() noexcept override
     {
         const std::lock_guard<std::mutex> lock(mutex_);
-        driver.stop();
+        driver_.stop();
     }
-
     void unbind() noexcept override
     {
         const std::lock_guard<std::mutex> lock(mutex_);
-        driver.unbind();
-    }
-
-    Driver driver;
-
-    template <class Byte> std::size_t transfer(Byte *data, std::size_t frames) noexcept
-    {
-        if (!data || !frames || frames > max_frames_)
-            return 0;
-
-        const std::lock_guard<std::mutex> lock(mutex_);
-        return driver.transfer_pcm(data, frames);
+        driver_.unbind();
     }
 
   private:
+    Driver driver_;
     std::mutex mutex_;
     const std::size_t max_frames_;
 };
@@ -8424,9 +8865,20 @@ struct PassiveBinding final : NodeBinding
 using PushBinding = PassiveBinding<Capture, PushSource>;
 using PullBinding = PassiveBinding<Playback, PullSink>;
 
-template <class Endpoint, class Binding>
+template <class Binding, class Byte>
+std::size_t transfer_pcm(GraphService &graph, NodeId node, Byte *data, std::size_t frames) noexcept
+{
+    if (!data || !frames)
+        return 0;
+    const auto binding = graph.find_transfer_binding(node);
+    if (auto *endpoint = dynamic_cast<Binding *>(binding.get()))
+        return endpoint->transfer_pcm(data, frames);
+    return 0;
+}
+
+template <class Endpoint>
 NodeId add_pcm_endpoint(GraphService &graph, PortSpec spec, std::chrono::microseconds io_period,
-                        std::shared_ptr<Binding> binding)
+                        std::shared_ptr<NodeBinding> binding)
 {
     // The binding validates bandwidth. Reject sub-frame periods before allocating the queue.
     constexpr auto micros_per_second = 1000000u;
@@ -8438,14 +8890,6 @@ NodeId add_pcm_endpoint(GraphService &graph, PortSpec spec, std::chrono::microse
     return graph.add_endpoint(std::move(endpoint), std::move(binding));
 }
 
-template <class Binding, class Byte>
-std::size_t transfer_pcm(GraphService &graph, NodeId node, Byte *data, std::size_t frames) noexcept
-{
-    const auto binding = graph.find_binding(node);
-    auto *endpoint = dynamic_cast<Binding *>(binding.get());
-    return endpoint ? endpoint->transfer(data, frames) : 0;
-}
-
 } // namespace
 
 AudioCenter::AudioCenter(BlockPeriod period)
@@ -8453,7 +8897,10 @@ AudioCenter::AudioCenter(BlockPeriod period)
 {
     commands_->sync([&] {
         auto graph = std::make_unique<GraphService>(*commands_, period);
-        devices_ = std::make_unique<DeviceService>(*commands_, *graph);
+        auto devices = std::make_unique<DeviceService>(*commands_);
+        auto players = std::make_unique<PlayerService>(*commands_);
+        devices_ = std::move(devices);
+        players_ = std::move(players);
         graph_ = std::move(graph);
     });
 }
@@ -8462,7 +8909,9 @@ AudioCenter::~AudioCenter() noexcept
 {
     const auto shutdown = [this]() noexcept {
         devices_->shutdown();
+        players_->shutdown();
         graph_.reset();
+        players_.reset();
         devices_.reset();
     };
     commands_->stop(std::cref(shutdown)); // stop() joins before the borrowed callable goes out of scope.
@@ -8470,12 +8919,12 @@ AudioCenter::~AudioCenter() noexcept
 
 NodeId AudioCenter::create_idev(const DevConfig &config, DevFlags flags)
 {
-    return commands_->sync([&] { return devices_->create_idev(config, flags); });
+    return commands_->sync([&] { return devices_->create_idev(*graph_, config, flags); });
 }
 
 NodeId AudioCenter::create_odev(const DevConfig &config, DevFlags flags)
 {
-    return commands_->sync([&] { return devices_->create_odev(config, flags); });
+    return commands_->sync([&] { return devices_->create_odev(*graph_, config, flags); });
 }
 
 void AudioCenter::set_device_callback(DeviceNotifyCallback callback, void *user_data)
@@ -8483,26 +8932,55 @@ void AudioCenter::set_device_callback(DeviceNotifyCallback callback, void *user_
     commands_->sync([&] { devices_->set_callback(callback, user_data); });
 }
 
-NodeId AudioCenter::create_iwav(const std::string &path, int repeat, std::chrono::microseconds io_period)
+NodeId AudioCenter::create_player(BandWidth bandwidth, std::size_t channels, std::size_t voices,
+                                  std::chrono::microseconds io_period)
+{
+    return commands_->sync([&] { return players_->create_player(*graph_, bandwidth, channels, voices, io_period); });
+}
+
+void AudioCenter::play(NodeId player, const std::string &path, int repeat, bool high_priority, float gain)
+{
+    commands_->sync([&] { players_->play(*graph_, player, path, repeat, high_priority, gain); });
+}
+
+void AudioCenter::stop_play(NodeId player, const std::string &path)
+{
+    commands_->sync([&] { players_->stop_play(*graph_, player, path); });
+}
+
+void AudioCenter::stop_play(NodeId player)
+{
+    commands_->sync([&] { players_->stop_play(*graph_, player); });
+}
+
+void AudioCenter::stop_play(const std::string &path)
+{
+    commands_->sync([&] { players_->stop_play(path); });
+}
+
+void AudioCenter::set_player_gain(float gain)
+{
+    commands_->sync([&] { players_->set_gain(gain); });
+}
+
+NodeId AudioCenter::create_iwav(const std::string &path, int repeat)
 {
     return commands_->sync([&] {
         using Binding = ActiveBinding<Capture, WavCapture>;
-        auto binding = repeat > 0 ? std::make_shared<Binding>(path, WavCapture::Repeat{static_cast<std::size_t>(repeat)})
-                                  : std::make_shared<Binding>(path, repeat < 0);
+        auto binding = std::make_shared<Binding>(path, repeat);
         const auto spec = binding->driver.probe().value_or_throw();
-        auto endpoint = std::make_unique<Capture>(spec.bandwidth, spec.channels, io_period);
+        auto endpoint = std::make_unique<Capture>(spec.bandwidth, spec.channels, wav_io_period);
         return graph_->add_endpoint(std::move(endpoint), std::move(binding));
     });
 }
 
-NodeId AudioCenter::create_owav(const std::string &path, PortSpec spec, std::chrono::seconds segment_duration,
-                               std::chrono::microseconds io_period)
+NodeId AudioCenter::create_owav(const std::string &path, PortSpec spec, std::chrono::seconds segment_duration)
 {
     return commands_->sync([&] {
         if (!spec.valid())
             throw Error(RetCode::EPARAM);
         throw_if_error(WavFile::max_write_frames(spec).ret_code());
-        auto endpoint = std::make_unique<Playback>(spec.bandwidth, spec.channels, io_period);
+        auto endpoint = std::make_unique<Playback>(spec.bandwidth, spec.channels, wav_io_period);
         auto binding = std::make_shared<ActiveBinding<Playback, WavPlayback>>(path, spec.format, segment_duration,
                                                                              WavFile::WriteMode::Exclusive);
         return graph_->add_endpoint(std::move(endpoint), std::move(binding));
@@ -8609,18 +9087,12 @@ void AudioCenter::remove(NodeId node)
 
 void AudioCenter::commit()
 {
-    commands_->sync([&] {
-        graph_->commit();
-        devices_->publish_starts();
-    });
+    commands_->sync([&] { graph_->commit(); });
 }
 
 void AudioCenter::start()
 {
-    commands_->sync([&] {
-        graph_->start();
-        devices_->publish_starts();
-    });
+    commands_->sync([&] { graph_->start(); });
 }
 
 void AudioCenter::stop() noexcept
@@ -8823,6 +9295,7 @@ float *ChannelMap::output_row(std::size_t to)
 
 ===== app/device_monitor.cpp =====
 #include "device_monitor.h"
+#include "core/command_queue.h"
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -8831,6 +9304,7 @@ float *ChannelMap::output_row(std::size_t to)
 #include <unistd.h>
 #include <cerrno>
 #if defined(AEREBORN_HAS_UDEV)
+#include "backend/alsa_backend.h"
 #include <libudev.h>
 #include <poll.h>
 #include <sys/eventfd.h>
@@ -8858,6 +9332,118 @@ float *ChannelMap::output_row(std::size_t to)
 
 namespace aereborn
 {
+
+struct DeviceMonitor::Events
+{
+    Events(CommandQueue &commands, EventSink sink) : commands(commands), sink(std::move(sink)) {}
+
+    ~Events()
+    {
+#if defined(AEREBORN_HAS_UDEV)
+        for (const auto &entry : pending)
+            commands.cancel(entry.second.timer);
+#endif
+    }
+
+    void receive(RawDeviceEvent event) noexcept
+    {
+#if WINDOWS_OS_ENVIRONMENT
+        if (event.action == RawDeviceAction::Added && !classify_added(event))
+            return;
+#elif defined(AEREBORN_HAS_UDEV)
+        if (event.action == RawDeviceAction::Added || event.action == RawDeviceAction::Changed)
+        {
+            debounce(std::move(event));
+            return;
+        }
+        if (event.action == RawDeviceAction::Removed)
+        {
+            const auto entry = pending.find(event.device_id);
+            if (entry != pending.end())
+            {
+                commands.cancel(entry->second.timer);
+                pending.erase(entry);
+            }
+        }
+#endif
+        sink(std::move(event));
+    }
+
+    CommandQueue &commands;
+    EventSink sink;
+
+#if WINDOWS_OS_ENVIRONMENT
+    static bool classify_added(RawDeviceEvent &event) noexcept;
+#elif defined(AEREBORN_HAS_UDEV)
+    struct Arrival
+    {
+        CommandQueue::TimerId timer = 0;
+        RawDeviceAction action;
+    };
+
+    void debounce(RawDeviceEvent event) noexcept
+    try
+    {
+        const auto entry = pending.emplace(event.device_id, Arrival{0, event.action}).first;
+        if (entry->second.action == RawDeviceAction::Added)
+            event.action = RawDeviceAction::Added;
+        const auto action = event.action;
+        auto rollback = make_scope_exit([&]() noexcept {
+            if (!entry->second.timer)
+                pending.erase(entry);
+        });
+        // These timers and their cancellation run on the same control thread.
+        const auto timer = commands.post_after(
+            std::chrono::milliseconds(200), [this, event = std::move(event)]() mutable noexcept {
+                arrive(std::move(event));
+            });
+        if (timer)
+        {
+            commands.cancel(entry->second.timer);
+            entry->second = {timer, action};
+            rollback.dismiss();
+        }
+    }
+    catch (...)
+    {
+        // Keep a previous debounce timer if its replacement could not be scheduled.
+    }
+
+    void arrive(RawDeviceEvent event) noexcept
+    {
+        pending.erase(event.device_id);
+        const auto directions = AlsaBackend::probe_directions(event.device_id);
+        if (!directions.capture && !directions.playback)
+            return;
+        if (!directions.capture)
+            event.direction = RawDeviceDirection::Playback;
+        else if (!directions.playback)
+            event.direction = RawDeviceDirection::Capture;
+        sink(std::move(event));
+    }
+
+    std::map<std::string, Arrival> pending;
+#endif
+};
+
+bool DeviceMonitor::start(CommandQueue &commands, EventSink sink)
+{
+    auto events = std::make_shared<Events>(commands, std::move(sink));
+    if (!subscribe([&commands, owner = std::weak_ptr<Events>(events)](RawDeviceEvent event) {
+            commands.post([owner, event = std::move(event)]() mutable noexcept {
+                if (const auto events = owner.lock())
+                    events->receive(std::move(event));
+            });
+        }))
+        return false;
+    events_ = std::move(events);
+    return true;
+}
+
+DeviceMonitor::~DeviceMonitor()
+{
+    stop_subscription();
+}
 
 #if LINUX_OS_ENVIRONMENT
 #if defined(AEREBORN_HAS_UDEV)
@@ -8974,7 +9560,7 @@ void listen_for_cards(udev_monitor *monitor, CardIds &cards, int monitor_fd, int
 
 } // namespace
 
-bool DeviceMonitor::start(EventSink sink)
+bool DeviceMonitor::subscribe(EventSink sink)
 {
     // The monitor borrows its context. Keep both alive on the listener thread.
     struct Subscription
@@ -9006,10 +9592,10 @@ bool DeviceMonitor::start(EventSink sink)
     return true;
 }
 #else
-bool DeviceMonitor::start(EventSink) { return false; }
+bool DeviceMonitor::subscribe(EventSink) { return false; }
 #endif
 
-DeviceMonitor::~DeviceMonitor()
+void DeviceMonitor::stop_subscription() noexcept
 {
     if (worker_.joinable())
     {
@@ -9196,7 +9782,7 @@ class NotificationClient final : public IMMNotificationClient
 
 } // namespace
 
-DeviceMonitor::~DeviceMonitor()
+void DeviceMonitor::stop_subscription() noexcept
 {
     if (worker_.joinable())
     {
@@ -9207,7 +9793,7 @@ DeviceMonitor::~DeviceMonitor()
         CloseHandle(wake_event_);
 }
 
-bool DeviceMonitor::start(EventSink sink)
+bool DeviceMonitor::subscribe(EventSink sink)
 {
     wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!wake_event_)
@@ -9239,7 +9825,7 @@ bool DeviceMonitor::start(EventSink sink)
     return false;
 }
 
-bool DeviceMonitor::classify_added(RawDeviceEvent &event) noexcept
+bool DeviceMonitor::Events::classify_added(RawDeviceEvent &event) noexcept
 try
 {
     const ComApartment apartment(COINIT_APARTMENTTHREADED);
@@ -9274,7 +9860,8 @@ catch (...)
 }
 #else
 
-DeviceMonitor::~DeviceMonitor() = default;
+bool DeviceMonitor::subscribe(EventSink) { return false; }
+void DeviceMonitor::stop_subscription() noexcept {}
 
 #endif
 
@@ -9286,6 +9873,7 @@ DeviceMonitor::~DeviceMonitor() = default;
 
 #include "audio_types.h"
 #include <functional>
+#include <memory>
 #include <string>
 #if LINUX_OS_ENVIRONMENT || WINDOWS_OS_ENVIRONMENT
 #include <thread>
@@ -9293,6 +9881,8 @@ DeviceMonitor::~DeviceMonitor() = default;
 
 namespace aereborn
 {
+
+class CommandQueue;
 
 enum class RawDeviceAction { Added, Changed, Removed, DefaultChanged };
 enum class RawDeviceDirection { Any, Capture, Playback };
@@ -9305,27 +9895,25 @@ struct RawDeviceEvent
     bool is_usb = false; // Set for USB arrivals only.
 };
 
-/// @brief Forward system audio device changes to a nonblocking sink.
-/// @note The sink runs on an OS callback or monitor thread. Destruction stops delivery on the owning thread.
+/// @brief Normalize system audio device events and deliver them on the control thread.
+/// @note Start and destroy on that same control thread.
 class DeviceMonitor
 {
   public:
     ~DeviceMonitor();
 
-#if LINUX_OS_ENVIRONMENT || WINDOWS_OS_ENVIRONMENT
     using EventSink = std::function<void(RawDeviceEvent)>;
 
     /// @brief Start listening. Return false if the OS monitor is unavailable.
     /// @pre Call at most once on the owning thread.
-    bool start(EventSink sink);
-#endif
-
-#if WINDOWS_OS_ENVIRONMENT
-    /// @brief Finish classifying an arrival on the control thread. Return false for stale arrivals.
-    static bool classify_added(RawDeviceEvent &event) noexcept;
-#endif
+    bool start(CommandQueue &commands, EventSink sink);
 
   private:
+    struct Events;
+    bool subscribe(EventSink sink);
+    void stop_subscription() noexcept;
+
+    std::shared_ptr<Events> events_;
 #if LINUX_OS_ENVIRONMENT
     int wake_fd_ = -1;
 #elif WINDOWS_OS_ENVIRONMENT
@@ -9342,6 +9930,7 @@ class DeviceMonitor
 
 ===== app/device_service.cpp =====
 #include "device_service.h"
+#include "backend/backend.h"
 #include "device_monitor.h"
 #include "diag/inspect.h"
 #include "graph_service.h"
@@ -9364,8 +9953,22 @@ namespace
 
 constexpr auto recovery_flags = DevFlags::RECOVERSOFT | DevFlags::RECOVERHARD;
 constexpr auto managed_flags = recovery_flags | DevFlags::HOTPLUG;
-constexpr auto health_interval = std::chrono::seconds(1);
-constexpr auto reset_interval = std::chrono::minutes(30);
+constexpr auto no_deadline = CommandQueue::Clock::time_point::max();
+
+#if defined(AEREBORN_HAS_ALSA) || WINDOWS_OS_ENVIRONMENT
+std::unique_ptr<ActiveBackend> make_driver(void *, const std::string &name, const DevConfig &config, DevFlags flags)
+{
+    const auto fail_on_timeout = (flags & (DevFlags::RECOVERSOFT | DevFlags::HOTPLUG)) == DevFlags::NONE;
+#if defined(AEREBORN_HAS_ALSA)
+    return std::make_unique<AlsaBackend>(name, config.device, !has_flag(flags, DevFlags::MEMCPY), fail_on_timeout);
+#else
+    (void)config;
+    return std::make_unique<WasapiBackend>(name, fail_on_timeout);
+#endif
+}
+#else
+constexpr DeviceService::DriverFactory make_driver = nullptr;
+#endif
 
 bool device_unavailable(RetCode code) noexcept
 {
@@ -9423,7 +10026,9 @@ struct DeviceService::DeviceBinding final : NodeBinding
     bool managed() const noexcept { return (flags_ & managed_flags) != DevFlags::NONE; }
     bool is_capture() const noexcept { return capture_ != nullptr; }
     bool online() const noexcept { return status_ == Status::Online; }
+    bool waiting_to_retry() const noexcept { return status_ == Status::Waiting && recovers(); }
     bool uses_default() const noexcept { return config_.name.empty() || config_.name == "default"; }
+    Clock::time_point reset_deadline() const noexcept { return online() ? reset_at_ : no_deadline; }
 
     DeviceStatus device_status() const noexcept override
     {
@@ -9444,24 +10049,18 @@ struct DeviceService::DeviceBinding final : NodeBinding
             status_ = Status::Waiting;
         else
             start_driver(hotplug() ? target_device_ : config_.name);
-        if (needs_poll())
-            service_.ensure_poll();
-        started_ = online();
+        service_.schedule();
     }
 
-    void publish_start() noexcept
+    void on_started() noexcept override
     {
-        if (started_)
-        {
-            started_ = false;
+        if (online())
             notify(true);
-        }
     }
 
     void stop() noexcept override
     {
         status_ = Status::Stopped;
-        started_ = false;
         if (driver_)
         {
             driver_->stop();
@@ -9471,6 +10070,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
             if (!error || hotplug() || uses_default())
                 driver_.reset();
         }
+        service_.schedule();
     }
 
     void unbind() noexcept override
@@ -9479,26 +10079,20 @@ struct DeviceService::DeviceBinding final : NodeBinding
         {
             service_.devices_.erase(id_);
             id_ = {};
+            service_.schedule();
         }
         driver_.reset();
         capture_ = nullptr;
         playback_ = nullptr;
     }
 
-    bool needs_poll() const noexcept
+    void service(Clock::time_point now, bool retry_due) noexcept
     {
         if (online())
-            return managed() || service_.notify_cb_;
-        return status_ == Status::Waiting && recovers();
-    }
-
-    void poll(Clock::time_point now) noexcept
-    {
-        if (online() && needs_poll())
         {
             if (!driver_->running())
                 go_offline(worker_error());
-            else if (strict() && now >= reset_at_)
+            else if (now >= reset_at_)
             {
                 driver_.reset();
                 if (!start_driver(config_.name))
@@ -9506,7 +10100,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
                 return;
             }
         }
-        if (status_ == Status::Waiting && recovers())
+        if (retry_due && waiting_to_retry())
             retry(config_.name);
     }
 
@@ -9532,7 +10126,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     bool fixed_arrival(const RawDeviceEvent &event, bool check_claim)
     {
-        const auto waiting = status_ == Status::Waiting && recovers();
+        const auto waiting = waiting_to_retry();
         if (event.action == RawDeviceAction::DefaultChanged)
         {
             if (waiting && uses_default())
@@ -9582,7 +10176,6 @@ struct DeviceService::DeviceBinding final : NodeBinding
             return;
         }
 
-        service_.ensure_poll();
         const auto was_online = online();
         driver_.reset();
         if (start_driver(id, /*check_claim=*/false))
@@ -9612,22 +10205,20 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     void open_driver(std::string name, bool start)
     {
-#if defined(AEREBORN_HAS_ALSA) || WINDOWS_OS_ENVIRONMENT
-        const auto fail_on_timeout = (flags_ & (DevFlags::RECOVERSOFT | DevFlags::HOTPLUG)) == DevFlags::NONE;
-#if defined(AEREBORN_HAS_ALSA)
-        auto driver = std::make_unique<AlsaBackend>(name, config_.device, !has_flag(flags_, DevFlags::MEMCPY),
-                                                    fail_on_timeout);
-#else
-        auto driver = std::make_unique<WasapiBackend>(name, fail_on_timeout);
-#endif
+        auto driver = service_.factory_(service_.factory_context_, name, config_, flags_);
+        driver->set_exit_signal([](void *context) noexcept { static_cast<CommandQueue *>(context)->wake(); },
+                                &service_.commands_);
         if (capture_)
             driver->bind(*capture_);
         else
             driver->bind(*playback_);
 #if WINDOWS_OS_ENVIRONMENT
-        auto id = driver->endpoint_id();
-        if (!id.empty())
-            name = std::move(id);
+        if (const auto *wasapi = dynamic_cast<const WasapiBackend *>(driver.get()))
+        {
+            auto id = wasapi->endpoint_id();
+            if (!id.empty())
+                name = std::move(id);
+        }
 #endif
         if (start)
             driver->start();
@@ -9635,11 +10226,6 @@ struct DeviceService::DeviceBinding final : NodeBinding
             target_device_ = name;
         device_ = std::move(name);
         driver_ = std::move(driver);
-#else
-        (void)name;
-        (void)start;
-        throw Error(RetCode::IOFAILED);
-#endif
     }
 
     RetCode start_driver(const std::string &name, bool check_claim = true)
@@ -9653,7 +10239,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
             else
                 open_driver(name, /*start=*/true);
             if (strict())
-                reset_at_ = Clock::now() + reset_interval;
+                reset_at_ = Clock::now() + service_.timing_.reopen;
             last_error_ = {};
             status_ = Status::Online;
         }
@@ -9730,18 +10316,24 @@ struct DeviceService::DeviceBinding final : NodeBinding
     std::unique_ptr<ActiveBackend> driver_;
     RetCode last_error_;
     Status status_ = Status::Stopped;
-    bool started_ = false;
-    Clock::time_point reset_at_;
+    Clock::time_point reset_at_ = no_deadline;
 };
 
-DeviceService::DeviceService(CommandQueue &commands, GraphService &graph)
-    : commands_(commands), graph_(graph)
+DeviceService::DeviceService(CommandQueue &commands)
+    : DeviceService(commands, make_driver, nullptr, {std::chrono::seconds(1), std::chrono::minutes(30)})
 {
+}
+
+DeviceService::DeviceService(CommandQueue &commands, DriverFactory factory, void *context, Timing timing) noexcept
+    : commands_(commands), factory_(factory), factory_context_(context), timing_(timing)
+{
+    commands_.set_wake_handler([](void *owner) noexcept { static_cast<DeviceService *>(owner)->service_devices(); }, this);
 }
 
 DeviceService::~DeviceService()
 {
-    assert(devices_.empty() && !monitor_ && !poll_timer_ && pending_arrivals_.empty());
+    assert(devices_.empty() && !monitor_);
+    commands_.set_wake_handler(nullptr, nullptr);
 }
 
 void DeviceService::ensure_monitor()
@@ -9750,17 +10342,14 @@ void DeviceService::ensure_monitor()
         return;
 #if defined(AEREBORN_HAS_UDEV) || WINDOWS_OS_ENVIRONMENT
     auto monitor = std::make_unique<DeviceMonitor>();
-    if (monitor->start([this](RawDeviceEvent event) {
-            commands_.post([this, event = std::move(event)]() mutable noexcept {
-                receive_event(std::move(event));
-            });
-        }))
+    if (monitor->start(commands_, [this](const RawDeviceEvent &event) noexcept { route_event(event); }))
         monitor_ = std::move(monitor);
 #endif
     monitor_attempted_ = true;
 }
 
-template <class Endpoint> NodeId DeviceService::create_device(const DevConfig &config, DevFlags flags)
+template <class Endpoint> NodeId DeviceService::create_device(GraphService &graph, const DevConfig &config,
+                                                              DevFlags flags)
 {
     assert(commands_.on_thread());
     constexpr auto known_flags = managed_flags | DevFlags::MEMCPY;
@@ -9779,9 +10368,8 @@ template <class Endpoint> NodeId DeviceService::create_device(const DevConfig &c
             return entry.second->hotplug() && entry.second->is_capture() == capture;
         }))
         throw Error(RetCode::BUSY);
-#if !defined(AEREBORN_HAS_ALSA) && !WINDOWS_OS_ENVIRONMENT
-    throw Error(RetCode::IOFAILED);
-#endif
+    if (!factory_)
+        throw Error(RetCode::IOFAILED);
 
     if (mode != DevFlags::NONE)
         ensure_monitor();
@@ -9790,82 +10378,22 @@ template <class Endpoint> NodeId DeviceService::create_device(const DevConfig &c
 
     auto binding = std::make_shared<DeviceBinding>(*this, config, flags);
     auto *device = binding.get();
-    const auto id = graph_.add_endpoint(std::move(endpoint), std::move(binding));
-    const auto cleanup = [&]() noexcept { graph_.remove(id); };
-    ScopeExit<decltype(cleanup)> rollback(cleanup);
+    const auto id = graph.add_endpoint(std::move(endpoint), std::move(binding));
+    auto rollback = make_scope_exit([&]() noexcept { graph.remove(id); });
     devices_.emplace(id, device);
     device->attach(id);
     rollback.dismiss();
     return id;
 }
 
-NodeId DeviceService::create_idev(const DevConfig &config, DevFlags flags)
+NodeId DeviceService::create_idev(GraphService &graph, const DevConfig &config, DevFlags flags)
 {
-    return create_device<Capture>(config, flags);
+    return create_device<Capture>(graph, config, flags);
 }
 
-NodeId DeviceService::create_odev(const DevConfig &config, DevFlags flags)
+NodeId DeviceService::create_odev(GraphService &graph, const DevConfig &config, DevFlags flags)
 {
-    return create_device<Playback>(config, flags);
-}
-
-void DeviceService::receive_event(RawDeviceEvent event) noexcept
-{
-    assert(commands_.on_thread());
-    assert(!event.device_id.empty());
-    if (devices_.empty())
-        return;
-#if WINDOWS_OS_ENVIRONMENT
-    if (event.action == RawDeviceAction::Added && !DeviceMonitor::classify_added(event))
-        return;
-#elif defined(AEREBORN_HAS_UDEV)
-    if (event.action == RawDeviceAction::Added || event.action == RawDeviceAction::Changed)
-    {
-        constexpr auto delay = std::chrono::milliseconds(200);
-        try
-        {
-            auto pending = pending_arrivals_.lower_bound(event.device_id);
-            if (pending == pending_arrivals_.end() || pending->first != event.device_id)
-                pending = pending_arrivals_.emplace_hint(pending, event.device_id, PendingArrival{0, event.action});
-            if (pending->second.action == RawDeviceAction::Added)
-                event.action = RawDeviceAction::Added;
-            const auto action = event.action;
-            const auto cleanup = [&]() noexcept {
-                if (!pending->second.timer)
-                    pending_arrivals_.erase(pending);
-            };
-            ScopeExit<decltype(cleanup)> rollback(cleanup);
-            const auto timer = commands_.post_after(delay, [this, event = std::move(event)]() mutable {
-                pending_arrivals_.erase(event.device_id);
-                const auto directions = AlsaBackend::probe_directions(event.device_id);
-                if (!directions.capture && !directions.playback)
-                    return;
-                if (!directions.capture)
-                    event.direction = RawDeviceDirection::Playback;
-                else if (!directions.playback)
-                    event.direction = RawDeviceDirection::Capture;
-                route_event(event);
-            });
-            commands_.cancel(pending->second.timer);
-            pending->second = {timer, action};
-        }
-        catch (...)
-        {
-            // Keep a previous debounce timer if scheduling its replacement failed.
-        }
-        return;
-    }
-    if (event.action == RawDeviceAction::Removed)
-    {
-        const auto pending = pending_arrivals_.find(event.device_id);
-        if (pending != pending_arrivals_.end())
-        {
-            commands_.cancel(pending->second.timer);
-            pending_arrivals_.erase(pending);
-        }
-    }
-#endif
-    route_event(event);
+    return create_device<Playback>(graph, config, flags);
 }
 
 bool DeviceService::claimed_by_fixed(const std::string &name, bool capture) const
@@ -9878,6 +10406,8 @@ bool DeviceService::claimed_by_fixed(const std::string &name, bool capture) cons
 
 void DeviceService::route_event(const RawDeviceEvent &event) noexcept
 {
+    assert(commands_.on_thread() && !event.device_id.empty());
+    auto reschedule = make_scope_exit([this]() noexcept { schedule(); });
     const auto matches_direction = [&](const DeviceBinding &device) {
         return event.direction == RawDeviceDirection::Any ||
                event.direction == (device.is_capture() ? RawDeviceDirection::Capture : RawDeviceDirection::Playback);
@@ -9888,7 +10418,7 @@ void DeviceService::route_event(const RawDeviceEvent &event) noexcept
         for (const auto &entry : devices_)
         {
             auto &device = *entry.second;
-            // The health timer observes fixed streams without recovery when a callback is registered.
+            // The worker reports failures for fixed streams without recovery.
             if (device.managed() && matches_direction(device))
                 device.removed(event.device_id);
         }
@@ -9943,10 +10473,6 @@ void DeviceService::route_event(const RawDeviceEvent &event) noexcept
 void DeviceService::set_callback(DeviceNotifyCallback callback, void *user_data)
 {
     assert(commands_.on_thread());
-    if (callback && !poll_timer_ && std::any_of(devices_.begin(), devices_.end(), [](const auto &entry) {
-            return entry.second->online();
-        }))
-        ensure_poll();
     notify_cb_ = callback;
     notify_user_data_ = callback ? user_data : nullptr;
 }
@@ -9957,33 +10483,32 @@ void DeviceService::notify(NodeId node, const std::string &name, bool online, Re
         notify_cb_(node, name.c_str(), online, error, notify_user_data_);
 }
 
-void DeviceService::publish_starts() noexcept
+void DeviceService::schedule() noexcept
 {
+    auto next = no_deadline;
+    bool waiting = false;
     for (const auto &entry : devices_)
-        entry.second->publish_start();
+    {
+        const auto &device = *entry.second;
+        next = std::min(next, device.reset_deadline());
+        waiting = waiting || device.waiting_to_retry();
+    }
+    if (!waiting)
+        retry_at_ = no_deadline;
+    else if (retry_at_ == no_deadline)
+        retry_at_ = CommandQueue::Clock::now() + timing_.retry;
+    commands_.wake_at(std::min(next, retry_at_));
 }
 
-void DeviceService::ensure_poll()
-{
-    if (!poll_timer_)
-        poll_timer_ = commands_.post_every(health_interval, [this] { poll_devices(); });
-}
-
-void DeviceService::poll_devices() noexcept
+void DeviceService::service_devices() noexcept
 {
     const auto now = CommandQueue::Clock::now();
-    bool keep_polling = false;
+    const bool retry_due = now >= retry_at_;
+    if (retry_due)
+        retry_at_ = no_deadline;
     for (const auto &entry : devices_)
-    {
-        auto &device = *entry.second;
-        device.poll(now);
-        keep_polling = keep_polling || device.needs_poll();
-    }
-    if (!keep_polling)
-    {
-        commands_.cancel(poll_timer_);
-        poll_timer_ = 0;
-    }
+        entry.second->service(now, retry_due);
+    schedule();
 }
 
 void DeviceService::shutdown() noexcept
@@ -9991,9 +10516,6 @@ void DeviceService::shutdown() noexcept
     notify_cb_ = nullptr;
     notify_user_data_ = nullptr;
     monitor_.reset();
-    // CommandQueue has already discarded its timers before invoking the stop hook.
-    pending_arrivals_.clear();
-    poll_timer_ = 0;
 }
 
 } // namespace aereborn
@@ -10012,7 +10534,7 @@ namespace aereborn
 
 class DeviceMonitor;
 class GraphService;
-enum class RawDeviceAction;
+class ActiveBackend;
 struct RawDeviceEvent;
 
 /// @brief Manage hardware binding recovery and hotplug on the graph's control thread.
@@ -10020,15 +10542,25 @@ struct RawDeviceEvent;
 class DeviceService
 {
   public:
-    DeviceService(CommandQueue &commands, GraphService &graph);
+    /// @brief Create an unopened driver for the supplied selection or throw an Error.
+    using DriverFactory = std::unique_ptr<ActiveBackend> (*)(void *, const std::string &, const DevConfig &, DevFlags);
+    /// @brief Fixed reconnect and periodic reopen delays.
+    struct Timing
+    {
+        CommandQueue::Duration retry;
+        CommandQueue::Duration reopen;
+    };
+
+    explicit DeviceService(CommandQueue &commands);
+    /// @brief Use an internal driver provider and timing policy. Borrow its context until teardown.
+    /// @pre Construct and destroy on the command queue's control thread.
+    DeviceService(CommandQueue &commands, DriverFactory factory, void *context, Timing timing) noexcept;
     ~DeviceService();
 
-    NodeId create_idev(const DevConfig &config, DevFlags flags);
-    NodeId create_odev(const DevConfig &config, DevFlags flags);
+    NodeId create_idev(GraphService &graph, const DevConfig &config, DevFlags flags);
+    NodeId create_odev(GraphService &graph, const DevConfig &config, DevFlags flags);
 
     void set_callback(DeviceNotifyCallback callback, void *user_data);
-    /// @brief Publish hardware starts after a successful graph start or commit.
-    void publish_starts() noexcept;
 
     /// @brief Disable notifications and stop device event delivery.
     /// @pre The command queue is executing its stop hook.
@@ -10036,30 +10568,25 @@ class DeviceService
 
   private:
     struct DeviceBinding;
-    struct PendingArrival
-    {
-        CommandQueue::TimerId timer;
-        RawDeviceAction action;
-    };
-    template <class Endpoint> NodeId create_device(const DevConfig &config, DevFlags flags);
+    template <class Endpoint> NodeId create_device(GraphService &graph, const DevConfig &config, DevFlags flags);
 
     void ensure_monitor();
-    void receive_event(RawDeviceEvent event) noexcept;
     void route_event(const RawDeviceEvent &event) noexcept;
     bool claimed_by_fixed(const std::string &name, bool capture) const;
     void notify(NodeId node, const std::string &name, bool online, RetCode error) const noexcept;
 
-    void ensure_poll();
-    void poll_devices() noexcept;
+    void schedule() noexcept;
+    void service_devices() noexcept;
 
     CommandQueue &commands_;
-    GraphService &graph_;
+    const DriverFactory factory_;
+    void *const factory_context_;
+    const Timing timing_;
     std::unique_ptr<DeviceMonitor> monitor_;
     bool monitor_attempted_ = false;
-    std::map<std::string, PendingArrival> pending_arrivals_;
     DeviceNotifyCallback notify_cb_ = nullptr;
     void *notify_user_data_ = nullptr;
-    CommandQueue::TimerId poll_timer_ = 0;
+    CommandQueue::Clock::time_point retry_at_ = CommandQueue::Clock::time_point::max();
     std::map<NodeId, DeviceBinding *> devices_;
 };
 
@@ -10120,20 +10647,10 @@ NodeId GraphService::add_node(std::unique_ptr<Node> node)
 GraphService::NodeMap::iterator GraphService::insert_node(std::unique_ptr<Node> node)
 {
     const auto id = engine_.add_node(std::move(node));
-    const auto cleanup = [&]() noexcept { engine_.remove_node(id); };
-    ScopeExit<decltype(cleanup)> rollback(cleanup);
-    const std::lock_guard<std::mutex> lock(nodes_mutex_);
+    auto rollback = make_scope_exit([&]() noexcept { engine_.remove_node(id); });
     const auto entry = nodes_.emplace(id, nullptr).first;
     rollback.dismiss();
     return entry;
-}
-
-std::shared_ptr<NodeBinding> GraphService::detach_node(NodeMap::iterator entry)
-{
-    const std::lock_guard<std::mutex> lock(nodes_mutex_);
-    auto endpoint = std::move(entry->second);
-    nodes_.erase(entry);
-    return endpoint;
 }
 
 NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::shared_ptr<NodeBinding> binding)
@@ -10146,29 +10663,32 @@ NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::shared_pt
     // Reserve the table entry before bind() can create a file, then publish after binding.
     const auto entry = insert_node(std::move(endpoint));
     const auto id = entry->first;
-    const auto cleanup = [&]() noexcept {
+    auto rollback = make_scope_exit([&]() noexcept {
         binding->unbind();
-        detach_node(entry);
+        nodes_.erase(entry);
         engine_.remove_node(id);
-    };
-    ScopeExit<decltype(cleanup)> rollback(cleanup);
+    });
     binding->bind(node);
+    if (binding->caller_driven())
     {
-        const std::lock_guard<std::mutex> lock(nodes_mutex_);
-        entry->second = std::move(binding);
+        const std::lock_guard<std::mutex> lock(transfers_mutex_);
+        transfers_.emplace(id, binding);
     }
+    entry->second = std::move(binding);
     rollback.dismiss();
     return id;
 }
 
-std::shared_ptr<NodeBinding> GraphService::find_binding(NodeId node) noexcept
+std::shared_ptr<NodeBinding> GraphService::find_transfer_binding(NodeId node) noexcept
 {
-    if (node.port() != 0)
-        return nullptr;
+    const std::lock_guard<std::mutex> lock(transfers_mutex_);
+    const auto entry = transfers_.find(node);
+    return entry == transfers_.end() ? nullptr : entry->second;
+}
 
-    const std::lock_guard<std::mutex> lock(nodes_mutex_);
-    const auto entry = nodes_.find(node);
-    return entry == nodes_.end() ? nullptr : entry->second;
+NodeBinding *GraphService::binding(NodeId node)
+{
+    return find_node(node)->second.get();
 }
 
 NodeId GraphService::create_mixer(BandWidth bandwidth, std::size_t channels, std::size_t inputs)
@@ -10227,8 +10747,17 @@ void GraphService::disconnect(NodeId to)
 
 void GraphService::remove(NodeId node)
 {
-    if (const auto endpoint = detach_node(find_node(node)))
+    const auto entry = find_node(node);
+    if (const auto &endpoint = entry->second)
+    {
+        if (endpoint->caller_driven())
+        {
+            const std::lock_guard<std::mutex> lock(transfers_mutex_);
+            transfers_.erase(node);
+        }
         endpoint->unbind();
+    }
+    nodes_.erase(entry);
     engine_.remove_node(node);
 }
 
@@ -10260,8 +10789,7 @@ void GraphService::commit()
 
     const auto current = engine_.plan_nodes();
     const View<const NodeId> old_plan{previous.data(), previous.size()};
-    const auto cleanup = [this]() noexcept { stop(); };
-    ScopeExit<decltype(cleanup)> rollback(cleanup);
+    auto rollback = make_scope_exit([this]() noexcept { stop(); });
     for (auto it = previous.rbegin(); it != previous.rend(); ++it)
         if (auto *endpoint = find_endpoint(*it))
             if (!contains_node(current, *it))
@@ -10271,6 +10799,7 @@ void GraphService::commit()
             if (!contains_node(old_plan, id))
                 endpoint->start();
     rollback.dismiss();
+    notify_started(current, old_plan);
 }
 
 void GraphService::start()
@@ -10279,13 +10808,20 @@ void GraphService::start()
     if (engine_.state() == Engine::State::Running)
         throw Error(RetCode::BUSY);
     engine_.commit();
-    const auto cleanup = [this]() noexcept { stop(); };
-    ScopeExit<decltype(cleanup)> rollback(cleanup);
+    auto rollback = make_scope_exit([this]() noexcept { stop(); });
     for (const auto id : engine_.plan_nodes())
         if (auto *endpoint = find_endpoint(id))
             endpoint->start();
     engine_.start();
     rollback.dismiss();
+    notify_started(engine_.plan_nodes(), {});
+}
+
+void GraphService::notify_started(View<const NodeId> current, View<const NodeId> previous) noexcept
+{
+    for (const auto &entry : nodes_)
+        if (entry.second && contains_node(current, entry.first) && !contains_node(previous, entry.first))
+            entry.second->on_started();
 }
 
 void GraphService::stop() noexcept
@@ -10364,6 +10900,8 @@ struct DeviceStatus;
 
 struct NodeBinding
 {
+    /// @brief Enable caller-thread registration for a binding that serializes its own transfers and lifecycle.
+    explicit NodeBinding(bool caller_driven = false) noexcept : caller_driven_(caller_driven) {}
     virtual ~NodeBinding() = default;
     /// @brief Bind to the prepared graph endpoint on the control thread.
     /// @note The endpoint stays alive until unbind() finishes.
@@ -10375,15 +10913,22 @@ struct NodeBinding
     /// @brief Return hardware status for immediate diagnostics on the control thread.
     /// @note Borrowed strings stay valid until the next lifecycle or device event.
     virtual DeviceStatus device_status() const noexcept;
+    /// @brief Report whether to expose this binding through the caller-thread registry.
+    bool caller_driven() const noexcept { return caller_driven_; }
     virtual void start() = 0;
+    /// @brief Publish a start once the entire graph operation has succeeded.
+    virtual void on_started() noexcept {}
     virtual void stop() noexcept = 0;
     /// @brief Release any endpoint borrowed by this binding, including after a failed bind.
     /// @note Safe to call on the control thread when already unbound.
     virtual void unbind() noexcept = 0;
+
+  private:
+    const bool caller_driven_;
 };
 
 /// @brief Own the graph, its public handles, and its backends on the control thread.
-/// @note Only find_binding() may be called from other threads.
+/// @note Only find_transfer_binding() may be called from other threads.
 class GraphService
 {
   public:
@@ -10391,7 +10936,6 @@ class GraphService
     /// @brief Unbind backends and stop the engine on the control thread.
     ~GraphService();
 
-    NodeId add_node(std::unique_ptr<Node> node);
     /// @brief Prepare, bind, and publish an endpoint on the control thread.
     /// @param binding The initially unbound backend binding to publish on success.
     /// @throws Error RetCode::EPARAM when an argument is empty.
@@ -10416,26 +10960,556 @@ class GraphService
     void set_muted(NodeId mixer_port, bool muted);
     void set_high_priority(NodeId mixer_port, bool high);
 
-    /// @brief Retain a published endpoint binding for a caller-thread transfer.
-    /// @return The binding, or nullptr if the handle does not refer to a bound endpoint.
-    std::shared_ptr<NodeBinding> find_binding(NodeId node) noexcept;
+    /// @brief Retain a registered caller-thread binding across a transfer or concurrent removal.
+    std::shared_ptr<NodeBinding> find_transfer_binding(NodeId node) noexcept;
+
+    /// @brief Borrow a node's binding on the control thread, or return nullptr for an unbound node.
+    /// @throws Error RetCode::EPORT or RetCode::ENODE for an invalid handle.
+    NodeBinding *binding(NodeId node);
 
     std::string dump_json();
 
   private:
     using NodeMap = std::map<NodeId, std::shared_ptr<NodeBinding>>;
 
+    NodeId add_node(std::unique_ptr<Node> node);
     NodeMap::iterator insert_node(std::unique_ptr<Node> node);
-    std::shared_ptr<NodeBinding> detach_node(NodeMap::iterator entry);
     NodeMap::iterator find_node(NodeId node);
     NodeBinding *find_endpoint(NodeId node) noexcept;
+    void notify_started(View<const NodeId> current, View<const NodeId> previous) noexcept;
 
     CommandQueue &commands_;
     Engine engine_;
-    std::mutex nodes_mutex_;
     NodeMap nodes_;
+    std::mutex transfers_mutex_;
+    std::map<NodeId, std::shared_ptr<NodeBinding>> transfers_;
 };
 
 } // namespace aereborn
 
 #endif // AEREBORN_APP_GRAPH_SERVICE_H
+
+===== app/player_service.cpp =====
+#include "player_service.h"
+#include "backend/wav_file.h"
+#include "core/command_queue.h"
+#include "core/resampler.h"
+#include "graph_service.h"
+#include "plugins/player.h"
+#include <algorithm>
+#include <cmath>
+#include <deque>
+#include <utility>
+
+namespace aereborn
+{
+namespace
+{
+constexpr std::chrono::milliseconds refill_interval{2};
+constexpr auto micros_per_second = 1000000u;
+constexpr std::chrono::microseconds max_chunk_period = std::chrono::milliseconds(10);
+
+void apply_gain(OFBlock block, float start, float target) noexcept
+{
+    if (start == target)
+    {
+        if (target == 1.0f)
+            return;
+        if (target == 0.0f)
+        {
+            block.clear();
+            return;
+        }
+        for (std::size_t ch = 0; ch < block.channels(); ++ch)
+        {
+            auto *samples = block.channel(ch);
+            for (std::size_t frame = 0; frame < block.frames(); ++frame)
+                samples[frame] *= target;
+        }
+        return;
+    }
+
+    const auto last = block.frames() - 1;
+    const auto scale = 1.0 / block.frames();
+    for (std::size_t ch = 0; ch < block.channels(); ++ch)
+    {
+        auto *samples = block.channel(ch);
+        for (std::size_t frame = 0; frame < last; ++frame)
+        {
+            const auto gain = static_cast<float>((static_cast<double>(start) * (last - frame) +
+                                                  static_cast<double>(target) * (frame + 1)) * scale);
+            samples[frame] *= gain;
+        }
+        samples[last] = target == 0.0f ? 0.0f : samples[last] * target;
+    }
+}
+} // namespace
+
+struct PlayerService::Voice
+{
+    Voice(const Player &player, Player::Slot &slot) noexcept : player(player), slot(slot) {}
+
+    enum class Phase { Idle, Priming, Playing, Draining };
+
+    void prepare_stream(PortSpec source);
+    bool can_pump() const noexcept { return slot.available() <= refill_threshold; }
+    bool at_end() const noexcept { return !repeat && file.tell() == file.frame_count(); }
+    Result<std::size_t> read_frames() noexcept;
+    bool pump(const std::atomic<float> &default_gain) noexcept;
+    void finish_slice(bool finished) noexcept;
+    void reset_stream() noexcept;
+
+    const Player &player;
+    Player::Slot &slot;
+    // The reader mutex protects phase. A borrowed voice can finish one slice before stop resets it.
+    Phase phase = Phase::Idle;
+    std::string path;
+    WavFile file;
+    bool high_priority = false;
+    int repeat = 0;
+    std::size_t tail_remaining = 0;
+    float requested_gain = -1.0f;
+    float applied_gain = 1.0f;
+    BandWidth cached_rate = BandWidth::Unknown;
+    SincResampler resampler;
+    std::vector<std::uint8_t> pcm;
+    Buffer input;
+    Buffer output;
+    std::size_t chunk_input = 0;
+    std::size_t chunk_output = 0;
+    std::size_t refill_threshold = 0;
+};
+
+void PlayerService::Voice::prepare_stream(PortSpec source)
+{
+    if (source.bandwidth == cached_rate)
+        resampler.reset();
+    else
+    {
+        cached_rate = BandWidth::Unknown;
+        const auto dest = player.spec();
+        const auto period = std::min(player.io_period(), max_chunk_period);
+        const auto rate = static_cast<std::uint32_t>(source.bandwidth);
+        chunk_input = std::max<std::size_t>(1, period.count() * rate / micros_per_second);
+        chunk_output = SincResampler::max_output_frames(source.bandwidth, dest.bandwidth, chunk_input);
+        resampler.prepare(dest.channels, source.bandwidth, dest.bandwidth);
+        if (resampler.needs_fir())
+            input.resize(source.channels, chunk_input);
+        output.resize(dest.channels, chunk_output);
+        const auto fill_cap = std::min(player.capacity(), std::max(3 * chunk_output, 4 * player.max_block_frames()));
+        assert(chunk_output <= fill_cap);
+        refill_threshold = fill_cap - chunk_output;
+        cached_rate = source.bandwidth;
+    }
+    const auto bytes = chunk_input * source.channels * sample_bytes(source.format);
+    if (pcm.size() < bytes)
+        pcm.resize(bytes);
+    tail_remaining = 0;
+}
+
+Result<std::size_t> PlayerService::Voice::read_frames() noexcept
+{
+    if (at_end())
+    {
+        // Flush the FIR with zero input in the same slice size.
+        const auto frames = std::min(tail_remaining, chunk_input);
+        input.block(frames).clear();
+        tail_remaining -= frames;
+        return frames;
+    }
+
+    const auto spec = file.spec();
+    const auto read = file.read_looping({pcm.data(), spec, chunk_input}, repeat);
+    if (!read)
+        return read;
+    const auto frames = read.value();
+    decode_pcm({pcm.data(), spec, frames}, resampler.needs_fir() ? input.block(frames) : output.block(frames));
+    if (at_end())
+        tail_remaining = resampler.tail_frames();
+    return frames;
+}
+
+bool PlayerService::Voice::pump(const std::atomic<float> &default_gain) noexcept
+{
+    const auto read = read_frames();
+    auto frames = read ? read.value() : 0;
+    if (frames && resampler.needs_fir())
+    {
+        const auto transfer = resampler.process(input.block(frames), output.block(chunk_output));
+        assert(transfer.consumed == frames);
+        frames = transfer.produced;
+    }
+    if (frames)
+    {
+        const auto target = requested_gain < 0.0f ? default_gain.load(std::memory_order_relaxed) : requested_gain;
+        const auto block = output.block(frames);
+        apply_gain(block, applied_gain, target);
+        applied_gain = target;
+        const auto written = slot.write(block);
+        assert(written == frames);
+        (void)written;
+    }
+
+    const bool finished = !read || (at_end() && !tail_remaining);
+    if (finished)
+        file.close();
+    return finished;
+}
+
+void PlayerService::Voice::finish_slice(bool finished) noexcept
+{
+    if (phase == Phase::Priming)
+    {
+        // Short sounds can start as soon as their final frames are buffered.
+        const auto queued = slot.available();
+        if (queued >= player.max_block_frames() || (finished && queued))
+        {
+            slot.open(high_priority);
+            phase = Phase::Playing;
+        }
+    }
+    if (finished)
+        phase = Phase::Draining;
+}
+
+void PlayerService::Voice::reset_stream() noexcept
+{
+    file.close();
+    slot.close();
+    path.clear();
+}
+
+struct PlayerService::PlayerBinding final : NodeBinding
+{
+    explicit PlayerBinding(PlayerService &service) : service(service) {}
+
+    void bind(Node &node) override
+    {
+        assert(dynamic_cast<Player *>(&node));
+        auto &endpoint = static_cast<Player &>(node);
+        for (std::size_t i = 0; i < endpoint.voice_count(); ++i)
+            voices.emplace_back(endpoint, endpoint.slot(i));
+        const std::lock_guard<std::mutex> lock(service.reader_mutex_);
+        service.reader_players_.push_back(this);
+        endpoint.attach_producer();
+        player = &endpoint;
+    }
+
+    const Backend *backend() const noexcept override { return nullptr; }
+    void start() noexcept override
+    {
+        const std::lock_guard<std::mutex> lock(service.reader_mutex_);
+        online = true;
+    }
+
+    void stop() noexcept override
+    {
+        std::unique_lock<std::mutex> lock(service.reader_mutex_);
+        online = false;
+        stop_voices(std::move(lock));
+    }
+
+    void stop_voices(std::unique_lock<std::mutex> lock) noexcept
+    {
+        using Phase = Voice::Phase;
+        for (auto &slot : voices)
+            slot.phase = Phase::Idle;
+        service.reader_cv_.wait(lock, [&] { return !service.reading_ || &service.reading_->player != player; });
+        lock.unlock();
+        for (auto &slot : voices)
+            if (!slot.path.empty())
+                slot.reset_stream();
+    }
+
+    void stop_path(const std::string &path) noexcept
+    {
+        for (auto &slot : voices)
+            if (slot.path == path)
+            {
+                service.stop_voice(slot);
+                return;
+            }
+    }
+
+    void unbind() noexcept override
+    {
+        if (!player)
+            return;
+        std::unique_lock<std::mutex> lock(service.reader_mutex_);
+        auto &registry = service.reader_players_;
+        const auto entry = std::find(registry.begin(), registry.end(), this);
+        assert(entry != registry.end());
+        registry.erase(entry);
+        online = false;
+        // Only a slice already in progress can still borrow this player's voices.
+        stop_voices(std::move(lock));
+        voices.clear();
+        player->detach_producer();
+        player = nullptr;
+    }
+
+    PlayerService &service;
+    Player *player = nullptr;
+    std::deque<Voice> voices;
+    // The control thread writes under reader_mutex_; the reader only inspects online players' slots.
+    bool online = false;
+};
+
+PlayerService::PlayerService(CommandQueue &commands) : commands_(commands) {}
+
+NodeId PlayerService::create_player(GraphService &graph, BandWidth bandwidth, std::size_t channels, std::size_t voices,
+                                    std::chrono::microseconds io_period)
+{
+    assert(commands_.on_thread());
+    return graph.add_endpoint(std::make_unique<Player>(bandwidth, channels, voices, io_period),
+                              std::make_shared<PlayerBinding>(*this));
+}
+
+PlayerService::PlayerBinding &PlayerService::find_player(GraphService &graph, NodeId player)
+{
+    if (auto *found = dynamic_cast<PlayerBinding *>(graph.binding(player)))
+        return *found;
+    throw Error(RetCode::ETYPE);
+}
+
+void PlayerService::play(GraphService &graph, NodeId player, const std::string &path, int repeat, bool high_priority,
+                         float gain)
+{
+    assert(commands_.on_thread());
+    auto &binding = find_player(graph, player);
+    if (path.empty() || path.find('\0') != std::string::npos || !std::isfinite(gain))
+        throw Error(RetCode::EPARAM);
+    if (!binding.online)
+        throw Error(RetCode::ESTATE);
+
+    auto &slot = find_free_voice(binding, path);
+    throw_if_error(slot.file.open_read(path));
+    auto rollback = make_scope_exit([&slot]() noexcept {
+        slot.file.close();
+        slot.path.clear();
+    });
+    const auto spec = slot.file.spec();
+    if (spec.channels != binding.player->spec().channels)
+        throw Error(RetCode::INVFMT);
+    if (!slot.file.frame_count())
+        return;
+
+    slot.prepare_stream(spec);
+    slot.path = path;
+    slot.high_priority = high_priority;
+    slot.repeat = repeat;
+    slot.requested_gain = gain;
+    slot.applied_gain = gain < 0.0f ? gain_.load(std::memory_order_relaxed) : gain;
+    if (!reader_.joinable())
+        reader_ = std::thread(&PlayerService::read_loop, this);
+
+    {
+        const std::lock_guard<std::mutex> lock(reader_mutex_);
+        slot.phase = Voice::Phase::Priming;
+    }
+    rollback.dismiss();
+    reader_cv_.notify_one();
+}
+
+PlayerService::Voice &PlayerService::find_free_voice(PlayerBinding &binding, const std::string &path)
+{
+    using Phase = Voice::Phase;
+    const std::lock_guard<std::mutex> lock(reader_mutex_);
+    Voice *free = nullptr;
+    for (auto &slot : binding.voices)
+    {
+        if (slot.phase == Phase::Draining && !slot.slot.available())
+        {
+            slot.reset_stream();
+            slot.phase = Phase::Idle;
+        }
+        if (slot.path == path)
+            throw Error(RetCode::BUSY);
+        if (slot.phase == Phase::Idle && !free)
+            free = &slot;
+    }
+    if (!free)
+        throw Error(RetCode::BUSY);
+    return *free;
+}
+
+void PlayerService::stop_voice(Voice &slot) noexcept
+{
+    using Phase = Voice::Phase;
+    {
+        std::unique_lock<std::mutex> lock(reader_mutex_);
+        // Cancel refills. The control thread can reuse the slot once reset_stream() returns.
+        slot.phase = Phase::Idle;
+        reader_cv_.wait(lock, [&] { return reading_ != &slot; });
+    }
+    slot.reset_stream();
+}
+
+void PlayerService::stop_play(GraphService &graph, NodeId player, const std::string &path)
+{
+    assert(commands_.on_thread());
+    auto &binding = find_player(graph, player);
+    if (!path.empty())
+        binding.stop_path(path);
+}
+
+void PlayerService::stop_play(GraphService &graph, NodeId player)
+{
+    assert(commands_.on_thread());
+    auto &binding = find_player(graph, player);
+    binding.stop_voices(std::unique_lock<std::mutex>(reader_mutex_));
+}
+
+void PlayerService::stop_play(const std::string &path)
+{
+    assert(commands_.on_thread());
+    if (path.empty())
+        return;
+    for (auto *binding : reader_players_)
+        binding->stop_path(path);
+}
+
+void PlayerService::set_gain(float gain)
+{
+    assert(commands_.on_thread());
+    if (!std::isfinite(gain) || gain < 0.0f)
+        throw Error(RetCode::EPARAM);
+    gain_.store(gain, std::memory_order_relaxed);
+}
+
+void PlayerService::shutdown() noexcept
+{
+    assert(commands_.on_thread());
+    if (!reader_.joinable())
+        return;
+    {
+        const std::lock_guard<std::mutex> lock(reader_mutex_);
+        stopping_ = true;
+    }
+    reader_cv_.notify_one();
+    reader_.join();
+}
+
+void PlayerService::read_loop() noexcept
+{
+    using Phase = Voice::Phase;
+    std::size_t next_player = 0;
+    std::size_t next_slot = 0;
+    std::unique_lock<std::mutex> lock(reader_mutex_);
+    while (!stopping_)
+    {
+        bool pending = false;
+        const auto count = reader_players_.size();
+        if (count)
+        {
+            if (next_player >= count)
+                next_player = 0;
+            const auto &first = *reader_players_[next_player];
+            if (!first.online || next_slot >= first.voices.size())
+                next_slot = 0;
+            const auto start_player = next_player;
+            const auto start_slot = next_slot;
+            do
+            {
+                auto &binding = *reader_players_[next_player];
+                auto *slot = binding.online ? &binding.voices[next_slot] : nullptr;
+                if (!slot || ++next_slot == binding.voices.size())
+                {
+                    if (++next_player == count)
+                        next_player = 0;
+                    next_slot = 0;
+                }
+                if (!slot || (slot->phase != Phase::Priming && slot->phase != Phase::Playing))
+                    continue;
+                pending = true;
+                if (slot->can_pump())
+                {
+                    reading_ = slot;
+                    break;
+                }
+            } while (next_player != start_player || next_slot != start_slot);
+        }
+        if (!reading_)
+        {
+            if (pending)
+                reader_cv_.wait_for(lock, refill_interval);
+            else
+                reader_cv_.wait(lock);
+            continue;
+        }
+
+        // Unbind removes the player from the registry and waits for this borrow to end.
+        auto &slot = *reading_;
+        lock.unlock();
+        const auto finished = slot.pump(gain_);
+        lock.lock();
+        const bool cancelled = slot.phase == Phase::Idle;
+        if (!cancelled)
+            slot.finish_slice(finished);
+        reading_ = nullptr;
+        if (cancelled)
+            reader_cv_.notify_one();
+    }
+}
+
+} // namespace aereborn
+
+===== app/player_service.h =====
+#ifndef AEREBORN_APP_PLAYER_SERVICE_H
+#define AEREBORN_APP_PLAYER_SERVICE_H
+
+#include "audio_types.h"
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace aereborn
+{
+
+class CommandQueue;
+class GraphService;
+
+/// @brief Manage WAV voices on the control thread with one shared, lazily started reader.
+/// @note Shut down the reader and destroy the graph before destroying the service.
+class PlayerService
+{
+  public:
+    explicit PlayerService(CommandQueue &commands);
+
+    NodeId create_player(GraphService &graph, BandWidth bandwidth, std::size_t channels, std::size_t voices,
+                         std::chrono::microseconds io_period);
+    void play(GraphService &graph, NodeId player, const std::string &path, int repeat, bool high_priority, float gain);
+    void stop_play(GraphService &graph, NodeId player, const std::string &path);
+    void stop_play(GraphService &graph, NodeId player);
+    void stop_play(const std::string &path);
+    void set_gain(float gain);
+    /// @brief Join the reader before graph teardown on the control thread.
+    void shutdown() noexcept;
+
+  private:
+    struct PlayerBinding;
+    struct Voice;
+
+    static PlayerBinding &find_player(GraphService &graph, NodeId player);
+    Voice &find_free_voice(PlayerBinding &binding, const std::string &path);
+    void stop_voice(Voice &voice) noexcept;
+    void read_loop() noexcept;
+
+    CommandQueue &commands_;
+    std::atomic<float> gain_{1.0f};
+    std::mutex reader_mutex_;
+    std::condition_variable reader_cv_;
+    // Bindings register under reader_mutex_ and unregister before the graph releases the node.
+    std::vector<PlayerBinding *> reader_players_;
+    // Borrowed only for the current slice. Stop waits for the reader to release it.
+    Voice *reading_ = nullptr;
+    bool stopping_ = false;
+    std::thread reader_;
+};
+
+} // namespace aereborn
+
+#endif // AEREBORN_APP_PLAYER_SERVICE_H

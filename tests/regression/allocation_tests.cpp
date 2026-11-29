@@ -177,6 +177,63 @@ void command_queue_sync_without_heap()
     });
     queue.sync([] { heap::fail_after = -1; });
     check(!failed && result == 42 && invoked, "Sync with and without a result works with allocation disabled");
+
+    std::atomic<bool> signalled{false};
+    queue.sync([&] {
+        queue.set_wake_handler([](void *context) noexcept { *static_cast<std::atomic<bool> *>(context) = true; },
+                               &signalled);
+    });
+    check(!allocation_fails(0, [&] { queue.wake(); }), "Signalling a device wake does not allocate");
+    wait_for([&] { return signalled.load(); }, "The control thread handles the allocation-free wake");
+    queue.sync([&] { queue.set_wake_handler(nullptr, nullptr); });
+}
+
+void passive_registry_allocation_rollback()
+{
+    struct Binding final : NodeBinding
+    {
+        Binding(bool &bound, bool &unbound) : NodeBinding(true), bound(bound), unbound(unbound) {}
+        void bind(Node &) override { bound = true; }
+        const Backend *backend() const noexcept override { return nullptr; }
+        void start() override {}
+        void stop() noexcept override {}
+        void unbind() noexcept override { unbound = true; }
+        bool &bound;
+        bool &unbound;
+    };
+
+    CommandQueue queue;
+    queue.sync([&] {
+        bool bound, unbound;
+        GraphService graph(queue, period);
+        bool failed_registration = false;
+        for (int at = 0; at < 128; ++at)
+        {
+            bound = unbound = false;
+            auto binding = std::make_shared<Binding>(bound, unbound);
+            const auto *expected = binding.get();
+            auto endpoint = std::make_unique<Capture>(pcm.bandwidth, pcm.channels, 10ms);
+            NodeId source;
+            if (allocation_fails(at, [&] { source = graph.add_endpoint(std::move(endpoint), std::move(binding)); }))
+            {
+                if (bound)
+                {
+                    check(unbound, "A registry allocation failure unbinds the passive endpoint");
+                    failed_registration = true;
+                }
+                check(graph.dump_json().find("\"type\":\"Capture\"") == std::string::npos,
+                      "The failed passive endpoint leaves the draft");
+                continue;
+            }
+            const auto retained = graph.find_transfer_binding(source);
+            check(failed_registration && retained.get() == expected, "A passive registration can be retried");
+            graph.remove(source);
+            check(unbound && !graph.find_transfer_binding(source),
+                  "Removal unbinds and detaches the endpoint while the caller still holds it");
+            return;
+        }
+        check(false, "Passive registration eventually succeeds");
+    });
 }
 
 void audio_center_stop_without_heap()
@@ -231,10 +288,16 @@ struct WavOutputBinding final : NodeBinding
     const Backend *backend() const noexcept override { return &driver; }
     void start() override { driver.start(); }
     void stop() noexcept override { driver.stop(); }
-    void unbind() noexcept override { driver.unbind(); }
+    void unbind() noexcept override
+    {
+        driver.unbind();
+        if (unbound)
+            *unbound = !driver.bound();
+    }
 
     WavPlayback driver;
     bool fail_after_bind = false;
+    bool *unbound = nullptr;
 };
 
 NodeId add_wav_output(GraphService &graph, const std::string &path, PortSpec spec)
@@ -250,19 +313,23 @@ void graph_service_binding_rollback()
     CommandQueue queue;
     queue.sync([&] {
         GraphService graph(queue, period);
-        const auto binding = std::make_shared<WavOutputBinding>(files.path(), pcm.format);
+        const auto path = files.path();
+        const auto make_binding = [&] { return std::make_shared<WavOutputBinding>(path, pcm.format); };
         const auto make_endpoint = [] { return std::make_unique<Playback>(pcm.bandwidth, pcm.channels, 10ms); };
-        expect_error(RetCode::EPARAM, [&] { graph.add_endpoint({}, binding); });
+        expect_error(RetCode::EPARAM, [&] { graph.add_endpoint({}, make_binding()); });
         expect_error(RetCode::EPARAM, [&] { graph.add_endpoint(make_endpoint(), {}); });
         expect_error(RetCode::ETYPE, [&] {
-            graph.add_endpoint(std::make_unique<Capture>(pcm.bandwidth, pcm.channels, 10ms), binding);
+            graph.add_endpoint(std::make_unique<Capture>(pcm.bandwidth, pcm.channels, 10ms), make_binding());
         });
         check(graph.dump_json().find("\"type\":\"Capture\"") == std::string::npos,
               "A node with an incompatible type is not published");
 
+        bool unbound = false;
+        auto binding = make_binding();
         binding->fail_after_bind = true;
-        expect_error(RetCode::FAILED, [&] { graph.add_endpoint(make_endpoint(), binding); });
-        check(!binding->driver.bound(), "Rollback unbinds the backend even when another owner retains it");
+        binding->unbound = &unbound;
+        expect_error(RetCode::FAILED, [&] { graph.add_endpoint(make_endpoint(), std::move(binding)); });
+        check(unbound, "Rollback explicitly unbinds the backend before destroying it");
         check(graph.dump_json().find("\"type\":\"Playback\"") == std::string::npos,
               "The failed endpoint is removed from the graph");
     });
@@ -576,6 +643,7 @@ int main(int argc, char **argv)
         {{"commit_allocation_rollback", commit_allocation_rollback},
          {"backend_allocation_rollback", backend_allocation_rollback},
          {"channel_map_allocation_failure", channel_map_allocation_failure},
+         {"passive_registry_allocation_rollback", passive_registry_allocation_rollback},
          {"graph_service_binding_rollback", graph_service_binding_rollback},
          {"graph_service_allocation_rollback", graph_service_allocation_rollback},
          {"graph_service_live_commit_failure", graph_service_live_commit_failure},

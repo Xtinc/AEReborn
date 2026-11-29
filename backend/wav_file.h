@@ -46,6 +46,9 @@ class WavFile
     RetCode seek(std::size_t frame) noexcept;
     /// @brief Read up to output.frames() frames, returning zero at EOF.
     Result<std::size_t> read(OBBlock output) noexcept;
+    /// @brief Read across EOF, decrementing positive extra passes. Negative repeat loops indefinitely.
+    /// @return Frames read, including zero for an empty file or exhausted passes.
+    Result<std::size_t> read_looping(OBBlock output, int &repeat) noexcept;
     /// @brief Write an interleaved block at the current frame position.
     RetCode write(IBBlock input) noexcept;
 

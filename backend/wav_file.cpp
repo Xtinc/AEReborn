@@ -400,6 +400,31 @@ Result<std::size_t> WavFile::read(OBBlock output) noexcept
     return frames;
 }
 
+Result<std::size_t> WavFile::read_looping(OBBlock output, int &repeat) noexcept
+{
+    const auto first = read(output);
+    if (!first || first.value() == output.frames() || !repeat || !frame_count_)
+        return first;
+
+    const auto spec = output.spec();
+    const auto width = spec.channels * sample_bytes(spec.format);
+    auto *destination = output.byte_view().data();
+    auto frames = first.value();
+    do
+    {
+        const auto code = seek(0);
+        if (!code)
+            return code;
+        if (repeat > 0)
+            --repeat;
+        const auto next = read({destination + frames * width, spec, output.frames() - frames});
+        if (!next)
+            return next;
+        frames += next.value();
+    } while (frames < output.frames() && repeat);
+    return frames;
+}
+
 RetCode WavFile::write(IBBlock input) noexcept
 {
     if (!writing_)

@@ -208,7 +208,7 @@ void capture_gaps_keep_playback_timeline()
     check(source.online(), "The sender can stay online across an empty tick");
     push.unbind();
 
-    WavCapture reader(input_path, false);
+    WavCapture reader(input_path);
     reader.bind(source);
     reader.start();
     wait_for_capture(reader, wave.frames);

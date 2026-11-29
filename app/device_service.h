@@ -11,7 +11,7 @@ namespace aereborn
 
 class DeviceMonitor;
 class GraphService;
-enum class RawDeviceAction;
+class ActiveBackend;
 struct RawDeviceEvent;
 
 /// @brief Manage hardware binding recovery and hotplug on the graph's control thread.
@@ -19,15 +19,25 @@ struct RawDeviceEvent;
 class DeviceService
 {
   public:
-    DeviceService(CommandQueue &commands, GraphService &graph);
+    /// @brief Create an unopened driver for the supplied selection or throw an Error.
+    using DriverFactory = std::unique_ptr<ActiveBackend> (*)(void *, const std::string &, const DevConfig &, DevFlags);
+    /// @brief Fixed reconnect and periodic reopen delays.
+    struct Timing
+    {
+        CommandQueue::Duration retry;
+        CommandQueue::Duration reopen;
+    };
+
+    explicit DeviceService(CommandQueue &commands);
+    /// @brief Use an internal driver provider and timing policy. Borrow its context until teardown.
+    /// @pre Construct and destroy on the command queue's control thread.
+    DeviceService(CommandQueue &commands, DriverFactory factory, void *context, Timing timing) noexcept;
     ~DeviceService();
 
-    NodeId create_idev(const DevConfig &config, DevFlags flags);
-    NodeId create_odev(const DevConfig &config, DevFlags flags);
+    NodeId create_idev(GraphService &graph, const DevConfig &config, DevFlags flags);
+    NodeId create_odev(GraphService &graph, const DevConfig &config, DevFlags flags);
 
     void set_callback(DeviceNotifyCallback callback, void *user_data);
-    /// @brief Publish hardware starts after a successful graph start or commit.
-    void publish_starts() noexcept;
 
     /// @brief Disable notifications and stop device event delivery.
     /// @pre The command queue is executing its stop hook.
@@ -35,30 +45,25 @@ class DeviceService
 
   private:
     struct DeviceBinding;
-    struct PendingArrival
-    {
-        CommandQueue::TimerId timer;
-        RawDeviceAction action;
-    };
-    template <class Endpoint> NodeId create_device(const DevConfig &config, DevFlags flags);
+    template <class Endpoint> NodeId create_device(GraphService &graph, const DevConfig &config, DevFlags flags);
 
     void ensure_monitor();
-    void receive_event(RawDeviceEvent event) noexcept;
     void route_event(const RawDeviceEvent &event) noexcept;
     bool claimed_by_fixed(const std::string &name, bool capture) const;
     void notify(NodeId node, const std::string &name, bool online, RetCode error) const noexcept;
 
-    void ensure_poll();
-    void poll_devices() noexcept;
+    void schedule() noexcept;
+    void service_devices() noexcept;
 
     CommandQueue &commands_;
-    GraphService &graph_;
+    const DriverFactory factory_;
+    void *const factory_context_;
+    const Timing timing_;
     std::unique_ptr<DeviceMonitor> monitor_;
     bool monitor_attempted_ = false;
-    std::map<std::string, PendingArrival> pending_arrivals_;
     DeviceNotifyCallback notify_cb_ = nullptr;
     void *notify_user_data_ = nullptr;
-    CommandQueue::TimerId poll_timer_ = 0;
+    CommandQueue::Clock::time_point retry_at_ = CommandQueue::Clock::time_point::max();
     std::map<NodeId, DeviceBinding *> devices_;
 };
 

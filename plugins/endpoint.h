@@ -3,6 +3,7 @@
 
 #include "core/fring.h"
 #include "core/graph.h"
+#include "core/graph_gate.h"
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -94,7 +95,7 @@ class Capture final : public NodeT<0, 1>
     BlockPeriod period_{};
     FrameRing ring_;
     std::atomic<bool> backend_bound_{false};
-    std::atomic<unsigned> graph_state_{0};
+    GraphGate gate_;
     std::atomic<bool> primed_{false};
     std::atomic<std::size_t> underrun_frames_{0};
 };
@@ -187,7 +188,7 @@ class Playback final : public NodeT<1, 0>
     BlockPeriod period_{};
     FrameRing ring_;
     std::atomic<bool> backend_bound_{false};
-    std::atomic<unsigned> graph_state_{0};
+    GraphGate gate_;
     std::atomic<bool> primed_{false};
     std::atomic<std::size_t> overflow_frames_{0};
 };

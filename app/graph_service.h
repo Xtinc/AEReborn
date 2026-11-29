@@ -16,6 +16,8 @@ struct DeviceStatus;
 
 struct NodeBinding
 {
+    /// @brief Enable caller-thread registration for a binding that serializes its own transfers and lifecycle.
+    explicit NodeBinding(bool caller_driven = false) noexcept : caller_driven_(caller_driven) {}
     virtual ~NodeBinding() = default;
     /// @brief Bind to the prepared graph endpoint on the control thread.
     /// @note The endpoint stays alive until unbind() finishes.
@@ -27,15 +29,22 @@ struct NodeBinding
     /// @brief Return hardware status for immediate diagnostics on the control thread.
     /// @note Borrowed strings stay valid until the next lifecycle or device event.
     virtual DeviceStatus device_status() const noexcept;
+    /// @brief Report whether to expose this binding through the caller-thread registry.
+    bool caller_driven() const noexcept { return caller_driven_; }
     virtual void start() = 0;
+    /// @brief Publish a start once the entire graph operation has succeeded.
+    virtual void on_started() noexcept {}
     virtual void stop() noexcept = 0;
     /// @brief Release any endpoint borrowed by this binding, including after a failed bind.
     /// @note Safe to call on the control thread when already unbound.
     virtual void unbind() noexcept = 0;
+
+  private:
+    const bool caller_driven_;
 };
 
 /// @brief Own the graph, its public handles, and its backends on the control thread.
-/// @note Only find_binding() may be called from other threads.
+/// @note Only find_transfer_binding() may be called from other threads.
 class GraphService
 {
   public:
@@ -43,7 +52,6 @@ class GraphService
     /// @brief Unbind backends and stop the engine on the control thread.
     ~GraphService();
 
-    NodeId add_node(std::unique_ptr<Node> node);
     /// @brief Prepare, bind, and publish an endpoint on the control thread.
     /// @param binding The initially unbound backend binding to publish on success.
     /// @throws Error RetCode::EPARAM when an argument is empty.
@@ -68,9 +76,8 @@ class GraphService
     void set_muted(NodeId mixer_port, bool muted);
     void set_high_priority(NodeId mixer_port, bool high);
 
-    /// @brief Retain a published endpoint binding for a caller-thread transfer.
-    /// @return The binding, or nullptr if the handle does not refer to a bound endpoint.
-    std::shared_ptr<NodeBinding> find_binding(NodeId node) noexcept;
+    /// @brief Retain a registered caller-thread binding across a transfer or concurrent removal.
+    std::shared_ptr<NodeBinding> find_transfer_binding(NodeId node) noexcept;
 
     /// @brief Borrow a node's binding on the control thread, or return nullptr for an unbound node.
     /// @throws Error RetCode::EPORT or RetCode::ENODE for an invalid handle.
@@ -81,15 +88,17 @@ class GraphService
   private:
     using NodeMap = std::map<NodeId, std::shared_ptr<NodeBinding>>;
 
+    NodeId add_node(std::unique_ptr<Node> node);
     NodeMap::iterator insert_node(std::unique_ptr<Node> node);
-    std::shared_ptr<NodeBinding> detach_node(NodeMap::iterator entry);
     NodeMap::iterator find_node(NodeId node);
     NodeBinding *find_endpoint(NodeId node) noexcept;
+    void notify_started(View<const NodeId> current, View<const NodeId> previous) noexcept;
 
     CommandQueue &commands_;
     Engine engine_;
-    std::mutex nodes_mutex_;
     NodeMap nodes_;
+    std::mutex transfers_mutex_;
+    std::map<NodeId, std::shared_ptr<NodeBinding>> transfers_;
 };
 
 } // namespace aereborn

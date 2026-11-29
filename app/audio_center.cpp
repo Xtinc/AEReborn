@@ -47,43 +47,41 @@ struct PassiveBinding final : NodeBinding
 {
     // Constructing the driver validates the PCM spec before the frame limit is calculated.
     explicit PassiveBinding(PortSpec spec)
-        : driver(spec), max_frames_(std::numeric_limits<std::size_t>::max() / spec.channels / sample_bytes(spec.format))
+        : NodeBinding(true), driver_(spec),
+          max_frames_(std::numeric_limits<std::size_t>::max() / spec.channels / sample_bytes(spec.format))
     {
     }
 
-    void bind(Node &node) override { bind_driver<Endpoint>(driver, node); }
-    const Backend *backend() const noexcept override { return &driver; }
+    void bind(Node &node) override { bind_driver<Endpoint>(driver_, node); }
+    const Backend *backend() const noexcept override { return &driver_; }
 
-    void start() override
-    {
-        const std::lock_guard<std::mutex> lock(mutex_);
-        driver.start();
-    }
-
-    void stop() noexcept override
-    {
-        const std::lock_guard<std::mutex> lock(mutex_);
-        driver.stop();
-    }
-
-    void unbind() noexcept override
-    {
-        const std::lock_guard<std::mutex> lock(mutex_);
-        driver.unbind();
-    }
-
-    Driver driver;
-
-    template <class Byte> std::size_t transfer(Byte *data, std::size_t frames) noexcept
+    template <class Byte> std::size_t transfer_pcm(Byte *data, std::size_t frames) noexcept
     {
         if (frames > max_frames_)
             return 0;
 
         const std::lock_guard<std::mutex> lock(mutex_);
-        return driver.transfer_pcm(data, frames);
+        return driver_.transfer_pcm(data, frames);
+    }
+
+    void start() override
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        driver_.start();
+    }
+    void stop() noexcept override
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        driver_.stop();
+    }
+    void unbind() noexcept override
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        driver_.unbind();
     }
 
   private:
+    Driver driver_;
     std::mutex mutex_;
     const std::size_t max_frames_;
 };
@@ -91,9 +89,20 @@ struct PassiveBinding final : NodeBinding
 using PushBinding = PassiveBinding<Capture, PushSource>;
 using PullBinding = PassiveBinding<Playback, PullSink>;
 
-template <class Endpoint, class Binding>
+template <class Binding, class Byte>
+std::size_t transfer_pcm(GraphService &graph, NodeId node, Byte *data, std::size_t frames) noexcept
+{
+    if (!data || !frames)
+        return 0;
+    const auto binding = graph.find_transfer_binding(node);
+    if (auto *endpoint = dynamic_cast<Binding *>(binding.get()))
+        return endpoint->transfer_pcm(data, frames);
+    return 0;
+}
+
+template <class Endpoint>
 NodeId add_pcm_endpoint(GraphService &graph, PortSpec spec, std::chrono::microseconds io_period,
-                        std::shared_ptr<Binding> binding)
+                        std::shared_ptr<NodeBinding> binding)
 {
     // The binding validates bandwidth. Reject sub-frame periods before allocating the queue.
     constexpr auto micros_per_second = 1000000u;
@@ -105,16 +114,6 @@ NodeId add_pcm_endpoint(GraphService &graph, PortSpec spec, std::chrono::microse
     return graph.add_endpoint(std::move(endpoint), std::move(binding));
 }
 
-template <class Binding, class Byte>
-std::size_t transfer_pcm(GraphService &graph, NodeId node, Byte *data, std::size_t frames) noexcept
-{
-    if (!data || !frames)
-        return 0;
-    const auto binding = graph.find_binding(node);
-    auto *endpoint = dynamic_cast<Binding *>(binding.get());
-    return endpoint ? endpoint->transfer(data, frames) : 0;
-}
-
 } // namespace
 
 AudioCenter::AudioCenter(BlockPeriod period)
@@ -122,8 +121,8 @@ AudioCenter::AudioCenter(BlockPeriod period)
 {
     commands_->sync([&] {
         auto graph = std::make_unique<GraphService>(*commands_, period);
-        auto devices = std::make_unique<DeviceService>(*commands_, *graph);
-        auto players = std::make_unique<PlayerService>(*commands_, *graph);
+        auto devices = std::make_unique<DeviceService>(*commands_);
+        auto players = std::make_unique<PlayerService>(*commands_);
         devices_ = std::move(devices);
         players_ = std::move(players);
         graph_ = std::move(graph);
@@ -144,12 +143,12 @@ AudioCenter::~AudioCenter() noexcept
 
 NodeId AudioCenter::create_idev(const DevConfig &config, DevFlags flags)
 {
-    return commands_->sync([&] { return devices_->create_idev(config, flags); });
+    return commands_->sync([&] { return devices_->create_idev(*graph_, config, flags); });
 }
 
 NodeId AudioCenter::create_odev(const DevConfig &config, DevFlags flags)
 {
-    return commands_->sync([&] { return devices_->create_odev(config, flags); });
+    return commands_->sync([&] { return devices_->create_odev(*graph_, config, flags); });
 }
 
 void AudioCenter::set_device_callback(DeviceNotifyCallback callback, void *user_data)
@@ -160,22 +159,22 @@ void AudioCenter::set_device_callback(DeviceNotifyCallback callback, void *user_
 NodeId AudioCenter::create_player(BandWidth bandwidth, std::size_t channels, std::size_t voices,
                                   std::chrono::microseconds io_period)
 {
-    return commands_->sync([&] { return players_->create_player(bandwidth, channels, voices, io_period); });
+    return commands_->sync([&] { return players_->create_player(*graph_, bandwidth, channels, voices, io_period); });
 }
 
 void AudioCenter::play(NodeId player, const std::string &path, int repeat, bool high_priority, float gain)
 {
-    commands_->sync([&] { players_->play(player, path, repeat, high_priority, gain); });
+    commands_->sync([&] { players_->play(*graph_, player, path, repeat, high_priority, gain); });
 }
 
 void AudioCenter::stop_play(NodeId player, const std::string &path)
 {
-    commands_->sync([&] { players_->stop_play(player, path); });
+    commands_->sync([&] { players_->stop_play(*graph_, player, path); });
 }
 
 void AudioCenter::stop_play(NodeId player)
 {
-    commands_->sync([&] { players_->stop_play(player); });
+    commands_->sync([&] { players_->stop_play(*graph_, player); });
 }
 
 void AudioCenter::stop_play(const std::string &path)
@@ -192,8 +191,7 @@ NodeId AudioCenter::create_iwav(const std::string &path, int repeat)
 {
     return commands_->sync([&] {
         using Binding = ActiveBinding<Capture, WavCapture>;
-        auto binding = repeat > 0 ? std::make_shared<Binding>(path, WavCapture::Repeat{static_cast<std::size_t>(repeat)})
-                                  : std::make_shared<Binding>(path, repeat < 0);
+        auto binding = std::make_shared<Binding>(path, repeat);
         const auto spec = binding->driver.probe().value_or_throw();
         auto endpoint = std::make_unique<Capture>(spec.bandwidth, spec.channels, wav_io_period);
         return graph_->add_endpoint(std::move(endpoint), std::move(binding));
@@ -313,18 +311,12 @@ void AudioCenter::remove(NodeId node)
 
 void AudioCenter::commit()
 {
-    commands_->sync([&] {
-        graph_->commit();
-        devices_->publish_starts();
-    });
+    commands_->sync([&] { graph_->commit(); });
 }
 
 void AudioCenter::start()
 {
-    commands_->sync([&] {
-        graph_->start();
-        devices_->publish_starts();
-    });
+    commands_->sync([&] { graph_->start(); });
 }
 
 void AudioCenter::stop() noexcept

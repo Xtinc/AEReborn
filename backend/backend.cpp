@@ -263,12 +263,11 @@ void ActiveBackend::bind(Playback &endpoint)
 template <class Endpoint> void ActiveBackend::bind_endpoint(Endpoint &endpoint)
 {
     claim(endpoint);
-    const auto cleanup = [this]() noexcept {
+    auto rollback = make_scope_exit([this]() noexcept {
         reset_workspace();
         on_close();
         release_endpoint();
-    };
-    ScopeExit<decltype(cleanup)> rollback(cleanup);
+    });
 
     const auto logical = endpoint.spec();
     const auto period = endpoint_period();
@@ -295,6 +294,13 @@ template <class Endpoint> void ActiveBackend::bind_endpoint(Endpoint &endpoint)
 bool ActiveBackend::running() const noexcept
 {
     return state() != State::Stopped;
+}
+
+void ActiveBackend::set_exit_signal(void (*signal)(void *), void *context) noexcept
+{
+    assert(!worker_.joinable());
+    exit_signal_ = signal;
+    exit_context_ = context;
 }
 
 float ActiveBackend::drift_ppm() const noexcept
@@ -658,7 +664,9 @@ void ActiveBackend::run() noexcept
     if (worker_state_.load(std::memory_order_acquire) == State::Stopping)
         error = {};
     go_offline(error);
-    worker_state_.store(State::Stopped, std::memory_order_release);
+    const auto previous = worker_state_.exchange(State::Stopped, std::memory_order_acq_rel);
+    if (previous == State::Running && exit_signal_)
+        exit_signal_(exit_context_);
 }
 
 } // namespace aereborn

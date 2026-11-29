@@ -20,16 +20,8 @@ class WavCapture final : public ActiveBackend
     /// @brief Borrow the configured WAV input path.
     const std::string &path() const noexcept { return path_; }
 
-    /// @brief Number of additional passes after the first one.
-    struct Repeat
-    {
-        std::size_t count;
-    };
-
-    /// @brief Play once or loop indefinitely.
-    explicit WavCapture(std::string path, bool loop);
-    /// @brief Play once and then repeat the requested number of times.
-    explicit WavCapture(std::string path, Repeat repeats);
+    /// @brief Play once plus repeat additional passes, or loop indefinitely if repeat is negative.
+    explicit WavCapture(std::string path, int repeat = 0);
     ~WavCapture() override { unbind(); }
 
     /// @brief Open the input to obtain its PCM specification. The next bind reuses the reader.
@@ -45,10 +37,9 @@ class WavCapture final : public ActiveBackend
     Result<std::size_t> on_read(OBBlock output) noexcept override;
 
     std::string path_;
-    bool loop_ = false;
-    std::size_t repeats_ = 0;
+    const int repeat_;
     WavFile file_;
-    std::size_t repeats_left_ = 0;
+    int repeats_left_ = 0;
 };
 
 /// @brief Graph-clocked RIFF/WAVE sink supporting S16LE, S24_3LE, S32LE and F32LE.

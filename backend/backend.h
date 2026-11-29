@@ -128,8 +128,7 @@ class PassiveBackend : public Backend
     template <class Endpoint> void bind_pcm(Endpoint &endpoint, PortSpec device)
     {
         claim(endpoint);
-        const auto cleanup = [this]() noexcept { release(); };
-        ScopeExit<decltype(cleanup)> rollback(cleanup);
+        auto rollback = make_scope_exit([this]() noexcept { release(); });
 
         // Bound scratch size and the queue threshold for large endpoints.
         const auto period = std::min(endpoint_period(), std::chrono::microseconds(10000));
@@ -179,6 +178,11 @@ class ActiveBackend : public Backend
 
     /// @brief Read the current I/O worker state.
     State state() const noexcept { return worker_state_.load(std::memory_order_acquire); }
+
+    /// @brief Install a signal invoked by the I/O thread after it exits on its own.
+    /// @pre The worker has not started or has been joined. Keep context alive until it is joined.
+    /// @note The signal runs after publishing Stopped and must not throw or wait for the control thread.
+    void set_exit_signal(void (*signal)(void *), void *context) noexcept;
 
     /// @brief Report whether the worker follows an independent device clock with ASRC.
     bool is_async() const noexcept { return async_; }
@@ -277,6 +281,8 @@ class ActiveBackend : public Backend
     std::thread worker_;
     std::atomic<State> worker_state_{State::Stopped};
     std::atomic<RetCode> last_error_{RetCode{}};
+    void (*exit_signal_)(void *) = nullptr;
+    void *exit_context_ = nullptr;
 };
 
 } // namespace aereborn

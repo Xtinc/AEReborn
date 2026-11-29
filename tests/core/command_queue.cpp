@@ -17,6 +17,25 @@ using namespace aereborn::test;
 using namespace std::chrono_literals;
 constexpr auto timeout = 3s;
 
+void scope_exit_move()
+{
+    int calls = 0;
+    const auto cleanup = [&]() noexcept { ++calls; };
+    {
+        auto source = make_scope_exit(cleanup);
+        auto target = std::move(source);
+        check(calls == 0, "Moving a guard does not run its cleanup");
+    }
+    check(calls == 1, "Only the destination runs the cleanup");
+    {
+        auto guard = make_scope_exit(cleanup);
+        guard.dismiss();
+        auto target = std::move(guard);
+        (void)target;
+    }
+    check(calls == 1, "Moving a dismissed guard preserves dismissal");
+}
+
 class Gate
 {
   public:
@@ -360,7 +379,8 @@ void command_queue_engine_control()
 
 int main(int argc, char **argv)
 {
-    return aereborn::test::run_tests(argc, argv, {{"command_queue_sync_and_post", command_queue_sync_and_post},
+    return aereborn::test::run_tests(argc, argv, {{"scope_exit_move", scope_exit_move},
+                                                {"command_queue_sync_and_post", command_queue_sync_and_post},
                                                 {"command_queue_timers", command_queue_timers},
                                                 {"command_queue_stop_and_concurrency", command_queue_stop_and_concurrency},
                                                 {"command_queue_engine_control", command_queue_engine_control}});

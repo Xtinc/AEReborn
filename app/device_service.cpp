@@ -1,4 +1,5 @@
 #include "device_service.h"
+#include "backend/backend.h"
 #include "device_monitor.h"
 #include "diag/inspect.h"
 #include "graph_service.h"
@@ -21,8 +22,22 @@ namespace
 
 constexpr auto recovery_flags = DevFlags::RECOVERSOFT | DevFlags::RECOVERHARD;
 constexpr auto managed_flags = recovery_flags | DevFlags::HOTPLUG;
-constexpr auto health_interval = std::chrono::seconds(1);
-constexpr auto reset_interval = std::chrono::minutes(30);
+constexpr auto no_deadline = CommandQueue::Clock::time_point::max();
+
+#if defined(AEREBORN_HAS_ALSA) || WINDOWS_OS_ENVIRONMENT
+std::unique_ptr<ActiveBackend> make_driver(void *, const std::string &name, const DevConfig &config, DevFlags flags)
+{
+    const auto fail_on_timeout = (flags & (DevFlags::RECOVERSOFT | DevFlags::HOTPLUG)) == DevFlags::NONE;
+#if defined(AEREBORN_HAS_ALSA)
+    return std::make_unique<AlsaBackend>(name, config.device, !has_flag(flags, DevFlags::MEMCPY), fail_on_timeout);
+#else
+    (void)config;
+    return std::make_unique<WasapiBackend>(name, fail_on_timeout);
+#endif
+}
+#else
+constexpr DeviceService::DriverFactory make_driver = nullptr;
+#endif
 
 bool device_unavailable(RetCode code) noexcept
 {
@@ -80,7 +95,9 @@ struct DeviceService::DeviceBinding final : NodeBinding
     bool managed() const noexcept { return (flags_ & managed_flags) != DevFlags::NONE; }
     bool is_capture() const noexcept { return capture_ != nullptr; }
     bool online() const noexcept { return status_ == Status::Online; }
+    bool waiting_to_retry() const noexcept { return status_ == Status::Waiting && recovers(); }
     bool uses_default() const noexcept { return config_.name.empty() || config_.name == "default"; }
+    Clock::time_point reset_deadline() const noexcept { return online() ? reset_at_ : no_deadline; }
 
     DeviceStatus device_status() const noexcept override
     {
@@ -101,24 +118,18 @@ struct DeviceService::DeviceBinding final : NodeBinding
             status_ = Status::Waiting;
         else
             start_driver(hotplug() ? target_device_ : config_.name);
-        if (needs_poll())
-            service_.ensure_poll();
-        started_ = online();
+        service_.schedule();
     }
 
-    void publish_start() noexcept
+    void on_started() noexcept override
     {
-        if (started_)
-        {
-            started_ = false;
+        if (online())
             notify(true);
-        }
     }
 
     void stop() noexcept override
     {
         status_ = Status::Stopped;
-        started_ = false;
         if (driver_)
         {
             driver_->stop();
@@ -128,6 +139,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
             if (!error || hotplug() || uses_default())
                 driver_.reset();
         }
+        service_.schedule();
     }
 
     void unbind() noexcept override
@@ -136,26 +148,20 @@ struct DeviceService::DeviceBinding final : NodeBinding
         {
             service_.devices_.erase(id_);
             id_ = {};
+            service_.schedule();
         }
         driver_.reset();
         capture_ = nullptr;
         playback_ = nullptr;
     }
 
-    bool needs_poll() const noexcept
+    void service(Clock::time_point now, bool retry_due) noexcept
     {
         if (online())
-            return managed() || service_.notify_cb_;
-        return status_ == Status::Waiting && recovers();
-    }
-
-    void poll(Clock::time_point now) noexcept
-    {
-        if (online() && needs_poll())
         {
             if (!driver_->running())
                 go_offline(worker_error());
-            else if (strict() && now >= reset_at_)
+            else if (now >= reset_at_)
             {
                 driver_.reset();
                 if (!start_driver(config_.name))
@@ -163,7 +169,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
                 return;
             }
         }
-        if (status_ == Status::Waiting && recovers())
+        if (retry_due && waiting_to_retry())
             retry(config_.name);
     }
 
@@ -189,7 +195,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     bool fixed_arrival(const RawDeviceEvent &event, bool check_claim)
     {
-        const auto waiting = status_ == Status::Waiting && recovers();
+        const auto waiting = waiting_to_retry();
         if (event.action == RawDeviceAction::DefaultChanged)
         {
             if (waiting && uses_default())
@@ -239,7 +245,6 @@ struct DeviceService::DeviceBinding final : NodeBinding
             return;
         }
 
-        service_.ensure_poll();
         const auto was_online = online();
         driver_.reset();
         if (start_driver(id, /*check_claim=*/false))
@@ -269,22 +274,20 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     void open_driver(std::string name, bool start)
     {
-#if defined(AEREBORN_HAS_ALSA) || WINDOWS_OS_ENVIRONMENT
-        const auto fail_on_timeout = (flags_ & (DevFlags::RECOVERSOFT | DevFlags::HOTPLUG)) == DevFlags::NONE;
-#if defined(AEREBORN_HAS_ALSA)
-        auto driver = std::make_unique<AlsaBackend>(name, config_.device, !has_flag(flags_, DevFlags::MEMCPY),
-                                                    fail_on_timeout);
-#else
-        auto driver = std::make_unique<WasapiBackend>(name, fail_on_timeout);
-#endif
+        auto driver = service_.factory_(service_.factory_context_, name, config_, flags_);
+        driver->set_exit_signal([](void *context) noexcept { static_cast<CommandQueue *>(context)->wake(); },
+                                &service_.commands_);
         if (capture_)
             driver->bind(*capture_);
         else
             driver->bind(*playback_);
 #if WINDOWS_OS_ENVIRONMENT
-        auto id = driver->endpoint_id();
-        if (!id.empty())
-            name = std::move(id);
+        if (const auto *wasapi = dynamic_cast<const WasapiBackend *>(driver.get()))
+        {
+            auto id = wasapi->endpoint_id();
+            if (!id.empty())
+                name = std::move(id);
+        }
 #endif
         if (start)
             driver->start();
@@ -292,11 +295,6 @@ struct DeviceService::DeviceBinding final : NodeBinding
             target_device_ = name;
         device_ = std::move(name);
         driver_ = std::move(driver);
-#else
-        (void)name;
-        (void)start;
-        throw Error(RetCode::IOFAILED);
-#endif
     }
 
     RetCode start_driver(const std::string &name, bool check_claim = true)
@@ -310,7 +308,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
             else
                 open_driver(name, /*start=*/true);
             if (strict())
-                reset_at_ = Clock::now() + reset_interval;
+                reset_at_ = Clock::now() + service_.timing_.reopen;
             last_error_ = {};
             status_ = Status::Online;
         }
@@ -387,18 +385,24 @@ struct DeviceService::DeviceBinding final : NodeBinding
     std::unique_ptr<ActiveBackend> driver_;
     RetCode last_error_;
     Status status_ = Status::Stopped;
-    bool started_ = false;
-    Clock::time_point reset_at_;
+    Clock::time_point reset_at_ = no_deadline;
 };
 
-DeviceService::DeviceService(CommandQueue &commands, GraphService &graph)
-    : commands_(commands), graph_(graph)
+DeviceService::DeviceService(CommandQueue &commands)
+    : DeviceService(commands, make_driver, nullptr, {std::chrono::seconds(1), std::chrono::minutes(30)})
 {
+}
+
+DeviceService::DeviceService(CommandQueue &commands, DriverFactory factory, void *context, Timing timing) noexcept
+    : commands_(commands), factory_(factory), factory_context_(context), timing_(timing)
+{
+    commands_.set_wake_handler([](void *owner) noexcept { static_cast<DeviceService *>(owner)->service_devices(); }, this);
 }
 
 DeviceService::~DeviceService()
 {
-    assert(devices_.empty() && !monitor_ && !poll_timer_ && pending_arrivals_.empty());
+    assert(devices_.empty() && !monitor_);
+    commands_.set_wake_handler(nullptr, nullptr);
 }
 
 void DeviceService::ensure_monitor()
@@ -407,17 +411,14 @@ void DeviceService::ensure_monitor()
         return;
 #if defined(AEREBORN_HAS_UDEV) || WINDOWS_OS_ENVIRONMENT
     auto monitor = std::make_unique<DeviceMonitor>();
-    if (monitor->start([this](RawDeviceEvent event) {
-            commands_.post([this, event = std::move(event)]() mutable noexcept {
-                receive_event(std::move(event));
-            });
-        }))
+    if (monitor->start(commands_, [this](const RawDeviceEvent &event) noexcept { route_event(event); }))
         monitor_ = std::move(monitor);
 #endif
     monitor_attempted_ = true;
 }
 
-template <class Endpoint> NodeId DeviceService::create_device(const DevConfig &config, DevFlags flags)
+template <class Endpoint> NodeId DeviceService::create_device(GraphService &graph, const DevConfig &config,
+                                                              DevFlags flags)
 {
     assert(commands_.on_thread());
     constexpr auto known_flags = managed_flags | DevFlags::MEMCPY;
@@ -436,9 +437,8 @@ template <class Endpoint> NodeId DeviceService::create_device(const DevConfig &c
             return entry.second->hotplug() && entry.second->is_capture() == capture;
         }))
         throw Error(RetCode::BUSY);
-#if !defined(AEREBORN_HAS_ALSA) && !WINDOWS_OS_ENVIRONMENT
-    throw Error(RetCode::IOFAILED);
-#endif
+    if (!factory_)
+        throw Error(RetCode::IOFAILED);
 
     if (mode != DevFlags::NONE)
         ensure_monitor();
@@ -447,82 +447,22 @@ template <class Endpoint> NodeId DeviceService::create_device(const DevConfig &c
 
     auto binding = std::make_shared<DeviceBinding>(*this, config, flags);
     auto *device = binding.get();
-    const auto id = graph_.add_endpoint(std::move(endpoint), std::move(binding));
-    const auto cleanup = [&]() noexcept { graph_.remove(id); };
-    ScopeExit<decltype(cleanup)> rollback(cleanup);
+    const auto id = graph.add_endpoint(std::move(endpoint), std::move(binding));
+    auto rollback = make_scope_exit([&]() noexcept { graph.remove(id); });
     devices_.emplace(id, device);
     device->attach(id);
     rollback.dismiss();
     return id;
 }
 
-NodeId DeviceService::create_idev(const DevConfig &config, DevFlags flags)
+NodeId DeviceService::create_idev(GraphService &graph, const DevConfig &config, DevFlags flags)
 {
-    return create_device<Capture>(config, flags);
+    return create_device<Capture>(graph, config, flags);
 }
 
-NodeId DeviceService::create_odev(const DevConfig &config, DevFlags flags)
+NodeId DeviceService::create_odev(GraphService &graph, const DevConfig &config, DevFlags flags)
 {
-    return create_device<Playback>(config, flags);
-}
-
-void DeviceService::receive_event(RawDeviceEvent event) noexcept
-{
-    assert(commands_.on_thread());
-    assert(!event.device_id.empty());
-    if (devices_.empty())
-        return;
-#if WINDOWS_OS_ENVIRONMENT
-    if (event.action == RawDeviceAction::Added && !DeviceMonitor::classify_added(event))
-        return;
-#elif defined(AEREBORN_HAS_UDEV)
-    if (event.action == RawDeviceAction::Added || event.action == RawDeviceAction::Changed)
-    {
-        constexpr auto delay = std::chrono::milliseconds(200);
-        try
-        {
-            auto pending = pending_arrivals_.lower_bound(event.device_id);
-            if (pending == pending_arrivals_.end() || pending->first != event.device_id)
-                pending = pending_arrivals_.emplace_hint(pending, event.device_id, PendingArrival{0, event.action});
-            if (pending->second.action == RawDeviceAction::Added)
-                event.action = RawDeviceAction::Added;
-            const auto action = event.action;
-            const auto cleanup = [&]() noexcept {
-                if (!pending->second.timer)
-                    pending_arrivals_.erase(pending);
-            };
-            ScopeExit<decltype(cleanup)> rollback(cleanup);
-            const auto timer = commands_.post_after(delay, [this, event = std::move(event)]() mutable {
-                pending_arrivals_.erase(event.device_id);
-                const auto directions = AlsaBackend::probe_directions(event.device_id);
-                if (!directions.capture && !directions.playback)
-                    return;
-                if (!directions.capture)
-                    event.direction = RawDeviceDirection::Playback;
-                else if (!directions.playback)
-                    event.direction = RawDeviceDirection::Capture;
-                route_event(event);
-            });
-            commands_.cancel(pending->second.timer);
-            pending->second = {timer, action};
-        }
-        catch (...)
-        {
-            // Keep a previous debounce timer if scheduling its replacement failed.
-        }
-        return;
-    }
-    if (event.action == RawDeviceAction::Removed)
-    {
-        const auto pending = pending_arrivals_.find(event.device_id);
-        if (pending != pending_arrivals_.end())
-        {
-            commands_.cancel(pending->second.timer);
-            pending_arrivals_.erase(pending);
-        }
-    }
-#endif
-    route_event(event);
+    return create_device<Playback>(graph, config, flags);
 }
 
 bool DeviceService::claimed_by_fixed(const std::string &name, bool capture) const
@@ -535,6 +475,8 @@ bool DeviceService::claimed_by_fixed(const std::string &name, bool capture) cons
 
 void DeviceService::route_event(const RawDeviceEvent &event) noexcept
 {
+    assert(commands_.on_thread() && !event.device_id.empty());
+    auto reschedule = make_scope_exit([this]() noexcept { schedule(); });
     const auto matches_direction = [&](const DeviceBinding &device) {
         return event.direction == RawDeviceDirection::Any ||
                event.direction == (device.is_capture() ? RawDeviceDirection::Capture : RawDeviceDirection::Playback);
@@ -545,7 +487,7 @@ void DeviceService::route_event(const RawDeviceEvent &event) noexcept
         for (const auto &entry : devices_)
         {
             auto &device = *entry.second;
-            // The health timer observes fixed streams without recovery when a callback is registered.
+            // The worker reports failures for fixed streams without recovery.
             if (device.managed() && matches_direction(device))
                 device.removed(event.device_id);
         }
@@ -600,10 +542,6 @@ void DeviceService::route_event(const RawDeviceEvent &event) noexcept
 void DeviceService::set_callback(DeviceNotifyCallback callback, void *user_data)
 {
     assert(commands_.on_thread());
-    if (callback && !poll_timer_ && std::any_of(devices_.begin(), devices_.end(), [](const auto &entry) {
-            return entry.second->online();
-        }))
-        ensure_poll();
     notify_cb_ = callback;
     notify_user_data_ = callback ? user_data : nullptr;
 }
@@ -614,33 +552,32 @@ void DeviceService::notify(NodeId node, const std::string &name, bool online, Re
         notify_cb_(node, name.c_str(), online, error, notify_user_data_);
 }
 
-void DeviceService::publish_starts() noexcept
+void DeviceService::schedule() noexcept
 {
+    auto next = no_deadline;
+    bool waiting = false;
     for (const auto &entry : devices_)
-        entry.second->publish_start();
+    {
+        const auto &device = *entry.second;
+        next = std::min(next, device.reset_deadline());
+        waiting = waiting || device.waiting_to_retry();
+    }
+    if (!waiting)
+        retry_at_ = no_deadline;
+    else if (retry_at_ == no_deadline)
+        retry_at_ = CommandQueue::Clock::now() + timing_.retry;
+    commands_.wake_at(std::min(next, retry_at_));
 }
 
-void DeviceService::ensure_poll()
-{
-    if (!poll_timer_)
-        poll_timer_ = commands_.post_every(health_interval, [this] { poll_devices(); });
-}
-
-void DeviceService::poll_devices() noexcept
+void DeviceService::service_devices() noexcept
 {
     const auto now = CommandQueue::Clock::now();
-    bool keep_polling = false;
+    const bool retry_due = now >= retry_at_;
+    if (retry_due)
+        retry_at_ = no_deadline;
     for (const auto &entry : devices_)
-    {
-        auto &device = *entry.second;
-        device.poll(now);
-        keep_polling = keep_polling || device.needs_poll();
-    }
-    if (!keep_polling)
-    {
-        commands_.cancel(poll_timer_);
-        poll_timer_ = 0;
-    }
+        entry.second->service(now, retry_due);
+    schedule();
 }
 
 void DeviceService::shutdown() noexcept
@@ -648,9 +585,6 @@ void DeviceService::shutdown() noexcept
     notify_cb_ = nullptr;
     notify_user_data_ = nullptr;
     monitor_.reset();
-    // CommandQueue has already discarded its timers before invoking the stop hook.
-    pending_arrivals_.clear();
-    poll_timer_ = 0;
 }
 
 } // namespace aereborn

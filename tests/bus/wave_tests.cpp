@@ -83,7 +83,7 @@ void four_channel_song_archive()
 
     auto &before = *engine.node<PacketSink>(tap);
     auto &after = *engine.node<PacketSink>(rate_tap);
-    WavCapture source(input_path, false);
+    WavCapture source(input_path);
     WavPlayback archive_a(a_path, SampleFormat::S16LE), archive_b(b_path, SampleFormat::S16LE);
     WavPlayback archive_mix(mix_path, SampleFormat::F32LE);
     source.bind(*engine.node<Capture>(input));
@@ -171,7 +171,7 @@ void repeated_tracks_and_segments()
     connect(engine, mixer, record);
     connect(engine, mixer, monitor);
     engine.commit();
-    WavCapture loop(dukou, WavCapture::Repeat{1}), once(california, false);
+    WavCapture loop(dukou, 1), once(california);
     WavPlayback writer(base, SampleFormat::F32LE, 1s);
     PullSink listener(music);
     loop.bind(*engine.node<Capture>(a));

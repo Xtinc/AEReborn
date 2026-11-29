@@ -74,6 +74,33 @@ bool CommandQueue::post(Task task)
     return true;
 }
 
+void CommandQueue::set_wake_handler(WakeHandler handler, void *context) noexcept
+{
+    assert(on_thread() && (!handler || !wake_handler_));
+    const std::lock_guard<std::mutex> lock(mutex_);
+    wake_handler_ = handler;
+    wake_context_ = context;
+    wake_deadline_ = Clock::time_point::max();
+    wake_pending_ = false;
+}
+
+void CommandQueue::wake() noexcept
+{
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (stopping_ || !wake_handler_ || wake_pending_)
+            return;
+        wake_pending_ = true;
+    }
+    cv_.notify_one();
+}
+
+void CommandQueue::wake_at(Clock::time_point deadline) noexcept
+{
+    assert(on_thread() && wake_handler_);
+    wake_deadline_ = deadline;
+}
+
 void CommandQueue::submit_sync(SyncTask &task)
 {
     std::unique_lock<std::mutex> lock(mutex_);
@@ -189,8 +216,7 @@ void CommandQueue::run_batch(std::vector<Task> &batch, SyncTask *sync) noexcept
 void CommandQueue::run() noexcept
 {
     current_queue = this;
-    const auto clear_thread = []() noexcept { current_queue = nullptr; };
-    ScopeExit<decltype(clear_thread)> clear_guard(clear_thread);
+    auto clear_guard = make_scope_exit([]() noexcept { current_queue = nullptr; });
 
     std::vector<Task> batch;
     std::vector<Timer> dropped_timers;
@@ -201,6 +227,7 @@ void CommandQueue::run() noexcept
     {
         Timer due{};
         SyncTask *sync = nullptr;
+        bool wake_due = false;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             for (;;)
@@ -213,16 +240,32 @@ void CommandQueue::run() noexcept
                     break;
                 }
 
-                // Give a due timer a turn after each immediate batch.
-                const auto timer = !stopping_ && (after_batch || !has_commands) ? earliest_timer() : timers_.end();
-                if (timer != timers_.end() && timer->deadline <= Clock::now())
+                // Give ready deadlines and wake signals a turn after each immediate batch.
+                const auto service_ready = !stopping_ && (after_batch || !has_commands);
+                const auto timer = service_ready ? earliest_timer() : timers_.end();
+                const auto never = Clock::time_point::max();
+                const auto timer_deadline = timer == timers_.end() ? never : timer->deadline;
+                const auto deadline = std::min(timer_deadline, wake_deadline_);
+                if (service_ready && (wake_pending_ || deadline != never))
                 {
-                    due.id = timer->id;
-                    due.interval = timer->interval;
-                    due.task.swap(timer->task);
-                    if (due.interval == Duration::zero())
-                        erase_timer(timer);
-                    break;
+                    const auto now = Clock::now();
+                    const auto wake_deadline = wake_pending_ ? std::min(now, wake_deadline_) : wake_deadline_;
+                    if (wake_deadline <= now && wake_deadline < timer_deadline)
+                    {
+                        wake_pending_ = false;
+                        wake_deadline_ = never;
+                        wake_due = true;
+                        break;
+                    }
+                    if (timer != timers_.end() && timer_deadline <= now)
+                    {
+                        due.id = timer->id;
+                        due.interval = timer->interval;
+                        due.task.swap(timer->task);
+                        if (due.interval == Duration::zero())
+                            erase_timer(timer);
+                        break;
+                    }
                 }
 
                 if (has_commands)
@@ -233,13 +276,10 @@ void CommandQueue::run() noexcept
                     break;
                 }
 
-                if (timer == timers_.end())
+                if (deadline == never)
                     cv_.wait(lock);
                 else
-                {
-                    const auto deadline = timer->deadline;
                     cv_.wait_until(lock, deadline);
-                }
             }
         }
 
@@ -247,6 +287,13 @@ void CommandQueue::run() noexcept
         {
             run_batch(batch, sync);
             after_batch = true;
+            continue;
+        }
+
+        if (wake_due)
+        {
+            wake_handler_(wake_context_);
+            after_batch = false;
             continue;
         }
 

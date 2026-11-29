@@ -3,6 +3,7 @@
 
 #include "audio_types.h"
 #include <functional>
+#include <memory>
 #include <string>
 #if LINUX_OS_ENVIRONMENT || WINDOWS_OS_ENVIRONMENT
 #include <thread>
@@ -10,6 +11,8 @@
 
 namespace aereborn
 {
+
+class CommandQueue;
 
 enum class RawDeviceAction { Added, Changed, Removed, DefaultChanged };
 enum class RawDeviceDirection { Any, Capture, Playback };
@@ -22,27 +25,25 @@ struct RawDeviceEvent
     bool is_usb = false; // Set for USB arrivals only.
 };
 
-/// @brief Forward system audio device changes to a nonblocking sink.
-/// @note The sink runs on an OS callback or monitor thread. Destruction stops delivery on the owning thread.
+/// @brief Normalize system audio device events and deliver them on the control thread.
+/// @note Start and destroy on that same control thread.
 class DeviceMonitor
 {
   public:
     ~DeviceMonitor();
 
-#if LINUX_OS_ENVIRONMENT || WINDOWS_OS_ENVIRONMENT
     using EventSink = std::function<void(RawDeviceEvent)>;
 
     /// @brief Start listening. Return false if the OS monitor is unavailable.
     /// @pre Call at most once on the owning thread.
-    bool start(EventSink sink);
-#endif
-
-#if WINDOWS_OS_ENVIRONMENT
-    /// @brief Finish classifying an arrival on the control thread. Return false for stale arrivals.
-    static bool classify_added(RawDeviceEvent &event) noexcept;
-#endif
+    bool start(CommandQueue &commands, EventSink sink);
 
   private:
+    struct Events;
+    bool subscribe(EventSink sink);
+    void stop_subscription() noexcept;
+
+    std::shared_ptr<Events> events_;
 #if LINUX_OS_ENVIRONMENT
     int wake_fd_ = -1;
 #elif WINDOWS_OS_ENVIRONMENT

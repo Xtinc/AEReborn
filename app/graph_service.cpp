@@ -50,20 +50,10 @@ NodeId GraphService::add_node(std::unique_ptr<Node> node)
 GraphService::NodeMap::iterator GraphService::insert_node(std::unique_ptr<Node> node)
 {
     const auto id = engine_.add_node(std::move(node));
-    const auto cleanup = [&]() noexcept { engine_.remove_node(id); };
-    ScopeExit<decltype(cleanup)> rollback(cleanup);
-    const std::lock_guard<std::mutex> lock(nodes_mutex_);
+    auto rollback = make_scope_exit([&]() noexcept { engine_.remove_node(id); });
     const auto entry = nodes_.emplace(id, nullptr).first;
     rollback.dismiss();
     return entry;
-}
-
-std::shared_ptr<NodeBinding> GraphService::detach_node(NodeMap::iterator entry)
-{
-    const std::lock_guard<std::mutex> lock(nodes_mutex_);
-    auto endpoint = std::move(entry->second);
-    nodes_.erase(entry);
-    return endpoint;
 }
 
 NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::shared_ptr<NodeBinding> binding)
@@ -76,29 +66,27 @@ NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::shared_pt
     // Reserve the table entry before bind() can create a file, then publish after binding.
     const auto entry = insert_node(std::move(endpoint));
     const auto id = entry->first;
-    const auto cleanup = [&]() noexcept {
+    auto rollback = make_scope_exit([&]() noexcept {
         binding->unbind();
-        detach_node(entry);
+        nodes_.erase(entry);
         engine_.remove_node(id);
-    };
-    ScopeExit<decltype(cleanup)> rollback(cleanup);
+    });
     binding->bind(node);
+    if (binding->caller_driven())
     {
-        const std::lock_guard<std::mutex> lock(nodes_mutex_);
-        entry->second = std::move(binding);
+        const std::lock_guard<std::mutex> lock(transfers_mutex_);
+        transfers_.emplace(id, binding);
     }
+    entry->second = std::move(binding);
     rollback.dismiss();
     return id;
 }
 
-std::shared_ptr<NodeBinding> GraphService::find_binding(NodeId node) noexcept
+std::shared_ptr<NodeBinding> GraphService::find_transfer_binding(NodeId node) noexcept
 {
-    if (node.port() != 0)
-        return nullptr;
-
-    const std::lock_guard<std::mutex> lock(nodes_mutex_);
-    const auto entry = nodes_.find(node);
-    return entry == nodes_.end() ? nullptr : entry->second;
+    const std::lock_guard<std::mutex> lock(transfers_mutex_);
+    const auto entry = transfers_.find(node);
+    return entry == transfers_.end() ? nullptr : entry->second;
 }
 
 NodeBinding *GraphService::binding(NodeId node)
@@ -162,8 +150,17 @@ void GraphService::disconnect(NodeId to)
 
 void GraphService::remove(NodeId node)
 {
-    if (const auto endpoint = detach_node(find_node(node)))
+    const auto entry = find_node(node);
+    if (const auto &endpoint = entry->second)
+    {
+        if (endpoint->caller_driven())
+        {
+            const std::lock_guard<std::mutex> lock(transfers_mutex_);
+            transfers_.erase(node);
+        }
         endpoint->unbind();
+    }
+    nodes_.erase(entry);
     engine_.remove_node(node);
 }
 
@@ -195,8 +192,7 @@ void GraphService::commit()
 
     const auto current = engine_.plan_nodes();
     const View<const NodeId> old_plan{previous.data(), previous.size()};
-    const auto cleanup = [this]() noexcept { stop(); };
-    ScopeExit<decltype(cleanup)> rollback(cleanup);
+    auto rollback = make_scope_exit([this]() noexcept { stop(); });
     for (auto it = previous.rbegin(); it != previous.rend(); ++it)
         if (auto *endpoint = find_endpoint(*it))
             if (!contains_node(current, *it))
@@ -206,6 +202,7 @@ void GraphService::commit()
             if (!contains_node(old_plan, id))
                 endpoint->start();
     rollback.dismiss();
+    notify_started(current, old_plan);
 }
 
 void GraphService::start()
@@ -214,13 +211,20 @@ void GraphService::start()
     if (engine_.state() == Engine::State::Running)
         throw Error(RetCode::BUSY);
     engine_.commit();
-    const auto cleanup = [this]() noexcept { stop(); };
-    ScopeExit<decltype(cleanup)> rollback(cleanup);
+    auto rollback = make_scope_exit([this]() noexcept { stop(); });
     for (const auto id : engine_.plan_nodes())
         if (auto *endpoint = find_endpoint(id))
             endpoint->start();
     engine_.start();
     rollback.dismiss();
+    notify_started(engine_.plan_nodes(), {});
+}
+
+void GraphService::notify_started(View<const NodeId> current, View<const NodeId> previous) noexcept
+{
+    for (const auto &entry : nodes_)
+        if (entry.second && contains_node(current, entry.first) && !contains_node(previous, entry.first))
+            entry.second->on_started();
 }
 
 void GraphService::stop() noexcept

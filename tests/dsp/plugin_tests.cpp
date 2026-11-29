@@ -59,6 +59,12 @@ void player_slots()
           "The first block without samples clears activity and output");
     for (std::size_t slot = 0; slot < 3; ++slot)
         player.slot(slot).close();
+    player.attach_producer();
+    const auto *pinned = &player.slot(0);
+    player.prepare(period);
+    expect_error(RetCode::BUSY, [&] { player.prepare(BlockPeriod::INR_10MS); });
+    check(pinned == &player.slot(0), "A bound producer pins the slots even while their gates are closed");
+    player.detach_producer();
     player.prepare(BlockPeriod::INR_10MS);
     check(player.voice_count() == 3 && player.capacity() == 3840 && player.slot(0).available() == 0,
           "Preparing for a new period rebuilds all voice queues");

@@ -1,4 +1,5 @@
 #include "device_monitor.h"
+#include "core/command_queue.h"
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -7,6 +8,7 @@
 #include <unistd.h>
 #include <cerrno>
 #if defined(AEREBORN_HAS_UDEV)
+#include "backend/alsa_backend.h"
 #include <libudev.h>
 #include <poll.h>
 #include <sys/eventfd.h>
@@ -34,6 +36,118 @@
 
 namespace aereborn
 {
+
+struct DeviceMonitor::Events
+{
+    Events(CommandQueue &commands, EventSink sink) : commands(commands), sink(std::move(sink)) {}
+
+    ~Events()
+    {
+#if defined(AEREBORN_HAS_UDEV)
+        for (const auto &entry : pending)
+            commands.cancel(entry.second.timer);
+#endif
+    }
+
+    void receive(RawDeviceEvent event) noexcept
+    {
+#if WINDOWS_OS_ENVIRONMENT
+        if (event.action == RawDeviceAction::Added && !classify_added(event))
+            return;
+#elif defined(AEREBORN_HAS_UDEV)
+        if (event.action == RawDeviceAction::Added || event.action == RawDeviceAction::Changed)
+        {
+            debounce(std::move(event));
+            return;
+        }
+        if (event.action == RawDeviceAction::Removed)
+        {
+            const auto entry = pending.find(event.device_id);
+            if (entry != pending.end())
+            {
+                commands.cancel(entry->second.timer);
+                pending.erase(entry);
+            }
+        }
+#endif
+        sink(std::move(event));
+    }
+
+    CommandQueue &commands;
+    EventSink sink;
+
+#if WINDOWS_OS_ENVIRONMENT
+    static bool classify_added(RawDeviceEvent &event) noexcept;
+#elif defined(AEREBORN_HAS_UDEV)
+    struct Arrival
+    {
+        CommandQueue::TimerId timer = 0;
+        RawDeviceAction action;
+    };
+
+    void debounce(RawDeviceEvent event) noexcept
+    try
+    {
+        const auto entry = pending.emplace(event.device_id, Arrival{0, event.action}).first;
+        if (entry->second.action == RawDeviceAction::Added)
+            event.action = RawDeviceAction::Added;
+        const auto action = event.action;
+        auto rollback = make_scope_exit([&]() noexcept {
+            if (!entry->second.timer)
+                pending.erase(entry);
+        });
+        // These timers and their cancellation run on the same control thread.
+        const auto timer = commands.post_after(
+            std::chrono::milliseconds(200), [this, event = std::move(event)]() mutable noexcept {
+                arrive(std::move(event));
+            });
+        if (timer)
+        {
+            commands.cancel(entry->second.timer);
+            entry->second = {timer, action};
+            rollback.dismiss();
+        }
+    }
+    catch (...)
+    {
+        // Keep a previous debounce timer if its replacement could not be scheduled.
+    }
+
+    void arrive(RawDeviceEvent event) noexcept
+    {
+        pending.erase(event.device_id);
+        const auto directions = AlsaBackend::probe_directions(event.device_id);
+        if (!directions.capture && !directions.playback)
+            return;
+        if (!directions.capture)
+            event.direction = RawDeviceDirection::Playback;
+        else if (!directions.playback)
+            event.direction = RawDeviceDirection::Capture;
+        sink(std::move(event));
+    }
+
+    std::map<std::string, Arrival> pending;
+#endif
+};
+
+bool DeviceMonitor::start(CommandQueue &commands, EventSink sink)
+{
+    auto events = std::make_shared<Events>(commands, std::move(sink));
+    if (!subscribe([&commands, owner = std::weak_ptr<Events>(events)](RawDeviceEvent event) {
+            commands.post([owner, event = std::move(event)]() mutable noexcept {
+                if (const auto events = owner.lock())
+                    events->receive(std::move(event));
+            });
+        }))
+        return false;
+    events_ = std::move(events);
+    return true;
+}
+
+DeviceMonitor::~DeviceMonitor()
+{
+    stop_subscription();
+}
 
 #if LINUX_OS_ENVIRONMENT
 #if defined(AEREBORN_HAS_UDEV)
@@ -150,7 +264,7 @@ void listen_for_cards(udev_monitor *monitor, CardIds &cards, int monitor_fd, int
 
 } // namespace
 
-bool DeviceMonitor::start(EventSink sink)
+bool DeviceMonitor::subscribe(EventSink sink)
 {
     // The monitor borrows its context. Keep both alive on the listener thread.
     struct Subscription
@@ -182,10 +296,10 @@ bool DeviceMonitor::start(EventSink sink)
     return true;
 }
 #else
-bool DeviceMonitor::start(EventSink) { return false; }
+bool DeviceMonitor::subscribe(EventSink) { return false; }
 #endif
 
-DeviceMonitor::~DeviceMonitor()
+void DeviceMonitor::stop_subscription() noexcept
 {
     if (worker_.joinable())
     {
@@ -372,7 +486,7 @@ class NotificationClient final : public IMMNotificationClient
 
 } // namespace
 
-DeviceMonitor::~DeviceMonitor()
+void DeviceMonitor::stop_subscription() noexcept
 {
     if (worker_.joinable())
     {
@@ -383,7 +497,7 @@ DeviceMonitor::~DeviceMonitor()
         CloseHandle(wake_event_);
 }
 
-bool DeviceMonitor::start(EventSink sink)
+bool DeviceMonitor::subscribe(EventSink sink)
 {
     wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!wake_event_)
@@ -415,7 +529,7 @@ bool DeviceMonitor::start(EventSink sink)
     return false;
 }
 
-bool DeviceMonitor::classify_added(RawDeviceEvent &event) noexcept
+bool DeviceMonitor::Events::classify_added(RawDeviceEvent &event) noexcept
 try
 {
     const ComApartment apartment(COINIT_APARTMENTTHREADED);
@@ -450,7 +564,8 @@ catch (...)
 }
 #else
 
-DeviceMonitor::~DeviceMonitor() = default;
+bool DeviceMonitor::subscribe(EventSink) { return false; }
+void DeviceMonitor::stop_subscription() noexcept {}
 
 #endif
 
