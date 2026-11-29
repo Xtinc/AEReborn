@@ -167,11 +167,12 @@ void write_json_node(std::ostream &out, const ConfiguredNode &entry, bool in_pla
         {
             if (i)
                 out << ',';
-            const auto slot = player->slot_status(i);
+            const auto &slot = player->slot(i);
+            const auto status = slot.status();
             std::size_t frames = 0;
-            out << "{\"online\":" << slot.online << ",\"high\":" << slot.high_priority
+            out << "{\"online\":" << status.online << ",\"high\":" << status.high_priority
                 << ",\"frames\":";
-            if (slot.online && player->estimate_slot_frames(i, frames))
+            if (status.online && slot.estimate(frames))
                 out << frames;
             else
                 out << "null";

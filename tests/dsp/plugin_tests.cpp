@@ -33,14 +33,14 @@ void player_slots()
                             {reinterpret_cast<std::uint8_t *>(high), player.spec(), 4}};
     std::uint8_t activity[2]{};
     const ProcessContext context{period, 0, {}, {outputs, 2}, {}, {activity, 2}};
-    check(player.write_slot(0, audio) == 3, "The producer can prefill a closed graph gate");
+    check(player.slot(0).write(audio) == 3, "The producer can prefill a closed graph gate");
     player.process(context);
-    check(!activity[0] && !activity[1] && player.slot_available(0) == 3, "Priming does not consume staged frames");
-    player.open_slot(0, false);
-    player.open_slot(1, true);
-    player.open_slot(2, true);
+    check(!activity[0] && !activity[1] && player.slot(0).available() == 3, "Priming does not consume staged frames");
+    player.slot(0).open(false);
+    player.slot(1).open(true);
+    player.slot(2).open(true);
     expect_error(RetCode::BUSY, [&] { player.prepare(BlockPeriod::INR_10MS); });
-    check(player.write_slot(1, audio) == 3 && player.write_slot(2, audio) == 3, "High-priority slots accept audio");
+    check(player.slot(1).write(audio) == 3 && player.slot(2).write(audio) == 3, "High-priority slots accept audio");
     player.prepare(period);
     player.process(context);
     check(activity[0] && activity[1], "A partial last block stays active on both outputs");
@@ -58,8 +58,10 @@ void player_slots()
     check(!activity[0] && !activity[1] && normal[0] == 0 && high[0] == 0,
           "The first block without samples clears activity and output");
     for (std::size_t slot = 0; slot < 3; ++slot)
-        player.close_slot(slot);
+        player.slot(slot).close();
     player.prepare(BlockPeriod::INR_10MS);
+    check(player.voice_count() == 3 && player.capacity() == 3840 && player.slot(0).available() == 0,
+          "Preparing for a new period rebuilds all voice queues");
 }
 
 void pcm_byte_values()

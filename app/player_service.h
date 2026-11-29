@@ -1,7 +1,8 @@
 #ifndef AEREBORN_APP_PLAYER_SERVICE_H
 #define AEREBORN_APP_PLAYER_SERVICE_H
 
-#include "audio_types.h"
+#include "plugins/player.h"
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -32,22 +33,22 @@ class PlayerService
     void shutdown() noexcept;
 
   private:
-    struct Voice;
     struct PlayerBinding;
 
     PlayerBinding &find_player(NodeId player);
-    Voice &find_free_voice(PlayerBinding &binding, const std::string &path);
-    void stop_voice(Voice &voice) noexcept;
+    Player::Slot &find_free_slot(Player &player, const std::string &path);
+    void stop_slot(Player::Slot &slot) noexcept;
     void read_loop() noexcept;
 
     CommandQueue &commands_;
     GraphService &graph_;
-    float gain_ = 1.0f;
+    std::atomic<float> gain_{1.0f};
     std::mutex reader_mutex_;
     std::condition_variable reader_cv_;
-    // Only the control thread changes the registry, under reader_mutex_. Bindings retain ownership.
-    std::vector<Voice *> reader_voices_;
-    Voice *reading_ = nullptr;
+    // Bindings register under reader_mutex_ and unregister before the graph releases the node.
+    std::vector<PlayerBinding *> reader_players_;
+    // Borrowed only for the current slice. Stop waits for the reader to release it.
+    Player::Slot *reading_ = nullptr;
     bool stopping_ = false;
     std::thread reader_;
 };

@@ -512,8 +512,8 @@ void player_render_without_heap()
     const ProcessContext context{period, 0, {}, {outputs, 2}};
     for (std::size_t slot = 0; slot < player.voice_count(); ++slot)
     {
-        player.open_slot(slot, slot % 2 != 0);
-        check(player.write_slot(slot, input) == 240, "Fill a full block in every player slot");
+        player.slot(slot).open(slot % 2 != 0);
+        check(player.slot(slot).write(input) == 240, "Fill a full block in every player slot");
     }
     heap::operations = 0;
     heap::measuring = true;

@@ -189,6 +189,8 @@ void player_validation_and_lifecycle()
 
     audio.stop_play(path);
     audio.stop_play(path);
+    audio.stop_play(player);
+    audio.play(player, mono[1], -1, true);
     audio.play(player, path, -1);
     audio.stop_play(player, path);
     audio.play(other, path, -1, true);
@@ -239,6 +241,10 @@ void player_validation_and_lifecycle()
     audio.remove(player);
     caller.get();
     expect_error(RetCode::ENODE, [&] { audio.play(player, path); });
+    audio.stop_play(path);
+    audio.commit();
+    audio.play(other, path, -1, true, 2.0f);
+    capture.collect([](float sample) { return sample == 0.25f; }, 2 * 480);
     // The second player's reader is active when the center leaves scope.
 }
 

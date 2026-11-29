@@ -1,198 +1,16 @@
 #include "player_service.h"
-#include "backend/wav_file.h"
 #include "core/command_queue.h"
-#include "core/resampler.h"
 #include "graph_service.h"
-#include "plugins/player.h"
 #include <algorithm>
-#include <atomic>
 #include <cmath>
-#include <deque>
+#include <utility>
 
 namespace aereborn
 {
 namespace
 {
-
-constexpr std::chrono::microseconds max_chunk_period = std::chrono::milliseconds(10);
 constexpr std::chrono::milliseconds refill_interval{2};
-constexpr auto micros_per_second = 1000000u;
-
-void apply_gain(OFBlock block, float start, float target) noexcept
-{
-    if (start == target)
-    {
-        if (target == 1.0f)
-            return;
-        if (target == 0.0f)
-        {
-            block.clear();
-            return;
-        }
-        for (std::size_t ch = 0; ch < block.channels(); ++ch)
-        {
-            auto *samples = block.channel(ch);
-            for (std::size_t frame = 0; frame < block.frames(); ++frame)
-                samples[frame] *= target;
-        }
-        return;
-    }
-
-    const auto last = block.frames() - 1;
-    const auto scale = 1.0 / block.frames();
-    for (std::size_t ch = 0; ch < block.channels(); ++ch)
-    {
-        auto *samples = block.channel(ch);
-        for (std::size_t frame = 0; frame < last; ++frame)
-        {
-            const auto gain = static_cast<float>((static_cast<double>(start) * (last - frame) +
-                                                  static_cast<double>(target) * (frame + 1)) * scale);
-            samples[frame] *= gain;
-        }
-        samples[last] = target == 0.0f ? 0.0f : samples[last] * target;
-    }
-}
-
 } // namespace
-
-struct PlayerService::Voice
-{
-    Voice(Player &player, std::size_t slot) : player(player), slot(slot) {}
-
-    void prepare(PortSpec source)
-    {
-        const auto dest = player.spec();
-        if (source.bandwidth != cached_rate)
-        {
-            cached_rate = BandWidth::Unknown;
-            const auto period = std::min(player.io_period(), max_chunk_period);
-            const auto rate = static_cast<std::uint32_t>(source.bandwidth);
-            chunk_input = std::max<std::size_t>(1, period.count() * rate / micros_per_second);
-            chunk_output = SincResampler::max_output_frames(source.bandwidth, dest.bandwidth, chunk_input);
-            fill_cap = std::min(player.capacity(), std::max(3 * chunk_output, 2 * player.max_block_frames()));
-            resampler.prepare(dest.channels, source.bandwidth, dest.bandwidth);
-            if (resampler.needs_fir())
-                input.resize(source.channels, chunk_input);
-            output.resize(dest.channels, chunk_output);
-            cached_rate = source.bandwidth;
-        }
-        const auto frame_bytes = source.channels * sample_bytes(source.format);
-        const auto bytes = chunk_input * frame_bytes;
-        if (pcm.size() < bytes)
-            pcm.resize(bytes);
-        resampler.reset();
-    }
-
-    /// @brief Check for space for a complete slice from the producer side.
-    bool can_pump() const noexcept { return player.slot_available(slot) <= fill_cap - chunk_output; }
-
-    bool at_end() const noexcept
-    {
-        return !repeat && file.tell() == file.frame_count();
-    }
-
-    Result<std::size_t> read_frames() noexcept
-    {
-        if (at_end())
-        {
-            // Flush the FIR with zero input in the same slice size.
-            const auto frames = std::min(tail_remaining, chunk_input);
-            input.block(frames).clear();
-            tail_remaining -= frames;
-            return frames;
-        }
-
-        const auto spec = file.spec();
-        const auto width = spec.channels * sample_bytes(spec.format);
-        std::size_t frames = 0;
-        while (frames < chunk_input)
-        {
-            if (file.tell() == file.frame_count())
-            {
-                if (!repeat)
-                    break;
-                const auto code = file.seek(0);
-                if (!code)
-                    return code;
-                if (repeat > 0)
-                    --repeat;
-            }
-            const auto read = file.read({pcm.data() + frames * width, spec, chunk_input - frames});
-            if (!read)
-                return read;
-            frames += read.value();
-        }
-        decode_pcm({pcm.data(), spec, frames}, resampler.needs_fir() ? input.block(frames) : output.block(frames));
-        if (at_end())
-            tail_remaining = resampler.tail_frames();
-        return frames;
-    }
-
-    /// @brief Read, convert and publish one slice. Return true after closing the file.
-    bool pump() noexcept
-    {
-        const auto read = read_frames();
-        auto frames = read ? read.value() : 0;
-        if (frames && resampler.needs_fir())
-        {
-            const auto transfer = resampler.process(input.block(frames), output.block(chunk_output));
-            assert(transfer.consumed == frames);
-            frames = transfer.produced;
-        }
-        if (frames)
-        {
-            const auto target = target_gain.load(std::memory_order_acquire);
-            const auto block = output.block(frames);
-            apply_gain(block, applied_gain, target);
-            applied_gain = target;
-            const auto written = player.write_slot(slot, block);
-            assert(written == frames);
-            (void)written;
-        }
-
-        const bool finished = !read || (at_end() && !tail_remaining);
-        if (finished)
-            file.close();
-        // Open after a full render block is buffered, or immediately at EOF for short sounds.
-        if (!player.slot_status(slot).online)
-        {
-            const auto queued = player.slot_available(slot);
-            if (queued >= player.max_block_frames() || (finished && queued))
-                player.open_slot(slot, high_priority);
-        }
-        return finished;
-    }
-
-    void clear() noexcept
-    {
-        player.close_slot(slot);
-        path.clear();
-    }
-
-    Player &player;
-    const std::size_t slot;
-
-    // A nonempty path reserves the slot until the control thread stops or reclaims it.
-    std::string path;
-    bool follow_gain = false;
-    std::atomic<float> target_gain{1.0f};
-
-    // The mutex publishes I/O state to the reader and protects scheduling.
-    bool scheduled = false;
-    WavFile file;
-    bool high_priority = false;
-    int repeat = 0;
-    std::size_t tail_remaining = 0;
-    float applied_gain = 1.0f;
-    BandWidth cached_rate = BandWidth::Unknown;
-    SincResampler resampler;
-    std::vector<std::uint8_t> pcm;
-    Buffer input;
-    Buffer output;
-    std::size_t chunk_input = 0;
-    std::size_t chunk_output = 0;
-    std::size_t fill_cap = 0;
-};
 
 struct PlayerService::PlayerBinding final : NodeBinding
 {
@@ -201,53 +19,65 @@ struct PlayerService::PlayerBinding final : NodeBinding
     void bind(Node &node) override
     {
         assert(dynamic_cast<Player *>(&node));
-        auto &player = static_cast<Player &>(node);
-        std::deque<Voice> bound;
-        for (std::size_t slot = 0; slot < player.voice_count(); ++slot)
-            bound.emplace_back(player, slot);
-
         const std::lock_guard<std::mutex> lock(service.reader_mutex_);
-        auto &registry = service.reader_voices_;
-        registry.resize(registry.size() + bound.size());
-        auto entry = registry.end() - bound.size();
-        for (auto &voice : bound)
-            *entry++ = &voice;
-        voices.swap(bound);
+        service.reader_players_.push_back(this);
+        player = &static_cast<Player &>(node);
     }
 
     const Backend *backend() const noexcept override { return nullptr; }
-    void start() noexcept override { online = true; }
+    void start() noexcept override
+    {
+        const std::lock_guard<std::mutex> lock(service.reader_mutex_);
+        online = true;
+    }
 
     void stop() noexcept override
     {
+        std::unique_lock<std::mutex> lock(service.reader_mutex_);
         online = false;
-        stop_voices();
+        stop_slots(std::move(lock));
     }
 
-    void stop_voices() noexcept
+    void stop_slots(std::unique_lock<std::mutex> lock) noexcept
     {
-        for (auto &voice : voices)
-            if (!voice.path.empty())
-                service.stop_voice(voice);
+        using Phase = Player::Slot::Phase;
+        for (auto &slot : player->slots_)
+            slot.phase = Phase::Idle;
+        service.reader_cv_.wait(lock, [&] { return !service.reading_ || &service.reading_->player != player; });
+        lock.unlock();
+        for (auto &slot : player->slots_)
+            if (!slot.path.empty())
+                slot.reset_stream();
+    }
+
+    void stop_path(const std::string &path) noexcept
+    {
+        for (auto &slot : player->slots_)
+            if (slot.path == path)
+            {
+                service.stop_slot(slot);
+                return;
+            }
     }
 
     void unbind() noexcept override
     {
-        if (voices.empty())
+        if (!player)
             return;
-        stop();
-        {
-            const std::lock_guard<std::mutex> lock(service.reader_mutex_);
-            auto &registry = service.reader_voices_;
-            const auto first = std::find(registry.begin(), registry.end(), &voices.front());
-            assert(first != registry.end());
-            registry.erase(first, first + voices.size());
-        }
-        voices.clear();
+        std::unique_lock<std::mutex> lock(service.reader_mutex_);
+        auto &registry = service.reader_players_;
+        const auto entry = std::find(registry.begin(), registry.end(), this);
+        assert(entry != registry.end());
+        registry.erase(entry);
+        online = false;
+        // Only a slice already in progress can still borrow this player's slots.
+        stop_slots(std::move(lock));
+        player = nullptr;
     }
 
     PlayerService &service;
-    std::deque<Voice> voices;
+    Player *player = nullptr;
+    // The control thread writes under reader_mutex_; the reader only inspects online players' slots.
     bool online = false;
 };
 
@@ -277,84 +107,83 @@ void PlayerService::play(NodeId player, const std::string &path, int repeat, boo
     if (!binding.online)
         throw Error(RetCode::ESTATE);
 
-    auto &voice = find_free_voice(binding, path);
-    throw_if_error(voice.file.open_read(path));
-    const auto close = [&voice]() noexcept {
-        voice.file.close();
-        voice.path.clear();
+    auto &slot = find_free_slot(*binding.player, path);
+    throw_if_error(slot.file.open_read(path));
+    const auto close = [&slot]() noexcept {
+        slot.file.close();
+        slot.path.clear();
     };
     ScopeExit<decltype(close)> rollback(close);
-    const auto spec = voice.file.spec();
-    if (spec.channels != voice.player.spec().channels)
+    const auto spec = slot.file.spec();
+    if (spec.channels != binding.player->spec().channels)
         throw Error(RetCode::INVFMT);
-    if (!voice.file.frame_count())
+    if (!slot.file.frame_count())
         return;
 
-    voice.prepare(spec);
-    voice.path = path;
-    voice.high_priority = high_priority;
-    voice.repeat = repeat;
-    voice.tail_remaining = 0;
-    voice.follow_gain = gain < 0.0f;
-    voice.applied_gain = voice.follow_gain ? gain_ : gain;
-    voice.target_gain.store(voice.applied_gain, std::memory_order_relaxed);
+    slot.prepare_stream(spec);
+    slot.path = path;
+    slot.high_priority = high_priority;
+    slot.repeat = repeat;
+    slot.requested_gain = gain;
+    slot.applied_gain = gain < 0.0f ? gain_.load(std::memory_order_relaxed) : gain;
     if (!reader_.joinable())
         reader_ = std::thread(&PlayerService::read_loop, this);
 
     {
         const std::lock_guard<std::mutex> lock(reader_mutex_);
-        voice.scheduled = true;
+        slot.phase = Player::Slot::Phase::Priming;
     }
     rollback.dismiss();
     reader_cv_.notify_one();
 }
 
-PlayerService::Voice &PlayerService::find_free_voice(PlayerBinding &binding, const std::string &path)
+Player::Slot &PlayerService::find_free_slot(Player &player, const std::string &path)
 {
+    using Phase = Player::Slot::Phase;
     const std::lock_guard<std::mutex> lock(reader_mutex_);
-    Voice *free = nullptr;
-    for (auto &voice : binding.voices)
+    Player::Slot *free = nullptr;
+    for (auto &slot : player.slots_)
     {
-        // A stopped voice has no in-flight read. At EOF only the graph can advance the ring cursor.
-        if (!voice.path.empty() && !voice.scheduled && !voice.player.slot_available(voice.slot))
-            voice.clear();
-        if (voice.path == path)
+        if (slot.phase == Phase::Draining && !slot.available())
+        {
+            slot.reset_stream();
+            slot.phase = Phase::Idle;
+        }
+        if (slot.path == path)
             throw Error(RetCode::BUSY);
-        if (voice.path.empty() && !free)
-            free = &voice;
+        if (slot.phase == Phase::Idle && !free)
+            free = &slot;
     }
     if (!free)
         throw Error(RetCode::BUSY);
     return *free;
 }
 
-void PlayerService::stop_voice(Voice &voice) noexcept
+void PlayerService::stop_slot(Player::Slot &slot) noexcept
 {
+    using Phase = Player::Slot::Phase;
     {
         std::unique_lock<std::mutex> lock(reader_mutex_);
-        voice.scheduled = false;
-        reader_cv_.wait(lock, [&] { return reading_ != &voice; });
+        // Cancel refills. The control thread can reuse the slot once reset_stream() returns.
+        slot.phase = Phase::Idle;
+        reader_cv_.wait(lock, [&] { return reading_ != &slot; });
     }
-    voice.file.close();
-    voice.clear();
+    slot.reset_stream();
 }
 
 void PlayerService::stop_play(NodeId player, const std::string &path)
 {
     assert(commands_.on_thread());
     auto &binding = find_player(player);
-    if (path.empty())
-        return;
-    const auto voice = std::find_if(binding.voices.begin(), binding.voices.end(),
-                                    [&](const Voice &voice) { return voice.path == path; });
-    if (voice != binding.voices.end())
-        stop_voice(*voice);
+    if (!path.empty())
+        binding.stop_path(path);
 }
 
 void PlayerService::stop_play(NodeId player)
 {
     assert(commands_.on_thread());
-    find_player(player).stop_voices();
+    auto &binding = find_player(player);
+    binding.stop_slots(std::unique_lock<std::mutex>(reader_mutex_));
 }
 
 void PlayerService::stop_play(const std::string &path)
@@ -362,9 +191,8 @@ void PlayerService::stop_play(const std::string &path)
     assert(commands_.on_thread());
     if (path.empty())
         return;
-    for (auto *voice : reader_voices_)
-        if (voice->path == path)
-            stop_voice(*voice);
+    for (auto *binding : reader_players_)
+        binding->stop_path(path);
 }
 
 void PlayerService::set_gain(float gain)
@@ -372,10 +200,7 @@ void PlayerService::set_gain(float gain)
     assert(commands_.on_thread());
     if (!std::isfinite(gain) || gain < 0.0f)
         throw Error(RetCode::EPARAM);
-    gain_ = gain;
-    for (auto *voice : reader_voices_)
-        if (!voice->path.empty() && voice->follow_gain)
-            voice->target_gain.store(gain, std::memory_order_release);
+    gain_.store(gain, std::memory_order_relaxed);
 }
 
 void PlayerService::shutdown() noexcept
@@ -393,28 +218,44 @@ void PlayerService::shutdown() noexcept
 
 void PlayerService::read_loop() noexcept
 {
-    std::size_t next = 0;
+    using Phase = Player::Slot::Phase;
+    std::size_t next_player = 0;
+    std::size_t next_slot = 0;
     std::unique_lock<std::mutex> lock(reader_mutex_);
     while (!stopping_)
     {
         bool pending = false;
-        Voice *selected = nullptr;
-        const auto count = reader_voices_.size();
-        for (std::size_t i = 0; i < count; ++i)
+        const auto count = reader_players_.size();
+        if (count)
         {
-            if (next >= count)
-                next = 0;
-            auto *voice = reader_voices_[next++];
-            if (!voice->scheduled)
-                continue;
-            pending = true;
-            if (voice->can_pump())
+            if (next_player >= count)
+                next_player = 0;
+            const auto &first = *reader_players_[next_player];
+            if (!first.online || next_slot >= first.player->voice_count())
+                next_slot = 0;
+            const auto start_player = next_player;
+            const auto start_slot = next_slot;
+            do
             {
-                selected = voice;
-                break;
-            }
+                const auto &binding = *reader_players_[next_player];
+                auto *slot = binding.online ? &binding.player->slot(next_slot) : nullptr;
+                if (!slot || ++next_slot == binding.player->voice_count())
+                {
+                    if (++next_player == count)
+                        next_player = 0;
+                    next_slot = 0;
+                }
+                if (!slot || (slot->phase != Phase::Priming && slot->phase != Phase::Playing))
+                    continue;
+                pending = true;
+                if (slot->can_pump())
+                {
+                    reading_ = slot;
+                    break;
+                }
+            } while (next_player != start_player || next_slot != start_slot);
         }
-        if (!selected)
+        if (!reading_)
         {
             if (pending)
                 reader_cv_.wait_for(lock, refill_interval);
@@ -423,16 +264,17 @@ void PlayerService::read_loop() noexcept
             continue;
         }
 
-        // Removal waits for this slice before unregistering the voice. No registry iterator escapes the lock.
-        reading_ = selected;
+        // Unbind removes the player from the registry and waits for this borrow to end.
+        auto &slot = *reading_;
         lock.unlock();
-        const auto finished = selected->pump();
+        const auto finished = slot.pump(gain_);
         lock.lock();
+        const bool cancelled = slot.phase == Phase::Idle;
+        if (!cancelled)
+            slot.finish_slice(finished);
         reading_ = nullptr;
-        if (!selected->scheduled)
+        if (cancelled)
             reader_cv_.notify_one();
-        else if (finished)
-            selected->scheduled = false;
     }
 }
 
