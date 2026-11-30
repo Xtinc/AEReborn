@@ -43,7 +43,7 @@ class PlayerService
     std::condition_variable reader_cv_;
     // Set and cleared under reader_mutex_ before the graph releases the binding.
     PlayerBinding *binding_ = nullptr;
-    // Borrowed only for the current slice. Stop waits for the reader to release it.
+    // Borrowed during a read slice or slot close. Stop waits for the reader to release it.
     Voice *reading_ = nullptr;
     bool stopping_ = false;
     std::thread reader_;

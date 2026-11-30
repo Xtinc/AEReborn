@@ -424,18 +424,15 @@ void player_recycles_files()
     for (int pass = 0; pass < 32; ++pass)
     {
         play(audio, path);
-#if defined(__linux__)
-        if (pass == 0)
-        {
-            wait_for([&] { return audio.dump_json().find("\"online\":true,\"high\":false") != std::string::npos; },
-                     "The reader publishes the finite clip to the graph");
-            check(!file_is_open(path), "The file is closed when the final slice has been queued");
-        }
-#endif
         capture.expect_clip(expected);
 #if defined(__linux__)
         check(!file_is_open(path), "EOF returns the descriptor without waiting for another control call");
 #endif
+        if (pass == 0)
+            wait_for([&] {
+                return audio.dump_json().find("\"slots\":[{\"online\":false,\"high\":false,\"frames\":null}]") !=
+                       std::string::npos;
+            }, "Natural completion closes the slot before any replay or stop");
         check(std::rename(path.c_str(), renamed.c_str()) == 0 && std::rename(renamed.c_str(), path.c_str()) == 0,
               "An already played file can be renamed immediately");
     }

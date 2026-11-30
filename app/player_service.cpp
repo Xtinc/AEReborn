@@ -15,7 +15,7 @@ namespace aereborn
 {
 namespace
 {
-constexpr std::chrono::milliseconds refill_interval{2};
+constexpr std::chrono::milliseconds refill_interval{5};
 constexpr auto micros_per_second = 1000000u;
 constexpr std::chrono::microseconds max_chunk_period = std::chrono::milliseconds(10);
 
@@ -67,11 +67,12 @@ struct PlayerService::Voice
     Result<std::size_t> read_frames() noexcept;
     bool pump(const std::atomic<float> &default_gain) noexcept;
     void finish_slice(bool finished) noexcept;
+    void finish_drain() noexcept;
     void reset_stream() noexcept;
 
     const Player &player;
     Player::Slot &slot;
-    // The reader mutex protects phase. A borrowed voice can finish one slice before stop resets it.
+    // The reader mutex protects phase and the reader's changes to path.
     Phase phase = Phase::Idle;
     std::string path;
     WavFile file;
@@ -185,6 +186,12 @@ void PlayerService::Voice::finish_slice(bool finished) noexcept
         phase = Phase::Draining;
 }
 
+void PlayerService::Voice::finish_drain() noexcept
+{
+    path.clear();
+    phase = Phase::Idle;
+}
+
 void PlayerService::Voice::reset_stream() noexcept
 {
     file.close();
@@ -242,7 +249,7 @@ struct PlayerService::PlayerBinding final : NodeBinding
         assert(service.binding_ == this);
         service.binding_ = nullptr;
         online = false;
-        // Only a slice already in progress can still borrow this player's voices.
+        // Only the reader's current operation can still borrow this player's voices.
         stop_voices(std::move(lock));
         voices.clear();
         player->detach_producer();
@@ -311,14 +318,19 @@ void PlayerService::play(const std::string &path, int repeat, bool high_priority
 PlayerService::Voice &PlayerService::find_free_voice(PlayerBinding &binding, const std::string &path)
 {
     using Phase = Voice::Phase;
-    const std::lock_guard<std::mutex> lock(reader_mutex_);
+    std::unique_lock<std::mutex> lock(reader_mutex_);
     Voice *free = nullptr;
     for (auto &voice : binding.voices)
     {
-        if (voice.phase == Phase::Draining && !voice.slot.available())
+        if (voice.phase == Phase::Draining)
         {
-            voice.reset_stream();
-            voice.phase = Phase::Idle;
+            if (reading_ == &voice)
+                reader_cv_.wait(lock, [&] { return reading_ != &voice; });
+            else if (!voice.slot.available())
+            {
+                voice.slot.close();
+                voice.finish_drain();
+            }
         }
         if (voice.path == path)
             throw Error(RetCode::BUSY);
@@ -336,15 +348,17 @@ void PlayerService::stop_play(const std::string &path)
     if (!binding_ || path.empty())
         return;
 
+    std::unique_lock<std::mutex> lock(reader_mutex_);
     auto &voices = binding_->voices;
     const auto found = std::find_if(voices.begin(), voices.end(), [&](const Voice &voice) { return voice.path == path; });
     if (found == voices.end())
         return;
 
     auto &voice = *found;
-    std::unique_lock<std::mutex> lock(reader_mutex_);
     voice.phase = Voice::Phase::Idle;
     reader_cv_.wait(lock, [&] { return reading_ != &voice; });
+    if (voice.path.empty())
+        return;
     lock.unlock();
     voice.reset_stream();
 }
@@ -394,10 +408,10 @@ void PlayerService::read_loop() noexcept
                 auto &voice = voices[next_voice];
                 if (++next_voice == voices.size())
                     next_voice = 0;
-                if (voice.phase != Phase::Priming && voice.phase != Phase::Playing)
+                if (voice.phase == Phase::Idle)
                     continue;
                 pending = true;
-                if (voice.can_pump())
+                if (voice.phase == Phase::Draining ? !voice.slot.available() : voice.can_pump())
                 {
                     reading_ = &voice;
                     break;
@@ -415,14 +429,21 @@ void PlayerService::read_loop() noexcept
 
         // Unbind clears the binding and waits for this borrow to end.
         auto &voice = *reading_;
+        const auto drained = voice.phase == Phase::Draining;
         lock.unlock();
-        const auto finished = voice.pump(gain_);
+        bool finished = false;
+        if (drained)
+            voice.slot.close();
+        else
+            finished = voice.pump(gain_);
         lock.lock();
         const bool cancelled = voice.phase == Phase::Idle;
-        if (!cancelled)
+        if (drained)
+            voice.finish_drain();
+        else if (!cancelled)
             voice.finish_slice(finished);
         reading_ = nullptr;
-        if (cancelled)
+        if (drained || cancelled)
             reader_cv_.notify_one();
     }
 }
