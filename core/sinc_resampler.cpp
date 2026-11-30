@@ -140,9 +140,8 @@ double sinc_kernel(double x, double cutoff) noexcept
 
 using Coefficients = std::array<float, taps>;
 
-void calc_coffs(const float *kernel, std::size_t phase_index, float phase_frac, Coefficients &coffs) noexcept
+void calc_coffs(const float *lo_coffs, float phase_frac, Coefficients &coffs) noexcept
 {
-    const auto *lo_coffs = kernel + phase_index * taps;
     const auto *hi_coffs = lo_coffs + taps;
     for (std::size_t i = 0; i < taps; ++i)
     {
@@ -150,8 +149,7 @@ void calc_coffs(const float *kernel, std::size_t phase_index, float phase_frac, 
     }
 }
 
-float interpolate(const float *history, const float *input, std::size_t history_taps,
-                  const Coefficients &coffs) noexcept
+float interpolate(const float *history, const float *input, std::size_t history_taps, const float *coffs) noexcept
 {
     float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
     std::size_t i = 0;
@@ -166,7 +164,7 @@ float interpolate(const float *history, const float *input, std::size_t history_
         sum0 += history[i] * coffs[i];
 
     const auto input_taps = taps - history_taps;
-    const auto *input_coffs = coffs.data() + history_taps;
+    const auto *input_coffs = coffs + history_taps;
     i = 0;
     for (; i + 4 <= input_taps; i += 4)
     {
@@ -204,8 +202,13 @@ void filter_frame(OFBlock past, const std::vector<float> &kernel, IFBlock input,
 {
     const auto input_taps = std::min(through, taps);
     const auto input_offset = through - input_taps;
-    Coefficients coffs;
-    calc_coffs(kernel.data(), phase_index, phase_fraction, coffs);
+    const auto *coffs = kernel.data() + phase_index * taps;
+    Coefficients blended;
+    if (phase_fraction != 0.0f)
+    {
+        calc_coffs(coffs, phase_fraction, blended);
+        coffs = blended.data();
+    }
     for (std::size_t ch = 0; ch < output.channels(); ++ch)
     {
         const auto *history = past.channel(ch) + input_taps;
