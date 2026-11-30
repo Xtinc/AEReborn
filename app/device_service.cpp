@@ -2,7 +2,6 @@
 #include "backend/backend.h"
 #include "core/audio_message.h"
 #include "core/platform.h"
-#include "device_monitor.h"
 #include "diag/graph_diagnostics.h"
 #include "graph_service.h"
 #include "plugins/endpoint.h"
@@ -58,7 +57,7 @@ bool valid_device_map(const ChannelMap &map, std::size_t channels, bool capture)
 DevConfig normalize_config(DevConfig config, DevFlags flags)
 {
 #if defined(AEREBORN_HAS_ALSA)
-    if (!config.name.empty() || !has_flag(flags, DevFlags::HOTPLUG))
+    if (!has_flag(flags, DevFlags::HOTPLUG))
         config.name = AlsaBackend::normalize_device_name(std::move(config.name), config.device);
 #else
     (void)flags;
@@ -83,8 +82,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
     enum class Status { Stopped, Online, Waiting, Failed };
 
     DeviceBinding(DeviceService &service, const DevConfig &config, DevFlags flags)
-        : service_(service), config_(normalize_config(config, flags)), flags_(flags),
-          device_(config_.name), target_device_(hotplug() ? config_.name : std::string{})
+        : service_(service), config_(normalize_config(config, flags)), flags_(flags), device_(config_.name)
     {
     }
 
@@ -125,10 +123,10 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     void start() override
     {
-        if (hotplug() && target_device_.empty())
-            status_ = Status::Waiting;
+        if (hotplug())
+            start_hotplug();
         else
-            start_driver(hotplug() ? target_device_ : config_.name);
+            start_driver(config_.name);
         service_.schedule();
     }
 
@@ -231,10 +229,9 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     void removed(const std::string &id) noexcept
     {
-        const auto bound = holds(id);
-        if (hotplug() && (bound || matches_name(target_device_, id)))
+        if (hotplug() && target_device_ == id)
             target_device_.clear();
-        if (bound)
+        if (holds(id))
             go_offline(RetCode::DEVLOST);
     }
 
@@ -244,7 +241,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
             return status_ == Status::Waiting;
         if (status_ == Status::Stopped)
             return target_device_ != event.device_id;
-        return !online() || !matches_name(device_, event.device_id) || !driver_->running();
+        return !online() || device_ != event.device_id || !driver_->running();
     }
 
     void select_usb(const std::string &id)
@@ -252,16 +249,20 @@ struct DeviceService::DeviceBinding final : NodeBinding
         if (status_ == Status::Stopped)
         {
             target_device_ = id;
-            driver_.reset();
             return;
         }
 
         const auto was_online = online();
         driver_.reset();
-        if (start_driver(id, /*check_claim=*/false))
+        if (start_driver(id))
             notify(true);
-        else if (was_online && (matches_name(device_, id) || !start_driver(device_)))
-            notify(false);
+        else if (was_online)
+        {
+            if (device_ != id)
+                last_error_ = try_start_usb(device_);
+            if (!last_error_)
+                notify(false);
+        }
     }
 
   private:
@@ -269,7 +270,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     void bind_initial()
     {
-        if (hotplug() && (config_.name.empty() || service_.claimed_by_fixed(config_.name, is_capture())))
+        if (hotplug())
             return;
         try
         {
@@ -277,16 +278,35 @@ struct DeviceService::DeviceBinding final : NodeBinding
         }
         catch (const Error &error)
         {
-            if (!managed() || !device_unavailable(error.code()))
+            if (!recovers() || !device_unavailable(error.code()))
                 throw;
             last_error_ = error.code();
             AUDIO_INFO_PRINT("device=\"%s\" initially offline: %s", config_.name.c_str(), error.what());
         }
     }
 
+    void start_hotplug()
+    {
+        last_error_ = {};
+        if (!target_device_.empty() && try_start_usb(target_device_))
+            return;
+        const auto tried = std::exchange(target_device_, std::string{});
+        for (const auto &candidate : service_.enumerate_usb(is_capture()))
+            if (candidate != tried && try_start_usb(candidate))
+                return;
+        status_ = Status::Waiting;
+    }
+
+    RetCode try_start_usb(const std::string &id)
+    {
+        if (service_.claimed_by_fixed(id, is_capture()))
+            return RetCode::BUSY;
+        return start_driver(id);
+    }
+
     void open_driver(std::string name, bool start)
     {
-        auto driver = service_.factory_(service_.factory_context_, name, config_, flags_);
+        auto driver = service_.factory_(service_.provider_context_, name, config_, flags_);
         driver->set_exit_signal([](void *context) noexcept { static_cast<CommandQueue *>(context)->wake(); },
                                 &service_.commands_);
         const auto bind = [&](const ChannelMap &map) {
@@ -332,12 +352,10 @@ struct DeviceService::DeviceBinding final : NodeBinding
         driver_ = std::move(driver);
     }
 
-    RetCode start_driver(const std::string &name, bool check_claim = true)
+    RetCode start_driver(const std::string &name)
     {
         try
         {
-            if (check_claim && hotplug() && service_.claimed_by_fixed(name, is_capture()))
-                throw Error(RetCode::BUSY);
             if (driver_)
                 driver_->start();
             else
@@ -413,12 +431,12 @@ struct DeviceService::DeviceBinding final : NodeBinding
             const auto logical = driver_->logical_spec();
             const auto device = driver_->device_spec();
             AUDIO_INFO_PRINT("node=%llu online device=\"%s\" type=%s logical=%uHz/%zuch dev=%uHz/%zuch/fmt=%u "
-                             "max_frames=%zu async=%d fir=%d",
+                             "max_frames=%zu async=%d fir=%d map=%d",
                              static_cast<unsigned long long>(id_.node()), device_.c_str(), driver_->type_name(),
                              static_cast<unsigned>(logical.bandwidth), logical.channels,
                              static_cast<unsigned>(device.bandwidth), device.channels,
                              static_cast<unsigned>(device.format), driver_->device_max_frames(),
-                             driver_->is_async(), driver_->uses_resampler());
+                             driver_->is_async(), driver_->uses_resampler(), driver_->uses_channel_map());
         }
         else
             AUDIO_ERROR_PRINT("node=%llu offline device=\"%s\" err=%s",
@@ -441,12 +459,15 @@ struct DeviceService::DeviceBinding final : NodeBinding
 };
 
 DeviceService::DeviceService(CommandQueue &commands)
-    : DeviceService(commands, make_driver, nullptr, {std::chrono::seconds(1), std::chrono::minutes(30)})
+    : DeviceService(commands, make_driver, nullptr, {std::chrono::seconds(1), std::chrono::minutes(30)},
+                    nullptr, nullptr)
 {
 }
 
-DeviceService::DeviceService(CommandQueue &commands, DriverFactory factory, void *context, Timing timing) noexcept
-    : commands_(commands), factory_(factory), factory_context_(context), timing_(timing)
+DeviceService::DeviceService(CommandQueue &commands, DriverFactory factory, void *context, Timing timing,
+                             UsbEnumerator enumerator, DeviceSubscriber subscriber) noexcept
+    : commands_(commands), factory_(factory), provider_context_(context), timing_(timing), usb_enumerator_(enumerator),
+      device_subscriber_(subscriber)
 {
     commands_.set_wake_handler([](void *owner) noexcept { static_cast<DeviceService *>(owner)->service_devices(); }, this);
 }
@@ -459,14 +480,22 @@ DeviceService::~DeviceService()
 
 void DeviceService::ensure_monitor()
 {
-    if (monitor_attempted_)
+    if (monitor_status_ != MonitorStatus::NotStarted)
         return;
+    const auto sink = [this](const RawDeviceEvent &event) noexcept { route_event(event); };
+    bool ready = false;
+    if (device_subscriber_)
+        ready = device_subscriber_(provider_context_, sink);
 #if defined(AEREBORN_HAS_UDEV) || AEREBORN_OS_WINDOWS
-    auto monitor = std::make_unique<DeviceMonitor>();
-    if (monitor->start(commands_, [this](const RawDeviceEvent &event) noexcept { route_event(event); }))
-        monitor_ = std::move(monitor);
+    else
+    {
+        auto monitor = std::make_unique<DeviceMonitor>();
+        ready = monitor->start(commands_, sink);
+        if (ready)
+            monitor_ = std::move(monitor);
+    }
 #endif
-    monitor_attempted_ = true;
+    monitor_status_ = ready ? MonitorStatus::Ready : MonitorStatus::Unavailable;
 }
 
 template <class Endpoint> NodeId DeviceService::create_device(GraphService &graph, const DevConfig &config,
@@ -476,10 +505,10 @@ template <class Endpoint> NodeId DeviceService::create_device(GraphService &grap
     constexpr auto known_flags = managed_flags | DevFlags::MEMCPY;
     const auto mode = flags & managed_flags;
     const auto hotplug = mode == DevFlags::HOTPLUG;
-    if (!is_block_period(config.period) || config.name.find('\0') != std::string::npos ||
+    if (!is_block_period(config.period) ||
+        (hotplug ? !config.name.empty() : config.name.find('\0') != std::string::npos) ||
         (flags & known_flags) != flags ||
-        (mode != DevFlags::NONE && mode != DevFlags::RECOVERSOFT && mode != DevFlags::RECOVERHARD && !hotplug) ||
-        (hotplug && config.name == "default"))
+        (mode != DevFlags::NONE && mode != DevFlags::RECOVERSOFT && mode != DevFlags::RECOVERHARD && !hotplug))
         throw Error(RetCode::EPARAM);
 
     constexpr auto capture = std::is_same<Endpoint, Capture>::value;
@@ -498,7 +527,7 @@ template <class Endpoint> NodeId DeviceService::create_device(GraphService &grap
 
     if (mode != DevFlags::NONE)
         ensure_monitor();
-    if (hotplug && !monitor_)
+    if (hotplug && monitor_status_ != MonitorStatus::Ready)
         throw Error(RetCode::IOFAILED, "USB hotplug requires a device event subscription");
 
     auto binding = std::make_shared<DeviceBinding>(*this, config, flags);
@@ -519,6 +548,11 @@ NodeId DeviceService::create_idev(GraphService &graph, const DevConfig &config, 
 NodeId DeviceService::create_odev(GraphService &graph, const DevConfig &config, DevFlags flags)
 {
     return create_device<Playback>(graph, config, flags);
+}
+
+std::vector<std::string> DeviceService::enumerate_usb(bool capture) const
+{
+    return usb_enumerator_ ? usb_enumerator_(provider_context_, capture) : DeviceMonitor::enumerate_usb(capture);
 }
 
 bool DeviceService::claimed_by_fixed(const std::string &name, bool capture) const

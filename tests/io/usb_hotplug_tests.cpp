@@ -107,8 +107,9 @@ DevConfig hardware_config()
 
 void exercise_hotplug(bool capture)
 {
-    auto config = hardware_config();
+    const auto config = hardware_config();
     double phase = 0;
+    std::string id;
     {
         DeviceLog log;
         AudioCenter audio;
@@ -117,72 +118,75 @@ void exercise_hotplug(bool capture)
         check(audio.dump_json().find("\"device_status\":{\"state\":\"waiting\"") != std::string::npos,
               "An empty slot starts offline");
         std::cout << "Plug in a compatible USB audio device now." << std::endl;
-        config.name = log.expect(slot, true, "USB arrival did not come online");
+        id = log.expect(slot, true, "USB arrival did not come online");
         std::cout << "Unplug the device now." << std::endl;
-        check(log.expect(slot, false, "USB removal was not reported") == config.name, "Removal matches the initial ID");
+        check(log.expect(slot, false, "USB removal was not reported") == id, "Removal matches the initial ID");
         std::cout << "Plug the same device back into the same port." << std::endl;
-        check(log.expect(slot, true, "USB device did not reconnect") == config.name, "Reconnect keeps the PCM/endpoint ID");
+        check(log.expect(slot, true, "USB device did not reconnect") == id, "Reconnect keeps the PCM/endpoint ID");
     }
 
     {
         DeviceLog log;
         AudioCenter audio;
         log.subscribe(audio);
-        const auto id = config.name;
-#if AEREBORN_OS_WINDOWS
-        if (const auto *friendly = std::getenv("AEREBORN_USB_HOTPLUG_FRIENDLY_NAME"))
-            config.name = friendly;
-#endif
         const auto slot = start_slot(audio, config, capture, phase);
-        check(log.expect(slot, true, "Starting with a saved device name did not come online") == id,
-              "The remembered device starts and reports its stable endpoint ID");
-#if AEREBORN_OS_WINDOWS
-        if (config.name != id)
-        {
-            audio.stop();
-            std::cout << "Unplug the device again while stopped." << std::endl;
-            wait_for([&] { return WasapiBackend::resolve_device_id(config.name, capture).empty(); },
-                     "Windows did not report the friendly-name endpoint unplugged", 15s);
-            std::this_thread::sleep_for(500ms);
-            audio.start();
-            check(audio.dump_json().find("\"device_status\":{\"state\":\"waiting\",\"error\":\"OK\"") != std::string::npos,
-                  "Removing the endpoint by ID clears the saved friendly-name target");
-            return;
-        }
-#endif
+        check(log.expect(slot, true, "Cold start did not discover the connected USB device") == id,
+              "Cold discovery uses the same PCM/endpoint ID as the arrival event");
         std::cout << "Unplug the device again." << std::endl;
-        check(log.expect(slot, false, "Remembered device removal was not reported") == id,
-              "The remembered device reports removal");
+        check(log.expect(slot, false, "Cold-started device removal was not reported") == id,
+              "Removal matches the ID from cold discovery");
     }
 
     AudioCenter audio;
     start_slot(audio, config, capture, phase);
-    check(audio.dump_json().find("\"device_status\":{\"state\":\"waiting\"") != std::string::npos,
-          "A saved device name starts offline when the hardware is unplugged");
+    check(audio.dump_json().find("\"device_status\":{\"state\":\"waiting\",\"error\":\"OK\"") != std::string::npos,
+          "A slot waits without error when no USB device is present");
 }
 
 void exercise_incompatible_arrival()
 {
-    auto config = hardware_config();
-    const auto *saved = std::getenv("AEREBORN_USB_HOTPLUG_SAVED_DEVICE");
-    check(saved && *saved, "Provide the saved playback device ID while it is unplugged");
-    config.name = saved;
     double phase = 0;
     AudioCenter audio;
-    start_slot(audio, config, false, phase);
-    constexpr auto waiting_for_saved = "\"device_status\":{\"state\":\"waiting\",\"error\":\"DEVLOST\"";
-    check(audio.dump_json().find(waiting_for_saved) != std::string::npos, "Start with the saved device absent");
+    start_slot(audio, hardware_config(), false, phase);
+    check(audio.dump_json().find("\"device_status\":{\"state\":\"waiting\",\"error\":\"OK\"") != std::string::npos,
+          "Start with all USB playback devices unplugged");
     std::cout << "Plug in a playback device with an incompatible channel count." << std::endl;
+    constexpr auto incompatible = "\"device_status\":{\"state\":\"waiting\",\"error\":\"INVFMT\"";
     wait_for([&] {
-        return audio.dump_json().find("\"device_status\":{\"state\":\"waiting\",\"error\":\"INVFMT\"") != std::string::npos;
+        return audio.dump_json().find(incompatible) != std::string::npos;
     }, "The new playback device did not report a channel mismatch", 15s);
     audio.stop();
     audio.start();
-    check(audio.dump_json().find(waiting_for_saved) != std::string::npos,
-          "The slot still attempts to open the original saved device");
+    check(audio.dump_json().find(incompatible) != std::string::npos,
+          "A startup scan also rejects the incompatible device");
 }
 
 #if AEREBORN_OS_LINUX
+void exercise_cold_map()
+{
+    const auto *fixed_id = std::getenv("AEREBORN_USB_HOTPLUG_FIXED_DEVICE");
+    check(fixed_id && *fixed_id, "Provide the fixed capture device's ALSA hardware name");
+    double phase = 0;
+    DeviceLog log;
+    AudioCenter audio;
+    log.subscribe(audio);
+    auto fixed_config = hardware_config();
+    fixed_config.name = fixed_id;
+    const auto fixed = create_idev(audio, fixed_config);
+    const auto sink = create_opull(audio, {fixed_config.bandwidth, fixed_config.channels, SampleFormat::F32LE});
+    audio.connect(fixed, sink);
+    DevConfig stereo;
+    stereo.secondary_map = ChannelMap::from_mono(2);
+    const auto slot = start_slot(audio, stereo, true, phase);
+    const auto fixed_name = log.expect(fixed, true, "The fixed capture endpoint did not start");
+    const auto usb = log.expect(slot, true, "Cold start did not discover the mono USB microphone");
+    check(usb != fixed_name && audio.dump_json().find("\"channel_map\":true") != std::string::npos,
+          "The USB slot avoids the fixed endpoint and uses the mono capture map");
+    std::cout << "Unplug the USB microphone now." << std::endl;
+    check(log.expect(slot, false, "Removal of the USB microphone was not reported") == usb,
+          "Removal matches the ID from cold discovery");
+}
+
 void exercise_direction_isolation()
 {
     double phase = 0;
@@ -230,6 +234,22 @@ void exercise_known_card_change()
           "Device B stays online until it is unplugged");
 }
 #elif AEREBORN_OS_WINDOWS
+void exercise_cold_default()
+{
+    const auto preferred = WasapiBackend::resolve_device_id("default", false);
+    check(!preferred.empty(), "Select a compatible USB playback endpoint as the Windows default");
+    double phase = 0;
+    DeviceLog log;
+    AudioCenter audio;
+    log.subscribe(audio);
+    const auto slot = start_slot(audio, hardware_config(), false, phase);
+    check(log.expect(slot, true, "The default USB playback endpoint did not start") == preferred,
+          "A new center prefers the Windows default USB playback endpoint");
+    std::cout << "Unplug the default USB playback device now." << std::endl;
+    check(log.expect(slot, false, "Removal of the default USB device was not reported") == preferred,
+          "Removal matches the selected endpoint ID");
+}
+
 void exercise_default_isolation()
 {
     double phase = 0;
@@ -267,6 +287,11 @@ int main()
             return 0;
         }
 #if AEREBORN_OS_LINUX
+        if (std::strcmp(mode, "cold-map") == 0)
+        {
+            exercise_cold_map();
+            return 0;
+        }
         if (std::strcmp(mode, "isolation") == 0)
         {
             exercise_direction_isolation();
@@ -278,6 +303,11 @@ int main()
             return 0;
         }
 #elif AEREBORN_OS_WINDOWS
+        if (std::strcmp(mode, "cold-default") == 0)
+        {
+            exercise_cold_default();
+            return 0;
+        }
         if (std::strcmp(mode, "default") == 0)
         {
             exercise_default_isolation();

@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 #if AEREBORN_OS_LINUX || AEREBORN_OS_WINDOWS
 #include <thread>
 #endif
@@ -37,6 +38,10 @@ class DeviceMonitor
     /// @brief Start listening. Return false if the OS monitor is unavailable.
     /// @pre Call at most once on the owning thread.
     bool start(CommandQueue &commands, EventSink sink);
+
+    /// @brief List present USB endpoint IDs for the requested direction in preference order.
+    /// @note Queries control and endpoint properties without opening a PCM stream.
+    static std::vector<std::string> enumerate_usb(bool capture);
 
   private:
     struct Events;

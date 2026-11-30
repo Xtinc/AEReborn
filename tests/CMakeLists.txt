@@ -43,16 +43,13 @@ else()
 endif()
 aereborn_test_group(public custom_node_tests.cpp aereborn::aereborn custom_node)
 
-set(device_tests device_parameters device_channel_map_selection device_usb_slots device_worker_notifications
-    device_reopen_deadlines)
+set(device_tests device_parameters device_channel_map_selection device_usb_slots device_usb_cold_start
+    device_usb_restart device_worker_notifications device_reopen_deadlines)
 set(device_test_definitions)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ALSA_FOUND)
     list(APPEND device_tests alsa_device_channel_maps device_offline_recovery
         device_callback_registration device_manual_restart)
     list(APPEND device_test_definitions AEREBORN_HAS_ALSA=1)
-    if(UDEV_INCLUDE_DIR AND UDEV_LIBRARY)
-        list(APPEND device_test_definitions AEREBORN_HAS_UDEV=1)
-    endif()
 endif()
 aereborn_test_group(public device_recovery_tests.cpp aereborn::aereborn ${device_tests})
 target_compile_definitions(aereborn_public_device_recovery_tests PRIVATE ${device_test_definitions})

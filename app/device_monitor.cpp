@@ -1,6 +1,7 @@
 #include "device_monitor.h"
 #include "core/audio_message.h"
 #include "core/command_queue.h"
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -13,7 +14,7 @@
 #include <libudev.h>
 #include <poll.h>
 #include <sys/eventfd.h>
-#include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #endif
@@ -176,31 +177,40 @@ template <class T, T *(*Release)(T *)> struct UdevDeleter
 template <class T, T *(*Release)(T *)>
 using UdevPtr = std::unique_ptr<T, UdevDeleter<T, Release>>;
 
-bool is_sound_card(udev_device *device) noexcept
+long card_number(udev_device *device) noexcept
 {
     const auto *name = udev_device_get_sysname(device);
-    if (!name || std::strncmp(name, "card", 4) != 0)
-        return false;
-    const auto *number = name + 4;
-    return *number && std::all_of(number, number + std::strlen(number), [](char ch) {
-        return ch >= '0' && ch <= '9';
-    });
+    if (!name || std::strncmp(name, "card", 4) != 0 || name[4] < '0' || name[4] > '9')
+        return -1;
+    char *end;
+    const auto number = std::strtol(name + 4, &end, 10);
+    return *end ? -1 : number;
 }
 
 using CardIds = std::map<std::string, std::string>;
 
-const std::string *remember_card(CardIds &cards, udev_device *device, const char *path)
+std::string card_id(udev_device *device)
 {
     const auto *card = udev_device_get_sysattr_value(device, "id");
-    if (!card || !*card)
+    return card && *card ? std::string("hw:CARD=") + card + ",DEV=0" : std::string{};
+}
+
+bool is_usb_audio(udev_device *device) noexcept
+{
+    return udev_device_get_parent_with_subsystem_devtype(device, "usb", "usb_device") != nullptr;
+}
+
+const std::string *remember_card(CardIds &cards, udev_device *device, const char *path)
+{
+    auto id = card_id(device);
+    if (id.empty())
         return nullptr;
-    auto id = std::string("hw:CARD=") + card + ",DEV=0";
     auto &cached = cards[path];
     cached = std::move(id);
     return &cached;
 }
 
-void seed_cards(udev *context, CardIds &cards)
+template <class Visit> void visit_cards(udev *context, Visit visit)
 {
     UdevPtr<udev_enumerate, udev_enumerate_unref> list(udev_enumerate_new(context));
     if (!list || udev_enumerate_add_match_subsystem(list.get(), "sound") < 0 ||
@@ -212,16 +222,19 @@ void seed_cards(udev *context, CardIds &cards)
     {
         UdevPtr<udev_device, udev_device_unref> device(
             udev_device_new_from_syspath(context, udev_list_entry_get_name(entry)));
-        if (device && is_sound_card(device.get()))
-            if (const auto *path = udev_device_get_devpath(device.get()))
-                remember_card(cards, device.get(), path);
+        if (device)
+        {
+            const auto number = card_number(device.get());
+            if (number >= 0)
+                visit(device.get(), number);
+        }
     }
 }
 
 void receive_card(udev_monitor *monitor, CardIds &cards, const DeviceMonitor::EventSink &sink)
 {
     UdevPtr<udev_device, udev_device_unref> device(udev_monitor_receive_device(monitor));
-    if (!device || !is_sound_card(device.get()))
+    if (!device || card_number(device.get()) < 0)
         return;
     const auto *action = udev_device_get_action(device.get());
     const auto *path = udev_device_get_devpath(device.get());
@@ -244,10 +257,7 @@ void receive_card(udev_monitor *monitor, CardIds &cards, const DeviceMonitor::Ev
             return;
         const auto update = added || cards.find(path) == cards.end() ? RawDeviceAction::Added : RawDeviceAction::Changed;
         if (const auto *id = remember_card(cards, device.get(), path))
-        {
-            const auto usb = udev_device_get_parent_with_subsystem_devtype(device.get(), "usb", "usb_device");
-            sink({update, RawDeviceDirection::Any, *id, usb != nullptr});
-        }
+            sink({update, RawDeviceDirection::Any, *id, is_usb_audio(device.get())});
     }
 }
 
@@ -278,6 +288,32 @@ void listen_for_cards(udev_monitor *monitor, CardIds &cards, int monitor_fd, int
 
 } // namespace
 
+std::vector<std::string> DeviceMonitor::enumerate_usb(bool capture)
+{
+    const UdevPtr<udev, udev_unref> context(udev_new());
+    if (!context)
+        return {};
+
+    std::vector<std::pair<long, std::string>> cards;
+    visit_cards(context.get(), [&](udev_device *device, long number) {
+        if (!is_usb_audio(device))
+            return;
+        auto id = card_id(device);
+        if (id.empty())
+            return;
+        const auto directions = AlsaBackend::probe_directions(id, {capture, !capture});
+        if (capture ? directions.capture : directions.playback)
+            cards.emplace_back(number, std::move(id));
+    });
+    std::sort(cards.rbegin(), cards.rend());
+
+    std::vector<std::string> ids;
+    ids.reserve(cards.size());
+    for (auto &card : cards)
+        ids.push_back(std::move(card.second));
+    return ids;
+}
+
 bool DeviceMonitor::subscribe(EventSink sink)
 {
     // The monitor borrows its context. Keep both alive on the listener thread.
@@ -298,7 +334,10 @@ bool DeviceMonitor::subscribe(EventSink sink)
     if (monitor_fd < 0)
         return false;
     CardIds cards;
-    seed_cards(subscription.context.get(), cards);
+    visit_cards(subscription.context.get(), [&](udev_device *device, long) {
+        if (const auto *path = udev_device_get_devpath(device))
+            remember_card(cards, device, path);
+    });
     wake_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (wake_fd_ < 0)
         return false;
@@ -310,6 +349,7 @@ bool DeviceMonitor::subscribe(EventSink sink)
     return true;
 }
 #else
+std::vector<std::string> DeviceMonitor::enumerate_usb(bool) { return {}; }
 bool DeviceMonitor::subscribe(EventSink) { return false; }
 #endif
 
@@ -412,6 +452,15 @@ bool is_usb_audio(IMMDevice &device)
     return false;
 }
 
+std::string endpoint_id(IMMDevice &device)
+{
+    LPWSTR raw = nullptr;
+    if (FAILED(device.GetId(&raw)))
+        return {};
+    const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> id(raw, CoTaskMemFree);
+    return WasapiBackend::utf8_id(id.get());
+}
+
 class NotificationClient final : public IMMNotificationClient
 {
   public:
@@ -500,6 +549,46 @@ class NotificationClient final : public IMMNotificationClient
 
 } // namespace
 
+std::vector<std::string> DeviceMonitor::enumerate_usb(bool capture)
+{
+    const ComApartment apartment(COINIT_APARTMENTTHREADED);
+    if (FAILED(apartment.result) && apartment.result != RPC_E_CHANGED_MODE)
+        return {};
+
+    const auto enumerator = make_enumerator();
+    const auto flow = capture ? eCapture : eRender;
+    IMMDeviceCollection *raw = nullptr;
+    if (!enumerator || FAILED(enumerator->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &raw)))
+        return {};
+    const Interface<IMMDeviceCollection> devices(raw);
+    UINT count = 0;
+    if (FAILED(devices->GetCount(&count)))
+        return {};
+
+    std::vector<std::string> ids;
+    for (UINT i = 0; i < count; ++i)
+    {
+        IMMDevice *raw_device = nullptr;
+        if (FAILED(devices->Item(i, &raw_device)))
+            continue;
+        const Interface<IMMDevice> device(raw_device);
+        if (!is_usb_audio(*device))
+            continue;
+        auto id = endpoint_id(*device);
+        if (!id.empty())
+            ids.push_back(std::move(id));
+    }
+    IMMDevice *raw_default = nullptr;
+    if (!ids.empty() && SUCCEEDED(enumerator->GetDefaultAudioEndpoint(flow, eConsole, &raw_default)))
+    {
+        const Interface<IMMDevice> device(raw_default);
+        const auto preferred = std::find(ids.begin(), ids.end(), endpoint_id(*device));
+        if (preferred != ids.end())
+            std::rotate(ids.begin(), preferred, preferred + 1);
+    }
+    return ids;
+}
+
 void DeviceMonitor::stop_subscription() noexcept
 {
     if (worker_.joinable())
@@ -578,6 +667,7 @@ catch (...)
 }
 #else
 
+std::vector<std::string> DeviceMonitor::enumerate_usb(bool) { return {}; }
 bool DeviceMonitor::subscribe(EventSink) { return false; }
 void DeviceMonitor::stop_subscription() noexcept {}
 

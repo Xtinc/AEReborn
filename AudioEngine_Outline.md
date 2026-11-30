@@ -304,15 +304,19 @@ ctest --test-dir build/release -C Release -L bus --output-on-failure
 
 `io` 包含后端绑定、设备超时、WAV 文件和时钟漂移检查。Linux 有 ALSA 时使用 `plug:null` 验证两种访问方式和硬件端点工厂。Linux 实机用例使用 `AEREBORN_ALSA_CAPTURE_PCM` 或 `AEREBORN_ALSA_PLAYBACK_PCM` 指定 PCM，声道数默认是 2，可分别通过 `AEREBORN_ALSA_CAPTURE_CHANNELS` 或 `AEREBORN_ALSA_PLAYBACK_CHANNELS` 设置。Windows 默认验证 WASAPI 绑定失败和 Null 接管，实机用例使用 `AEREBORN_WASAPI_CAPTURE_ID` 或 `AEREBORN_WASAPI_PLAYBACK_ID` 指定 Endpoint ID。用 `ctest --test-dir build/release -C Release -L hardware --output-on-failure` 运行当前平台的实机用例。ALSA 后端的设计背景见 [ALSA 实施记录](docs/archive/aereborn_alsa.md)。
 
-USB 实机测试在 Linux 上需要启用 `libudev`，在 Windows 上使用 WASAPI。先拔下待测设备，把环境变量 `AEREBORN_USB_HOTPLUG` 设为 `capture` 或 `playback`，然后运行 `ctest --test-dir build/release -C Release -R '^io.usb_hotplug_hardware$' -V` 并按提示插拔。可用 `AEREBORN_USB_HOTPLUG_CHANNELS` 指定声道数，默认是 2。测试检查插拔回调、名称一致性与保存名称后的启动行为，播放方向会输出低音量的 440 Hz 测试音。
+USB 槽位创建时要求 `DevConfig::name` 为空。旧配置中保存的设备名需要清空，传入非空名称会抛出 `Error(RetCode::EPARAM)`。槽位进入运行计划时先尝试内存中的目标，目标为空或打开失败时扫描同方向的在场设备。固定端点配置为可匹配的显式设备名时，USB 槽位会避让该端点。Linux 扫描 `DEV=0`，以 ALSA 卡号降序排列。Windows 冷启动优先尝试同方向的 `eConsole` 默认 USB 端点。运行中的接管顺序仍由插入事件决定。
+
+USB 实机测试在 Linux 上需要启用 `libudev`，在 Windows 上使用 WASAPI。先拔下当前方向的 USB 设备，把环境变量 `AEREBORN_USB_HOTPLUG` 设为 `capture` 或 `playback`，然后运行 `ctest --test-dir build/release -C Release -R '^io.usb_hotplug_hardware$' -V` 并按提示插拔。可用 `AEREBORN_USB_HOTPLUG_CHANNELS` 指定声道数，默认是 2。测试会在 USB 保持插入时启动新实例，核对冷启动、插入和拔出回调报告的设备 ID。播放方向会输出低音量的 440 Hz 测试音。
 
 Linux 可用 `AEREBORN_USB_HOTPLUG=isolation` 验证单向设备隔离。按提示接入只支持播放的设备和只支持采集的单声道麦克风，确认测试音持续，并在暂停期间重插麦克风，确认恢复后仍使用原播放设备。用 `AEREBORN_USB_HOTPLUG=change` 检查旧设备的变化事件。等 B 接管后，对 A 执行 `udevadm trigger --action=change --subsystem-match=sound --sysname-match=cardN`，等待一秒后拔出 B。`cardN` 使用 `/proc/asound/cards` 中 A 的编号。
 
 检查防抖时，在 `change` 用例中用 `udevadm monitor --udev --subsystem-match=sound` 观察 B 的 `cardN`。当 B 的 `add` 后 200 ms 内紧跟 `change` 时，确认 B 仍能从在线的 A 接管槽位。
 
-Windows 可用 `AEREBORN_USB_HOTPLUG=default` 验证固定默认端点与 USB 槽位共存。先保留原默认播放设备，等提示后接入 Windows 会选为新默认的 USB 播放设备。Windows 的 `capture` 或 `playback` 用例可通过 `AEREBORN_USB_HOTPLUG_FRIENDLY_NAME` 指定同一设备的友好名，验证绑定后报告实际 Endpoint ID，停止后拔出会清除候选。
+Linux 可用 `AEREBORN_USB_HOTPLUG=cold-map` 检查固定采集端点和单声道 USB 麦克风同时在场时的冷启动。把 `AEREBORN_USB_HOTPLUG_FIXED_DEVICE` 设为固定端点的 `hw:CARD=<id>,DEV=0`，让测试设备都保持插入。槽位应使用备用通道映射打开单声道麦克风，并在拔出时报告下线。
 
-两端可用 `AEREBORN_USB_HOTPLUG=incompatible` 检查通道数不兼容时的候选保留。通过 `AEREBORN_USB_HOTPLUG_SAVED_DEVICE` 指定一个当前拔出的已知播放设备 ID，等提示后接入声道数不兼容的播放设备。
+Windows 可用 `AEREBORN_USB_HOTPLUG=default` 验证固定默认端点与 USB 槽位共存。先保留原默认播放设备，等提示后接入 Windows 会选为新默认的 USB 播放设备。用 `AEREBORN_USB_HOTPLUG=cold-default` 验证冷启动优先级。插入两块兼容 USB 播放设备，每次运行前切换 Windows 的默认播放设备，再观察新实例选中的设备和拔出回调。
+
+两端可用 `AEREBORN_USB_HOTPLUG=incompatible` 检查声道数不兼容的设备。先拔下 USB 播放设备，等提示后接入声道数不兼容的设备。运行中的接管和重新启动时的扫描都应以 `INVFMT` 进入等待。
 
 双声卡验收时依次插入 A、B，确认切换到 B，拔出 A 后 B 连续播放，再拔出 B 并确认槽位回到等待。用固定端点打开 A 后再做一次，确认 USB 槽位只接管 B。Linux 可在重插前后查看 `/proc/asound/cards`。在插拔期间反复销毁和重建 `AudioCenter`，验证每次析构都会收回监听资源和停止回调。
 

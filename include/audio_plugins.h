@@ -18,7 +18,7 @@ enum class DevFlags : std::uint32_t
     RECOVERSOFT = 1u << 0, ///< Wait for unavailable devices and retry I/O failures. Keep running on timeouts.
     RECOVERHARD = 1u << 1, ///< Also recover on timeouts and reopen periodically.
     MEMCPY      = 1u << 2, ///< Force ALSA RW_INTERLEAVED. Accepted and ignored on Windows.
-    HOTPLUG     = 1u << 3  ///< Dynamic USB audio slot. The most recently inserted compatible device takes over.
+    HOTPLUG     = 1u << 3  ///< Dynamic USB audio slot. While running, the latest compatible arrival takes over.
 };
 
 /// @brief Combine hardware endpoint flags.
@@ -138,8 +138,9 @@ class ChannelMap
 /// @note Empty name or "default" selects the system default. ALSA passes names containing ':' through
 ///       and expands a bare card name to hw:CARD=<name>,DEV=<device>. WASAPI accepts an endpoint ID
 ///       or a UTF-8 friendly name and ignores device.
-/// @note With HOTPLUG, an empty name waits for a USB arrival. A nonempty name selects a previously
-///       known device. "default" is invalid for a USB slot.
+/// @note With HOTPLUG, name must be empty. The slot selects a compatible USB endpoint in its
+///       direction, avoiding matching fixed device selections in the same center.
+///       Linux USB slots use PCM device number 0.
 /// @note Capture maps hardware to graph and playback maps graph to hardware. An unset primary map
 ///       requests a stream with the graph channel count and passes it through. An incompatible primary
 ///       stream falls back to the secondary map if it requests a different channel count.
@@ -174,10 +175,11 @@ using DeviceNotifyCallback = void (*)(NodeId node, const char *device, bool onli
 /// @return A valid node handle.
 /// @note With recovery enabled, a device that fails with DEVLOST or IOFAILED can start offline.
 ///       The endpoint supplies silence while offline and retries while in the running plan.
-/// @note At most one HOTPLUG capture slot per center. A duplicate throws Error with code BUSY. An empty slot
-///       waits for USB events. A saved name is opened at creation and can wait on DEVLOST or IOFAILED.
-///       If the system device subscription is unavailable, creation throws Error with code IOFAILED.
-///       Invalid flag combinations and HOTPLUG with "default" throw Error with code EPARAM.
+/// @note At most one HOTPLUG capture slot per center. A duplicate throws Error with code BUSY.
+///       Creation subscribes to device events without opening a stream. When the slot starts, it
+///       tries its remembered USB target, then scans for a compatible present USB device. It waits
+///       for events if no candidate starts. An unavailable subscription throws Error with code IOFAILED.
+///       Invalid flag combinations and HOTPLUG with a nonempty name throw Error with code EPARAM.
 NodeId create_idev(AudioCenter &center, const DevConfig &config = {}, DevFlags flags = DevFlags::NONE);
 
 /// @brief Create a hardware playback endpoint with an F32P graph input.

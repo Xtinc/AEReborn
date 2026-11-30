@@ -49,7 +49,8 @@ class AlsaBackend final : public ActiveBackend
 
     /// @brief Query PCM device zero through the control interface without opening a stream.
     /// @param pcm_name The hardware event name in hw:CARD=<card>,DEV=0 form.
-    static PcmDirections probe_directions(const std::string &pcm_name) noexcept;
+    /// @param requested Directions to query.
+    static PcmDirections probe_directions(const std::string &pcm_name, PcmDirections requested = {true, true}) noexcept;
 
   private:
     Result<PortSpec> on_open(bool capture, PortSpec requested, std::chrono::microseconds period) override;

@@ -333,10 +333,10 @@ void ActiveBackend::bind_endpoint(Endpoint &endpoint, View<const float> coeffici
     rollback.dismiss();
     // DeviceService logs its bindings once the device has started.
     if (!exit_signal_)
-        AUDIO_INFO_PRINT("type=%s logical=%uHz/%zuch dev=%uHz/%zuch/fmt=%u max_frames=%zu async=%d fir=%d",
+        AUDIO_INFO_PRINT("type=%s logical=%uHz/%zuch dev=%uHz/%zuch/fmt=%u max_frames=%zu async=%d fir=%d map=%d",
                          type_name(), static_cast<unsigned>(logical.bandwidth), logical.channels,
                          static_cast<unsigned>(device.bandwidth), device.channels, static_cast<unsigned>(device.format),
-                         frames, async_, uses_resampler());
+                         frames, async_, uses_resampler(), uses_channel_map());
 }
 
 bool ActiveBackend::running() const noexcept

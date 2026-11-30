@@ -642,6 +642,7 @@ float *ChannelMap::output_row(std::size_t to)
 #include "device_monitor.h"
 #include "core/audio_message.h"
 #include "core/command_queue.h"
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -654,7 +655,7 @@ float *ChannelMap::output_row(std::size_t to)
 #include <libudev.h>
 #include <poll.h>
 #include <sys/eventfd.h>
-#include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #endif
@@ -817,31 +818,40 @@ template <class T, T *(*Release)(T *)> struct UdevDeleter
 template <class T, T *(*Release)(T *)>
 using UdevPtr = std::unique_ptr<T, UdevDeleter<T, Release>>;
 
-bool is_sound_card(udev_device *device) noexcept
+long card_number(udev_device *device) noexcept
 {
     const auto *name = udev_device_get_sysname(device);
-    if (!name || std::strncmp(name, "card", 4) != 0)
-        return false;
-    const auto *number = name + 4;
-    return *number && std::all_of(number, number + std::strlen(number), [](char ch) {
-        return ch >= '0' && ch <= '9';
-    });
+    if (!name || std::strncmp(name, "card", 4) != 0 || name[4] < '0' || name[4] > '9')
+        return -1;
+    char *end;
+    const auto number = std::strtol(name + 4, &end, 10);
+    return *end ? -1 : number;
 }
 
 using CardIds = std::map<std::string, std::string>;
 
-const std::string *remember_card(CardIds &cards, udev_device *device, const char *path)
+std::string card_id(udev_device *device)
 {
     const auto *card = udev_device_get_sysattr_value(device, "id");
-    if (!card || !*card)
+    return card && *card ? std::string("hw:CARD=") + card + ",DEV=0" : std::string{};
+}
+
+bool is_usb_audio(udev_device *device) noexcept
+{
+    return udev_device_get_parent_with_subsystem_devtype(device, "usb", "usb_device") != nullptr;
+}
+
+const std::string *remember_card(CardIds &cards, udev_device *device, const char *path)
+{
+    auto id = card_id(device);
+    if (id.empty())
         return nullptr;
-    auto id = std::string("hw:CARD=") + card + ",DEV=0";
     auto &cached = cards[path];
     cached = std::move(id);
     return &cached;
 }
 
-void seed_cards(udev *context, CardIds &cards)
+template <class Visit> void visit_cards(udev *context, Visit visit)
 {
     UdevPtr<udev_enumerate, udev_enumerate_unref> list(udev_enumerate_new(context));
     if (!list || udev_enumerate_add_match_subsystem(list.get(), "sound") < 0 ||
@@ -853,16 +863,19 @@ void seed_cards(udev *context, CardIds &cards)
     {
         UdevPtr<udev_device, udev_device_unref> device(
             udev_device_new_from_syspath(context, udev_list_entry_get_name(entry)));
-        if (device && is_sound_card(device.get()))
-            if (const auto *path = udev_device_get_devpath(device.get()))
-                remember_card(cards, device.get(), path);
+        if (device)
+        {
+            const auto number = card_number(device.get());
+            if (number >= 0)
+                visit(device.get(), number);
+        }
     }
 }
 
 void receive_card(udev_monitor *monitor, CardIds &cards, const DeviceMonitor::EventSink &sink)
 {
     UdevPtr<udev_device, udev_device_unref> device(udev_monitor_receive_device(monitor));
-    if (!device || !is_sound_card(device.get()))
+    if (!device || card_number(device.get()) < 0)
         return;
     const auto *action = udev_device_get_action(device.get());
     const auto *path = udev_device_get_devpath(device.get());
@@ -885,10 +898,7 @@ void receive_card(udev_monitor *monitor, CardIds &cards, const DeviceMonitor::Ev
             return;
         const auto update = added || cards.find(path) == cards.end() ? RawDeviceAction::Added : RawDeviceAction::Changed;
         if (const auto *id = remember_card(cards, device.get(), path))
-        {
-            const auto usb = udev_device_get_parent_with_subsystem_devtype(device.get(), "usb", "usb_device");
-            sink({update, RawDeviceDirection::Any, *id, usb != nullptr});
-        }
+            sink({update, RawDeviceDirection::Any, *id, is_usb_audio(device.get())});
     }
 }
 
@@ -919,6 +929,32 @@ void listen_for_cards(udev_monitor *monitor, CardIds &cards, int monitor_fd, int
 
 } // namespace
 
+std::vector<std::string> DeviceMonitor::enumerate_usb(bool capture)
+{
+    const UdevPtr<udev, udev_unref> context(udev_new());
+    if (!context)
+        return {};
+
+    std::vector<std::pair<long, std::string>> cards;
+    visit_cards(context.get(), [&](udev_device *device, long number) {
+        if (!is_usb_audio(device))
+            return;
+        auto id = card_id(device);
+        if (id.empty())
+            return;
+        const auto directions = AlsaBackend::probe_directions(id, {capture, !capture});
+        if (capture ? directions.capture : directions.playback)
+            cards.emplace_back(number, std::move(id));
+    });
+    std::sort(cards.rbegin(), cards.rend());
+
+    std::vector<std::string> ids;
+    ids.reserve(cards.size());
+    for (auto &card : cards)
+        ids.push_back(std::move(card.second));
+    return ids;
+}
+
 bool DeviceMonitor::subscribe(EventSink sink)
 {
     // The monitor borrows its context. Keep both alive on the listener thread.
@@ -939,7 +975,10 @@ bool DeviceMonitor::subscribe(EventSink sink)
     if (monitor_fd < 0)
         return false;
     CardIds cards;
-    seed_cards(subscription.context.get(), cards);
+    visit_cards(subscription.context.get(), [&](udev_device *device, long) {
+        if (const auto *path = udev_device_get_devpath(device))
+            remember_card(cards, device, path);
+    });
     wake_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (wake_fd_ < 0)
         return false;
@@ -951,6 +990,7 @@ bool DeviceMonitor::subscribe(EventSink sink)
     return true;
 }
 #else
+std::vector<std::string> DeviceMonitor::enumerate_usb(bool) { return {}; }
 bool DeviceMonitor::subscribe(EventSink) { return false; }
 #endif
 
@@ -1053,6 +1093,15 @@ bool is_usb_audio(IMMDevice &device)
     return false;
 }
 
+std::string endpoint_id(IMMDevice &device)
+{
+    LPWSTR raw = nullptr;
+    if (FAILED(device.GetId(&raw)))
+        return {};
+    const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> id(raw, CoTaskMemFree);
+    return WasapiBackend::utf8_id(id.get());
+}
+
 class NotificationClient final : public IMMNotificationClient
 {
   public:
@@ -1141,6 +1190,46 @@ class NotificationClient final : public IMMNotificationClient
 
 } // namespace
 
+std::vector<std::string> DeviceMonitor::enumerate_usb(bool capture)
+{
+    const ComApartment apartment(COINIT_APARTMENTTHREADED);
+    if (FAILED(apartment.result) && apartment.result != RPC_E_CHANGED_MODE)
+        return {};
+
+    const auto enumerator = make_enumerator();
+    const auto flow = capture ? eCapture : eRender;
+    IMMDeviceCollection *raw = nullptr;
+    if (!enumerator || FAILED(enumerator->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &raw)))
+        return {};
+    const Interface<IMMDeviceCollection> devices(raw);
+    UINT count = 0;
+    if (FAILED(devices->GetCount(&count)))
+        return {};
+
+    std::vector<std::string> ids;
+    for (UINT i = 0; i < count; ++i)
+    {
+        IMMDevice *raw_device = nullptr;
+        if (FAILED(devices->Item(i, &raw_device)))
+            continue;
+        const Interface<IMMDevice> device(raw_device);
+        if (!is_usb_audio(*device))
+            continue;
+        auto id = endpoint_id(*device);
+        if (!id.empty())
+            ids.push_back(std::move(id));
+    }
+    IMMDevice *raw_default = nullptr;
+    if (!ids.empty() && SUCCEEDED(enumerator->GetDefaultAudioEndpoint(flow, eConsole, &raw_default)))
+    {
+        const Interface<IMMDevice> device(raw_default);
+        const auto preferred = std::find(ids.begin(), ids.end(), endpoint_id(*device));
+        if (preferred != ids.end())
+            std::rotate(ids.begin(), preferred, preferred + 1);
+    }
+    return ids;
+}
+
 void DeviceMonitor::stop_subscription() noexcept
 {
     if (worker_.joinable())
@@ -1219,6 +1308,7 @@ catch (...)
 }
 #else
 
+std::vector<std::string> DeviceMonitor::enumerate_usb(bool) { return {}; }
 bool DeviceMonitor::subscribe(EventSink) { return false; }
 void DeviceMonitor::stop_subscription() noexcept {}
 
@@ -1234,6 +1324,7 @@ void DeviceMonitor::stop_subscription() noexcept {}
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 #if AEREBORN_OS_LINUX || AEREBORN_OS_WINDOWS
 #include <thread>
 #endif
@@ -1267,6 +1358,10 @@ class DeviceMonitor
     /// @pre Call at most once on the owning thread.
     bool start(CommandQueue &commands, EventSink sink);
 
+    /// @brief List present USB endpoint IDs for the requested direction in preference order.
+    /// @note Queries control and endpoint properties without opening a PCM stream.
+    static std::vector<std::string> enumerate_usb(bool capture);
+
   private:
     struct Events;
     bool subscribe(EventSink sink);
@@ -1292,7 +1387,6 @@ class DeviceMonitor
 #include "backend/backend.h"
 #include "core/audio_message.h"
 #include "core/platform.h"
-#include "device_monitor.h"
 #include "diag/graph_diagnostics.h"
 #include "graph_service.h"
 #include "plugins/endpoint.h"
@@ -1348,7 +1442,7 @@ bool valid_device_map(const ChannelMap &map, std::size_t channels, bool capture)
 DevConfig normalize_config(DevConfig config, DevFlags flags)
 {
 #if defined(AEREBORN_HAS_ALSA)
-    if (!config.name.empty() || !has_flag(flags, DevFlags::HOTPLUG))
+    if (!has_flag(flags, DevFlags::HOTPLUG))
         config.name = AlsaBackend::normalize_device_name(std::move(config.name), config.device);
 #else
     (void)flags;
@@ -1373,8 +1467,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
     enum class Status { Stopped, Online, Waiting, Failed };
 
     DeviceBinding(DeviceService &service, const DevConfig &config, DevFlags flags)
-        : service_(service), config_(normalize_config(config, flags)), flags_(flags),
-          device_(config_.name), target_device_(hotplug() ? config_.name : std::string{})
+        : service_(service), config_(normalize_config(config, flags)), flags_(flags), device_(config_.name)
     {
     }
 
@@ -1415,10 +1508,10 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     void start() override
     {
-        if (hotplug() && target_device_.empty())
-            status_ = Status::Waiting;
+        if (hotplug())
+            start_hotplug();
         else
-            start_driver(hotplug() ? target_device_ : config_.name);
+            start_driver(config_.name);
         service_.schedule();
     }
 
@@ -1521,10 +1614,9 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     void removed(const std::string &id) noexcept
     {
-        const auto bound = holds(id);
-        if (hotplug() && (bound || matches_name(target_device_, id)))
+        if (hotplug() && target_device_ == id)
             target_device_.clear();
-        if (bound)
+        if (holds(id))
             go_offline(RetCode::DEVLOST);
     }
 
@@ -1534,7 +1626,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
             return status_ == Status::Waiting;
         if (status_ == Status::Stopped)
             return target_device_ != event.device_id;
-        return !online() || !matches_name(device_, event.device_id) || !driver_->running();
+        return !online() || device_ != event.device_id || !driver_->running();
     }
 
     void select_usb(const std::string &id)
@@ -1542,16 +1634,20 @@ struct DeviceService::DeviceBinding final : NodeBinding
         if (status_ == Status::Stopped)
         {
             target_device_ = id;
-            driver_.reset();
             return;
         }
 
         const auto was_online = online();
         driver_.reset();
-        if (start_driver(id, /*check_claim=*/false))
+        if (start_driver(id))
             notify(true);
-        else if (was_online && (matches_name(device_, id) || !start_driver(device_)))
-            notify(false);
+        else if (was_online)
+        {
+            if (device_ != id)
+                last_error_ = try_start_usb(device_);
+            if (!last_error_)
+                notify(false);
+        }
     }
 
   private:
@@ -1559,7 +1655,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     void bind_initial()
     {
-        if (hotplug() && (config_.name.empty() || service_.claimed_by_fixed(config_.name, is_capture())))
+        if (hotplug())
             return;
         try
         {
@@ -1567,16 +1663,35 @@ struct DeviceService::DeviceBinding final : NodeBinding
         }
         catch (const Error &error)
         {
-            if (!managed() || !device_unavailable(error.code()))
+            if (!recovers() || !device_unavailable(error.code()))
                 throw;
             last_error_ = error.code();
             AUDIO_INFO_PRINT("device=\"%s\" initially offline: %s", config_.name.c_str(), error.what());
         }
     }
 
+    void start_hotplug()
+    {
+        last_error_ = {};
+        if (!target_device_.empty() && try_start_usb(target_device_))
+            return;
+        const auto tried = std::exchange(target_device_, std::string{});
+        for (const auto &candidate : service_.enumerate_usb(is_capture()))
+            if (candidate != tried && try_start_usb(candidate))
+                return;
+        status_ = Status::Waiting;
+    }
+
+    RetCode try_start_usb(const std::string &id)
+    {
+        if (service_.claimed_by_fixed(id, is_capture()))
+            return RetCode::BUSY;
+        return start_driver(id);
+    }
+
     void open_driver(std::string name, bool start)
     {
-        auto driver = service_.factory_(service_.factory_context_, name, config_, flags_);
+        auto driver = service_.factory_(service_.provider_context_, name, config_, flags_);
         driver->set_exit_signal([](void *context) noexcept { static_cast<CommandQueue *>(context)->wake(); },
                                 &service_.commands_);
         const auto bind = [&](const ChannelMap &map) {
@@ -1622,12 +1737,10 @@ struct DeviceService::DeviceBinding final : NodeBinding
         driver_ = std::move(driver);
     }
 
-    RetCode start_driver(const std::string &name, bool check_claim = true)
+    RetCode start_driver(const std::string &name)
     {
         try
         {
-            if (check_claim && hotplug() && service_.claimed_by_fixed(name, is_capture()))
-                throw Error(RetCode::BUSY);
             if (driver_)
                 driver_->start();
             else
@@ -1703,12 +1816,12 @@ struct DeviceService::DeviceBinding final : NodeBinding
             const auto logical = driver_->logical_spec();
             const auto device = driver_->device_spec();
             AUDIO_INFO_PRINT("node=%llu online device=\"%s\" type=%s logical=%uHz/%zuch dev=%uHz/%zuch/fmt=%u "
-                             "max_frames=%zu async=%d fir=%d",
+                             "max_frames=%zu async=%d fir=%d map=%d",
                              static_cast<unsigned long long>(id_.node()), device_.c_str(), driver_->type_name(),
                              static_cast<unsigned>(logical.bandwidth), logical.channels,
                              static_cast<unsigned>(device.bandwidth), device.channels,
                              static_cast<unsigned>(device.format), driver_->device_max_frames(),
-                             driver_->is_async(), driver_->uses_resampler());
+                             driver_->is_async(), driver_->uses_resampler(), driver_->uses_channel_map());
         }
         else
             AUDIO_ERROR_PRINT("node=%llu offline device=\"%s\" err=%s",
@@ -1731,12 +1844,15 @@ struct DeviceService::DeviceBinding final : NodeBinding
 };
 
 DeviceService::DeviceService(CommandQueue &commands)
-    : DeviceService(commands, make_driver, nullptr, {std::chrono::seconds(1), std::chrono::minutes(30)})
+    : DeviceService(commands, make_driver, nullptr, {std::chrono::seconds(1), std::chrono::minutes(30)},
+                    nullptr, nullptr)
 {
 }
 
-DeviceService::DeviceService(CommandQueue &commands, DriverFactory factory, void *context, Timing timing) noexcept
-    : commands_(commands), factory_(factory), factory_context_(context), timing_(timing)
+DeviceService::DeviceService(CommandQueue &commands, DriverFactory factory, void *context, Timing timing,
+                             UsbEnumerator enumerator, DeviceSubscriber subscriber) noexcept
+    : commands_(commands), factory_(factory), provider_context_(context), timing_(timing), usb_enumerator_(enumerator),
+      device_subscriber_(subscriber)
 {
     commands_.set_wake_handler([](void *owner) noexcept { static_cast<DeviceService *>(owner)->service_devices(); }, this);
 }
@@ -1749,14 +1865,22 @@ DeviceService::~DeviceService()
 
 void DeviceService::ensure_monitor()
 {
-    if (monitor_attempted_)
+    if (monitor_status_ != MonitorStatus::NotStarted)
         return;
+    const auto sink = [this](const RawDeviceEvent &event) noexcept { route_event(event); };
+    bool ready = false;
+    if (device_subscriber_)
+        ready = device_subscriber_(provider_context_, sink);
 #if defined(AEREBORN_HAS_UDEV) || AEREBORN_OS_WINDOWS
-    auto monitor = std::make_unique<DeviceMonitor>();
-    if (monitor->start(commands_, [this](const RawDeviceEvent &event) noexcept { route_event(event); }))
-        monitor_ = std::move(monitor);
+    else
+    {
+        auto monitor = std::make_unique<DeviceMonitor>();
+        ready = monitor->start(commands_, sink);
+        if (ready)
+            monitor_ = std::move(monitor);
+    }
 #endif
-    monitor_attempted_ = true;
+    monitor_status_ = ready ? MonitorStatus::Ready : MonitorStatus::Unavailable;
 }
 
 template <class Endpoint> NodeId DeviceService::create_device(GraphService &graph, const DevConfig &config,
@@ -1766,10 +1890,10 @@ template <class Endpoint> NodeId DeviceService::create_device(GraphService &grap
     constexpr auto known_flags = managed_flags | DevFlags::MEMCPY;
     const auto mode = flags & managed_flags;
     const auto hotplug = mode == DevFlags::HOTPLUG;
-    if (!is_block_period(config.period) || config.name.find('\0') != std::string::npos ||
+    if (!is_block_period(config.period) ||
+        (hotplug ? !config.name.empty() : config.name.find('\0') != std::string::npos) ||
         (flags & known_flags) != flags ||
-        (mode != DevFlags::NONE && mode != DevFlags::RECOVERSOFT && mode != DevFlags::RECOVERHARD && !hotplug) ||
-        (hotplug && config.name == "default"))
+        (mode != DevFlags::NONE && mode != DevFlags::RECOVERSOFT && mode != DevFlags::RECOVERHARD && !hotplug))
         throw Error(RetCode::EPARAM);
 
     constexpr auto capture = std::is_same<Endpoint, Capture>::value;
@@ -1788,7 +1912,7 @@ template <class Endpoint> NodeId DeviceService::create_device(GraphService &grap
 
     if (mode != DevFlags::NONE)
         ensure_monitor();
-    if (hotplug && !monitor_)
+    if (hotplug && monitor_status_ != MonitorStatus::Ready)
         throw Error(RetCode::IOFAILED, "USB hotplug requires a device event subscription");
 
     auto binding = std::make_shared<DeviceBinding>(*this, config, flags);
@@ -1809,6 +1933,11 @@ NodeId DeviceService::create_idev(GraphService &graph, const DevConfig &config, 
 NodeId DeviceService::create_odev(GraphService &graph, const DevConfig &config, DevFlags flags)
 {
     return create_device<Playback>(graph, config, flags);
+}
+
+std::vector<std::string> DeviceService::enumerate_usb(bool capture) const
+{
+    return usb_enumerator_ ? usb_enumerator_(provider_context_, capture) : DeviceMonitor::enumerate_usb(capture);
 }
 
 bool DeviceService::claimed_by_fixed(const std::string &name, bool capture) const
@@ -1941,16 +2070,16 @@ void DeviceService::shutdown() noexcept
 
 #include "audio_plugins.h"
 #include "core/command_queue.h"
+#include "device_monitor.h"
 #include <map>
 #include <memory>
+#include <vector>
 
 namespace aereborn
 {
 
-class DeviceMonitor;
 class GraphService;
 class ActiveBackend;
-struct RawDeviceEvent;
 
 /// @brief Manage hardware binding recovery and hotplug on the graph's control thread.
 /// @note In the command queue's stop hook, shut down the service and destroy the graph before the service.
@@ -1959,6 +2088,11 @@ class DeviceService
   public:
     /// @brief Create an unopened driver for the supplied selection or throw an Error.
     using DriverFactory = std::unique_ptr<ActiveBackend> (*)(void *, const std::string &, const DevConfig &, DevFlags);
+    /// @brief List nonempty USB endpoint IDs for the requested direction in preference order.
+    using UsbEnumerator = std::vector<std::string> (*)(void *, bool capture);
+    /// @brief Start event delivery. Report false if the subscription could not be established.
+    /// @note Deliver events on the control thread after subscription returns and before shutdown.
+    using DeviceSubscriber = bool (*)(void *, DeviceMonitor::EventSink);
     /// @brief Fixed reconnect and periodic reopen delays.
     struct Timing
     {
@@ -1967,9 +2101,10 @@ class DeviceService
     };
 
     explicit DeviceService(CommandQueue &commands);
-    /// @brief Use an internal driver provider and timing policy. Borrow its context until teardown.
+    /// @brief Use internal device providers and a timing policy. Borrow their context until teardown.
     /// @pre Construct and destroy on the command queue's control thread.
-    DeviceService(CommandQueue &commands, DriverFactory factory, void *context, Timing timing) noexcept;
+    DeviceService(CommandQueue &commands, DriverFactory factory, void *context, Timing timing,
+                  UsbEnumerator enumerator, DeviceSubscriber subscriber) noexcept;
     ~DeviceService();
 
     NodeId create_idev(GraphService &graph, const DevConfig &config, DevFlags flags);
@@ -1987,6 +2122,7 @@ class DeviceService
 
     void ensure_monitor();
     void route_event(const RawDeviceEvent &event) noexcept;
+    std::vector<std::string> enumerate_usb(bool capture) const;
     bool claimed_by_fixed(const std::string &name, bool capture) const;
     void notify(NodeId node, const std::string &name, bool online, RetCode error) const noexcept;
 
@@ -1995,10 +2131,13 @@ class DeviceService
 
     CommandQueue &commands_;
     const DriverFactory factory_;
-    void *const factory_context_;
+    void *const provider_context_;
     const Timing timing_;
+    const UsbEnumerator usb_enumerator_;
+    const DeviceSubscriber device_subscriber_;
     std::unique_ptr<DeviceMonitor> monitor_;
-    bool monitor_attempted_ = false;
+    enum class MonitorStatus { NotStarted, Unavailable, Ready };
+    MonitorStatus monitor_status_ = MonitorStatus::NotStarted;
     DeviceNotifyCallback notify_cb_ = nullptr;
     void *notify_user_data_ = nullptr;
     CommandQueue::Clock::time_point retry_at_ = CommandQueue::Clock::time_point::max();

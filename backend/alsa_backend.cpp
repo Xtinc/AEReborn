@@ -31,7 +31,7 @@ std::string AlsaBackend::normalize_device_name(std::string card, unsigned int de
     return "hw:CARD=" + card + ",DEV=" + std::to_string(device);
 }
 
-AlsaBackend::PcmDirections AlsaBackend::probe_directions(const std::string &pcm_name) noexcept
+AlsaBackend::PcmDirections AlsaBackend::probe_directions(const std::string &pcm_name, PcmDirections requested) noexcept
 try
 {
     const auto control_name = pcm_name.substr(0, pcm_name.rfind(",DEV="));
@@ -47,7 +47,8 @@ try
         snd_pcm_info_set_stream(info, stream);
         return snd_ctl_pcm_info(control.get(), info) == 0;
     };
-    return {supports(SND_PCM_STREAM_CAPTURE), supports(SND_PCM_STREAM_PLAYBACK)};
+    return {requested.capture && supports(SND_PCM_STREAM_CAPTURE),
+            requested.playback && supports(SND_PCM_STREAM_PLAYBACK)};
 }
 catch (...)
 {
