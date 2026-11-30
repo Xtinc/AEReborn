@@ -2,7 +2,9 @@
 
 #if defined(AEREBORN_APP_CENTER_ACCESS_H) || defined(AEREBORN_CORE_GRAPH_NODE_H) || \
     defined(AEREBORN_CORE_AUDIO_BLOCK_H) || defined(AEREBORN_CORE_COMMAND_QUEUE_H) || \
-    defined(AEREBORN_PLUGINS_MIXER_H) || defined(AEREBORN_BACKEND_BACKEND_H)
+    defined(AEREBORN_PLUGINS_MIXER_H) || defined(AEREBORN_BACKEND_BACKEND_H) || \
+    defined(AEREBORN_CORE_PLATFORM_H) || defined(WINDOWS_OS_ENVIRONMENT) || defined(LINUX_OS_ENVIRONMENT) || \
+    defined(AEREBORN_OS_WINDOWS) || defined(AEREBORN_OS_LINUX) || defined(AEREBORN_HAS_ALSA) || defined(AEREBORN_HAS_UDEV)
 #error Plugin APIs must be usable with only public headers.
 #endif
 
@@ -935,6 +937,17 @@ void wav_routing_and_conversion()
     const PortSpec mono_graph{BandWidth::Full, 1, SampleFormat::F32P};
     const PortSpec cd_mono_graph{BandWidth::CDQuality, 1, SampleFormat::F32P};
     AudioCenter audio;
+    const auto nul_suffix = std::string("\0ignored", 8);
+    const auto before_rejected_wav = audio.dump_json();
+    expect_error(RetCode::EPARAM, [&] { create_iwav(audio, input + nul_suffix); });
+    expect_error(RetCode::EPARAM, [&] { create_owav(audio, stereo + nul_suffix); });
+    expect_error(RetCode::EPARAM, [&] { create_owav(audio, stereo + nul_suffix, cd_mono, 1s); });
+    expect_error(RetCode::EPARAM, [&] {
+        create_owav(audio, stereo, {BandWidth::Full, 1, static_cast<SampleFormat>(999)});
+    });
+    expect_error(RetCode::INVFMT, [&] { create_owav(audio, stereo, stereo_graph); });
+    check(audio.dump_json() == before_rejected_wav && !std::ifstream(stereo, std::ios::binary),
+          "Rejecting WAV paths and specifications leaves the graph and filesystem untouched");
     const auto source = create_iwav(audio, input);
     const auto mixer = create_mixer(audio, BandWidth::Full, 2, 2);
     const auto matrix = create_matrix(audio, BandWidth::Full, ChannelMap::identity(2));
@@ -966,6 +979,7 @@ void wav_routing_and_conversion()
     const auto snapshot = audio.dump_json();
     check(runs_before(snapshot, downmix, downsample), "Downmix precedes resampling");
     check(snapshot.find("\"file\":\"dukou_excerpt.wav\"") != std::string::npos &&
+              snapshot.find("\"file\":\"" + stereo.substr(stereo.find_last_of("/\\") + 1) + "\"") != std::string::npos &&
               snapshot.find("\"type\":\"Convert\"") != std::string::npos &&
               snapshot.find("\"to\":[" + std::to_string(mixer.node()) + ",1],\"in_plan\":true") != std::string::npos,
           "JSON exposes explicit converters, exact destination ports and WAV file names");
@@ -1173,12 +1187,11 @@ void device_and_player_entry_points()
     expect_error(RetCode::EPARAM, [&] { create_idev(audio, {}, invalid_flags); });
     expect_error(RetCode::EPARAM, [&] { create_odev(audio, {}, invalid_flags); });
 
-    const auto player = create_player(audio);
+    check(static_cast<bool>(create_player(audio)), "The player exposes a graph handle");
     const std::string path("offline.wav");
-    expect_error(RetCode::ESTATE, [&] { play(audio, player, path); });
-    stop_play(audio, player, path);
-    stop_play(audio, player);
+    expect_error(RetCode::ESTATE, [&] { play(audio, path); });
     stop_play(audio, path);
+    stop_play(audio);
     set_player_gain(audio, 0.5f);
 }
 

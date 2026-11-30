@@ -6,23 +6,6 @@
 #include <stdexcept>
 #include <string>
 
-#if defined(_WIN32) || defined(_WIN64)
-#include <sdkddkver.h>
-#if _WIN32_WINNT >= 0x0600 // Windows Vista
-#define WINDOWS_OS_ENVIRONMENT 1
-#else
-#define WINDOWS_OS_ENVIRONMENT 0
-#endif
-#else
-#define WINDOWS_OS_ENVIRONMENT 0
-#endif
-
-#if defined(__linux__) || defined(__linux) || defined(linux)
-#define LINUX_OS_ENVIRONMENT 1
-#else
-#define LINUX_OS_ENVIRONMENT 0
-#endif
-
 namespace aereborn
 {
 
@@ -54,8 +37,7 @@ class RetCode
         CANCELLED,    ///< Blocking I/O operation was cancelled
         TIMEOUT,      ///< Async I/O operation timed out
 
-        OK = 0,       ///< Success
-        NOACTION = 1  ///< Idempotent operation performed no action
+        OK = 0        ///< Success
     };
 
     /// @brief Store a status code, defaulting to OK.
@@ -75,7 +57,6 @@ class RetCode
         switch (code_)
         {
         case OK:         return "Success";
-        case NOACTION:   return "No action";
         case FAILED:     return "Operation failed";
         case EPARAM:     return "Invalid argument";
         case EPORT:      return "Port index is out of range";
@@ -222,17 +203,6 @@ struct PortSpec
     BandWidth bandwidth = BandWidth::Unknown; ///< Sample rate.
     SampleFormat format{};                  ///< Sample storage format.
 };
-
-/// @brief Exchange interleaved PCM with an AudioCenter callback endpoint.
-/// @param input Read-only PCM from the graph. Null for a source callback.
-/// @param output Writable PCM feeding the graph. Null for a sink callback.
-/// @param frames Number of frames in the batch. A sink's final drain batch may be shorter.
-/// @param spec Fixed PCM specification declared at creation.
-/// @param user_data Opaque caller pointer supplied at creation.
-/// @note Each endpoint calls its callback on a dedicated backend worker thread.
-/// @note The PCM buffers are valid only for the duration of the callback.
-/// @note Return without throwing or calling AudioCenter control methods.
-using AudioCallback = void (*)(const void *input, void *output, std::size_t frames, PortSpec spec, void *user_data);
 
 /// @brief Unified 64-bit node and port handle.
 /// @note High 48 bits identify the node (0 = empty/invalid). Low 16 bits select the zero-based port

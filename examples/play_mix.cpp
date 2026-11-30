@@ -55,10 +55,10 @@ int main()
             if (interrupted.load(std::memory_order_relaxed))
                 return;
 
-            play(audio, player, path, -1, high_priority);
+            play(audio, path, -1, high_priority);
             std::cout << "Playing " << path << (high_priority ? " (high priority)" : " (normal priority)") << std::endl;
             std::this_thread::sleep_for(std::chrono::seconds(2));
-            stop_play(audio, player, path);
+            stop_play(audio, path);
             std::cout << "Stopped " << path << std::endl;
             if (!interrupted.load(std::memory_order_relaxed))
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));

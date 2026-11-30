@@ -1,11 +1,12 @@
 #include "audio_primitives.h"
+#include "platform.h"
 
 #include <algorithm>
 
-#if LINUX_OS_ENVIRONMENT || defined(__APPLE__)
+#if AEREBORN_OS_LINUX || defined(__APPLE__)
 #include <pthread.h>
 #include <sched.h>
-#elif WINDOWS_OS_ENVIRONMENT
+#elif AEREBORN_OS_WINDOWS
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -18,9 +19,9 @@ namespace aereborn
 
 void configure_audio_thread(const char *name) noexcept
 {
-#if LINUX_OS_ENVIRONMENT || defined(__APPLE__)
+#if AEREBORN_OS_LINUX || defined(__APPLE__)
     const auto thread = pthread_self();
-#if LINUX_OS_ENVIRONMENT
+#if AEREBORN_OS_LINUX
     if (name && *name)
         pthread_setname_np(thread, name);
     constexpr auto policy = SCHED_RR;
@@ -37,7 +38,7 @@ void configure_audio_thread(const char *name) noexcept
         params.sched_priority = priority;
         pthread_setschedparam(thread, policy, &params);
     }
-#elif WINDOWS_OS_ENVIRONMENT
+#elif AEREBORN_OS_WINDOWS
     (void)name;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 

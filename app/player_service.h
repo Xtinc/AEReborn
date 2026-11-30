@@ -7,7 +7,6 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
-#include <vector>
 
 namespace aereborn
 {
@@ -15,7 +14,7 @@ namespace aereborn
 class CommandQueue;
 class GraphService;
 
-/// @brief Manage WAV voices on the control thread with one shared, lazily started reader.
+/// @brief Manage the center's WAV player and its lazily started reader.
 /// @note Shut down the reader and destroy the graph before destroying the service.
 class PlayerService
 {
@@ -24,10 +23,9 @@ class PlayerService
 
     NodeId create_player(GraphService &graph, BandWidth bandwidth, std::size_t channels, std::size_t voices,
                          std::chrono::microseconds io_period);
-    void play(GraphService &graph, NodeId player, const std::string &path, int repeat, bool high_priority, float gain);
-    void stop_play(GraphService &graph, NodeId player, const std::string &path);
-    void stop_play(GraphService &graph, NodeId player);
+    void play(const std::string &path, int repeat, bool high_priority, float gain);
     void stop_play(const std::string &path);
+    void stop_play();
     void set_gain(float gain);
     /// @brief Join the reader before graph teardown on the control thread.
     void shutdown() noexcept;
@@ -36,17 +34,15 @@ class PlayerService
     struct PlayerBinding;
     struct Voice;
 
-    static PlayerBinding &find_player(GraphService &graph, NodeId player);
     Voice &find_free_voice(PlayerBinding &binding, const std::string &path);
-    void stop_voice(Voice &voice) noexcept;
     void read_loop() noexcept;
 
     CommandQueue &commands_;
     std::atomic<float> gain_{1.0f};
     std::mutex reader_mutex_;
     std::condition_variable reader_cv_;
-    // Bindings register under reader_mutex_ and unregister before the graph releases the node.
-    std::vector<PlayerBinding *> reader_players_;
+    // Set and cleared under reader_mutex_ before the graph releases the binding.
+    PlayerBinding *binding_ = nullptr;
     // Borrowed only for the current slice. Stop waits for the reader to release it.
     Voice *reading_ = nullptr;
     bool stopping_ = false;

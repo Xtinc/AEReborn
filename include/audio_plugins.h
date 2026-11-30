@@ -105,6 +105,7 @@ void set_device_callback(AudioCenter &center, DeviceNotifyCallback callback, voi
 /// @param path Path to a readable WAV file.
 /// @param repeat Zero plays once, a positive value adds passes, and a negative value loops.
 /// @return A valid node handle.
+/// @throws Error RetCode::EPARAM if the path contains NUL.
 /// @note Restarting resumes at the next frame to read. Recreate the node to rewind.
 NodeId create_iwav(AudioCenter &center, const std::string &path, int repeat = 0);
 
@@ -114,10 +115,22 @@ NodeId create_iwav(AudioCenter &center, const std::string &path, int repeat = 0)
 /// @param spec WAV sample rate, channels, and one of S16LE, S24_3LE, S32LE, or F32LE.
 /// @param segment_duration Zero selects one file. Positive values select numbered segments of this audio duration.
 /// @return A valid node handle.
+/// @throws Error RetCode::EPARAM if the path contains NUL.
 /// @throws Error RetCode::BUSY if the target single file already exists.
 /// @note Stop drains buffered audio. Removal and destruction finalize the open file.
 NodeId create_owav(AudioCenter &center, const std::string &path, PortSpec spec = {BandWidth::Full, 2, SampleFormat::S16LE},
                    std::chrono::seconds segment_duration = std::chrono::seconds(0));
+
+/// @brief Exchange interleaved PCM with an AudioCenter callback endpoint.
+/// @param input Read-only PCM from the graph. Null for a source callback.
+/// @param output Writable PCM feeding the graph. Null for a sink callback.
+/// @param frames Number of frames in the batch. A sink's final drain batch may be shorter.
+/// @param spec Fixed PCM specification declared at creation.
+/// @param user_data Opaque caller pointer supplied at creation.
+/// @note Each endpoint calls its callback on a dedicated backend worker thread.
+/// @note The PCM buffers are valid only for the duration of the callback.
+/// @note Return without throwing or calling AudioCenter control methods.
+using AudioCallback = void (*)(const void *input, void *output, std::size_t frames, PortSpec spec, void *user_data);
 
 /// @brief Create a callback source with an F32P graph output at spec's sample rate and channel count.
 /// @param center Host that owns the graph.
@@ -177,13 +190,14 @@ std::size_t push(AudioCenter &center, NodeId node, const void *data, std::size_t
 std::size_t pull(AudioCenter &center, NodeId node, void *data, std::size_t frames) noexcept;
 
 
-/// @brief Create an F32P WAV player with normal (port 0) and high-priority (port 1) outputs.
+/// @brief Create the center's F32P WAV player with normal (port 0) and high-priority (port 1) outputs.
 /// @param center Host that owns the graph.
 /// @param bandwidth Graph-side sample rate of both outputs.
 /// @param channels Channel count of both outputs and of WAV files played on this node.
 /// @param voices Maximum concurrent WAV files on this player, in [1, 64].
 /// @param io_period Ring sizing budget, at least one frame at bandwidth.
 /// @return A node handle. Use connect() to route either or both outputs before starting playback.
+/// @throws Error RetCode::BUSY while the center already owns a player. Remove it before creating a replacement.
 /// @throws Error RetCode::EPARAM for an invalid spec, zero voices or a sub-frame I/O period.
 /// @throws Error RetCode::TOOLARGE if the voice count or ring capacity exceeds its limit.
 NodeId create_player(AudioCenter &center, BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2, std::size_t voices = 6,
@@ -191,38 +205,32 @@ NodeId create_player(AudioCenter &center, BandWidth bandwidth = BandWidth::Full,
 
 /// @brief Schedule a WAV voice in the running graph without committing draft changes.
 /// @param center Host that owns the graph.
-/// @param player Handle from create_player(), with port index zero.
 /// @param path Readable WAV file with the same channel count as the player.
 /// @param repeat Zero plays once, positive values add passes, and negative values loop indefinitely.
 /// @param high_priority True routes to port 1, false to port 0. Configure downstream Mixer priority separately.
 /// @param gain Finite linear gain. A negative value follows the gain set by set_player_gain().
-/// @throws Error RetCode::EPORT, RetCode::ENODE or RetCode::ETYPE for an invalid player handle.
-/// @throws Error RetCode::ESTATE unless the player is in the running plan.
+/// @throws Error RetCode::ESTATE if the center has no player or the player is outside the running plan.
 /// @throws Error RetCode::IOFAILED or RetCode::INVFMT for an unreadable or incompatible WAV.
 /// @throws Error RetCode::BUSY when the path is already playing on this player or all voices are occupied.
 /// @throws Error RetCode::EPARAM for nonfinite gain, an empty path or a path containing NUL.
-void play(AudioCenter &center, NodeId player, const std::string &path, int repeat = 0, bool high_priority = false, float gain = -1.0f);
+void play(AudioCenter &center, const std::string &path, int repeat = 0, bool high_priority = false, float gain = -1.0f);
 
-/// @brief Stop playback of a file on one player.
-/// @param center Host that owns the graph.
-/// @param player Handle from create_player(), with port index zero.
-/// @param path Path originally passed to play(). An idle path has no effect.
-/// @throws Error RetCode::EPORT, RetCode::ENODE or RetCode::ETYPE for an invalid player handle.
-void stop_play(AudioCenter &center, NodeId player, const std::string &path);
-/// @brief Stop all voices on a player.
-/// @param center Host that owns the graph.
-/// @param player Handle from create_player(), with port index zero.
-/// @throws Error RetCode::EPORT, RetCode::ENODE or RetCode::ETYPE for an invalid player handle.
-void stop_play(AudioCenter &center, NodeId player);
-/// @brief Stop playback of a file across all players.
+/// @brief Stop playback of a file on the center's player.
 /// @param center Host that owns the graph.
 /// @param path Path originally passed to play(). An idle path has no effect.
+/// @note Has no effect before a player is created or after it is removed.
 void stop_play(AudioCenter &center, const std::string &path);
 
-/// @brief Set the global linear gain (initially 1) for voices that inherit it.
+/// @brief Stop all voices on the center's player.
+/// @param center Host that owns the graph.
+/// @note Has no effect when no voices are playing.
+void stop_play(AudioCenter &center);
+
+/// @brief Set the center's default player gain (initially 1) for voices that inherit it.
 /// @param center Host that owns the graph.
 /// @param gain Finite nonnegative linear gain.
 /// @note Playing voices ramp to the target over the next slice prepared by the reader.
+///       The setting is retained when the player is removed or recreated.
 /// @throws Error RetCode::EPARAM for negative or nonfinite gain.
 void set_player_gain(AudioCenter &center, float gain);
 

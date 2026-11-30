@@ -1,5 +1,5 @@
 #include "wav_file.h"
-#include "audio_types.h"
+#include "core/platform.h"
 
 #include <algorithm>
 #include <array>
@@ -84,7 +84,7 @@ std::FILE *open_file(const char *path, const char *mode) noexcept
 
 bool seek_bytes(std::FILE *file, std::uint64_t position, int origin) noexcept
 {
-#if WINDOWS_OS_ENVIRONMENT
+#if AEREBORN_OS_WINDOWS
     return ::_fseeki64(file, static_cast<std::int64_t>(position), origin) == 0;
 #else
     if (position > static_cast<std::uintmax_t>(std::numeric_limits<off_t>::max()))
@@ -95,7 +95,7 @@ bool seek_bytes(std::FILE *file, std::uint64_t position, int origin) noexcept
 
 std::int64_t tell_bytes(std::FILE *file) noexcept
 {
-#if WINDOWS_OS_ENVIRONMENT
+#if AEREBORN_OS_WINDOWS
     return ::_ftelli64(file);
 #else
     return ::ftello(file);
@@ -269,11 +269,11 @@ bool WavFile::supports_write_format(SampleFormat format) noexcept
 
 Result<std::size_t> WavFile::max_write_frames(PortSpec spec) noexcept
 {
+    if (!spec.valid())
+        return RetCode::EPARAM;
     const auto format = spec.format;
     if (!supports_write_format(format))
         return RetCode::INVFMT;
-    if (!spec.valid())
-        return RetCode::EPARAM;
     const auto sample_width = sample_bytes(format);
     const auto rate = static_cast<std::uint32_t>(spec.bandwidth);
     constexpr auto max_bytes = std::numeric_limits<std::uint32_t>::max();

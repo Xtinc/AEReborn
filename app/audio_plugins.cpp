@@ -140,43 +140,36 @@ NodeId create_player(AudioCenter &center, BandWidth bandwidth, std::size_t chann
                      std::chrono::microseconds io_period)
 {
     return CenterAccess::sync(center, [&] {
-        return CenterAccess::players(center).create_player(CenterAccess::graph(center), bandwidth, channels, voices,
-                                                           io_period);
+        return CenterAccess::player(center).create_player(CenterAccess::graph(center), bandwidth, channels, voices,
+                                                          io_period);
     });
 }
 
-void play(AudioCenter &center, NodeId player, const std::string &path, int repeat, bool high_priority, float gain)
+void play(AudioCenter &center, const std::string &path, int repeat, bool high_priority, float gain)
 {
-    CenterAccess::sync(center, [&] {
-        CenterAccess::players(center).play(CenterAccess::graph(center), player, path, repeat, high_priority, gain);
-    });
-}
-
-void stop_play(AudioCenter &center, NodeId player, const std::string &path)
-{
-    CenterAccess::sync(center, [&] {
-        CenterAccess::players(center).stop_play(CenterAccess::graph(center), player, path);
-    });
-}
-
-void stop_play(AudioCenter &center, NodeId player)
-{
-    CenterAccess::sync(center, [&] { CenterAccess::players(center).stop_play(CenterAccess::graph(center), player); });
+    CenterAccess::sync(center, [&] { CenterAccess::player(center).play(path, repeat, high_priority, gain); });
 }
 
 void stop_play(AudioCenter &center, const std::string &path)
 {
-    CenterAccess::sync(center, [&] { CenterAccess::players(center).stop_play(path); });
+    CenterAccess::sync(center, [&] { CenterAccess::player(center).stop_play(path); });
+}
+
+void stop_play(AudioCenter &center)
+{
+    CenterAccess::sync(center, [&] { CenterAccess::player(center).stop_play(); });
 }
 
 void set_player_gain(AudioCenter &center, float gain)
 {
-    CenterAccess::sync(center, [&] { CenterAccess::players(center).set_gain(gain); });
+    CenterAccess::sync(center, [&] { CenterAccess::player(center).set_gain(gain); });
 }
 
 NodeId create_iwav(AudioCenter &center, const std::string &path, int repeat)
 {
     return CenterAccess::sync(center, [&] {
+        if (path.find('\0') != std::string::npos)
+            throw Error(RetCode::EPARAM);
         using Binding = ActiveBinding<Capture, WavCapture>;
         auto binding = std::make_shared<Binding>(path, repeat);
         const auto spec = binding->driver.probe().value_or_throw();
@@ -188,7 +181,7 @@ NodeId create_iwav(AudioCenter &center, const std::string &path, int repeat)
 NodeId create_owav(AudioCenter &center, const std::string &path, PortSpec spec, std::chrono::seconds segment_duration)
 {
     return CenterAccess::sync(center, [&] {
-        if (!spec.valid())
+        if (path.find('\0') != std::string::npos)
             throw Error(RetCode::EPARAM);
         throw_if_error(WavFile::max_write_frames(spec).ret_code());
         auto endpoint = std::make_unique<Playback>(spec.bandwidth, spec.channels, wav_io_period);

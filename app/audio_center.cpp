@@ -14,9 +14,9 @@ AudioCenter::State::State(BlockPeriod period)
     commands_.sync([&] {
         auto graph = std::make_unique<GraphService>(commands_, period);
         auto devices = std::make_unique<DeviceService>(commands_);
-        auto players = std::make_unique<PlayerService>(commands_);
+        auto player = std::make_unique<PlayerService>(commands_);
         devices_ = std::move(devices);
-        players_ = std::move(players);
+        player_ = std::move(player);
         graph_ = std::move(graph);
     });
     AUDIO_INFO_PRINT("audio center created period=%ums", static_cast<unsigned>(period));
@@ -26,9 +26,9 @@ AudioCenter::State::~State() noexcept
 {
     const auto shutdown = [this]() noexcept {
         devices_->shutdown();
-        players_->shutdown();
+        player_->shutdown();
         graph_.reset();
-        players_.reset();
+        player_.reset();
         devices_.reset();
         AUDIO_INFO_PRINT("audio center shutdown");
     };

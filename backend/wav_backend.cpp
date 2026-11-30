@@ -12,11 +12,22 @@ namespace
 
 constexpr auto segment_number_width = std::numeric_limits<std::uint32_t>::digits10 + 1;
 
+std::size_t file_name_offset(const std::string &path) noexcept
+{
+    const auto separator = path.find_last_of("/\\");
+    return separator == std::string::npos ? 0 : separator + 1;
+}
+
 } // namespace
 
 WavCapture::WavCapture(std::string path, int repeat)
     : ActiveBackend(false), path_(std::move(path)), repeat_(repeat)
 {
+}
+
+void WavCapture::inspect(DiagWriter &out) const
+{
+    out.field_string("file", path_.c_str() + file_name_offset(path_));
 }
 
 Result<PortSpec> WavCapture::probe() noexcept
@@ -74,6 +85,11 @@ WavPlayback::WavPlayback(std::string path, SampleFormat format, std::chrono::sec
         throw Error(RetCode::INVFMT);
 }
 
+void WavPlayback::inspect(DiagWriter &out) const
+{
+    out.field_string("file", path_.c_str() + file_name_offset(path_));
+}
+
 Result<PortSpec> WavPlayback::on_open(bool capture, PortSpec logical, std::chrono::microseconds period)
 {
     if (capture)
@@ -94,8 +110,7 @@ Result<PortSpec> WavPlayback::on_open(bool capture, PortSpec logical, std::chron
         segment_frames_ = static_cast<std::size_t>(seconds * hz);
 
         segment_path_ = path_;
-        const auto separator = path_.find_last_of("/\\");
-        const auto name_start = separator == std::string::npos ? 0 : separator + 1;
+        const auto name_start = file_name_offset(path_);
         if (name_start == path_.size())
             return RetCode::EPARAM;
         auto extension = path_.find_last_of('.');

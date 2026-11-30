@@ -1,6 +1,7 @@
 #include "audio_plugins.h"
+#include "core/platform.h"
 #include "tests/support/test_common.h"
-#if WINDOWS_OS_ENVIRONMENT
+#if AEREBORN_OS_WINDOWS
 #include "backend/wasapi_backend.h"
 #endif
 #include <cmath>
@@ -128,14 +129,14 @@ void exercise_hotplug(bool capture)
         AudioCenter audio;
         log.subscribe(audio);
         const auto id = config.name;
-#if WINDOWS_OS_ENVIRONMENT
+#if AEREBORN_OS_WINDOWS
         if (const auto *friendly = std::getenv("AEREBORN_USB_HOTPLUG_FRIENDLY_NAME"))
             config.name = friendly;
 #endif
         const auto slot = start_slot(audio, config, capture, phase);
         check(log.expect(slot, true, "Starting with a saved device name did not come online") == id,
               "The remembered device starts and reports its stable endpoint ID");
-#if WINDOWS_OS_ENVIRONMENT
+#if AEREBORN_OS_WINDOWS
         if (config.name != id)
         {
             audio.stop();
@@ -181,7 +182,7 @@ void exercise_incompatible_arrival()
           "The slot still attempts to open the original saved device");
 }
 
-#if LINUX_OS_ENVIRONMENT
+#if AEREBORN_OS_LINUX
 void exercise_direction_isolation()
 {
     double phase = 0;
@@ -228,7 +229,7 @@ void exercise_known_card_change()
     check(log.expect(output, false, "Card A reclaimed the slot or device B removal was not reported") == second,
           "Device B stays online until it is unplugged");
 }
-#elif WINDOWS_OS_ENVIRONMENT
+#elif AEREBORN_OS_WINDOWS
 void exercise_default_isolation()
 {
     double phase = 0;
@@ -265,7 +266,7 @@ int main()
             exercise_incompatible_arrival();
             return 0;
         }
-#if LINUX_OS_ENVIRONMENT
+#if AEREBORN_OS_LINUX
         if (std::strcmp(mode, "isolation") == 0)
         {
             exercise_direction_isolation();
@@ -276,7 +277,7 @@ int main()
             exercise_known_card_change();
             return 0;
         }
-#elif WINDOWS_OS_ENVIRONMENT
+#elif AEREBORN_OS_WINDOWS
         if (std::strcmp(mode, "default") == 0)
         {
             exercise_default_isolation();

@@ -1,13 +1,14 @@
 #include "device_service.h"
 #include "backend/backend.h"
 #include "core/audio_message.h"
+#include "core/platform.h"
 #include "device_monitor.h"
 #include "diag/graph_diagnostics.h"
 #include "graph_service.h"
 #include "plugins/endpoint.h"
 #if defined(AEREBORN_HAS_ALSA)
 #include "backend/alsa_backend.h"
-#elif WINDOWS_OS_ENVIRONMENT
+#elif AEREBORN_OS_WINDOWS
 #include "backend/wasapi_backend.h"
 #endif
 #include <algorithm>
@@ -25,7 +26,7 @@ constexpr auto recovery_flags = DevFlags::RECOVERSOFT | DevFlags::RECOVERHARD;
 constexpr auto managed_flags = recovery_flags | DevFlags::HOTPLUG;
 constexpr auto no_deadline = CommandQueue::Clock::time_point::max();
 
-#if defined(AEREBORN_HAS_ALSA) || WINDOWS_OS_ENVIRONMENT
+#if defined(AEREBORN_HAS_ALSA) || AEREBORN_OS_WINDOWS
 std::unique_ptr<ActiveBackend> make_driver(void *, const std::string &name, const DevConfig &config, DevFlags flags)
 {
     const auto fail_on_timeout = (flags & (DevFlags::RECOVERSOFT | DevFlags::HOTPLUG)) == DevFlags::NONE;
@@ -187,7 +188,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
             return false;
         if (matches_name(config_.name, id))
             return true;
-#if WINDOWS_OS_ENVIRONMENT
+#if AEREBORN_OS_WINDOWS
         return WasapiBackend::resolve_device_id(config_.name, is_capture()) == id;
 #else
         return false;
@@ -209,7 +210,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
             return false;
         if (reconnect)
         {
-#if WINDOWS_OS_ENVIRONMENT
+#if AEREBORN_OS_WINDOWS
             retry(event.device_id);
 #else
             retry(config_.name);
@@ -283,7 +284,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
             driver->bind(*capture_);
         else
             driver->bind(*playback_);
-#if WINDOWS_OS_ENVIRONMENT
+#if AEREBORN_OS_WINDOWS
         if (const auto *wasapi = dynamic_cast<const WasapiBackend *>(driver.get()))
         {
             auto id = wasapi->endpoint_id();
@@ -428,7 +429,7 @@ void DeviceService::ensure_monitor()
 {
     if (monitor_attempted_)
         return;
-#if defined(AEREBORN_HAS_UDEV) || WINDOWS_OS_ENVIRONMENT
+#if defined(AEREBORN_HAS_UDEV) || AEREBORN_OS_WINDOWS
     auto monitor = std::make_unique<DeviceMonitor>();
     if (monitor->start(commands_, [this](const RawDeviceEvent &event) noexcept { route_event(event); }))
         monitor_ = std::move(monitor);

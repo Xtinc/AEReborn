@@ -5,7 +5,7 @@
 #include <memory>
 #include <utility>
 
-#if LINUX_OS_ENVIRONMENT
+#if AEREBORN_OS_LINUX
 #include <unistd.h>
 #include <cerrno>
 #if defined(AEREBORN_HAS_UDEV)
@@ -17,7 +17,7 @@
 #include <cstring>
 #include <map>
 #endif
-#elif WINDOWS_OS_ENVIRONMENT
+#elif AEREBORN_OS_WINDOWS
 #include "backend/wasapi_backend.h"
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -52,7 +52,7 @@ struct DeviceMonitor::Events
 
     void receive(RawDeviceEvent event) noexcept
     {
-#if WINDOWS_OS_ENVIRONMENT
+#if AEREBORN_OS_WINDOWS
         if (event.action == RawDeviceAction::Added && !classify_added(event))
             return;
 #elif defined(AEREBORN_HAS_UDEV)
@@ -84,7 +84,7 @@ struct DeviceMonitor::Events
     CommandQueue &commands;
     EventSink sink;
 
-#if WINDOWS_OS_ENVIRONMENT
+#if AEREBORN_OS_WINDOWS
     static bool classify_added(RawDeviceEvent &event) noexcept;
 #elif defined(AEREBORN_HAS_UDEV)
     struct Arrival
@@ -163,7 +163,7 @@ DeviceMonitor::~DeviceMonitor()
         AUDIO_INFO_PRINT("device monitor stopped");
 }
 
-#if LINUX_OS_ENVIRONMENT
+#if AEREBORN_OS_LINUX
 #if defined(AEREBORN_HAS_UDEV)
 namespace
 {
@@ -327,7 +327,7 @@ void DeviceMonitor::stop_subscription() noexcept
         ::close(wake_fd_);
 }
 
-#elif WINDOWS_OS_ENVIRONMENT
+#elif AEREBORN_OS_WINDOWS
 namespace
 {
 

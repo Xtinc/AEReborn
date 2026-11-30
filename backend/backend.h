@@ -33,6 +33,10 @@ class Backend
     /// @brief Return a static diagnostic name for the backend and its bound direction, when known.
     virtual const char *type_name() const noexcept { return "Backend"; }
 
+    /// @brief Emit backend-specific fields on the control thread.
+    /// @note May run concurrently with I/O. Balance all nested objects and arrays before returning.
+    virtual void inspect(DiagWriter & /*out*/) const {}
+
     /// @brief Report whether the endpoint and all working buffers are ready.
     bool bound() const noexcept { return device_spec_.channels != 0; }
     virtual bool running() const noexcept = 0;

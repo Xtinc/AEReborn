@@ -1,11 +1,11 @@
 #ifndef AEREBORN_APP_DEVICE_MONITOR_H
 #define AEREBORN_APP_DEVICE_MONITOR_H
 
-#include "audio_types.h"
+#include "core/platform.h"
 #include <functional>
 #include <memory>
 #include <string>
-#if LINUX_OS_ENVIRONMENT || WINDOWS_OS_ENVIRONMENT
+#if AEREBORN_OS_LINUX || AEREBORN_OS_WINDOWS
 #include <thread>
 #endif
 
@@ -44,12 +44,12 @@ class DeviceMonitor
     void stop_subscription() noexcept;
 
     std::shared_ptr<Events> events_;
-#if LINUX_OS_ENVIRONMENT
+#if AEREBORN_OS_LINUX
     int wake_fd_ = -1;
-#elif WINDOWS_OS_ENVIRONMENT
+#elif AEREBORN_OS_WINDOWS
     void *wake_event_ = nullptr;
 #endif
-#if LINUX_OS_ENVIRONMENT || WINDOWS_OS_ENVIRONMENT
+#if AEREBORN_OS_LINUX || AEREBORN_OS_WINDOWS
     std::thread worker_;
 #endif
 };

@@ -17,9 +17,9 @@
 
 ```text
 include/                        # 对外仅 3 个公开头文件（零内部类型泄漏）
-├── audio_types.h               # [不变] RetCode, Error, BandWidth, BlockPeriod, SampleFormat, PortSpec, AudioCallback, NodeId
+├── audio_types.h               # RetCode, Error, BandWidth, BlockPeriod, SampleFormat, PortSpec, NodeId
 ├── audio_center.h              # [新增] 永久冻结的 AudioCenter 宿主框架（取代原 audio_interface.h）
-├── audio_plugins.h             # [新增] #include "audio_center.h" + 全部插件/端点配置类型与自由函数
+├── audio_plugins.h             # [新增] #include "audio_center.h" + 全部插件/端点配置类型、回调与自由函数
 └── audio_interface.h           # [删除] 一次性切换，不保留空壳转发头
 
 core/
@@ -293,7 +293,7 @@ class AudioCenter
     std::unique_ptr<CommandQueue> commands_;
     std::unique_ptr<GraphService> graph_;
     std::unique_ptr<DeviceService> devices_;
-    std::unique_ptr<PlayerService> players_;
+    std::unique_ptr<PlayerService> player_;
 };
 
 } // namespace aereborn
@@ -311,7 +311,7 @@ class AudioCenter
 | :--- | :--- |
 | **1. 硬件设备** | `enum class DevFlags`（含 `operator\|`、`operator&`、`has_flag`）、`struct DevConfig`、`using DeviceNotifyCallback`<br>`NodeId create_idev(AudioCenter &center, const DevConfig &config = {}, DevFlags flags = DevFlags::NONE);`<br>`NodeId create_odev(AudioCenter &center, const DevConfig &config = {}, DevFlags flags = DevFlags::NONE);`<br>`void set_device_callback(AudioCenter &center, DeviceNotifyCallback callback, void *user_data = nullptr);` |
 | **2. 文件、回调与推拉 I/O** | `NodeId create_iwav(AudioCenter &center, const std::string &path, int repeat = 0);`<br>`NodeId create_owav(AudioCenter &center, const std::string &path, PortSpec spec = {BandWidth::Full, 2, SampleFormat::S16LE}, std::chrono::seconds segment_duration = std::chrono::seconds(0));`<br>`NodeId create_icallback(AudioCenter &center, PortSpec spec, AudioCallback callback, void *user_data = nullptr, std::chrono::microseconds io_period = std::chrono::milliseconds(10));`<br>`NodeId create_ocallback(AudioCenter &center, PortSpec spec, AudioCallback callback, void *user_data = nullptr, std::chrono::microseconds io_period = std::chrono::milliseconds(10));`<br>`NodeId create_ipush(AudioCenter &center, PortSpec spec, std::chrono::microseconds io_period = std::chrono::milliseconds(10));`<br>`NodeId create_opull(AudioCenter &center, PortSpec spec, std::chrono::microseconds io_period = std::chrono::milliseconds(10));`<br>`std::size_t push(AudioCenter &center, NodeId node, const void *data, std::size_t frames) noexcept;`<br>`std::size_t pull(AudioCenter &center, NodeId node, void *data, std::size_t frames) noexcept;` |
-| **3. 多音轨播放器** | `NodeId create_player(AudioCenter &center, BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2, std::size_t voices = 6, std::chrono::microseconds io_period = std::chrono::milliseconds(10));`<br>`void play(AudioCenter &center, NodeId player, const std::string &path, int repeat = 0, bool high_priority = false, float gain = -1.0f);`<br>`void stop_play(AudioCenter &center, NodeId player, const std::string &path);`<br>`void stop_play(AudioCenter &center, NodeId player);`<br>`void stop_play(AudioCenter &center, const std::string &path);`<br>`void set_player_gain(AudioCenter &center, float gain);` |
+| **3. 多音轨播放器（每个中心最多一个）** | `NodeId create_player(AudioCenter &center, BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2, std::size_t voices = 6, std::chrono::microseconds io_period = std::chrono::milliseconds(10));`<br>`void play(AudioCenter &center, const std::string &path, int repeat = 0, bool high_priority = false, float gain = -1.0f);`<br>`void stop_play(AudioCenter &center, const std::string &path);`<br>`void stop_play(AudioCenter &center);`<br>`void set_player_gain(AudioCenter &center, float gain);` |
 | **4. DSP 处理节点** | `class ChannelMap`（内容原样迁入，注释中 `AudioCenter::create_matrix()` 同步改为 `create_matrix()`）<br>`NodeId create_mixer(AudioCenter &center, BandWidth bandwidth, std::size_t channels, std::size_t inputs);`<br>`void set_muted(AudioCenter &center, NodeId mixer_port, bool muted);`<br>`void set_high_priority(AudioCenter &center, NodeId mixer_port, bool high);`<br>`NodeId create_matrix(AudioCenter &center, BandWidth bandwidth, const ChannelMap &map, float gain = 1.0f);`<br>`void set_gain(AudioCenter &center, NodeId matrix, float gain);`<br>`NodeId create_convert(AudioCenter &center, PortSpec input, PortSpec output);` |
 
 * **删除 `include/audio_interface.h`**。
@@ -360,10 +360,10 @@ struct CenterAccess
     }
 
     /// @brief Access PlayerService on the control thread.
-    static PlayerService &players(AudioCenter &center) noexcept
+    static PlayerService &player(AudioCenter &center) noexcept
     {
         assert(center.commands_->on_thread());
-        return *center.players_;
+        return *center.player_;
     }
 
     /// @brief Retain a caller-driven transfer binding from any application thread.
@@ -421,7 +421,7 @@ struct CenterAccess
   * `transfer_pcm` 改为接收 `AudioCenter &center`，内部调用 `CenterAccess::find_transfer_binding(center, node)`。
 * 自由函数实现要点：
   * **硬件设备**：经 `CenterAccess::sync(center, ...)` 转发到 `CenterAccess::devices(center).create_idev(CenterAccess::graph(center), config, flags)` / `create_odev(...)` / `set_callback(...)`。
-  * **播放器**：经 `CenterAccess::sync(center, ...)` 转发到 `CenterAccess::players(center).create_player(CenterAccess::graph(center), ...)` / `play(CenterAccess::graph(center), ...)` / `stop_play(...)` / `set_gain(gain)`。
+  * **播放器**：经 `CenterAccess::sync(center, ...)` 转发到 `CenterAccess::player(center).create_player(CenterAccess::graph(center), ...)` / `play(...)` / `stop_play(...)` / `set_gain(gain)`。
   * **WAV / 回调 / 推拉**：与原 `AudioCenter::create_*` / `push` / `pull` 逻辑 100% 一致，仅把 `commands_->sync` 与 `*graph_` 替换为 `CenterAccess::sync` 与 `CenterAccess::graph(center)`。
   * **DSP 插件**：
     ```cpp

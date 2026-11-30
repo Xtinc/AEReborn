@@ -1,7 +1,7 @@
 #include "wasapi_backend.h"
 #include "core/audio_message.h"
 
-#if !WINDOWS_OS_ENVIRONMENT
+#if !AEREBORN_OS_WINDOWS
 #error "WASAPI requires a Windows Vista or later SDK target (_WIN32_WINNT >= 0x0600)"
 #endif
 
@@ -567,6 +567,16 @@ RetCode WasapiBackend::write(IAudioRenderClient &render, std::uint32_t frames, V
 WasapiBackend::WasapiBackend(std::string device, bool fail_on_timeout)
     : ActiveBackend(true, fail_on_timeout), device_(std::move(device))
 {
+}
+
+void WasapiBackend::inspect(DiagWriter &out) const
+{
+    const auto failure = last_failure();
+    if (failure.operation)
+    {
+        out.field_string("operation", failure.operation);
+        out.field_uint("hresult", static_cast<std::uint32_t>(failure.hresult));
+    }
 }
 
 } // namespace aereborn

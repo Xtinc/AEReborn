@@ -3,7 +3,7 @@
 using namespace aereborn;
 
 static_assert(SampleFormat{} == SampleFormat::F32P, "Preserve the zero-initialized sample format");
-static_assert(RetCode{} == RetCode::OK && RetCode::NOACTION != RetCode{}, "Status values must be distinct");
+static_assert(RetCode{} == RetCode::OK && RetCode::FAILED != RetCode{}, "Status values must be distinct");
 static_assert(!NodeId::make(NodeId::max_node + 1), "Oversized node identities must not wrap");
 constexpr auto port = NodeId::make(NodeId::max_node, NodeId::invalid_port - 1);
 static_assert(port.node() == NodeId::max_node && port.port() == NodeId::invalid_port - 1,

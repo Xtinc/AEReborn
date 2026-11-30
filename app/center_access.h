@@ -22,7 +22,7 @@ struct AudioCenter::State
     CommandQueue commands_;
     std::unique_ptr<GraphService> graph_;
     std::unique_ptr<DeviceService> devices_;
-    std::unique_ptr<PlayerService> players_;
+    std::unique_ptr<PlayerService> player_;
 };
 
 /// @brief Give library plugins and tests access to AudioCenter's internal services.
@@ -50,10 +50,10 @@ struct CenterAccess
     }
 
     /// @brief Borrow the player service on the control thread.
-    static PlayerService &players(AudioCenter &center) noexcept
+    static PlayerService &player(AudioCenter &center) noexcept
     {
         assert(center.state_->commands_.on_thread());
-        return *center.state_->players_;
+        return *center.state_->player_;
     }
 
     /// @brief Retain a caller-driven transfer binding from any application thread.

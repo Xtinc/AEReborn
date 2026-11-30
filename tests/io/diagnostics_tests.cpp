@@ -33,6 +33,11 @@ class SampledBackend final : public Backend
     void stop() noexcept override {}
     void unbind() noexcept override {}
     bool running() const noexcept override { return ++reads == 1; }
+    void inspect(DiagWriter &out) const override
+    {
+        out.field_string("missing", nullptr);
+        out.field_string("empty", "");
+    }
 
     mutable unsigned reads = 0;
 };
@@ -50,6 +55,8 @@ void diagnostic_reports()
     const auto sampled_graph = dump_json(engine, {&backend, 1});
     check(sampled.reads == 1 && sampled_graph.find("\"node\":null,\"state\":\"Running\"") != std::string::npos,
           "The detached backend state is sampled once");
+    check(sampled_graph.find(",\"missing\":null,\"empty\":\"\"}") != std::string::npos,
+          "Backend inspection distinguishes a null string from an empty string");
     const PortSpec stereo_pcm(rate, 2, SampleFormat::F32LE);
     const PortSpec converted(BandWidth::Wide, 1, SampleFormat::S16LE);
     const auto capture = engine.emplace_node<Capture>(rate, 2, 5ms);

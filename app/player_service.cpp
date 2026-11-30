@@ -9,6 +9,7 @@
 #include <cmath>
 #include <deque>
 #include <utility>
+#include <vector>
 
 namespace aereborn
 {
@@ -202,9 +203,9 @@ struct PlayerService::PlayerBinding final : NodeBinding
         for (std::size_t i = 0; i < endpoint.voice_count(); ++i)
             voices.emplace_back(endpoint, endpoint.slot(i));
         const std::lock_guard<std::mutex> lock(service.reader_mutex_);
-        service.reader_players_.push_back(this);
         endpoint.attach_producer();
         player = &endpoint;
+        service.binding_ = this;
     }
 
     const Backend *backend() const noexcept override { return nullptr; }
@@ -226,21 +227,11 @@ struct PlayerService::PlayerBinding final : NodeBinding
         using Phase = Voice::Phase;
         for (auto &voice : voices)
             voice.phase = Phase::Idle;
-        service.reader_cv_.wait(lock, [&] { return !service.reading_ || &service.reading_->player != player; });
+        service.reader_cv_.wait(lock, [&] { return !service.reading_; });
         lock.unlock();
         for (auto &voice : voices)
             if (!voice.path.empty())
                 voice.reset_stream();
-    }
-
-    void stop_path(const std::string &path) noexcept
-    {
-        for (auto &voice : voices)
-            if (voice.path == path)
-            {
-                service.stop_voice(voice);
-                return;
-            }
     }
 
     void unbind() noexcept override
@@ -248,10 +239,8 @@ struct PlayerService::PlayerBinding final : NodeBinding
         if (!player)
             return;
         std::unique_lock<std::mutex> lock(service.reader_mutex_);
-        auto &registry = service.reader_players_;
-        const auto entry = std::find(registry.begin(), registry.end(), this);
-        assert(entry != registry.end());
-        registry.erase(entry);
+        assert(service.binding_ == this);
+        service.binding_ = nullptr;
         online = false;
         // Only a slice already in progress can still borrow this player's voices.
         stop_voices(std::move(lock));
@@ -263,7 +252,8 @@ struct PlayerService::PlayerBinding final : NodeBinding
     PlayerService &service;
     Player *player = nullptr;
     std::deque<Voice> voices;
-    // The control thread writes under reader_mutex_; the reader only inspects online players' voices.
+    std::size_t next_voice = 0; // Reader's round-robin position for this binding.
+    // The control thread writes under reader_mutex_; the reader scans voices while online.
     bool online = false;
 };
 
@@ -273,27 +263,21 @@ NodeId PlayerService::create_player(GraphService &graph, BandWidth bandwidth, st
                                     std::chrono::microseconds io_period)
 {
     assert(commands_.on_thread());
+    if (binding_)
+        throw Error(RetCode::BUSY);
     return graph.add_endpoint(std::make_unique<Player>(bandwidth, channels, voices, io_period),
                               std::make_shared<PlayerBinding>(*this));
 }
 
-PlayerService::PlayerBinding &PlayerService::find_player(GraphService &graph, NodeId player)
-{
-    if (auto *found = dynamic_cast<PlayerBinding *>(graph.binding(player)))
-        return *found;
-    throw Error(RetCode::ETYPE);
-}
-
-void PlayerService::play(GraphService &graph, NodeId player, const std::string &path, int repeat, bool high_priority,
-                         float gain)
+void PlayerService::play(const std::string &path, int repeat, bool high_priority, float gain)
 {
     assert(commands_.on_thread());
-    auto &binding = find_player(graph, player);
     if (path.empty() || path.find('\0') != std::string::npos || !std::isfinite(gain))
         throw Error(RetCode::EPARAM);
-    if (!binding.online)
+    if (!binding_ || !binding_->online)
         throw Error(RetCode::ESTATE);
 
+    auto &binding = *binding_;
     auto &voice = find_free_voice(binding, path);
     throw_if_error(voice.file.open_read(path));
     auto rollback = make_scope_exit([&voice]() noexcept {
@@ -320,8 +304,7 @@ void PlayerService::play(GraphService &graph, NodeId player, const std::string &
         voice.phase = Voice::Phase::Priming;
     }
     rollback.dismiss();
-    AUDIO_INFO_PRINT("player=%llu path=\"%s\" repeat=%d high=%d",
-                     static_cast<unsigned long long>(player.node()), path.c_str(), repeat, high_priority);
+    AUDIO_INFO_PRINT("path=\"%s\" repeat=%d high=%d", path.c_str(), repeat, high_priority);
     reader_cv_.notify_one();
 }
 
@@ -347,40 +330,30 @@ PlayerService::Voice &PlayerService::find_free_voice(PlayerBinding &binding, con
     return *free;
 }
 
-void PlayerService::stop_voice(Voice &voice) noexcept
-{
-    using Phase = Voice::Phase;
-    {
-        std::unique_lock<std::mutex> lock(reader_mutex_);
-        // Cancel refills. The control thread can reuse the voice once reset_stream() returns.
-        voice.phase = Phase::Idle;
-        reader_cv_.wait(lock, [&] { return reading_ != &voice; });
-    }
-    voice.reset_stream();
-}
-
-void PlayerService::stop_play(GraphService &graph, NodeId player, const std::string &path)
-{
-    assert(commands_.on_thread());
-    auto &binding = find_player(graph, player);
-    if (!path.empty())
-        binding.stop_path(path);
-}
-
-void PlayerService::stop_play(GraphService &graph, NodeId player)
-{
-    assert(commands_.on_thread());
-    auto &binding = find_player(graph, player);
-    binding.stop_voices(std::unique_lock<std::mutex>(reader_mutex_));
-}
-
 void PlayerService::stop_play(const std::string &path)
 {
     assert(commands_.on_thread());
-    if (path.empty())
+    if (!binding_ || path.empty())
         return;
-    for (auto *binding : reader_players_)
-        binding->stop_path(path);
+
+    auto &voices = binding_->voices;
+    const auto found = std::find_if(voices.begin(), voices.end(), [&](const Voice &voice) { return voice.path == path; });
+    if (found == voices.end())
+        return;
+
+    auto &voice = *found;
+    std::unique_lock<std::mutex> lock(reader_mutex_);
+    voice.phase = Voice::Phase::Idle;
+    reader_cv_.wait(lock, [&] { return reading_ != &voice; });
+    lock.unlock();
+    voice.reset_stream();
+}
+
+void PlayerService::stop_play()
+{
+    assert(commands_.on_thread());
+    if (binding_)
+        binding_->stop_voices(std::unique_lock<std::mutex>(reader_mutex_));
 }
 
 void PlayerService::set_gain(float gain)
@@ -407,41 +380,29 @@ void PlayerService::shutdown() noexcept
 void PlayerService::read_loop() noexcept
 {
     using Phase = Voice::Phase;
-    std::size_t next_player = 0;
-    std::size_t next_voice = 0;
     std::unique_lock<std::mutex> lock(reader_mutex_);
     while (!stopping_)
     {
         bool pending = false;
-        const auto count = reader_players_.size();
-        if (count)
+        if (binding_ && binding_->online)
         {
-            if (next_player >= count)
-                next_player = 0;
-            const auto &first = *reader_players_[next_player];
-            if (!first.online || next_voice >= first.voices.size())
-                next_voice = 0;
-            const auto start_player = next_player;
+            auto &voices = binding_->voices;
+            auto &next_voice = binding_->next_voice;
             const auto start_voice = next_voice;
             do
             {
-                auto &binding = *reader_players_[next_player];
-                auto *voice = binding.online ? &binding.voices[next_voice] : nullptr;
-                if (!voice || ++next_voice == binding.voices.size())
-                {
-                    if (++next_player == count)
-                        next_player = 0;
+                auto &voice = voices[next_voice];
+                if (++next_voice == voices.size())
                     next_voice = 0;
-                }
-                if (!voice || (voice->phase != Phase::Priming && voice->phase != Phase::Playing))
+                if (voice.phase != Phase::Priming && voice.phase != Phase::Playing)
                     continue;
                 pending = true;
-                if (voice->can_pump())
+                if (voice.can_pump())
                 {
-                    reading_ = voice;
+                    reading_ = &voice;
                     break;
                 }
-            } while (next_player != start_player || next_voice != start_voice);
+            } while (next_voice != start_voice);
         }
         if (!reading_)
         {
@@ -452,7 +413,7 @@ void PlayerService::read_loop() noexcept
             continue;
         }
 
-        // Unbind removes the player from the registry and waits for this borrow to end.
+        // Unbind clears the binding and waits for this borrow to end.
         auto &voice = *reading_;
         lock.unlock();
         const auto finished = voice.pump(gain_);

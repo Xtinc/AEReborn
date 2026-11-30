@@ -1,10 +1,10 @@
 #ifndef AEREBORN_BACKEND_WASAPI_BACKEND_H
 #define AEREBORN_BACKEND_WASAPI_BACKEND_H
 
-#include "audio_types.h"
 #include "backend.h"
+#include "core/platform.h"
 
-#if WINDOWS_OS_ENVIRONMENT
+#if AEREBORN_OS_WINDOWS
 #include <array>
 #include <cstdint>
 #include <string>
@@ -25,6 +25,7 @@ class WasapiBackend final : public ActiveBackend
     {
         return bound() ? (is_capture() ? "WasapiCapture" : "WasapiPlayback") : "WasapiBackend";
     }
+    void inspect(DiagWriter &out) const override;
 
     /// @brief Native failure details. operation is null when no native failure was recorded.
     struct Failure

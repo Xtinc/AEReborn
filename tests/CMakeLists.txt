@@ -44,15 +44,18 @@ endif()
 aereborn_test_group(public custom_node_tests.cpp aereborn::aereborn custom_node)
 
 set(device_tests device_parameters device_usb_slots device_worker_notifications device_reopen_deadlines)
+set(device_test_definitions)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ALSA_FOUND)
     list(APPEND device_tests device_offline_recovery device_callback_registration device_manual_restart)
+    list(APPEND device_test_definitions AEREBORN_HAS_ALSA=1)
+    if(UDEV_INCLUDE_DIR AND UDEV_LIBRARY)
+        list(APPEND device_test_definitions AEREBORN_HAS_UDEV=1)
+    endif()
 endif()
 aereborn_test_group(public device_recovery_tests.cpp aereborn::aereborn ${device_tests})
+target_compile_definitions(aereborn_public_device_recovery_tests PRIVATE ${device_test_definitions})
 aereborn_test_group(public wav_player_tests.cpp aereborn::aereborn
     player_validation_and_lifecycle player_formats_and_repeat player_priority_and_gain player_recycles_files)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ALSA_FOUND AND UDEV_INCLUDE_DIR AND UDEV_LIBRARY)
-    target_compile_definitions(aereborn_public_device_recovery_tests PRIVATE AEREBORN_HAS_UDEV=1)
-endif()
 
 aereborn_test_group(bus wav_tests.cpp aereborn_test_plugins
     four_channel_song_archive repeated_tracks_and_segments three_output_specs)
@@ -84,6 +87,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ALSA_FOUND)
     aereborn_test_group(io platform_tests.cpp aereborn::aereborn
         alsa_interleaved alsa_prefer_mmap alsa_public_endpoints alsa_capture alsa_playback)
+    target_compile_definitions(aereborn_io_platform_tests PRIVATE AEREBORN_HAS_ALSA=1)
     set_property(TEST io.alsa_capture io.alsa_playback APPEND PROPERTY LABELS hardware)
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Windows" OR

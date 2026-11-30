@@ -22,7 +22,7 @@ class DiagWriter
     virtual void field_uint(const char *key, std::uint64_t value) = 0;
     /// @brief Emit a floating-point field, using null for a nonfinite value.
     virtual void field_double(const char *key, double value) = 0;
-    /// @brief Emit a string field.
+    /// @brief Emit a string field, using null when value is nullptr.
     virtual void field_string(const char *key, const char *value) = 0;
     /// @brief Emit a null field.
     virtual void field_null(const char *key) = 0;

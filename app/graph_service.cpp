@@ -77,15 +77,6 @@ std::shared_ptr<NodeBinding> GraphService::find_transfer_binding(NodeId node) no
     return entry == transfers_.end() ? nullptr : entry->second;
 }
 
-NodeBinding *GraphService::binding(NodeId node)
-{
-    assert(commands_.on_thread());
-    if (auto *found = find_binding(node))
-        return found;
-    engine_.node(node); // Distinguish an unbound node from an invalid handle.
-    return nullptr;
-}
-
 void GraphService::assert_on_thread() const noexcept
 {
     assert(commands_.on_thread());

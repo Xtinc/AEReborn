@@ -1,6 +1,7 @@
 #include "audio_plugins.h"
 #include "app/device_service.h"
 #include "app/graph_service.h"
+#include "core/platform.h"
 #include "tests/support/test_backend.h"
 #include "tests/support/test_common.h"
 
@@ -214,7 +215,7 @@ void device_parameters()
     auto named = config;
     named.name = "default";
     expect_error(RetCode::EPARAM, [&] { create_odev(audio, named, DevFlags::HOTPLUG); });
-#if !defined(AEREBORN_HAS_ALSA) && !WINDOWS_OS_ENVIRONMENT
+#if !defined(AEREBORN_HAS_ALSA) && !AEREBORN_OS_WINDOWS
     expect_error(RetCode::IOFAILED, [&] { create_odev(audio, config, DevFlags::RECOVERHARD); });
 #endif
 }
@@ -245,7 +246,7 @@ void device_usb_slots()
                   "Failed USB slot creation leaves no hardware nodes");
             return;
         }
-#if !WINDOWS_OS_ENVIRONMENT && (!defined(AEREBORN_HAS_ALSA) || !defined(AEREBORN_HAS_UDEV))
+#if !AEREBORN_OS_WINDOWS && (!defined(AEREBORN_HAS_ALSA) || !defined(AEREBORN_HAS_UDEV))
         check(false, "A build without the platform audio backend or monitor cannot create USB slots");
 #endif
         const auto output = create_odev(audio, config, DevFlags::HOTPLUG);

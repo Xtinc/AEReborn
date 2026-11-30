@@ -4,11 +4,12 @@
 #include "backend/null_backend.h"
 #include "backend/pull_playback.h"
 #include "backend/wasapi_backend.h"
+#include "core/platform.h"
 #include "plugins/matrix.h"
 #include "plugins/mixer.h"
 #include <cstdlib>
 
-#if WINDOWS_OS_ENVIRONMENT
+#if AEREBORN_OS_WINDOWS
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -151,7 +152,7 @@ void alsa_public_endpoints()
 }
 #endif
 
-#if WINDOWS_OS_ENVIRONMENT
+#if AEREBORN_OS_WINDOWS
 void wasapi_rebind_after_open_error()
 {
     MonitoredDuplex graph(1.0f);
@@ -316,7 +317,7 @@ void wasapi_device(bool input, const std::wstring &id)
 
 int main(int argc, char **argv)
 {
-#if WINDOWS_OS_ENVIRONMENT
+#if AEREBORN_OS_WINDOWS
     if (argc > 1)
     {
         const std::string name(argv[1]);

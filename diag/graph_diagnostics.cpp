@@ -1,7 +1,5 @@
 #include "graph_diagnostics.h"
 
-#include "backend/wasapi_backend.h"
-#include "backend/wav_backend.h"
 #include <cmath>
 #include <iomanip>
 #include <limits>
@@ -56,7 +54,6 @@ const char *error_code_name(RetCode::Code code)
     switch (code)
     {
     case RetCode::OK: return "OK";
-    case RetCode::NOACTION: return "NOACTION";
     case RetCode::FAILED: return "FAILED";
     case RetCode::EPARAM: return "EPARAM";
     case RetCode::EPORT: return "EPORT";
@@ -79,12 +76,13 @@ const char *error_code_name(RetCode::Code code)
     return "Unknown";
 }
 
-void write_json_string(std::ostream &out, const std::string &text)
+void write_json_string(std::ostream &out, const char *text)
 {
     const char hex[] = "0123456789abcdef";
     out << '"';
-    for (const unsigned char ch : text)
+    for (; *text; ++text)
     {
+        const auto ch = static_cast<unsigned char>(*text);
         if (ch == '"' || ch == '\\')
             out << '\\' << static_cast<char>(ch);
         else if (ch < 0x20)
@@ -134,7 +132,10 @@ class JsonDiagWriter final : public DiagWriter
     void field_string(const char *key, const char *value) override
     {
         prefix(key);
-        write_json_string(out_, value);
+        if (value)
+            write_json_string(out_, value);
+        else
+            out_ << "null";
     }
     void field_null(const char *key) override { prefix(key); out_ << "null"; }
 
@@ -171,7 +172,7 @@ class JsonDiagWriter final : public DiagWriter
     }
 
     std::ostream &out_;
-    bool first_ = false; // The node object already has common fields.
+    bool first_ = false; // The enclosing object already has common fields.
 };
 
 void write_json_node(std::ostream &out, const ConfiguredNode &entry, bool in_plan)
@@ -231,28 +232,8 @@ void write_json_backend(std::ostream &out, const Backend &backend, NodeId endpoi
         if (std::isfinite(drift))
             out << ",\"drift_ppm\":" << drift;
     }
-    const std::string *path = nullptr;
-    if (const auto *capture = dynamic_cast<const WavCapture *>(&backend))
-        path = &capture->path();
-    else if (const auto *playback = dynamic_cast<const WavPlayback *>(&backend))
-        path = &playback->path();
-    if (path)
-    {
-        out << ",\"file\":";
-        write_json_string(out, path->substr(path->find_last_of("/\\") + 1));
-    }
-#if WINDOWS_OS_ENVIRONMENT
-    if (const auto *wasapi = dynamic_cast<const WasapiBackend *>(&backend))
-    {
-        const auto failure = wasapi->last_failure();
-        if (failure.operation)
-        {
-            out << ",\"operation\":";
-            write_json_string(out, failure.operation);
-            out << ",\"hresult\":" << static_cast<std::uint32_t>(failure.hresult);
-        }
-    }
-#endif
+    JsonDiagWriter writer(out);
+    backend.inspect(writer);
     out << '}';
 }
 
