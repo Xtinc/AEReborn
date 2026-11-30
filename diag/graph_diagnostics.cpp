@@ -225,7 +225,8 @@ void write_json_backend(std::ostream &out, const Backend &backend, NodeId endpoi
     out << ",\"device\":";
     write_json_spec(out, backend.device_spec());
     out << ",\"max_frames\":" << backend.device_max_frames() << ",\"fir\":" << backend.uses_resampler()
-        << ",\"async\":" << async << ",\"active\":" << (active != nullptr);
+        << ",\"async\":" << async << ",\"active\":" << (active != nullptr)
+        << ",\"channel_map\":" << backend.uses_channel_map();
     if (async)
     {
         const auto drift = active->drift_ppm();

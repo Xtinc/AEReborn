@@ -22,6 +22,15 @@ using Microseconds = std::chrono::microseconds;
 constexpr double ppm_per_unit = 1000000.0;
 constexpr double max_asrc_correction = max_clock_drift_ppm / ppm_per_unit;
 
+bool is_identity_map(std::size_t channels, View<const float> coefficients) noexcept
+{
+    for (std::size_t out_ch = 0; out_ch < channels; ++out_ch)
+        for (std::size_t in_ch = 0; in_ch < channels; ++in_ch)
+            if (coefficients[out_ch * channels + in_ch] != (out_ch == in_ch ? 1.0f : 0.0f))
+                return false;
+    return true;
+}
+
 } // namespace
 
 Backend::~Backend()
@@ -50,18 +59,18 @@ template <class Endpoint> void Backend::claim_endpoint(Endpoint &endpoint, Endpo
     slot = &endpoint;
 }
 
-void Backend::validate_channels(std::size_t logical_channels, std::size_t device_channels)
+void Backend::validate_channels(std::size_t requested_channels, std::size_t device_channels)
 {
-    if (device_channels != logical_channels)
+    if (device_channels != requested_channels)
         throw Error(RetCode::INVFMT);
 }
 
-void Backend::prepare(PortSpec logical, BandWidth device_rate, double max_rate_offset)
+void Backend::prepare(PortSpec logical, PortSpec device, double max_rate_offset, View<const float> coefficients)
 {
     const auto frames = device_max_frames_;
     const auto capture = is_capture();
-    const auto src_fs = capture ? device_rate : logical.bandwidth;
-    const auto dst_fs = capture ? logical.bandwidth : device_rate;
+    const auto src_fs = capture ? device.bandwidth : logical.bandwidth;
+    const auto dst_fs = capture ? logical.bandwidth : device.bandwidth;
     const auto logical_frames = capture ? SincResampler::max_output_frames(src_fs, dst_fs, frames, max_rate_offset)
                                         : SincResampler::max_input_frames(src_fs, dst_fs, frames, max_rate_offset);
     if (logical_frames > target_frames())
@@ -71,6 +80,11 @@ void Backend::prepare(PortSpec logical, BandWidth device_rate, double max_rate_o
     if (resampler_.needs_fir())
         device_planar_.resize(logical.channels, frames);
     logical_planar_.resize(logical.channels, logical_frames);
+    if (!coefficients.empty())
+    {
+        raw_planar_.resize(device.channels, frames);
+        channel_map_.assign(coefficients.begin(), coefficients.end());
+    }
     logical_frames_ = logical_frames;
 }
 
@@ -82,6 +96,8 @@ void Backend::reset_workspace() noexcept
     resampler_ = {};
     device_planar_ = {};
     logical_planar_ = {};
+    raw_planar_ = {};
+    std::vector<float>().swap(channel_map_);
 }
 
 void Backend::release_endpoint() noexcept
@@ -166,7 +182,14 @@ void Backend::decode_to_capture(IBBlock input, double scale) noexcept
 {
     const auto fir = resampler_.needs_fir();
     const auto planar = (fir ? device_planar_ : logical_planar_).block(input.frames());
-    decode_pcm(input, planar);
+    if (!uses_channel_map())
+        decode_pcm(input, planar);
+    else
+    {
+        const auto raw = raw_planar_.block(input.frames());
+        decode_pcm(input, raw);
+        apply_channel_map(raw, planar, {channel_map_.data(), channel_map_.size()});
+    }
     if (fir)
         emit_capture(planar, scale);
     else
@@ -208,7 +231,15 @@ OBBlock Backend::encode_from_playback(IFBlock input, OBBlock output, double scal
     assert(source.frames() <= output.frames());
     const OBBlock encoded(output.byte_view().data(), output.spec(), source.frames());
     if (encoded.frames())
+    {
+        if (uses_channel_map())
+        {
+            const auto mapped = raw_planar_.block(encoded.frames());
+            apply_channel_map(source, mapped, {channel_map_.data(), channel_map_.size()});
+            source = mapped;
+        }
         encode_pcm(source, encoded);
+    }
     return encoded;
 }
 
@@ -251,17 +282,18 @@ void PassiveBackend::unbind() noexcept
     release();
 }
 
-void ActiveBackend::bind(Capture &endpoint)
+void ActiveBackend::bind(Capture &endpoint, View<const float> coefficients)
 {
-    bind_endpoint(endpoint);
+    bind_endpoint(endpoint, coefficients);
 }
 
-void ActiveBackend::bind(Playback &endpoint)
+void ActiveBackend::bind(Playback &endpoint, View<const float> coefficients)
 {
-    bind_endpoint(endpoint);
+    bind_endpoint(endpoint, coefficients);
 }
 
-template <class Endpoint> void ActiveBackend::bind_endpoint(Endpoint &endpoint)
+template <class Endpoint>
+void ActiveBackend::bind_endpoint(Endpoint &endpoint, View<const float> coefficients)
 {
     claim(endpoint);
     auto rollback = make_scope_exit([this]() noexcept {
@@ -271,16 +303,25 @@ template <class Endpoint> void ActiveBackend::bind_endpoint(Endpoint &endpoint)
     });
 
     const auto logical = endpoint.spec();
+    auto requested = logical;
+    if (!coefficients.empty())
+    {
+        assert(coefficients.size() % logical.channels == 0);
+        requested.channels = coefficients.size() / logical.channels;
+        if (requested.channels == logical.channels && is_identity_map(logical.channels, coefficients))
+            coefficients = {};
+    }
+
     const auto period = endpoint_period();
-    const auto device = on_open(is_capture(), logical, period).value_or_throw();
+    const auto device = on_open(is_capture(), requested, period).value_or_throw();
     const auto frames = device_max_frames();
     if (!valid_pcm_spec(device) || !frames)
         throw Error(RetCode::EPARAM);
-    validate_channels(logical.channels, device.channels);
+    validate_channels(requested.channels, device.channels);
     if (frames > frames_in_period(device.bandwidth, period).value_or_throw())
         throw Error(RetCode::TOOLARGE);
 
-    prepare(logical, device.bandwidth, async_ ? max_asrc_correction : 0.0);
+    prepare(logical, device, async_ ? max_asrc_correction : 0.0, coefficients);
     const auto width = sample_bytes(device.format);
     if (frames > device_bytes_.max_size() / device.channels / width)
         throw Error(RetCode::TOOLARGE);

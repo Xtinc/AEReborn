@@ -39,21 +39,121 @@ constexpr bool has_flag(DevFlags flags, DevFlags flag) noexcept
     return (flags & flag) == flag;
 }
 
+/// @brief Build a weighted channel map for a matrix node or hardware stream.
+/// @note Indices are zero-based and follow the direction from input to output.
+///       Invalid dimensions, indices, or coefficients throw Error. Failed edits preserve the map.
+class ChannelMap
+{
+  public:
+    /// @brief Construct an unset map for hardware endpoint configuration.
+    ChannelMap() noexcept = default;
+
+    /// @brief Report whether this map represents an unset configuration.
+    bool empty() const noexcept { return input_channels_ == 0; }
+
+    /// @brief Construct a silent map with the given input and output channel counts.
+    /// @param input_channels Number of input channels.
+    /// @param output_channels Number of output channels.
+    explicit ChannelMap(std::size_t input_channels, std::size_t output_channels);
+
+    /// @brief Copy the dimensions and coefficients.
+    ChannelMap(const ChannelMap &) = default;
+    /// @brief Move the coefficients with their dimensions.
+    ChannelMap(ChannelMap &&) = default;
+    /// @brief Copy the map, preserving the destination if allocation fails.
+    ChannelMap &operator=(const ChannelMap &other);
+    /// @brief Replace this map with the moved coefficients and dimensions.
+    ChannelMap &operator=(ChannelMap &&) = default;
+
+    /// @brief Route every input to the corresponding output at unity gain.
+    static ChannelMap identity(std::size_t channels);
+    /// @brief Pick inputs in output order. An input may appear more than once.
+    /// @param input_channels Number of input channels.
+    /// @param sources Input index for each output channel.
+    static ChannelMap select(std::size_t input_channels, const std::vector<std::size_t> &sources);
+    /// @copydoc select(std::size_t, const std::vector<std::size_t>&)
+    static ChannelMap select(std::size_t input_channels, std::initializer_list<std::size_t> sources);
+    /// @brief Route a consecutive range of inputs to the outputs.
+    /// @param input_channels Number of input channels.
+    /// @param first First input index in the range.
+    /// @param count Number of output channels to select.
+    static ChannelMap slice(std::size_t input_channels, std::size_t first, std::size_t count);
+    /// @brief Average the input channels into a single output.
+    static ChannelMap to_mono(std::size_t input_channels);
+    /// @brief Copy one input channel to every output.
+    static ChannelMap from_mono(std::size_t output_channels);
+    /// @brief Copy row-major coefficients, one row of input weights per output.
+    /// @param input_channels Number of columns.
+    /// @param output_channels Number of rows.
+    /// @param coefficients Finite coefficients in output-major order, borrowed for the duration of the call.
+    static ChannelMap dense(std::size_t input_channels, std::size_t output_channels,
+                            const std::vector<float> &coefficients);
+    /// @copydoc dense(std::size_t, std::size_t, const std::vector<float>&)
+    static ChannelMap dense(std::size_t input_channels, std::size_t output_channels,
+                            std::initializer_list<float> coefficients);
+
+    /// @brief Set the weight from one input to one output.
+    /// @param from Input channel index.
+    /// @param to Output channel index.
+    /// @param weight Finite linear coefficient. Zero disconnects the route.
+    /// @return This map.
+    ChannelMap &route(std::size_t from, std::size_t to, float weight = 1.0f);
+    /// @brief Replace an output's weights with gain divided equally among distinct inputs.
+    /// @param from Nonempty list of distinct input channel indices.
+    /// @param to Output channel index.
+    /// @param gain Finite total linear gain.
+    /// @return This map.
+    ChannelMap &mix(const std::vector<std::size_t> &from, std::size_t to, float gain = 1.0f);
+    /// @copydoc mix(const std::vector<std::size_t>&, std::size_t, float)
+    ChannelMap &mix(std::initializer_list<std::size_t> from, std::size_t to, float gain = 1.0f);
+    /// @brief Multiply the weights feeding one output by factor.
+    /// @param to Output channel index.
+    /// @param factor Finite linear multiplier.
+    /// @return This map.
+    ChannelMap &scale_output(std::size_t to, float factor);
+
+    /// @brief Return the input channel count.
+    std::size_t input_channels() const noexcept { return input_channels_; }
+    /// @brief Return the output channel count.
+    std::size_t output_channels() const noexcept { return output_channels_; }
+    /// @brief Return a routing weight, or zero for an out-of-range index or a moved-from map.
+    /// @param from Input channel index.
+    /// @param to Output channel index.
+    float weight(std::size_t from, std::size_t to) const noexcept;
+    /// @brief Borrow row-major coefficients until the map is edited, moved, or destroyed.
+    const std::vector<float> &coefficients() const noexcept { return coefficients_; }
+
+  private:
+    ChannelMap(std::size_t inputs, std::size_t outputs, const float *coefficients, std::size_t count);
+    static ChannelMap select(std::size_t input_channels, const std::size_t *sources, std::size_t count);
+    ChannelMap &mix(const std::size_t *from, std::size_t count, std::size_t to, float gain);
+    float *output_row(std::size_t to);
+
+    std::vector<float> coefficients_;
+    std::size_t input_channels_ = 0;
+    std::size_t output_channels_ = 0;
+};
+
 /// @brief Graph-side configuration for a hardware audio endpoint.
 /// @note Empty name or "default" selects the system default. ALSA passes names containing ':' through
 ///       and expands a bare card name to hw:CARD=<name>,DEV=<device>. WASAPI accepts an endpoint ID
 ///       or a UTF-8 friendly name and ignores device.
 /// @note With HOTPLUG, an empty name waits for a USB arrival. A nonempty name selects a previously
 ///       known device. "default" is invalid for a USB slot.
-/// @note The backend negotiates sample format and rate. The opened stream must accept exactly channels.
-///       ALSA hw: applies that constraint to the hardware. ALSA PCM plugins can convert below the stream.
+/// @note Capture maps hardware to graph and playback maps graph to hardware. An unset primary map
+///       requests a stream with the graph channel count and passes it through. An incompatible primary
+///       stream falls back to the secondary map if it requests a different channel count.
+/// @note ALSA hw: applies the stream channel count to the hardware. ALSA PCM plugins can convert below
+///       the stream. WASAPI uses the shared-mode mix format.
 struct DevConfig
 {
     std::string name;                            ///< Platform device selector.
     unsigned int device = 0;                     ///< ALSA PCM device number when expanding a bare card name.
     BandWidth bandwidth = BandWidth::Full;        ///< Graph-side sample rate.
     BlockPeriod period = BlockPeriod::INR_10MS; ///< Device batch and queue budget in milliseconds.
-    std::size_t channels = 2;                     ///< Number of channels required from the opened stream.
+    std::size_t channels = 2;                     ///< Graph-side channel count.
+    ChannelMap primary_map{};                     ///< Preferred stream channel map.
+    ChannelMap secondary_map{};                   ///< Optional alternate stream channel map.
 };
 
 /// @brief Notify hardware endpoint status changes on AudioCenter's control thread.
@@ -233,95 +333,6 @@ void stop_play(AudioCenter &center);
 ///       The setting is retained when the player is removed or recreated.
 /// @throws Error RetCode::EPARAM for negative or nonfinite gain.
 void set_player_gain(AudioCenter &center, float gain);
-
-/// @brief Build a weighted channel map for create_matrix().
-/// @note Indices are zero-based and follow the direction from input to output.
-///       Invalid dimensions, indices, or coefficients throw Error. Failed edits preserve the map.
-class ChannelMap
-{
-  public:
-    /// @brief Construct a silent map with the given input and output channel counts.
-    /// @param input_channels Number of input channels.
-    /// @param output_channels Number of output channels.
-    explicit ChannelMap(std::size_t input_channels, std::size_t output_channels);
-
-    /// @brief Copy the dimensions and coefficients.
-    ChannelMap(const ChannelMap &) = default;
-    /// @brief Move the coefficients with their dimensions.
-    ChannelMap(ChannelMap &&) = default;
-    /// @brief Copy the map, preserving the destination if allocation fails.
-    ChannelMap &operator=(const ChannelMap &other);
-    /// @brief Replace this map with the moved coefficients and dimensions.
-    ChannelMap &operator=(ChannelMap &&) = default;
-
-    /// @brief Route every input to the corresponding output at unity gain.
-    static ChannelMap identity(std::size_t channels);
-    /// @brief Pick inputs in output order. An input may appear more than once.
-    /// @param input_channels Number of input channels.
-    /// @param sources Input index for each output channel.
-    static ChannelMap select(std::size_t input_channels, const std::vector<std::size_t> &sources);
-    /// @copydoc select(std::size_t, const std::vector<std::size_t>&)
-    static ChannelMap select(std::size_t input_channels, std::initializer_list<std::size_t> sources);
-    /// @brief Route a consecutive range of inputs to the outputs.
-    /// @param input_channels Number of input channels.
-    /// @param first First input index in the range.
-    /// @param count Number of output channels to select.
-    static ChannelMap slice(std::size_t input_channels, std::size_t first, std::size_t count);
-    /// @brief Average the input channels into a single output.
-    static ChannelMap to_mono(std::size_t input_channels);
-    /// @brief Copy one input channel to every output.
-    static ChannelMap from_mono(std::size_t output_channels);
-    /// @brief Copy row-major coefficients, one row of input weights per output.
-    /// @param input_channels Number of columns.
-    /// @param output_channels Number of rows.
-    /// @param coefficients Finite coefficients in output-major order, borrowed for the duration of the call.
-    static ChannelMap dense(std::size_t input_channels, std::size_t output_channels,
-                            const std::vector<float> &coefficients);
-    /// @copydoc dense(std::size_t, std::size_t, const std::vector<float>&)
-    static ChannelMap dense(std::size_t input_channels, std::size_t output_channels,
-                            std::initializer_list<float> coefficients);
-
-    /// @brief Set the weight from one input to one output.
-    /// @param from Input channel index.
-    /// @param to Output channel index.
-    /// @param weight Finite linear coefficient. Zero disconnects the route.
-    /// @return This map.
-    ChannelMap &route(std::size_t from, std::size_t to, float weight = 1.0f);
-    /// @brief Replace an output's weights with gain divided equally among distinct inputs.
-    /// @param from Nonempty list of distinct input channel indices.
-    /// @param to Output channel index.
-    /// @param gain Finite total linear gain.
-    /// @return This map.
-    ChannelMap &mix(const std::vector<std::size_t> &from, std::size_t to, float gain = 1.0f);
-    /// @copydoc mix(const std::vector<std::size_t>&, std::size_t, float)
-    ChannelMap &mix(std::initializer_list<std::size_t> from, std::size_t to, float gain = 1.0f);
-    /// @brief Multiply the weights feeding one output by factor.
-    /// @param to Output channel index.
-    /// @param factor Finite linear multiplier.
-    /// @return This map.
-    ChannelMap &scale_output(std::size_t to, float factor);
-
-    /// @brief Return the input channel count.
-    std::size_t input_channels() const noexcept { return input_channels_; }
-    /// @brief Return the output channel count.
-    std::size_t output_channels() const noexcept { return output_channels_; }
-    /// @brief Return a routing weight, or zero for an out-of-range index or a moved-from map.
-    /// @param from Input channel index.
-    /// @param to Output channel index.
-    float weight(std::size_t from, std::size_t to) const noexcept;
-    /// @brief Borrow row-major coefficients until the map is edited, moved, or destroyed.
-    const std::vector<float> &coefficients() const noexcept { return coefficients_; }
-
-  private:
-    ChannelMap(std::size_t inputs, std::size_t outputs, const float *coefficients, std::size_t count);
-    static ChannelMap select(std::size_t input_channels, const std::size_t *sources, std::size_t count);
-    ChannelMap &mix(const std::size_t *from, std::size_t count, std::size_t to, float gain);
-    float *output_row(std::size_t to);
-
-    std::vector<float> coefficients_;
-    std::size_t input_channels_;
-    std::size_t output_channels_;
-};
 
 /// @brief Create an F32P mixer with 1 to 64 inputs.
 /// @param center Host that owns the graph.

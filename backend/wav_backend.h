@@ -28,7 +28,7 @@ class WavCapture final : public ActiveBackend
     Result<PortSpec> probe() noexcept;
 
     using ActiveBackend::bind;
-    void bind(Playback &) = delete;
+    void bind(Playback &, View<const float> = {}) = delete;
 
   private:
     Result<PortSpec> on_open(bool capture, PortSpec logical, std::chrono::microseconds period) override;
@@ -62,7 +62,7 @@ class WavPlayback final : public ActiveBackend
                 WavFile::WriteMode write_mode = WavFile::WriteMode::Truncate);
     ~WavPlayback() override { unbind(); }
     using ActiveBackend::bind;
-    void bind(Capture &) = delete;
+    void bind(Capture &, View<const float> = {}) = delete;
 
   private:
     Result<PortSpec> on_open(bool capture, PortSpec logical, std::chrono::microseconds period) override;

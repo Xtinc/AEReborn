@@ -46,6 +46,15 @@ bool device_unavailable(RetCode code) noexcept
     return code == RetCode::DEVLOST || code == RetCode::IOFAILED;
 }
 
+bool valid_device_map(const ChannelMap &map, std::size_t channels, bool capture) noexcept
+{
+    if (map.empty())
+        return true;
+    const auto inputs = map.input_channels();
+    const auto outputs = map.output_channels();
+    return (capture ? outputs : inputs) == channels && map.coefficients().size() == inputs * outputs;
+}
+
 DevConfig normalize_config(DevConfig config, DevFlags flags)
 {
 #if defined(AEREBORN_HAS_ALSA)
@@ -280,10 +289,33 @@ struct DeviceService::DeviceBinding final : NodeBinding
         auto driver = service_.factory_(service_.factory_context_, name, config_, flags_);
         driver->set_exit_signal([](void *context) noexcept { static_cast<CommandQueue *>(context)->wake(); },
                                 &service_.commands_);
-        if (capture_)
-            driver->bind(*capture_);
-        else
-            driver->bind(*playback_);
+        const auto bind = [&](const ChannelMap &map) {
+            const auto &weights = map.coefficients();
+            const View<const float> coefficients(weights.data(), weights.size());
+            if (capture_)
+                driver->bind(*capture_, coefficients);
+            else
+                driver->bind(*playback_, coefficients);
+        };
+
+        try
+        {
+            bind(config_.primary_map);
+        }
+        catch (const Error &error)
+        {
+            if (error.code() != RetCode::INVFMT || config_.secondary_map.empty())
+                throw;
+
+            const auto stream_channels = [this](const ChannelMap &map) {
+                return is_capture() ? map.input_channels() : map.output_channels();
+            };
+            const auto primary_channels = config_.primary_map.empty() ? config_.channels
+                                                                      : stream_channels(config_.primary_map);
+            if (stream_channels(config_.secondary_map) == primary_channels)
+                throw;
+            bind(config_.secondary_map);
+        }
 #if AEREBORN_OS_WINDOWS
         if (const auto *wasapi = dynamic_cast<const WasapiBackend *>(driver.get()))
         {
@@ -450,9 +482,13 @@ template <class Endpoint> NodeId DeviceService::create_device(GraphService &grap
         (hotplug && config.name == "default"))
         throw Error(RetCode::EPARAM);
 
+    constexpr auto capture = std::is_same<Endpoint, Capture>::value;
+    if (!valid_device_map(config.primary_map, config.channels, capture) ||
+        !valid_device_map(config.secondary_map, config.channels, capture))
+        throw Error(RetCode::EPARAM);
+
     const std::chrono::milliseconds period(static_cast<std::uint32_t>(config.period));
     auto endpoint = std::make_unique<Endpoint>(config.bandwidth, config.channels, period);
-    constexpr auto capture = std::is_same<Endpoint, Capture>::value;
     if (hotplug && std::any_of(devices_.begin(), devices_.end(), [capture](const auto &entry) {
             return entry.second->hotplug() && entry.second->is_capture() == capture;
         }))

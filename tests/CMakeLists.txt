@@ -43,10 +43,12 @@ else()
 endif()
 aereborn_test_group(public custom_node_tests.cpp aereborn::aereborn custom_node)
 
-set(device_tests device_parameters device_usb_slots device_worker_notifications device_reopen_deadlines)
+set(device_tests device_parameters device_channel_map_selection device_usb_slots device_worker_notifications
+    device_reopen_deadlines)
 set(device_test_definitions)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ALSA_FOUND)
-    list(APPEND device_tests device_offline_recovery device_callback_registration device_manual_restart)
+    list(APPEND device_tests alsa_device_channel_maps device_offline_recovery
+        device_callback_registration device_manual_restart)
     list(APPEND device_test_definitions AEREBORN_HAS_ALSA=1)
     if(UDEV_INCLUDE_DIR AND UDEV_LIBRARY)
         list(APPEND device_test_definitions AEREBORN_HAS_UDEV=1)
@@ -77,7 +79,7 @@ aereborn_test_group(dsp plugin_tests.cpp aereborn::aereborn
     fractional_rate_and_antialias convert_activity_and_tail player_slots)
 aereborn_test_group(io backend_tests.cpp aereborn::aereborn
     endpoint_ownership_and_restart user_capture_contract user_capture_samples_and_restart
-    device_worker_errors device_worker_ignores_timeouts wav_seek_and_padding sample_clock_drift)
+    channel_map_audio device_worker_errors device_worker_ignores_timeouts wav_seek_and_padding sample_clock_drift)
 aereborn_test_group(io diagnostics_tests.cpp aereborn::aereborn
     diagnostic_reports mixer_priority_diagnostics endpoint_diagnostics)
 if(CMAKE_SYSTEM_NAME STREQUAL "Windows")

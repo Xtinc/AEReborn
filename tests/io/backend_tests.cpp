@@ -3,6 +3,7 @@
 #include "backend/pull_playback.h"
 #include "backend/push_capture.h"
 #include "backend/callback_capture.h"
+#include "backend/callback_playback.h"
 #include <fstream>
 
 namespace
@@ -83,6 +84,74 @@ void user_capture_samples_and_restart()
             check(valid && !source.running() && !QueueState::queued(source),
                   "Stop joins the worker and clears queued frames before restart");
         }
+    }
+}
+
+void channel_map_audio()
+{
+    constexpr std::size_t graph_frames = 240;
+    constexpr std::size_t blocks = 8;
+    const float capture_map[]{0, 0, 1, 0, 0, 0, 0, 1};
+    const float playback_map[]{0.5f, 0.5f};
+    for (const auto device_rate : {rate, BandWidth::SemiSuperWide})
+    {
+        const auto device_frames = static_cast<std::size_t>(device_rate) / 200;
+        const auto fir = device_rate != rate;
+        const auto tolerance = fir ? 0.00001f : 0.0f;
+        const PortSpec capture_spec(device_rate, 4, SampleFormat::F32LE);
+        const PortSpec playback_spec(device_rate, 1, SampleFormat::F32LE);
+        const PortSpec graph_spec(rate, 2, SampleFormat::F32P);
+        Pcm input(capture_spec, device_frames);
+        for (std::size_t frame = 0; frame < device_frames; ++frame)
+        {
+            input.set(frame, 0, 0.75f);
+            input.set(frame, 1, 1.0f);
+            input.set(frame, 2, 0.5f);
+            input.set(frame, 3, -0.25f);
+        }
+
+        Capture capture(rate, 2, 5ms);
+        Playback playback(rate, 2, 5ms);
+        capture.prepare(period);
+        playback.prepare(period);
+        std::size_t written = 0;
+        bool valid = true;
+        UsrCapture source(capture_spec, [&](OBBlock block) noexcept {
+            std::memcpy(block.byte_view().data(), input.bytes.data(), input.bytes.size());
+        });
+        UsrPlayback sink(playback_spec, [&](IBBlock block) noexcept {
+            valid &= block.spec() == playback_spec && block.frames() <= device_frames;
+            const auto bytes = block.byte_view();
+            for (std::size_t frame = 0; frame < block.frames(); ++frame, ++written)
+                if (written >= (fir ? 2 * device_frames : 0) && written < (blocks - 1) * device_frames)
+                    valid &= std::abs(read_f32le(bytes.data() + frame * sizeof(float)) - 0.125f) <= tolerance;
+        });
+        source.bind(capture, {capture_map, 8});
+        sink.bind(playback, {playback_map, 2});
+        check(source.uses_channel_map() && sink.uses_channel_map() &&
+                  source.uses_resampler() == fir && sink.uses_resampler() == fir,
+              "Both directions prepare the requested map and sample-rate conversion");
+
+        float samples[2 * graph_frames]{};
+        const OBBlock captured(reinterpret_cast<std::uint8_t *>(samples), graph_spec, graph_frames);
+        const IBBlock played = captured;
+        source.start();
+        sink.start();
+        for (std::size_t tick = 0; tick < blocks; ++tick)
+        {
+            wait_for_capture(source, graph_frames);
+            capture.process({period, tick, {}, {&captured, 1}});
+            if (!fir || tick > 0)
+                for (std::size_t frame = 0; frame < graph_frames; ++frame)
+                    check(std::abs(samples[frame] - 0.5f) <= tolerance &&
+                              std::abs(samples[graph_frames + frame] + 0.25f) <= tolerance,
+                          "Capture delivers hardware channels 2 and 3 in graph channel order");
+            wait_for_playback(sink, graph_frames);
+            playback.process({period, tick, {&played, 1}, {}});
+        }
+        source.stop();
+        sink.stop();
+        check(valid && written >= blocks * device_frames, "Playback encodes the mono mix and drains pending audio");
     }
 }
 
@@ -333,6 +402,7 @@ int main(int argc, char **argv)
     return aereborn::test::run_tests(argc, argv, {{"endpoint_ownership_and_restart", endpoint_ownership_and_restart},
                                                 {"user_capture_contract", user_capture_contract},
                                                 {"user_capture_samples_and_restart", user_capture_samples_and_restart},
+                                                {"channel_map_audio", channel_map_audio},
                                                 {"device_worker_errors", device_worker_errors},
                                                 {"device_worker_ignores_timeouts", device_worker_ignores_timeouts},
                                                 {"wav_seek_and_padding", wav_seek_and_padding},

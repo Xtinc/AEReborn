@@ -1,19 +1,11 @@
 #include "matrix.h"
+#include "core/audio_primitives.h"
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 namespace aereborn
 {
 namespace
 {
-void accumulate_steady(float *dst, const float *src, std::size_t frames, float gain) noexcept
-{
-    if (gain == 0.0f)
-        return;
-    for (std::size_t frame = 0; frame < frames; ++frame)
-        dst[frame] += src[frame] * gain;
-}
-
 void accumulate_ramp(float *dst, const float *src, std::size_t frames, float coefficient, float start, float target,
                      double scale) noexcept
 {
@@ -32,19 +24,6 @@ void accumulate_ramp(float *dst, const float *src, std::size_t frames, float coe
         dst[last] += src[last] * end_gain;
 }
 
-std::size_t find_unity_source(const float *row, std::size_t input_channels, float target) noexcept
-{
-    std::size_t found = input_channels;
-    for (std::size_t src_ch = 0; src_ch < input_channels; ++src_ch)
-    {
-        if (row[src_ch] == 0.0f)
-            continue;
-        if (found != input_channels || row[src_ch] * target != 1.0f)
-            return input_channels;
-        found = src_ch;
-    }
-    return found;
-}
 } // namespace
 
 Matrix::Matrix(BandWidth rate, std::size_t channels, float gain)
@@ -116,21 +95,18 @@ void Matrix::process(const ProcessContext &context) noexcept
         return;
     }
     const auto input = context.inputs[0].f32p_view();
-    const auto scale = steady ? 0.0 : 1.0 / frames;
+    if (steady)
+    {
+        apply_channel_map(input, output, {coefficients_.data(), coefficients_.size()}, target);
+        return;
+    }
+
+    const auto scale = 1.0 / frames;
     const auto input_channels = input.channels();
     for (std::size_t dst_ch = 0; dst_ch < output.channels(); ++dst_ch)
     {
         auto *dst = output.channel(dst_ch);
         const auto *row = coefficients_.data() + dst_ch * input_channels;
-        if (steady)
-        {
-            const auto unity_src = find_unity_source(row, input_channels, target);
-            if (unity_src < input_channels)
-            {
-                std::memcpy(dst, input.channel(unity_src), frames * sizeof(float));
-                continue;
-            }
-        }
         std::fill_n(dst, frames, 0.0f);
         for (std::size_t src_ch = 0; src_ch < input_channels; ++src_ch)
         {
@@ -138,10 +114,7 @@ void Matrix::process(const ProcessContext &context) noexcept
             if (coefficient == 0.0f)
                 continue;
             const auto *src = input.channel(src_ch);
-            if (steady)
-                accumulate_steady(dst, src, frames, coefficient * target);
-            else
-                accumulate_ramp(dst, src, frames, coefficient, gain_, target, scale);
+            accumulate_ramp(dst, src, frames, coefficient, gain_, target, scale);
         }
     }
     gain_ = target;

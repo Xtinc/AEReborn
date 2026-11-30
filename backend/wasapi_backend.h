@@ -57,7 +57,7 @@ class WasapiBackend final : public ActiveBackend
     static std::string utf8_id(const wchar_t *id);
 
   private:
-    Result<PortSpec> on_open(bool capture, PortSpec logical, std::chrono::microseconds period) override;
+    Result<PortSpec> on_open(bool capture, PortSpec requested, std::chrono::microseconds period) override;
     RetCode on_start() noexcept override;
     void on_stop() noexcept override;
     void on_cancel() noexcept override;

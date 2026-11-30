@@ -70,6 +70,8 @@ class SimulatedDevices
     std::unique_ptr<GraphService> graph;
     std::unique_ptr<DeviceService> devices;
     TestBackend *current = nullptr;
+    PortSpec spec{BandWidth::Full, 1, SampleFormat::S16LE};
+    BackendCalls calls;
     RetCode start_result;
     unsigned online = 0;
     unsigned offline = 0;
@@ -85,7 +87,7 @@ class SimulatedDevices
         ++fixture.attempts;
         if (!fixture.available)
             throw Error(RetCode::DEVLOST);
-        auto driver = std::make_unique<TestBackend>(PortSpec(BandWidth::Full, 1, SampleFormat::S16LE), 240);
+        auto driver = std::make_unique<TestBackend>(fixture.spec, 240, &fixture.calls);
         driver->gated = true;
         driver->start_result = fixture.start_result;
         fixture.current = driver.get();
@@ -208,6 +210,15 @@ void device_parameters()
     invalid = config;
     invalid.channels = 0;
     expect_error(RetCode::EPARAM, [&] { create_idev(audio, invalid); });
+    invalid = config;
+    invalid.primary_map = ChannelMap::identity(2);
+    expect_error(RetCode::EPARAM, [&] { create_idev(audio, invalid); });
+    invalid = config;
+    invalid.secondary_map = ChannelMap::to_mono(2);
+    expect_error(RetCode::EPARAM, [&] { create_odev(audio, invalid); });
+    invalid.secondary_map = ChannelMap::identity(1);
+    invalid.primary_map = std::move(invalid.secondary_map);
+    expect_error(RetCode::EPARAM, [&] { create_odev(audio, invalid); });
     expect_error(RetCode::EPARAM, [&] { create_odev(audio, config, static_cast<DevFlags>(16)); });
     expect_error(RetCode::EPARAM, [&] { create_idev(audio, config, DevFlags::RECOVERSOFT | DevFlags::RECOVERHARD); });
     for (const auto recovery : {DevFlags::RECOVERSOFT, DevFlags::RECOVERHARD})
@@ -218,6 +229,61 @@ void device_parameters()
 #if !defined(AEREBORN_HAS_ALSA) && !AEREBORN_OS_WINDOWS
     expect_error(RetCode::IOFAILED, [&] { create_odev(audio, config, DevFlags::RECOVERHARD); });
 #endif
+}
+
+void device_channel_map_selection()
+{
+    SimulatedDevices fixture({30s, 30s});
+    fixture.queue.sync([&] {
+        auto stereo = config;
+        stereo.channels = 2;
+        stereo.secondary_map = ChannelMap::from_mono(2);
+        auto capture = fixture.devices->create_idev(*fixture.graph, stereo, DevFlags::NONE);
+        check(fixture.calls.opens == 2 && fixture.calls.closes == 1 && fixture.attempts == 1 &&
+                  fixture.current->device_spec().channels == 1 && fixture.current->logical_spec().channels == 2 &&
+                  fixture.current->uses_channel_map(),
+              "Incompatible primary capture rolls back before the mono backup opens on the same driver");
+        fixture.graph->remove(capture);
+
+        fixture.spec.channels = 2;
+        capture = fixture.devices->create_idev(*fixture.graph, stereo, DevFlags::NONE);
+        check(fixture.calls.opens == 3 && !fixture.current->uses_channel_map(),
+              "The default stereo route opens directly before the mono backup");
+        fixture.graph->remove(capture);
+
+        stereo.primary_map = ChannelMap::select(2, {1, 0});
+        stereo.secondary_map = ChannelMap::identity(2);
+        capture = fixture.devices->create_idev(*fixture.graph, stereo, DevFlags::NONE);
+        check(fixture.calls.opens == 4 && fixture.current->uses_channel_map() &&
+                  fixture.graph->dump_json().find("\"channel_map\":true") != std::string::npos,
+              "The primary route wins at equal channel counts and is visible in diagnostics");
+        fixture.graph->remove(capture);
+        fixture.spec.channels = 4;
+        expect_error(RetCode::INVFMT, [&] {
+            fixture.devices->create_idev(*fixture.graph, stereo, DevFlags::NONE);
+        });
+        check(fixture.calls.opens == 5 && fixture.calls.closes == 5,
+              "Equal candidate counts need one failed attempt and release the backend");
+
+        stereo.primary_map = ChannelMap::identity(2);
+        stereo.secondary_map = ChannelMap::to_mono(2);
+        expect_error(RetCode::INVFMT, [&] {
+            fixture.devices->create_odev(*fixture.graph, stereo, DevFlags::NONE);
+        });
+        check(fixture.calls.opens == 7 && fixture.calls.closes == 7,
+              "An unsupported stream rolls back both distinct attempts");
+        fixture.spec.channels = 2;
+        const auto playback = fixture.devices->create_odev(*fixture.graph, stereo, DevFlags::NONE);
+        check(!fixture.current->uses_channel_map(), "An explicit identity is a passthrough");
+        fixture.graph->start();
+        fixture.graph->stop();
+        fixture.spec.channels = 1;
+        fixture.graph->start();
+        check(fixture.current->device_spec().channels == 1 && fixture.current->logical_spec().channels == 2 &&
+                  fixture.current->uses_channel_map() && fixture.graph->node<Playback>(playback).spec().channels == 2,
+              "Reopening the same endpoint selects the backup and preserves the graph channel count");
+        fixture.graph->stop();
+    });
 }
 
 void count_status(NodeId, const char *, bool, RetCode, void *data)
@@ -323,6 +389,45 @@ bool device_has_state(const AudioCenter &audio, NodeId device, const char *state
     const auto node = json.find("{\"id\":" + std::to_string(device.node()) + ',');
     const auto status = std::string("\"device_status\":{\"state\":\"") + state + "\",\"error\":\"" + error + '"';
     return json.find(status, node) < json.find('\n', node);
+}
+
+void alsa_device_channel_maps()
+{
+    VirtualPcm pcm(true);
+    auto input = config;
+    input.channels = 2;
+    input.secondary_map = ChannelMap::from_mono(2);
+    auto output = input;
+    output.secondary_map = ChannelMap::to_mono(2);
+
+    AudioCenter audio(config.period);
+    const auto capture = create_idev(audio, input);
+    const auto playback = create_odev(audio, output);
+    audio.connect(capture, playback);
+    const auto check_maps = [&](bool mapped) {
+        const auto json = audio.dump_json();
+        const std::string field = mapped ? "\"channel_map\":true" : "\"channel_map\":false";
+        const auto first = json.find(field);
+        check(first != std::string::npos && json.find(field, first + field.size()) != std::string::npos,
+              "Both ALSA endpoints report the expected channel mapping");
+        check(audio.output_spec(capture).channels == 2, "The graph keeps its fixed stereo capture port");
+    };
+    audio.start();
+    check_maps(false);
+    audio.stop();
+
+    pcm.configure(R"(
+pcm.default {
+    type multi
+    slaves.a.pcm { type null }
+    slaves.a.channels 1
+    bindings.0.slave a
+    bindings.0.channel 0
+}
+)");
+    audio.start();
+    check_maps(true);
+    audio.stop();
 }
 
 void device_offline_recovery()
@@ -467,10 +572,12 @@ void device_manual_restart()
 int main(int argc, char **argv)
 {
     return run_tests(argc, argv, {{"device_parameters", device_parameters},
+                                 {"device_channel_map_selection", device_channel_map_selection},
                                  {"device_usb_slots", device_usb_slots},
                                  {"device_worker_notifications", device_worker_notifications},
                                  {"device_reopen_deadlines", device_reopen_deadlines},
 #if defined(AEREBORN_HAS_ALSA)
+                                 {"alsa_device_channel_maps", alsa_device_channel_maps},
                                  {"device_offline_recovery", device_offline_recovery},
                                  {"device_callback_registration", device_callback_registration},
                                  {"device_manual_restart", device_manual_restart},

@@ -30,7 +30,7 @@ using namespace aereborn::test;
 using namespace std::chrono_literals;
 using Bytes = std::vector<unsigned char>;
 
-static_assert(!std::is_default_constructible<ChannelMap>::value, "Channel maps require dimensions");
+static_assert(std::is_nothrow_default_constructible<ChannelMap>::value, "An unset channel map is noexcept");
 static_assert(noexcept(push(std::declval<AudioCenter &>(), {}, nullptr, 0)), "Push cannot throw");
 static_assert(noexcept(pull(std::declval<AudioCenter &>(), {}, nullptr, 0)), "Pull cannot throw");
 
@@ -862,6 +862,7 @@ bool runs_before(const std::string &snapshot, NodeId first, NodeId second)
 
 void channel_map()
 {
+    check(ChannelMap{}.empty(), "A default-constructed map is unset");
     const auto selected = ChannelMap::select(3, std::vector<std::size_t>{2, 0, 2});
     check(selected.input_channels() == 3 && selected.output_channels() == 3 &&
               selected.coefficients() == std::vector<float>{0, 0, 1, 1, 0, 0, 0, 0, 1},
@@ -909,6 +910,7 @@ void channel_map()
     const auto output = files.path("-output.wav");
     write_constant_stereo(input);
     AudioCenter audio;
+    expect_error(RetCode::EPARAM, [&] { create_matrix(audio, BandWidth::Full, {}); });
     expect_error(RetCode::EPARAM, [&] { create_matrix(audio, BandWidth::Full, moved_from); });
     const auto source = create_iwav(audio, input, -1);
     ChannelMap negative(2, 1);

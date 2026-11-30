@@ -301,7 +301,7 @@ std::string WasapiBackend::resolve_device_id(const std::string &name, bool captu
     return id ? utf8_id(id.value().get()) : std::string{};
 }
 
-Result<PortSpec> WasapiBackend::on_open(bool capture, PortSpec logical, std::chrono::microseconds period)
+Result<PortSpec> WasapiBackend::on_open(bool capture, PortSpec requested, std::chrono::microseconds period)
 {
     failure_ = {};
     ComApartment com(COINIT_APARTMENTTHREADED);
@@ -324,7 +324,7 @@ Result<PortSpec> WasapiBackend::on_open(bool capture, PortSpec logical, std::chr
         return record_failure(failure_, "IAudioClient::GetMixFormat", rc);
     const std::unique_ptr<WAVEFORMATEX, FreeComBuffer> format(format_ptr);
     const PortSpec spec{static_cast<BandWidth>(format->nSamplesPerSec), format->nChannels, sample_format(*format)};
-    if (!valid_pcm_spec(spec) || logical.channels != spec.channels ||
+    if (!valid_pcm_spec(spec) || requested.channels != spec.channels ||
         format->nBlockAlign != spec.channels * sample_bytes(spec.format) ||
         sizeof(*format) + format->cbSize > format_.size())
         return RetCode::INVFMT;

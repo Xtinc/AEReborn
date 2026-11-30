@@ -23,7 +23,7 @@ class UsrCapture final : public ActiveBackend
     ~UsrCapture() override { unbind(); }
 
     using ActiveBackend::bind;
-    void bind(Playback &) = delete;
+    void bind(Playback &, View<const float> = {}) = delete;
 
   private:
     Result<PortSpec> on_open(bool capture, PortSpec logical, std::chrono::microseconds target_period) override;

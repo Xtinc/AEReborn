@@ -2,6 +2,8 @@
 #include "platform.h"
 
 #include <algorithm>
+#include <cassert>
+#include <cstring>
 
 #if AEREBORN_OS_LINUX || defined(__APPLE__)
 #include <pthread.h>
@@ -16,6 +18,24 @@
 
 namespace aereborn
 {
+namespace
+{
+
+std::size_t find_unity_source(const float *row, std::size_t input_channels, float gain) noexcept
+{
+    auto found = input_channels;
+    for (std::size_t ch = 0; ch < input_channels; ++ch)
+    {
+        if (row[ch] == 0.0f)
+            continue;
+        if (found != input_channels || row[ch] * gain != 1.0f)
+            return input_channels;
+        found = ch;
+    }
+    return found;
+}
+
+} // namespace
 
 void configure_audio_thread(const char *name) noexcept
 {
@@ -57,6 +77,36 @@ void configure_audio_thread(const char *name) noexcept
 #else
     (void)name;
 #endif
+}
+
+void apply_channel_map(IFBlock input, OFBlock output, View<const float> coefficients, float gain) noexcept
+{
+    const auto frames = output.frames();
+    const auto input_channels = input.channels();
+    assert(input.frames() == frames && coefficients.size() == input_channels * output.channels());
+
+    for (std::size_t dst_ch = 0; dst_ch < output.channels(); ++dst_ch)
+    {
+        auto *dst = output.channel(dst_ch);
+        const auto *row = coefficients.data() + dst_ch * input_channels;
+        const auto unity_src = find_unity_source(row, input_channels, gain);
+        if (unity_src < input_channels)
+        {
+            std::memcpy(dst, input.channel(unity_src), frames * sizeof(float));
+            continue;
+        }
+
+        std::fill_n(dst, frames, 0.0f);
+        for (std::size_t src_ch = 0; src_ch < input_channels; ++src_ch)
+        {
+            const auto weight = row[src_ch] * gain;
+            if (weight == 0.0f)
+                continue;
+            const auto *src = input.channel(src_ch);
+            for (std::size_t frame = 0; frame < frames; ++frame)
+                dst[frame] += src[frame] * weight;
+        }
+    }
 }
 
 void Buffer::resize(std::size_t channels, std::size_t capacity_frames)

@@ -9,6 +9,7 @@
 #include <vector>
 
 struct _snd_pcm;
+struct _snd_pcm_hw_params;
 
 namespace aereborn
 {
@@ -51,7 +52,7 @@ class AlsaBackend final : public ActiveBackend
     static PcmDirections probe_directions(const std::string &pcm_name) noexcept;
 
   private:
-    Result<PortSpec> on_open(bool capture, PortSpec logical, std::chrono::microseconds period) override;
+    Result<PortSpec> on_open(bool capture, PortSpec requested, std::chrono::microseconds period) override;
     RetCode on_start() noexcept override;
     void on_stop() noexcept override;
     void on_cancel() noexcept override;
@@ -61,8 +62,10 @@ class AlsaBackend final : public ActiveBackend
     Result<std::size_t> on_wait_writable() noexcept override;
     RetCode on_write(IBBlock input) noexcept override;
 
-    Result<PortSpec> configure_pcm(_snd_pcm *pcm, bool mmap, PortSpec logical,
+    Result<PortSpec> configure_pcm(_snd_pcm *pcm, bool mmap, PortSpec requested,
                                    std::chrono::microseconds duration) noexcept;
+    Result<PortSpec> configure_format(_snd_pcm *pcm, _snd_pcm_hw_params *hw, PortSpec requested,
+                                      std::chrono::microseconds duration) noexcept;
     RetCode prepare_stream() noexcept;
     RetCode wait_ready() noexcept;
     RetCode recover(int error) noexcept;

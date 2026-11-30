@@ -187,7 +187,7 @@ Tone / BUS（48k F32P）
 
 图内 Convert 与后端共用 core 的 PCM 编解码和 SincResampler 实现，各自持有处理状态。固定同采样率下，相同规格按字节直通，F32P 与交错 PCM 互转直接读写端口缓冲，两条路径的准备都无需堆分配。同采样率的不同交错 PCM 格式互转共用一块解码缓冲。重采样准备滤波器和历史样本，仅在输入为交错 PCM 时分配解码缓冲，仅在输出为交错 PCM 时分配重采样输出缓冲。
 
-需要 PCM 声道映射时，先 Convert 到 F32P，经过 Matrix，再按需要 Convert 回 PCM。后端在图外完成交错 PCM 编解码和流式重采样，协商出的声道数须与图端口一致。
+图内的 PCM 声道映射可先用 Convert 转为 F32P，再经 Matrix 映射。硬件端点也可通过 `DevConfig` 在后端做声道映射。采集在解码后映射，播放在编码前映射，队列与流式重采样使用固定的图侧声道数。
 
 ### 运行控制与缓冲交接
 
@@ -268,7 +268,8 @@ npm --prefix tools run build:exe
 - 使用 `ChannelMap` 描述声道映射。索引从零开始，`route(from, to, weight)` 按输入到输出设置权重，`mix({0, 2}, 0)` 将输入 0 和 2 等权混到输出 0。纯增益节点使用 `ChannelMap::identity(channels)`；可用 `ChannelMap::select(4, {2, 3})` 选取一对立体声，也可用 `dense()` 传入按输出行排列的系数。`create_matrix(center, rate, map, gain)` 复制映射后创建节点。非法维度、索引、系数或 `mix()` 中的重复输入会立即抛出 `Error`。容量超限使用 `TOOLARGE`，其余验证失败使用 `EPARAM`。编辑失败时保留原映射。
 - `connect(from, to)` 要求采样率、声道数和样本格式完全相同，任一项不同则抛出代码为 `INVFMT` 的 `Error`。调用者用 `create_matrix()` 改变声道数，用 `create_convert(center, input, output)` 改变采样率或样本格式，然后逐段连接。`output_spec(port)` 可读取节点的图侧规格。WAV、回调和推拉端点的图侧样本格式为 F32P，后端处理各自的交错 PCM 格式。断开边时，显式创建的转换节点仍由调用者管理。
 - `create_idev()` 和 `create_odev()` 创建硬件采集和播放端点。`DevConfig` 默认选择系统默认设备，图侧为 48 kHz、双声道、F32P，设备 I/O 预算为 10 ms。ALSA 将裸卡名展开为 `hw:CARD=<name>,DEV=<device>`，含 `:` 的 PCM 名称原样传入。WASAPI 使用 UTF-8 Endpoint ID 或友好名，精确名称优先于子串匹配，匹配不唯一时抛出代码为 `EPARAM` 的 `Error`。
-- ALSA 协商交错 PCM 的位深与采样率，优先 MMAP，回退到 RW。`DevFlags::MEMCPY` 强制 RW，可与任一恢复模式组合，Windows 接受并忽略该位。WASAPI 使用共享模式的混音格式。协商后的流须接受精确声道数，否则抛出代码为 `INVFMT` 的 `Error`。对于 ALSA `hw:`，这个要求直接适用于硬件。`plughw:` 等 PCM 插件可以在其下游完成声道转换。图侧声道映射由 `Matrix` 完成。
+- `DevConfig::primary_map` 为空时，默认请求与图侧同声道数的设备流并透传。显式映射按信号方向书写，采集从设备到图，播放从图到设备。主请求返回 `INVFMT` 时，可尝试流声道数不同的 `secondary_map`。两张表的图侧维度都须等于 `DevConfig::channels`，否则创建时抛出 `EPARAM`。同声道的显式单位映射也直接透传。设备打开后，诊断快照的 `channel_map` 字段指示是否执行映射。
+- 每个候选都请求精确的设备流声道数。ALSA 在该声道数下优先 MMAP，再尝试 RW，并在每种访问方式下协商交错 PCM 的样本格式、采样率和周期。`DevFlags::MEMCPY` 强制 RW，可与任一恢复模式组合，Windows 接受并忽略该位。WASAPI 匹配共享模式的混音格式。ALSA `hw:` 的声道数直接约束硬件。`plughw:` 等 PCM 插件可以在其下游完成声道转换。
 - `RECOVERSOFT` 忽略 I/O 超时，遇设备离线或 I/O 失败时重连。`RECOVERHARD` 也恢复超时，并按第 5 节所述间隔定期重开。两种模式都允许创建离线占位端点，巡检从端点进入运行计划后开始。遇不可恢复错误时该路停止巡检，可通过停止和重新启动再次尝试。受影响支路在重开和队列预填充期间会短暂静音或丢帧。
 - `HOTPLUG` 每个方向最多可创建一个槽位，重复创建抛出代码为 `BUSY` 的 `Error`。系统监听不可用时，创建抛出代码为 `IOFAILED` 的 `Error`。监听正常时，空名称直接等待 USB 插入，保存的设备名会在创建时试开。设备不可用时保留槽位，格式或参数无效时创建失败。`HOTPLUG` 与两种固定恢复模式互斥，配置为 `default` 时抛出代码为 `EPARAM` 的 `Error`，可与 `MEMCPY` 组合。
 - `set_device_callback()` 注册、替换或注销 `DeviceNotifyCallback`。设备进入运行计划并成功启动、恢复上线、热切换成功或运行时掉线时，在控制线程报告端点、设备名、在线状态和错误码。每次调用期间可借用设备名，保存名称时须复制字符串。等待期间的重试失败和主动停止、暂停、移除、析构不发送掉线通知。回调须尽快返回，且不得抛异常或调用控制方法。注销成功返回后即可释放旧 `user_data`。`dump_json()` 的 `device_status` 含状态、最近错误，以及有记录时的当前或最近设备名。

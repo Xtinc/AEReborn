@@ -154,6 +154,10 @@ void commit_allocation_rollback()
 
 void channel_map_allocation_failure()
 {
+    check(!allocation_fails(0, [] {
+              const DevConfig config{};
+              check(config.primary_map.empty() && config.secondary_map.empty(), "Both default maps are unset");
+          }), "Default device configuration requires no allocation");
     const std::vector<float> coefficients{1.0f, 0.0f};
     check(allocation_fails(0, [] { ChannelMap(2, 1); }), "Construction propagates bad_alloc");
     check(allocation_fails(0, [&] { ChannelMap::dense(2, 1, coefficients); }),
@@ -450,18 +454,19 @@ void graph_service_live_commit_failure()
     check(false, "Live graph submission eventually succeeds");
 }
 
-template <class Driver, class Endpoint>
-void check_binding_rollback(Driver &driver, Endpoint &endpoint, NullBackend &replacement)
+template <class Driver, class Endpoint, class... Args>
+void check_binding_rollback(Driver &driver, Endpoint &endpoint, NullBackend &replacement, const Args &...args)
 {
     for (int at = 0; at < 128; ++at)
     {
-        if (!allocation_fails(at, [&] { driver.bind(endpoint); }))
+        if (!allocation_fails(at, [&] { driver.bind(endpoint, args...); }))
         {
             check(at > 0 && driver.bound(), "A retry eventually prepares the complete backend workspace");
             driver.unbind();
             return;
         }
-        check(!driver.bound() && driver.device_spec() == PortSpec{} && !driver.device_max_frames(),
+        check(!driver.bound() && driver.device_spec() == PortSpec{} && !driver.device_max_frames() &&
+                  !driver.uses_channel_map(),
               "An allocation failure clears the provisional binding");
         replacement.bind(endpoint);
         replacement.unbind();
@@ -483,6 +488,11 @@ void backend_allocation_rollback()
     NullBackend replacement(SampleFormat::F32LE);
     check_binding_rollback(active, capture, replacement);
     check(calls.opens == calls.closes, "The active driver closes every provisional device");
+    const float weights[]{0.5f, 0.5f};
+    BackendCalls mapped_calls;
+    TestBackend mapped({device.bandwidth, 2, device.format}, 80, &mapped_calls);
+    check_binding_rollback(mapped, capture, replacement, View<const float>{weights, 2});
+    check(mapped_calls.opens == mapped_calls.closes, "Mapping allocation failures close each provisional device");
     check_binding_rollback(push, capture, replacement);
     check_binding_rollback(pull, playback, replacement);
 }
@@ -597,11 +607,6 @@ void player_render_without_heap()
 
 void active_workers_without_heap()
 {
-    Capture capture(rate, 1, 5ms);
-    Playback playback(rate, 1, 5ms);
-    capture.prepare(period);
-    playback.prepare(period);
-    TestBackend source(pcm, 240), sink(pcm, 240);
     const auto measure_worker = [](bool start) {
         if (start)
             heap::operations = 0;
@@ -609,30 +614,41 @@ void active_workers_without_heap()
             heap::worker_operations.fetch_add(heap::operations, std::memory_order_relaxed);
         heap::measuring = start;
     };
-    source.measure_io = sink.measure_io = measure_worker;
-    source.gated = sink.gated = true;
-    source.bind(capture);
-    sink.bind(playback);
-    float samples[240]{};
-    const OBBlock block(reinterpret_cast<std::uint8_t *>(samples), planar, 240);
-    const IBBlock output = block;
     heap::worker_operations = 0;
-    for (int pass = 0; pass < 2; ++pass)
+    for (const auto channels : {std::size_t{1}, std::size_t{2}})
     {
-        source.start();
-        sink.start();
-        check(source.wait_for_io() && sink.wait_for_io(), "Both workers reach their first batch");
-        for (std::uint64_t tick = 0; tick < 16; ++tick)
+        Capture capture(rate, 1, 5ms);
+        Playback playback(rate, 1, 5ms);
+        capture.prepare(period);
+        playback.prepare(period);
+        const PortSpec device(rate, channels, pcm.format);
+        TestBackend source(device, 240), sink(device, 240);
+        source.measure_io = sink.measure_io = measure_worker;
+        source.gated = sink.gated = true;
+        const float capture_map[]{0.5f, 0.5f}, playback_map[]{1.0f, 1.0f};
+        const auto mapped = channels == 2;
+        source.bind(capture, mapped ? View<const float>{capture_map, 2} : View<const float>{});
+        sink.bind(playback, mapped ? View<const float>{playback_map, 2} : View<const float>{});
+        float samples[240]{};
+        const OBBlock block(reinterpret_cast<std::uint8_t *>(samples), planar, 240);
+        const IBBlock output = block;
+        for (int pass = 0; pass < 2; ++pass)
         {
-            check(source.run_batch(), "The capture worker supplies a batch");
-            capture.process({period, tick, {}, {&block, 1}});
-            playback.process({period, tick, {&output, 1}, {}});
-            check(sink.run_batch(), "The playback worker consumes a batch");
+            source.start();
+            sink.start();
+            check(source.wait_for_io() && sink.wait_for_io(), "Both workers reach their first batch");
+            for (std::uint64_t tick = 0; tick < 16; ++tick)
+            {
+                check(source.run_batch(), "The capture worker supplies a batch");
+                capture.process({period, tick, {}, {&block, 1}});
+                playback.process({period, tick, {&output, 1}, {}});
+                check(sink.run_batch(), "The playback worker consumes a batch");
+            }
+            source.stop();
+            sink.stop();
+            check(source.last_error() == RetCode::OK && sink.last_error() == RetCode::OK,
+                  "Both workers stop after steady transfers");
         }
-        source.stop();
-        sink.stop();
-        check(source.last_error() == RetCode::OK && sink.last_error() == RetCode::OK,
-              "Both workers stop after steady transfers");
     }
     check(heap::worker_operations.load() == 0, "The restarted workers use the prepared endpoint buffers");
 }

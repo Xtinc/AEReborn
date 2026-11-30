@@ -75,6 +75,10 @@ inline bool valid_pcm_spec(PortSpec spec) noexcept
     return spec.format != SampleFormat::F32P && spec.valid();
 }
 
+/// @brief Map planar float channels using one row of input coefficients per output channel.
+/// @pre Blocks have equal, nonzero frame counts and do not overlap. Coefficients match their channel counts.
+void apply_channel_map(IFBlock input, OFBlock output, View<const float> coefficients, float gain = 1.0f) noexcept;
+
 /// @brief Borrow audio through a byte view carrying the port specification and frame count.
 /// @tparam Byte Use std::uint8_t for writable bytes or const std::uint8_t for read-only bytes.
 /// @note The render plan owns node buffers. Their views are valid only during process().

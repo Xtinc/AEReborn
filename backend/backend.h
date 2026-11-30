@@ -56,6 +56,8 @@ class Backend
 
     /// @brief Report whether the binding uses FIR resampling.
     bool uses_resampler() const noexcept { return needs_fir(); }
+    /// @brief Report whether the binding applies a non-identity channel map.
+    bool uses_channel_map() const noexcept { return !channel_map_.empty(); }
 
   protected:
     Backend() = default;
@@ -63,7 +65,7 @@ class Backend
     void claim(Capture &endpoint);
     void claim(Playback &endpoint);
     // The adapter has validated the device rate, channels, and batch size.
-    void prepare(PortSpec logical, BandWidth device_rate, double max_rate_offset);
+    void prepare(PortSpec logical, PortSpec device, double max_rate_offset, View<const float> coefficients = {});
     // Publish only after the adapter has prepared all of its resources.
     void complete_binding(PortSpec device) noexcept { device_spec_ = device; }
 
@@ -100,7 +102,7 @@ class Backend
     OBBlock encode_from_playback(IFBlock input, OBBlock output, double scale) noexcept;
 
     static Result<std::size_t> frames_in_period(BandWidth rate, std::chrono::microseconds period) noexcept;
-    static void validate_channels(std::size_t logical_channels, std::size_t device_channels);
+    static void validate_channels(std::size_t requested_channels, std::size_t device_channels);
 
   private:
     template <class Endpoint> void claim_endpoint(Endpoint &endpoint, Endpoint *&slot);
@@ -114,6 +116,8 @@ class Backend
     SincResampler resampler_;
     Buffer device_planar_;
     Buffer logical_planar_;
+    Buffer raw_planar_;
+    std::vector<float> channel_map_;
 };
 
 /// @brief Caller-driven I/O without its own worker thread.
@@ -139,7 +143,7 @@ class PassiveBackend : public Backend
         set_device_max_frames(frames_in_period(device.bandwidth, period).value_or_throw());
         const auto logical = endpoint.spec();
         validate_channels(logical.channels, device.channels);
-        prepare(logical, device.bandwidth, 0.0);
+        prepare(logical, device, 0.0);
         complete_binding(device);
         rollback.dismiss();
     }
@@ -159,11 +163,15 @@ class ActiveBackend : public Backend
     enum class State { Stopped, Running, Draining, Stopping };
 
     /// @brief Open the source via on_open(), prepare DSP buffers, and bind to a prepared Capture node.
+    /// @param coefficients Hardware-to-graph matrix, borrowed for this call. Empty selects passthrough.
+    /// @pre A nonempty matrix has one row per endpoint channel.
     /// @throws Error If the endpoint is unprepared, occupied, or negotiation fails.
-    void bind(Capture &endpoint);
+    void bind(Capture &endpoint, View<const float> coefficients = {});
     /// @brief Open the sink via on_open(), prepare DSP buffers, and bind to a prepared Playback node.
+    /// @param coefficients Graph-to-hardware matrix, borrowed for this call. Empty selects passthrough.
+    /// @pre A nonempty matrix has one column per endpoint channel.
     /// @throws Error If the endpoint is unprepared, occupied, or negotiation fails.
-    void bind(Playback &endpoint);
+    void bind(Playback &endpoint, View<const float> coefficients = {});
 
     /// @brief Launch the I/O worker, wait for on_start(), and bring the endpoint online.
     /// @throws Error If unbound, already running, or on_start() reports an error.
@@ -209,9 +217,10 @@ class ActiveBackend : public Backend
     int remaining_io_ms() const noexcept;
 
     /// @brief Open the device or file and return its negotiated interleaved PCM specification.
+    /// @param requested Stream channel count and preferred sample rate.
     /// @note Call set_device_max_frames() before returning success.
     /// @note Runs on the control thread. Setup exceptions propagate after on_close() rolls back the open.
-    virtual Result<PortSpec> on_open(bool capture, PortSpec logical, std::chrono::microseconds target_period) = 0;
+    virtual Result<PortSpec> on_open(bool capture, PortSpec requested, std::chrono::microseconds target_period) = 0;
 
     /// @brief Finish opening the device after all binding buffers are allocated.
     virtual RetCode on_bind_ready(PortSpec) noexcept { return {}; }
@@ -256,7 +265,7 @@ class ActiveBackend : public Backend
                     BandWidth logical_rate, std::size_t device_frames, BandWidth device_rate) noexcept;
     };
 
-    template <class Endpoint> void bind_endpoint(Endpoint &endpoint);
+    template <class Endpoint> void bind_endpoint(Endpoint &endpoint, View<const float> coefficients);
     std::chrono::milliseconds io_timeout() const noexcept;
     void wait_backpressure() noexcept;
     void go_offline(RetCode error) noexcept;

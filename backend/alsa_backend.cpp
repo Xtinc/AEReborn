@@ -59,7 +59,7 @@ AlsaBackend::AlsaBackend(std::string card, unsigned int device, bool use_mmap, b
 {
 }
 
-Result<PortSpec> AlsaBackend::configure_pcm(snd_pcm_t *handle, bool mmap, PortSpec logical,
+Result<PortSpec> AlsaBackend::configure_pcm(snd_pcm_t *handle, bool mmap, PortSpec requested,
                                             std::chrono::microseconds duration) noexcept
 {
     const auto access = mmap ? SND_PCM_ACCESS_MMAP_INTERLEAVED : SND_PCM_ACCESS_RW_INTERLEAVED;
@@ -67,23 +67,33 @@ Result<PortSpec> AlsaBackend::configure_pcm(snd_pcm_t *handle, bool mmap, PortSp
     snd_pcm_hw_params_alloca(&hw);
     if (snd_pcm_hw_params_any(handle, hw) < 0 ||
         snd_pcm_hw_params_set_access(handle, hw, access) < 0 ||
-        snd_pcm_hw_params_set_channels(handle, hw, static_cast<unsigned>(logical.channels)) < 0)
+        snd_pcm_hw_params_set_channels(handle, hw, static_cast<unsigned>(requested.channels)) < 0)
         return RetCode::INVFMT;
 
     const std::pair<snd_pcm_format_t, SampleFormat> formats[] = {
         {SND_PCM_FORMAT_FLOAT_LE, SampleFormat::F32LE}, {SND_PCM_FORMAT_S32_LE, SampleFormat::S32LE},
         {SND_PCM_FORMAT_S24_3LE, SampleFormat::S24_3LE}, {SND_PCM_FORMAT_S24_LE, SampleFormat::S24LE},
         {SND_PCM_FORMAT_S16_LE, SampleFormat::S16LE}};
-    SampleFormat format{};
+    snd_pcm_hw_params_t *format_params;
+    snd_pcm_hw_params_alloca(&format_params);
     for (const auto &entry : formats)
-        if (snd_pcm_hw_params_set_format(handle, hw, entry.first) >= 0)
-        {
-            format = entry.second;
-            break;
-        }
+    {
+        snd_pcm_hw_params_copy(format_params, hw);
+        if (snd_pcm_hw_params_set_format(handle, format_params, entry.first) < 0)
+            continue;
+        const PortSpec candidate(requested.bandwidth, requested.channels, entry.second);
+        const auto spec = configure_format(handle, format_params, candidate, duration);
+        if (spec.ret_code() != RetCode::INVFMT)
+            return spec;
+    }
+    return RetCode::INVFMT;
+}
 
-    auto hz = static_cast<unsigned>(logical.bandwidth);
-    if (format == SampleFormat::F32P || snd_pcm_hw_params_set_rate_near(handle, hw, &hz, nullptr) < 0 ||
+Result<PortSpec> AlsaBackend::configure_format(snd_pcm_t *handle, snd_pcm_hw_params_t *hw, PortSpec requested,
+                                               std::chrono::microseconds duration) noexcept
+{
+    auto hz = static_cast<unsigned>(requested.bandwidth);
+    if (snd_pcm_hw_params_set_rate_near(handle, hw, &hz, nullptr) < 0 ||
         !is_bandwidth(static_cast<BandWidth>(hz)))
         return RetCode::INVFMT;
     const auto rate = static_cast<BandWidth>(hz);
@@ -116,12 +126,12 @@ Result<PortSpec> AlsaBackend::configure_pcm(snd_pcm_t *handle, bool mmap, PortSp
     if (rc < 0)
         return alsa_error(rc);
     set_device_max_frames(std::min<std::size_t>(period, budget.value()));
-    return PortSpec{rate, logical.channels, format};
+    return PortSpec{rate, requested.channels, requested.format};
 }
 
-Result<PortSpec> AlsaBackend::on_open(bool capture, PortSpec logical, std::chrono::microseconds duration)
+Result<PortSpec> AlsaBackend::on_open(bool capture, PortSpec requested, std::chrono::microseconds duration)
 {
-    if (logical.channels > std::numeric_limits<unsigned>::max())
+    if (requested.channels > std::numeric_limits<unsigned>::max())
         return RetCode::TOOLARGE;
     snd_pcm_t *handle = nullptr;
     const auto rc = snd_pcm_open(&handle, device_.c_str(), capture ? SND_PCM_STREAM_CAPTURE : SND_PCM_STREAM_PLAYBACK,
@@ -131,11 +141,11 @@ Result<PortSpec> AlsaBackend::on_open(bool capture, PortSpec logical, std::chron
     std::unique_ptr<snd_pcm_t, decltype(&snd_pcm_close)> pcm(handle, snd_pcm_close);
 
     auto mmap = use_mmap_;
-    auto spec = configure_pcm(handle, mmap, logical, duration);
+    auto spec = configure_pcm(handle, mmap, requested, duration);
     if (mmap && spec.ret_code() == RetCode::INVFMT)
     {
         mmap = false;
-        spec = configure_pcm(handle, mmap, logical, duration);
+        spec = configure_pcm(handle, mmap, requested, duration);
     }
     if (!spec)
         return spec;

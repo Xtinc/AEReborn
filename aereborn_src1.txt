@@ -1,0 +1,2835 @@
+
+===== app/audio_center.cpp =====
+#include "audio_center.h"
+#include "center_access.h"
+#include "core/audio_message.h"
+#include "device_service.h"
+#include "player_service.h"
+#include <functional>
+#include <utility>
+
+namespace aereborn
+{
+
+AudioCenter::State::State(BlockPeriod period)
+{
+    commands_.sync([&] {
+        auto graph = std::make_unique<GraphService>(commands_, period);
+        auto devices = std::make_unique<DeviceService>(commands_);
+        auto player = std::make_unique<PlayerService>(commands_);
+        devices_ = std::move(devices);
+        player_ = std::move(player);
+        graph_ = std::move(graph);
+    });
+    AUDIO_INFO_PRINT("audio center created period=%ums", static_cast<unsigned>(period));
+}
+
+AudioCenter::State::~State() noexcept
+{
+    const auto shutdown = [this]() noexcept {
+        devices_->shutdown();
+        player_->shutdown();
+        graph_.reset();
+        player_.reset();
+        devices_.reset();
+        AUDIO_INFO_PRINT("audio center shutdown");
+    };
+    commands_.stop(std::cref(shutdown)); // stop() joins before the borrowed callable goes out of scope.
+}
+
+AudioCenter::AudioCenter(BlockPeriod period) : state_(std::make_unique<State>(period))
+{
+}
+
+AudioCenter::~AudioCenter() noexcept = default;
+
+PortSpec AudioCenter::output_spec(NodeId port) const
+{
+    return state_->commands_.sync([&] { return state_->graph_->output_spec(port); });
+}
+
+void AudioCenter::connect(NodeId from, NodeId to)
+{
+    state_->commands_.sync([&] { state_->graph_->connect(from, to); });
+}
+
+void AudioCenter::disconnect(NodeId from, NodeId to)
+{
+    state_->commands_.sync([&] { state_->graph_->disconnect(from, to); });
+}
+
+void AudioCenter::disconnect(NodeId to)
+{
+    state_->commands_.sync([&] { state_->graph_->disconnect(to); });
+}
+
+void AudioCenter::remove(NodeId node)
+{
+    state_->commands_.sync([&] { state_->graph_->remove(node); });
+}
+
+void AudioCenter::commit()
+{
+    state_->commands_.sync([&] { state_->graph_->commit(); });
+}
+
+void AudioCenter::start()
+{
+    state_->commands_.sync([&] { state_->graph_->start(); });
+}
+
+void AudioCenter::stop() noexcept
+{
+    state_->commands_.sync([&]() noexcept { state_->graph_->stop(); });
+}
+
+void AudioCenter::set_paused(NodeId node, bool paused)
+{
+    state_->commands_.sync([&] { state_->graph_->set_paused(node, paused); });
+}
+
+std::string AudioCenter::dump_json() const
+{
+    return state_->commands_.sync([&] { return state_->graph_->dump_json(); });
+}
+
+} // namespace aereborn
+
+===== app/audio_plugins.cpp =====
+#include "audio_plugins.h"
+#include "center_access.h"
+#include "device_service.h"
+#include "player_service.h"
+#include "backend/callback_capture.h"
+#include "backend/callback_playback.h"
+#include "backend/pull_playback.h"
+#include "backend/push_capture.h"
+#include "backend/wav_backend.h"
+#include "plugins/convert.h"
+#include "plugins/matrix.h"
+#include "plugins/mixer.h"
+#include <cassert>
+#include <limits>
+#include <mutex>
+#include <utility>
+
+namespace aereborn
+{
+namespace
+{
+
+constexpr std::chrono::milliseconds wav_io_period{10};
+
+template <class Endpoint, class Driver> void bind_driver(Driver &driver, Node &node)
+{
+    assert(dynamic_cast<Endpoint *>(&node));
+    driver.bind(static_cast<Endpoint &>(node));
+}
+
+template <class Endpoint, class Driver>
+struct ActiveBinding final : NodeBinding
+{
+    template <class... Args>
+    explicit ActiveBinding(Args &&...args) : driver(std::forward<Args>(args)...) {}
+
+    void bind(Node &node) override { bind_driver<Endpoint>(driver, node); }
+    const Backend *backend() const noexcept override { return &driver; }
+    void start() override { driver.start(); }
+    void stop() noexcept override { driver.stop(); }
+    void unbind() noexcept override { driver.unbind(); }
+
+    Driver driver;
+};
+
+template <class Endpoint, class Driver>
+struct PassiveBinding final : NodeBinding
+{
+    // Constructing the driver validates the PCM spec before the frame limit is calculated.
+    explicit PassiveBinding(PortSpec spec)
+        : NodeBinding(true), driver_(spec),
+          max_frames_(std::numeric_limits<std::size_t>::max() / spec.channels / sample_bytes(spec.format))
+    {
+    }
+
+    void bind(Node &node) override { bind_driver<Endpoint>(driver_, node); }
+    const Backend *backend() const noexcept override { return &driver_; }
+
+    template <class Byte> std::size_t transfer_pcm(Byte *data, std::size_t frames) noexcept
+    {
+        if (frames > max_frames_)
+            return 0;
+
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return driver_.transfer_pcm(data, frames);
+    }
+
+    void start() override
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        driver_.start();
+    }
+    void stop() noexcept override
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        driver_.stop();
+    }
+    void unbind() noexcept override
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        driver_.unbind();
+    }
+
+  private:
+    Driver driver_;
+    std::mutex mutex_;
+    const std::size_t max_frames_;
+};
+
+using PushBinding = PassiveBinding<Capture, PushSource>;
+using PullBinding = PassiveBinding<Playback, PullSink>;
+
+template <class Binding, class Byte>
+std::size_t transfer_pcm(AudioCenter &center, NodeId node, Byte *data, std::size_t frames) noexcept
+{
+    if (!data || !frames)
+        return 0;
+    const auto binding = CenterAccess::find_transfer_binding(center, node);
+    if (auto *endpoint = dynamic_cast<Binding *>(binding.get()))
+        return endpoint->transfer_pcm(data, frames);
+    return 0;
+}
+
+template <class Endpoint>
+NodeId add_pcm_endpoint(GraphService &graph, PortSpec spec, std::chrono::microseconds io_period,
+                        std::shared_ptr<NodeBinding> binding)
+{
+    // The binding validates bandwidth. Reject sub-frame periods before allocating the queue.
+    constexpr auto micros_per_second = 1000000u;
+    const auto rate = static_cast<std::uint32_t>(spec.bandwidth);
+    const std::chrono::microseconds min_period{(micros_per_second + rate - 1) / rate};
+    if (io_period < min_period)
+        throw Error(RetCode::EPARAM);
+    auto endpoint = std::make_unique<Endpoint>(spec.bandwidth, spec.channels, io_period);
+    return graph.add_endpoint(std::move(endpoint), std::move(binding));
+}
+
+} // namespace
+
+NodeId create_idev(AudioCenter &center, const DevConfig &config, DevFlags flags)
+{
+    return CenterAccess::sync(center, [&] {
+        return CenterAccess::devices(center).create_idev(CenterAccess::graph(center), config, flags);
+    });
+}
+
+NodeId create_odev(AudioCenter &center, const DevConfig &config, DevFlags flags)
+{
+    return CenterAccess::sync(center, [&] {
+        return CenterAccess::devices(center).create_odev(CenterAccess::graph(center), config, flags);
+    });
+}
+
+void set_device_callback(AudioCenter &center, DeviceNotifyCallback callback, void *user_data)
+{
+    CenterAccess::sync(center, [&] { CenterAccess::devices(center).set_callback(callback, user_data); });
+}
+
+NodeId create_player(AudioCenter &center, BandWidth bandwidth, std::size_t channels, std::size_t voices,
+                     std::chrono::microseconds io_period)
+{
+    return CenterAccess::sync(center, [&] {
+        return CenterAccess::player(center).create_player(CenterAccess::graph(center), bandwidth, channels, voices,
+                                                          io_period);
+    });
+}
+
+void play(AudioCenter &center, const std::string &path, int repeat, bool high_priority, float gain)
+{
+    CenterAccess::sync(center, [&] { CenterAccess::player(center).play(path, repeat, high_priority, gain); });
+}
+
+void stop_play(AudioCenter &center, const std::string &path)
+{
+    CenterAccess::sync(center, [&] { CenterAccess::player(center).stop_play(path); });
+}
+
+void stop_play(AudioCenter &center)
+{
+    CenterAccess::sync(center, [&] { CenterAccess::player(center).stop_play(); });
+}
+
+void set_player_gain(AudioCenter &center, float gain)
+{
+    CenterAccess::sync(center, [&] { CenterAccess::player(center).set_gain(gain); });
+}
+
+NodeId create_iwav(AudioCenter &center, const std::string &path, int repeat)
+{
+    return CenterAccess::sync(center, [&] {
+        if (path.find('\0') != std::string::npos)
+            throw Error(RetCode::EPARAM);
+        using Binding = ActiveBinding<Capture, WavCapture>;
+        auto binding = std::make_shared<Binding>(path, repeat);
+        const auto spec = binding->driver.probe().value_or_throw();
+        auto endpoint = std::make_unique<Capture>(spec.bandwidth, spec.channels, wav_io_period);
+        return CenterAccess::graph(center).add_endpoint(std::move(endpoint), std::move(binding));
+    });
+}
+
+NodeId create_owav(AudioCenter &center, const std::string &path, PortSpec spec, std::chrono::seconds segment_duration)
+{
+    return CenterAccess::sync(center, [&] {
+        if (path.find('\0') != std::string::npos)
+            throw Error(RetCode::EPARAM);
+        throw_if_error(WavFile::max_write_frames(spec).ret_code());
+        auto endpoint = std::make_unique<Playback>(spec.bandwidth, spec.channels, wav_io_period);
+        auto binding = std::make_shared<ActiveBinding<Playback, WavPlayback>>(path, spec.format, segment_duration,
+                                                                             WavFile::WriteMode::Exclusive);
+        return CenterAccess::graph(center).add_endpoint(std::move(endpoint), std::move(binding));
+    });
+}
+
+NodeId create_icallback(AudioCenter &center, PortSpec spec, AudioCallback callback, void *user_data,
+                        std::chrono::microseconds io_period)
+{
+    return CenterAccess::sync(center, [&] {
+        if (!callback)
+            throw Error(RetCode::EPARAM);
+        const auto transfer = [callback, user_data](OBBlock block) noexcept {
+            callback(nullptr, block.byte_view().data(), block.frames(), block.spec(), user_data);
+        };
+        auto binding = std::make_shared<ActiveBinding<Capture, UsrCapture>>(spec, transfer);
+        return add_pcm_endpoint<Capture>(CenterAccess::graph(center), spec, io_period, std::move(binding));
+    });
+}
+
+NodeId create_ocallback(AudioCenter &center, PortSpec spec, AudioCallback callback, void *user_data,
+                        std::chrono::microseconds io_period)
+{
+    return CenterAccess::sync(center, [&] {
+        if (!callback)
+            throw Error(RetCode::EPARAM);
+        const auto transfer = [callback, user_data](IBBlock block) noexcept {
+            callback(block.byte_view().data(), nullptr, block.frames(), block.spec(), user_data);
+        };
+        auto binding = std::make_shared<ActiveBinding<Playback, UsrPlayback>>(spec, transfer);
+        return add_pcm_endpoint<Playback>(CenterAccess::graph(center), spec, io_period, std::move(binding));
+    });
+}
+
+NodeId create_ipush(AudioCenter &center, PortSpec spec, std::chrono::microseconds io_period)
+{
+    return CenterAccess::sync(center, [&] {
+        auto binding = std::make_shared<PushBinding>(spec);
+        return add_pcm_endpoint<Capture>(CenterAccess::graph(center), spec, io_period, std::move(binding));
+    });
+}
+
+NodeId create_opull(AudioCenter &center, PortSpec spec, std::chrono::microseconds io_period)
+{
+    return CenterAccess::sync(center, [&] {
+        auto binding = std::make_shared<PullBinding>(spec);
+        return add_pcm_endpoint<Playback>(CenterAccess::graph(center), spec, io_period, std::move(binding));
+    });
+}
+
+std::size_t push(AudioCenter &center, NodeId node, const void *data, std::size_t frames) noexcept
+{
+    return transfer_pcm<PushBinding>(center, node, static_cast<const std::uint8_t *>(data), frames);
+}
+
+std::size_t pull(AudioCenter &center, NodeId node, void *data, std::size_t frames) noexcept
+{
+    return transfer_pcm<PullBinding>(center, node, static_cast<std::uint8_t *>(data), frames);
+}
+
+NodeId create_mixer(AudioCenter &center, BandWidth bandwidth, std::size_t channels, std::size_t inputs)
+{
+    return CenterAccess::sync(center, [&] {
+        return CenterAccess::graph(center).add_node(std::make_unique<Mixer>(bandwidth, channels, inputs));
+    });
+}
+
+NodeId create_matrix(AudioCenter &center, BandWidth bandwidth, const ChannelMap &map, float gain)
+{
+    return CenterAccess::sync(center, [&] {
+        const auto &coefficients = map.coefficients();
+        return CenterAccess::graph(center).add_node(std::make_unique<Matrix>(
+            bandwidth, map.input_channels(), map.output_channels(),
+            View<const float>{coefficients.data(), coefficients.size()}, gain));
+    });
+}
+
+NodeId create_convert(AudioCenter &center, PortSpec input, PortSpec output)
+{
+    return CenterAccess::sync(center, [&] {
+        return CenterAccess::graph(center).add_node(std::make_unique<Convert>(input, output));
+    });
+}
+
+void set_gain(AudioCenter &center, NodeId matrix, float gain)
+{
+    CenterAccess::sync(center, [&] { CenterAccess::graph(center).node<Matrix>(matrix).set_gain(gain); });
+}
+
+void set_muted(AudioCenter &center, NodeId mixer_port, bool muted)
+{
+    CenterAccess::sync(center, [&] {
+        CenterAccess::graph(center).node<Mixer>(mixer_port.base()).set_muted(mixer_port.port(), muted);
+    });
+}
+
+void set_high_priority(AudioCenter &center, NodeId mixer_port, bool high)
+{
+    CenterAccess::sync(center, [&] {
+        CenterAccess::graph(center).node<Mixer>(mixer_port.base()).set_high_priority(mixer_port.port(), high);
+    });
+}
+
+} // namespace aereborn
+
+===== app/center_access.h =====
+#ifndef AEREBORN_APP_CENTER_ACCESS_H
+#define AEREBORN_APP_CENTER_ACCESS_H
+
+#include "audio_center.h"
+#include "core/command_queue.h"
+#include "graph_service.h"
+#include <cassert>
+#include <memory>
+#include <utility>
+
+namespace aereborn
+{
+
+class DeviceService;
+class PlayerService;
+
+struct AudioCenter::State
+{
+    explicit State(BlockPeriod period);
+    ~State() noexcept;
+
+    CommandQueue commands_;
+    std::unique_ptr<GraphService> graph_;
+    std::unique_ptr<DeviceService> devices_;
+    std::unique_ptr<PlayerService> player_;
+};
+
+/// @brief Give library plugins and tests access to AudioCenter's internal services.
+struct CenterAccess
+{
+    /// @brief Execute fn synchronously on the control thread.
+    template <class Fn>
+    static auto sync(const AudioCenter &center, Fn &&fn) -> decltype(fn())
+    {
+        return center.state_->commands_.sync(std::forward<Fn>(fn));
+    }
+
+    /// @brief Borrow the graph service on the control thread.
+    static GraphService &graph(AudioCenter &center) noexcept
+    {
+        assert(center.state_->commands_.on_thread());
+        return *center.state_->graph_;
+    }
+
+    /// @brief Borrow the device service on the control thread.
+    static DeviceService &devices(AudioCenter &center) noexcept
+    {
+        assert(center.state_->commands_.on_thread());
+        return *center.state_->devices_;
+    }
+
+    /// @brief Borrow the player service on the control thread.
+    static PlayerService &player(AudioCenter &center) noexcept
+    {
+        assert(center.state_->commands_.on_thread());
+        return *center.state_->player_;
+    }
+
+    /// @brief Retain a caller-driven transfer binding from any application thread.
+    static std::shared_ptr<NodeBinding> find_transfer_binding(AudioCenter &center, NodeId node) noexcept
+    {
+        return center.state_->graph_->find_transfer_binding(node);
+    }
+};
+
+} // namespace aereborn
+
+#endif // AEREBORN_APP_CENTER_ACCESS_H
+
+===== app/channel_map.cpp =====
+#include "audio_plugins.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace aereborn
+{
+namespace
+{
+
+std::size_t coefficient_count(std::size_t inputs, std::size_t outputs, std::size_t capacity)
+{
+    if (!inputs || !outputs)
+        throw Error(RetCode::EPARAM);
+    if (outputs > capacity / inputs)
+        throw Error(RetCode::TOOLARGE);
+    return inputs * outputs;
+}
+
+} // namespace
+
+ChannelMap::ChannelMap(std::size_t input_channels, std::size_t output_channels)
+    : input_channels_(input_channels), output_channels_(output_channels)
+{
+    coefficients_.resize(coefficient_count(input_channels, output_channels, coefficients_.max_size()));
+}
+
+ChannelMap::ChannelMap(std::size_t inputs, std::size_t outputs, const float *coefficients, std::size_t count)
+    : input_channels_(inputs), output_channels_(outputs)
+{
+    if (count != coefficient_count(inputs, outputs, coefficients_.max_size()) ||
+        !std::all_of(coefficients, coefficients + count, [](float weight) { return std::isfinite(weight); }))
+        throw Error(RetCode::EPARAM);
+    coefficients_.assign(coefficients, coefficients + count);
+}
+
+ChannelMap &ChannelMap::operator=(const ChannelMap &other)
+{
+    if (other.coefficients_.size() > coefficients_.capacity())
+    {
+        auto coefficients = other.coefficients_;
+        coefficients_.swap(coefficients);
+    }
+    else
+        coefficients_ = other.coefficients_;
+    input_channels_ = other.input_channels_;
+    output_channels_ = other.output_channels_;
+    return *this;
+}
+
+ChannelMap ChannelMap::identity(std::size_t channels)
+{
+    ChannelMap map(channels, channels);
+    for (std::size_t channel = 0; channel < channels; ++channel)
+        map.coefficients_[channel * channels + channel] = 1.0f;
+    return map;
+}
+
+ChannelMap ChannelMap::select(std::size_t input_channels, const std::vector<std::size_t> &sources)
+{
+    return select(input_channels, sources.data(), sources.size());
+}
+
+ChannelMap ChannelMap::select(std::size_t input_channels, std::initializer_list<std::size_t> sources)
+{
+    return select(input_channels, sources.begin(), sources.size());
+}
+
+ChannelMap ChannelMap::select(std::size_t input_channels, const std::size_t *sources, std::size_t count)
+{
+    for (std::size_t output = 0; output < count; ++output)
+        if (sources[output] >= input_channels)
+            throw Error(RetCode::EPARAM);
+
+    ChannelMap map(input_channels, count);
+    for (std::size_t output = 0; output < count; ++output)
+        map.coefficients_[output * input_channels + sources[output]] = 1.0f;
+    return map;
+}
+
+ChannelMap ChannelMap::slice(std::size_t input_channels, std::size_t first, std::size_t count)
+{
+    if (first > input_channels || count > input_channels - first)
+        throw Error(RetCode::EPARAM);
+
+    ChannelMap map(input_channels, count);
+    for (std::size_t output = 0; output < count; ++output)
+        map.coefficients_[output * input_channels + first + output] = 1.0f;
+    return map;
+}
+
+ChannelMap ChannelMap::to_mono(std::size_t input_channels)
+{
+    ChannelMap map(input_channels, 1);
+    std::fill(map.coefficients_.begin(), map.coefficients_.end(), 1.0f / static_cast<float>(input_channels));
+    return map;
+}
+
+ChannelMap ChannelMap::from_mono(std::size_t output_channels)
+{
+    ChannelMap map(1, output_channels);
+    std::fill(map.coefficients_.begin(), map.coefficients_.end(), 1.0f);
+    return map;
+}
+
+ChannelMap ChannelMap::dense(std::size_t input_channels, std::size_t output_channels,
+                             const std::vector<float> &coefficients)
+{
+    return {input_channels, output_channels, coefficients.data(), coefficients.size()};
+}
+
+ChannelMap ChannelMap::dense(std::size_t input_channels, std::size_t output_channels,
+                             std::initializer_list<float> coefficients)
+{
+    return {input_channels, output_channels, coefficients.begin(), coefficients.size()};
+}
+
+ChannelMap &ChannelMap::route(std::size_t from, std::size_t to, float weight)
+{
+    if (from >= input_channels_ || !std::isfinite(weight))
+        throw Error(RetCode::EPARAM);
+    output_row(to)[from] = weight;
+    return *this;
+}
+
+ChannelMap &ChannelMap::mix(const std::vector<std::size_t> &from, std::size_t to, float gain)
+{
+    return mix(from.data(), from.size(), to, gain);
+}
+
+ChannelMap &ChannelMap::mix(std::initializer_list<std::size_t> from, std::size_t to, float gain)
+{
+    return mix(from.begin(), from.size(), to, gain);
+}
+
+ChannelMap &ChannelMap::mix(const std::size_t *from, std::size_t count, std::size_t to, float gain)
+{
+    auto *row = output_row(to);
+    if (!count || count > input_channels_ || !std::isfinite(gain))
+        throw Error(RetCode::EPARAM);
+    for (std::size_t i = 0; i < count; ++i)
+        if (from[i] >= input_channels_ || std::find(from, from + i, from[i]) != from + i)
+            throw Error(RetCode::EPARAM);
+
+    const auto weight = gain / static_cast<float>(count);
+    std::fill_n(row, input_channels_, 0.0f);
+    for (std::size_t i = 0; i < count; ++i)
+        row[from[i]] = weight;
+    return *this;
+}
+
+ChannelMap &ChannelMap::scale_output(std::size_t to, float factor)
+{
+    auto *row = output_row(to);
+    const auto end = row + input_channels_;
+    if (!std::isfinite(factor) ||
+        !std::all_of(row, end, [factor](float weight) { return std::isfinite(weight * factor); }))
+        throw Error(RetCode::EPARAM);
+    for (auto *weight = row; weight != end; ++weight)
+        *weight *= factor;
+    return *this;
+}
+
+float ChannelMap::weight(std::size_t from, std::size_t to) const noexcept
+{
+    if (from >= input_channels_ || to >= output_channels_ || coefficients_.size() != input_channels_ * output_channels_)
+        return 0.0f;
+    return coefficients_[to * input_channels_ + from];
+}
+
+float *ChannelMap::output_row(std::size_t to)
+{
+    if (to >= output_channels_ || coefficients_.size() != input_channels_ * output_channels_)
+        throw Error(RetCode::EPARAM);
+    return coefficients_.data() + to * input_channels_;
+}
+
+} // namespace aereborn
+
+===== app/device_monitor.cpp =====
+#include "device_monitor.h"
+#include "core/audio_message.h"
+#include "core/command_queue.h"
+#include <cstdint>
+#include <memory>
+#include <utility>
+
+#if AEREBORN_OS_LINUX
+#include <unistd.h>
+#include <cerrno>
+#if defined(AEREBORN_HAS_UDEV)
+#include "backend/alsa_backend.h"
+#include <libudev.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <algorithm>
+#include <cstring>
+#include <map>
+#endif
+#elif AEREBORN_OS_WINDOWS
+#include "backend/wasapi_backend.h"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <initguid.h>
+#include <cfgmgr32.h>
+#include <mmdeviceapi.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include <propidl.h>
+#include <propsys.h>
+#include <atomic>
+#include <cwchar>
+#include <future>
+#include <mutex>
+#endif
+
+namespace aereborn
+{
+
+struct DeviceMonitor::Events
+{
+    Events(CommandQueue &commands, EventSink sink) : commands(commands), sink(std::move(sink)) {}
+
+    ~Events()
+    {
+#if defined(AEREBORN_HAS_UDEV)
+        for (const auto &entry : pending)
+            commands.cancel(entry.second.timer);
+#endif
+    }
+
+    void receive(RawDeviceEvent event) noexcept
+    {
+#if AEREBORN_OS_WINDOWS
+        if (event.action == RawDeviceAction::Added && !classify_added(event))
+            return;
+#elif defined(AEREBORN_HAS_UDEV)
+        if (event.action == RawDeviceAction::Added || event.action == RawDeviceAction::Changed)
+        {
+            debounce(std::move(event));
+            return;
+        }
+        if (event.action == RawDeviceAction::Removed)
+        {
+            const auto entry = pending.find(event.device_id);
+            if (entry != pending.end())
+            {
+                commands.cancel(entry->second.timer);
+                pending.erase(entry);
+            }
+        }
+#endif
+        deliver(std::move(event));
+    }
+
+    void deliver(RawDeviceEvent &&event) noexcept
+    {
+        AUDIO_INFO_PRINT("action=%u dir=%u usb=%d device_id=\"%s\"", static_cast<unsigned>(event.action),
+                         static_cast<unsigned>(event.direction), event.is_usb, event.device_id.c_str());
+        sink(std::move(event));
+    }
+
+    CommandQueue &commands;
+    EventSink sink;
+
+#if AEREBORN_OS_WINDOWS
+    static bool classify_added(RawDeviceEvent &event) noexcept;
+#elif defined(AEREBORN_HAS_UDEV)
+    struct Arrival
+    {
+        CommandQueue::TimerId timer = 0;
+        RawDeviceAction action;
+    };
+
+    void debounce(RawDeviceEvent event) noexcept
+    try
+    {
+        const auto entry = pending.emplace(event.device_id, Arrival{0, event.action}).first;
+        if (entry->second.action == RawDeviceAction::Added)
+            event.action = RawDeviceAction::Added;
+        const auto action = event.action;
+        auto rollback = make_scope_exit([&]() noexcept {
+            if (!entry->second.timer)
+                pending.erase(entry);
+        });
+        // These timers and their cancellation run on the same control thread.
+        const auto timer = commands.post_after(
+            std::chrono::milliseconds(200), [this, event = std::move(event)]() mutable noexcept {
+                arrive(std::move(event));
+            });
+        if (timer)
+        {
+            commands.cancel(entry->second.timer);
+            entry->second = {timer, action};
+            rollback.dismiss();
+        }
+    }
+    catch (...)
+    {
+        // Keep a previous debounce timer if its replacement could not be scheduled.
+    }
+
+    void arrive(RawDeviceEvent event) noexcept
+    {
+        pending.erase(event.device_id);
+        const auto directions = AlsaBackend::probe_directions(event.device_id);
+        if (!directions.capture && !directions.playback)
+            return;
+        if (!directions.capture)
+            event.direction = RawDeviceDirection::Playback;
+        else if (!directions.playback)
+            event.direction = RawDeviceDirection::Capture;
+        deliver(std::move(event));
+    }
+
+    std::map<std::string, Arrival> pending;
+#endif
+};
+
+bool DeviceMonitor::start(CommandQueue &commands, EventSink sink)
+{
+    auto events = std::make_shared<Events>(commands, std::move(sink));
+    if (!subscribe([&commands, owner = std::weak_ptr<Events>(events)](RawDeviceEvent event) {
+            commands.post([owner, event = std::move(event)]() mutable noexcept {
+                if (const auto events = owner.lock())
+                    events->receive(std::move(event));
+            });
+        }))
+    {
+        AUDIO_ERROR_PRINT("device monitor subscription unavailable");
+        return false;
+    }
+    events_ = std::move(events);
+    AUDIO_INFO_PRINT("device monitor started");
+    return true;
+}
+
+DeviceMonitor::~DeviceMonitor()
+{
+    stop_subscription();
+    if (events_)
+        AUDIO_INFO_PRINT("device monitor stopped");
+}
+
+#if AEREBORN_OS_LINUX
+#if defined(AEREBORN_HAS_UDEV)
+namespace
+{
+
+template <class T, T *(*Release)(T *)> struct UdevDeleter
+{
+    void operator()(T *value) const noexcept { Release(value); }
+};
+
+template <class T, T *(*Release)(T *)>
+using UdevPtr = std::unique_ptr<T, UdevDeleter<T, Release>>;
+
+bool is_sound_card(udev_device *device) noexcept
+{
+    const auto *name = udev_device_get_sysname(device);
+    if (!name || std::strncmp(name, "card", 4) != 0)
+        return false;
+    const auto *number = name + 4;
+    return *number && std::all_of(number, number + std::strlen(number), [](char ch) {
+        return ch >= '0' && ch <= '9';
+    });
+}
+
+using CardIds = std::map<std::string, std::string>;
+
+const std::string *remember_card(CardIds &cards, udev_device *device, const char *path)
+{
+    const auto *card = udev_device_get_sysattr_value(device, "id");
+    if (!card || !*card)
+        return nullptr;
+    auto id = std::string("hw:CARD=") + card + ",DEV=0";
+    auto &cached = cards[path];
+    cached = std::move(id);
+    return &cached;
+}
+
+void seed_cards(udev *context, CardIds &cards)
+{
+    UdevPtr<udev_enumerate, udev_enumerate_unref> list(udev_enumerate_new(context));
+    if (!list || udev_enumerate_add_match_subsystem(list.get(), "sound") < 0 ||
+        udev_enumerate_scan_devices(list.get()) < 0)
+        return;
+
+    udev_list_entry *entry;
+    udev_list_entry_foreach(entry, udev_enumerate_get_list_entry(list.get()))
+    {
+        UdevPtr<udev_device, udev_device_unref> device(
+            udev_device_new_from_syspath(context, udev_list_entry_get_name(entry)));
+        if (device && is_sound_card(device.get()))
+            if (const auto *path = udev_device_get_devpath(device.get()))
+                remember_card(cards, device.get(), path);
+    }
+}
+
+void receive_card(udev_monitor *monitor, CardIds &cards, const DeviceMonitor::EventSink &sink)
+{
+    UdevPtr<udev_device, udev_device_unref> device(udev_monitor_receive_device(monitor));
+    if (!device || !is_sound_card(device.get()))
+        return;
+    const auto *action = udev_device_get_action(device.get());
+    const auto *path = udev_device_get_devpath(device.get());
+    if (!action || !path)
+        return;
+
+    if (std::strcmp(action, "remove") == 0)
+    {
+        const auto card = cards.find(path);
+        if (card == cards.end())
+            return;
+        auto id = std::move(card->second);
+        cards.erase(card);
+        sink({RawDeviceAction::Removed, RawDeviceDirection::Any, std::move(id)});
+    }
+    else
+    {
+        const auto added = std::strcmp(action, "add") == 0;
+        if (!added && std::strcmp(action, "change") != 0)
+            return;
+        const auto update = added || cards.find(path) == cards.end() ? RawDeviceAction::Added : RawDeviceAction::Changed;
+        if (const auto *id = remember_card(cards, device.get(), path))
+        {
+            const auto usb = udev_device_get_parent_with_subsystem_devtype(device.get(), "usb", "usb_device");
+            sink({update, RawDeviceDirection::Any, *id, usb != nullptr});
+        }
+    }
+}
+
+void listen_for_cards(udev_monitor *monitor, CardIds &cards, int monitor_fd, int wake_fd,
+                      const DeviceMonitor::EventSink &sink) noexcept
+{
+    pollfd fds[] = {{wake_fd, POLLIN, 0}, {monitor_fd, POLLIN, 0}};
+    for (;;)
+    {
+        if (::poll(fds, 2, -1) < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (fds[0].revents || (fds[1].revents & (POLLHUP | POLLNVAL)))
+            break;
+        try
+        {
+            receive_card(monitor, cards, sink);
+        }
+        catch (...)
+        {
+            // An event may be dropped if its data or command cannot be allocated.
+        }
+    }
+}
+
+} // namespace
+
+bool DeviceMonitor::subscribe(EventSink sink)
+{
+    // The monitor borrows its context. Keep both alive on the listener thread.
+    struct Subscription
+    {
+        UdevPtr<udev, udev_unref> context{udev_new()};
+        UdevPtr<udev_monitor, udev_monitor_unref> monitor;
+    } subscription;
+    if (!subscription.context)
+        return false;
+    auto &monitor = subscription.monitor;
+    monitor.reset(udev_monitor_new_from_netlink(subscription.context.get(), "udev"));
+    if (!monitor || udev_monitor_filter_add_match_subsystem_devtype(monitor.get(), "sound", nullptr) < 0 ||
+        udev_monitor_enable_receiving(monitor.get()) < 0)
+        return false;
+
+    const auto monitor_fd = udev_monitor_get_fd(monitor.get());
+    if (monitor_fd < 0)
+        return false;
+    CardIds cards;
+    seed_cards(subscription.context.get(), cards);
+    wake_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (wake_fd_ < 0)
+        return false;
+
+    worker_ = std::thread([subscription = std::move(subscription), cards = std::move(cards), sink = std::move(sink),
+                           monitor_fd, wake_fd = wake_fd_]() mutable {
+        listen_for_cards(subscription.monitor.get(), cards, monitor_fd, wake_fd, sink);
+    });
+    return true;
+}
+#else
+bool DeviceMonitor::subscribe(EventSink) { return false; }
+#endif
+
+void DeviceMonitor::stop_subscription() noexcept
+{
+    if (worker_.joinable())
+    {
+        const std::uint64_t wake = 1;
+        while (::write(wake_fd_, &wake, sizeof(wake)) < 0 && errno == EINTR)
+        {
+        }
+        worker_.join();
+    }
+    if (wake_fd_ >= 0)
+        ::close(wake_fd_);
+}
+
+#elif AEREBORN_OS_WINDOWS
+namespace
+{
+
+struct ComApartment
+{
+    explicit ComApartment(DWORD mode) noexcept : result(CoInitializeEx(nullptr, mode)) {}
+    ~ComApartment() { if (SUCCEEDED(result)) CoUninitialize(); }
+    const HRESULT result;
+};
+
+struct ReleaseInterface
+{
+    void operator()(IUnknown *value) const noexcept { value->Release(); }
+};
+
+template <class T> using Interface = std::unique_ptr<T, ReleaseInterface>;
+
+struct PropertyValue
+{
+    PROPVARIANT value{};
+    ~PropertyValue() { PropVariantClear(&value); }
+};
+
+std::wstring utf16(const std::string &name)
+{
+    const auto size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.c_str(), -1, nullptr, 0);
+    if (size <= 1)
+        return {};
+    std::wstring result(static_cast<std::size_t>(size), L'\0');
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.c_str(), -1, &result[0], size))
+        return {};
+    result.pop_back();
+    return result;
+}
+
+Interface<IMMDeviceEnumerator> make_enumerator()
+{
+    IMMDeviceEnumerator *enumerator = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))))
+        return {};
+    return Interface<IMMDeviceEnumerator>(enumerator);
+}
+
+RawDeviceDirection direction_of(EDataFlow flow) noexcept
+{
+    if (flow == eCapture)
+        return RawDeviceDirection::Capture;
+    if (flow == eRender)
+        return RawDeviceDirection::Playback;
+    return RawDeviceDirection::Any;
+}
+
+bool is_usb_audio(IMMDevice &device)
+{
+    IPropertyStore *store = nullptr;
+    if (FAILED(device.OpenPropertyStore(STGM_READ, &store)))
+        return false;
+    const Interface<IPropertyStore> properties(store);
+    PropertyValue instance;
+    if (FAILED(properties->GetValue(PKEY_Device_InstanceId, &instance.value)) ||
+        instance.value.vt != VT_LPWSTR || !instance.value.pwszVal)
+        return false;
+
+    DEVINST node;
+    if (CM_Locate_DevNodeW(&node, instance.value.pwszVal, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS)
+        return false;
+    for (unsigned depth = 0; depth < 32; ++depth)
+    {
+        wchar_t id[MAX_DEVICE_ID_LEN];
+        if (CM_Get_Device_IDW(node, id, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS)
+            return false;
+        if (_wcsnicmp(id, L"USB\\", 4) == 0)
+            return true;
+        // A USB Bluetooth adapter may be an ancestor of a Bluetooth audio endpoint.
+        if (_wcsnicmp(id, L"BTH", 3) == 0 || _wcsnicmp(id, L"HDAUDIO\\", 8) == 0)
+            return false;
+        DEVINST parent;
+        if (CM_Get_Parent(&parent, node, 0) != CR_SUCCESS)
+            return false;
+        node = parent;
+    }
+    return false;
+}
+
+class NotificationClient final : public IMMNotificationClient
+{
+  public:
+    explicit NotificationClient(DeviceMonitor::EventSink sink) : sink_(std::move(sink)) {}
+
+    void disable() noexcept
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        sink_ = {};
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) noexcept override
+    {
+        if (!out)
+            return E_POINTER;
+        *out = nullptr;
+        if (iid != __uuidof(IUnknown) && iid != __uuidof(IMMNotificationClient))
+            return E_NOINTERFACE;
+        *out = static_cast<IMMNotificationClient *>(this);
+        AddRef();
+        return S_OK;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() noexcept override
+    {
+        const auto refs = --refs_;
+        if (!refs)
+            delete this;
+        return refs;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR id) noexcept override
+    {
+        return emit(id, RawDeviceAction::Added);
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR id) noexcept override
+    {
+        return emit(id, RawDeviceAction::Removed);
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR id, DWORD state) noexcept override
+    {
+        if (state == DEVICE_STATE_ACTIVE)
+            return OnDeviceAdded(id);
+        if (state & (DEVICE_STATE_DISABLED | DEVICE_STATE_NOTPRESENT | DEVICE_STATE_UNPLUGGED))
+            return OnDeviceRemoved(id);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR id) noexcept override
+    {
+        const auto direction = direction_of(flow);
+        if (role == eConsole && direction != RawDeviceDirection::Any)
+            return emit(id, RawDeviceAction::DefaultChanged, direction);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) noexcept override { return S_OK; }
+
+  private:
+    HRESULT emit(LPCWSTR id, RawDeviceAction action, RawDeviceDirection direction = RawDeviceDirection::Any) noexcept
+    {
+        try
+        {
+            auto name = WasapiBackend::utf8_id(id);
+            if (!name.empty())
+            {
+                const std::lock_guard<std::mutex> lock(mutex_);
+                if (sink_)
+                    sink_({action, direction, std::move(name)});
+            }
+        }
+        catch (...)
+        {
+            return E_OUTOFMEMORY;
+        }
+        return S_OK;
+    }
+
+    std::mutex mutex_;
+    DeviceMonitor::EventSink sink_;
+    std::atomic<ULONG> refs_{1};
+};
+
+} // namespace
+
+void DeviceMonitor::stop_subscription() noexcept
+{
+    if (worker_.joinable())
+    {
+        SetEvent(wake_event_);
+        worker_.join();
+    }
+    if (wake_event_)
+        CloseHandle(wake_event_);
+}
+
+bool DeviceMonitor::subscribe(EventSink sink)
+{
+    wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!wake_event_)
+        return false;
+
+    Interface<NotificationClient> client(new NotificationClient(std::move(sink)));
+    std::promise<bool> ready;
+    auto result = ready.get_future();
+    worker_ = std::thread([client = std::move(client), ready = std::move(ready), wake_event = wake_event_]() mutable {
+        const ComApartment apartment(COINIT_MULTITHREADED);
+        const auto enumerator = SUCCEEDED(apartment.result) ? make_enumerator() : Interface<IMMDeviceEnumerator>{};
+        if (!enumerator || FAILED(enumerator->RegisterEndpointNotificationCallback(client.get())))
+        {
+            ready.set_value(false);
+            return;
+        }
+
+        // Keep the client alive until it is unregistered on this COM thread.
+        ready.set_value(true);
+        WaitForSingleObject(wake_event, INFINITE);
+        client->disable();
+        enumerator->UnregisterEndpointNotificationCallback(client.get());
+    });
+    if (result.get())
+        return true;
+    worker_.join();
+    CloseHandle(wake_event_);
+    wake_event_ = nullptr;
+    return false;
+}
+
+bool DeviceMonitor::Events::classify_added(RawDeviceEvent &event) noexcept
+try
+{
+    const ComApartment apartment(COINIT_APARTMENTTHREADED);
+    if (FAILED(apartment.result) && apartment.result != RPC_E_CHANGED_MODE)
+        return false;
+    const auto enumerator = make_enumerator();
+    const auto id = utf16(event.device_id);
+    IMMDevice *raw = nullptr;
+    if (!enumerator || id.empty() || FAILED(enumerator->GetDevice(id.c_str(), &raw)))
+        return false;
+    const Interface<IMMDevice> device(raw);
+    DWORD state = 0;
+    if (FAILED(device->GetState(&state)) || state != DEVICE_STATE_ACTIVE)
+        return false;
+
+    IMMEndpoint *endpoint_ptr = nullptr;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&endpoint_ptr))))
+        return false;
+    const Interface<IMMEndpoint> endpoint(endpoint_ptr);
+    EDataFlow direction;
+    if (FAILED(endpoint->GetDataFlow(&direction)))
+        return false;
+    event.direction = direction_of(direction);
+    if (event.direction == RawDeviceDirection::Any)
+        return false;
+    event.is_usb = is_usb_audio(*device);
+    return true;
+}
+catch (...)
+{
+    return false;
+}
+#else
+
+bool DeviceMonitor::subscribe(EventSink) { return false; }
+void DeviceMonitor::stop_subscription() noexcept {}
+
+#endif
+
+} // namespace aereborn
+
+===== app/device_monitor.h =====
+#ifndef AEREBORN_APP_DEVICE_MONITOR_H
+#define AEREBORN_APP_DEVICE_MONITOR_H
+
+#include "core/platform.h"
+#include <functional>
+#include <memory>
+#include <string>
+#if AEREBORN_OS_LINUX || AEREBORN_OS_WINDOWS
+#include <thread>
+#endif
+
+namespace aereborn
+{
+
+class CommandQueue;
+
+enum class RawDeviceAction { Added, Changed, Removed, DefaultChanged };
+enum class RawDeviceDirection { Any, Capture, Playback };
+
+struct RawDeviceEvent
+{
+    RawDeviceAction action;
+    RawDeviceDirection direction = RawDeviceDirection::Any;
+    std::string device_id;
+    bool is_usb = false; // Set for USB arrivals only.
+};
+
+/// @brief Normalize system audio device events and deliver them on the control thread.
+/// @note Start and destroy on that same control thread.
+class DeviceMonitor
+{
+  public:
+    ~DeviceMonitor();
+
+    using EventSink = std::function<void(RawDeviceEvent)>;
+
+    /// @brief Start listening. Return false if the OS monitor is unavailable.
+    /// @pre Call at most once on the owning thread.
+    bool start(CommandQueue &commands, EventSink sink);
+
+  private:
+    struct Events;
+    bool subscribe(EventSink sink);
+    void stop_subscription() noexcept;
+
+    std::shared_ptr<Events> events_;
+#if AEREBORN_OS_LINUX
+    int wake_fd_ = -1;
+#elif AEREBORN_OS_WINDOWS
+    void *wake_event_ = nullptr;
+#endif
+#if AEREBORN_OS_LINUX || AEREBORN_OS_WINDOWS
+    std::thread worker_;
+#endif
+};
+
+} // namespace aereborn
+
+#endif // AEREBORN_APP_DEVICE_MONITOR_H
+
+===== app/device_service.cpp =====
+#include "device_service.h"
+#include "backend/backend.h"
+#include "core/audio_message.h"
+#include "core/platform.h"
+#include "device_monitor.h"
+#include "diag/graph_diagnostics.h"
+#include "graph_service.h"
+#include "plugins/endpoint.h"
+#if defined(AEREBORN_HAS_ALSA)
+#include "backend/alsa_backend.h"
+#elif AEREBORN_OS_WINDOWS
+#include "backend/wasapi_backend.h"
+#endif
+#include <algorithm>
+#include <cassert>
+#include <new>
+#include <type_traits>
+#include <utility>
+
+namespace aereborn
+{
+namespace
+{
+
+constexpr auto recovery_flags = DevFlags::RECOVERSOFT | DevFlags::RECOVERHARD;
+constexpr auto managed_flags = recovery_flags | DevFlags::HOTPLUG;
+constexpr auto no_deadline = CommandQueue::Clock::time_point::max();
+
+#if defined(AEREBORN_HAS_ALSA) || AEREBORN_OS_WINDOWS
+std::unique_ptr<ActiveBackend> make_driver(void *, const std::string &name, const DevConfig &config, DevFlags flags)
+{
+    const auto fail_on_timeout = (flags & (DevFlags::RECOVERSOFT | DevFlags::HOTPLUG)) == DevFlags::NONE;
+#if defined(AEREBORN_HAS_ALSA)
+    return std::make_unique<AlsaBackend>(name, config.device, !has_flag(flags, DevFlags::MEMCPY), fail_on_timeout);
+#else
+    (void)config;
+    return std::make_unique<WasapiBackend>(name, fail_on_timeout);
+#endif
+}
+#else
+constexpr DeviceService::DriverFactory make_driver = nullptr;
+#endif
+
+bool device_unavailable(RetCode code) noexcept
+{
+    return code == RetCode::DEVLOST || code == RetCode::IOFAILED;
+}
+
+bool valid_device_map(const ChannelMap &map, std::size_t channels, bool capture) noexcept
+{
+    if (map.empty())
+        return true;
+    const auto inputs = map.input_channels();
+    const auto outputs = map.output_channels();
+    return (capture ? outputs : inputs) == channels && map.coefficients().size() == inputs * outputs;
+}
+
+DevConfig normalize_config(DevConfig config, DevFlags flags)
+{
+#if defined(AEREBORN_HAS_ALSA)
+    if (!config.name.empty() || !has_flag(flags, DevFlags::HOTPLUG))
+        config.name = AlsaBackend::normalize_device_name(std::move(config.name), config.device);
+#else
+    (void)flags;
+#endif
+    return config;
+}
+
+bool matches_name(const std::string &name, const std::string &id) noexcept
+{
+#if defined(AEREBORN_HAS_ALSA)
+    if (name.compare(0, 7, "plughw:") == 0 && id.compare(0, 3, "hw:") == 0)
+        return name.compare(7, std::string::npos, id, 3, std::string::npos) == 0;
+#endif
+    return name == id;
+}
+
+} // namespace
+
+struct DeviceService::DeviceBinding final : NodeBinding
+{
+    using Clock = CommandQueue::Clock;
+    enum class Status { Stopped, Online, Waiting, Failed };
+
+    DeviceBinding(DeviceService &service, const DevConfig &config, DevFlags flags)
+        : service_(service), config_(normalize_config(config, flags)), flags_(flags),
+          device_(config_.name), target_device_(hotplug() ? config_.name : std::string{})
+    {
+    }
+
+    void attach(NodeId id) noexcept { id_ = id; }
+
+    void bind(Node &node) override
+    {
+        capture_ = dynamic_cast<Capture *>(&node);
+        playback_ = dynamic_cast<Playback *>(&node);
+        if (!capture_ && !playback_)
+            throw Error(RetCode::ETYPE);
+        bind_initial();
+    }
+
+    const Backend *backend() const noexcept override { return driver_.get(); }
+
+    bool hotplug() const noexcept { return has_flag(flags_, DevFlags::HOTPLUG); }
+    bool recovers() const noexcept { return (flags_ & recovery_flags) != DevFlags::NONE; }
+    bool managed() const noexcept { return (flags_ & managed_flags) != DevFlags::NONE; }
+    bool is_capture() const noexcept { return capture_ != nullptr; }
+    bool online() const noexcept { return status_ == Status::Online; }
+    bool waiting_to_retry() const noexcept { return status_ == Status::Waiting && recovers(); }
+    bool uses_default() const noexcept { return config_.name.empty() || config_.name == "default"; }
+    Clock::time_point reset_deadline() const noexcept { return online() ? reset_at_ : no_deadline; }
+
+    DeviceStatus device_status() const noexcept override
+    {
+        auto status = status_;
+        auto error = last_error_;
+        if (online() && !driver_->running())
+        {
+            error = worker_error();
+            status = failure_status(error);
+        }
+        constexpr const char *names[] = {"stopped", "online", "waiting", "failed"};
+        return {names[static_cast<unsigned>(status)], error, device_.c_str()};
+    }
+
+    void start() override
+    {
+        if (hotplug() && target_device_.empty())
+            status_ = Status::Waiting;
+        else
+            start_driver(hotplug() ? target_device_ : config_.name);
+        service_.schedule();
+    }
+
+    void on_started() noexcept override
+    {
+        if (online())
+            notify(true);
+    }
+
+    void stop() noexcept override
+    {
+        status_ = Status::Stopped;
+        if (driver_)
+        {
+            driver_->stop();
+            const auto error = driver_->last_error();
+            if (!error)
+                last_error_ = error;
+            if (!error || hotplug() || uses_default())
+                driver_.reset();
+        }
+        service_.schedule();
+    }
+
+    void unbind() noexcept override
+    {
+        if (id_)
+        {
+            service_.devices_.erase(id_);
+            id_ = {};
+            service_.schedule();
+        }
+        driver_.reset();
+        capture_ = nullptr;
+        playback_ = nullptr;
+    }
+
+    void service(Clock::time_point now, bool retry_due) noexcept
+    {
+        if (online())
+        {
+            if (!driver_->running())
+                go_offline(worker_error());
+            else if (now >= reset_at_)
+            {
+                driver_.reset();
+                if (!start_driver(config_.name))
+                    notify(false);
+                return;
+            }
+        }
+        if (retry_due && waiting_to_retry())
+            retry(config_.name);
+    }
+
+    bool holds(const std::string &id) const noexcept
+    {
+        return driver_ && matches_name(device_, id);
+    }
+
+    bool selects(const std::string &id) const
+    {
+        if (holds(id))
+            return true;
+        if (uses_default())
+            return false;
+        if (matches_name(config_.name, id))
+            return true;
+#if AEREBORN_OS_WINDOWS
+        return WasapiBackend::resolve_device_id(config_.name, is_capture()) == id;
+#else
+        return false;
+#endif
+    }
+
+    bool fixed_arrival(const RawDeviceEvent &event, bool check_claim)
+    {
+        const auto waiting = waiting_to_retry();
+        if (event.action == RawDeviceAction::DefaultChanged)
+        {
+            if (waiting && uses_default())
+                retry(config_.name);
+            return false;
+        }
+
+        const auto reconnect = waiting && !uses_default();
+        if ((!reconnect && !check_claim) || !selects(event.device_id))
+            return false;
+        if (reconnect)
+        {
+#if AEREBORN_OS_WINDOWS
+            retry(event.device_id);
+#else
+            retry(config_.name);
+#endif
+        }
+        // The fixed endpoint keeps its claim even when reopening fails.
+        return true;
+    }
+
+    void removed(const std::string &id) noexcept
+    {
+        const auto bound = holds(id);
+        if (hotplug() && (bound || matches_name(target_device_, id)))
+            target_device_.clear();
+        if (bound)
+            go_offline(RetCode::DEVLOST);
+    }
+
+    bool wants_usb(const RawDeviceEvent &event) const noexcept
+    {
+        if (event.action == RawDeviceAction::Changed)
+            return status_ == Status::Waiting;
+        if (status_ == Status::Stopped)
+            return target_device_ != event.device_id;
+        return !online() || !matches_name(device_, event.device_id) || !driver_->running();
+    }
+
+    void select_usb(const std::string &id)
+    {
+        if (status_ == Status::Stopped)
+        {
+            target_device_ = id;
+            driver_.reset();
+            return;
+        }
+
+        const auto was_online = online();
+        driver_.reset();
+        if (start_driver(id, /*check_claim=*/false))
+            notify(true);
+        else if (was_online && (matches_name(device_, id) || !start_driver(device_)))
+            notify(false);
+    }
+
+  private:
+    bool strict() const noexcept { return has_flag(flags_, DevFlags::RECOVERHARD); }
+
+    void bind_initial()
+    {
+        if (hotplug() && (config_.name.empty() || service_.claimed_by_fixed(config_.name, is_capture())))
+            return;
+        try
+        {
+            open_driver(config_.name, /*start=*/false);
+        }
+        catch (const Error &error)
+        {
+            if (!managed() || !device_unavailable(error.code()))
+                throw;
+            last_error_ = error.code();
+            AUDIO_INFO_PRINT("device=\"%s\" initially offline: %s", config_.name.c_str(), error.what());
+        }
+    }
+
+    void open_driver(std::string name, bool start)
+    {
+        auto driver = service_.factory_(service_.factory_context_, name, config_, flags_);
+        driver->set_exit_signal([](void *context) noexcept { static_cast<CommandQueue *>(context)->wake(); },
+                                &service_.commands_);
+        const auto bind = [&](const ChannelMap &map) {
+            const auto &weights = map.coefficients();
+            const View<const float> coefficients(weights.data(), weights.size());
+            if (capture_)
+                driver->bind(*capture_, coefficients);
+            else
+                driver->bind(*playback_, coefficients);
+        };
+
+        try
+        {
+            bind(config_.primary_map);
+        }
+        catch (const Error &error)
+        {
+            if (error.code() != RetCode::INVFMT || config_.secondary_map.empty())
+                throw;
+
+            const auto stream_channels = [this](const ChannelMap &map) {
+                return is_capture() ? map.input_channels() : map.output_channels();
+            };
+            const auto primary_channels = config_.primary_map.empty() ? config_.channels
+                                                                      : stream_channels(config_.primary_map);
+            if (stream_channels(config_.secondary_map) == primary_channels)
+                throw;
+            bind(config_.secondary_map);
+        }
+#if AEREBORN_OS_WINDOWS
+        if (const auto *wasapi = dynamic_cast<const WasapiBackend *>(driver.get()))
+        {
+            auto id = wasapi->endpoint_id();
+            if (!id.empty())
+                name = std::move(id);
+        }
+#endif
+        if (start)
+            driver->start();
+        if (hotplug() && target_device_ != name)
+            target_device_ = name;
+        device_ = std::move(name);
+        driver_ = std::move(driver);
+    }
+
+    RetCode start_driver(const std::string &name, bool check_claim = true)
+    {
+        try
+        {
+            if (check_claim && hotplug() && service_.claimed_by_fixed(name, is_capture()))
+                throw Error(RetCode::BUSY);
+            if (driver_)
+                driver_->start();
+            else
+                open_driver(name, /*start=*/true);
+            if (strict())
+                reset_at_ = Clock::now() + service_.timing_.reopen;
+            last_error_ = {};
+            status_ = Status::Online;
+        }
+        catch (const Error &error)
+        {
+            fail_start(name, error.code(), error.what());
+        }
+        catch (const std::bad_alloc &)
+        {
+            constexpr RetCode error = RetCode::TOOLARGE;
+            fail_start(name, error, error.what());
+        }
+        catch (...)
+        {
+            constexpr RetCode error = RetCode::FAILED;
+            fail_start(name, error, error.what());
+        }
+        return last_error_;
+    }
+
+    void retry(const std::string &name) noexcept
+    {
+        if (start_driver(name))
+            notify(true);
+    }
+
+    RetCode worker_error() const noexcept
+    {
+        const auto error = driver_->last_error();
+        return error ? RetCode::IOFAILED : error.code();
+    }
+
+    Status failure_status(RetCode error) const noexcept
+    {
+        return hotplug() || (recovers() && (device_unavailable(error) || (strict() && error == RetCode::TIMEOUT)))
+                   ? Status::Waiting : Status::Failed;
+    }
+
+    // Called from a start_driver() catch handler so unmanaged devices rethrow the original exception.
+    void fail_start(const std::string &name, RetCode error, const char *message)
+    {
+        driver_.reset();
+        last_error_ = error;
+        status_ = failure_status(error);
+        if (!managed())
+        {
+            AUDIO_ERROR_PRINT("device=\"%s\" start failed: %s", name.c_str(), message);
+            throw;
+        }
+    }
+
+    void go_offline(RetCode error) noexcept
+    {
+        driver_.reset();
+        last_error_ = error;
+        if (online())
+        {
+            status_ = failure_status(error);
+            notify(false);
+        }
+    }
+
+    void notify(bool online) const noexcept
+    {
+        if (online)
+        {
+            const auto logical = driver_->logical_spec();
+            const auto device = driver_->device_spec();
+            AUDIO_INFO_PRINT("node=%llu online device=\"%s\" type=%s logical=%uHz/%zuch dev=%uHz/%zuch/fmt=%u "
+                             "max_frames=%zu async=%d fir=%d",
+                             static_cast<unsigned long long>(id_.node()), device_.c_str(), driver_->type_name(),
+                             static_cast<unsigned>(logical.bandwidth), logical.channels,
+                             static_cast<unsigned>(device.bandwidth), device.channels,
+                             static_cast<unsigned>(device.format), driver_->device_max_frames(),
+                             driver_->is_async(), driver_->uses_resampler());
+        }
+        else
+            AUDIO_ERROR_PRINT("node=%llu offline device=\"%s\" err=%s",
+                              static_cast<unsigned long long>(id_.node()), device_.c_str(), last_error_.what());
+        service_.notify(id_, device_, online, last_error_);
+    }
+
+    DeviceService &service_;
+    const DevConfig config_;
+    const DevFlags flags_;
+    std::string device_;        // Current or last successfully opened device. Starts with the configured name.
+    std::string target_device_; // Candidate for the next HOTPLUG start.
+    NodeId id_;
+    Capture *capture_ = nullptr;
+    Playback *playback_ = nullptr;
+    std::unique_ptr<ActiveBackend> driver_;
+    RetCode last_error_;
+    Status status_ = Status::Stopped;
+    Clock::time_point reset_at_ = no_deadline;
+};
+
+DeviceService::DeviceService(CommandQueue &commands)
+    : DeviceService(commands, make_driver, nullptr, {std::chrono::seconds(1), std::chrono::minutes(30)})
+{
+}
+
+DeviceService::DeviceService(CommandQueue &commands, DriverFactory factory, void *context, Timing timing) noexcept
+    : commands_(commands), factory_(factory), factory_context_(context), timing_(timing)
+{
+    commands_.set_wake_handler([](void *owner) noexcept { static_cast<DeviceService *>(owner)->service_devices(); }, this);
+}
+
+DeviceService::~DeviceService()
+{
+    assert(devices_.empty() && !monitor_);
+    commands_.set_wake_handler(nullptr, nullptr);
+}
+
+void DeviceService::ensure_monitor()
+{
+    if (monitor_attempted_)
+        return;
+#if defined(AEREBORN_HAS_UDEV) || AEREBORN_OS_WINDOWS
+    auto monitor = std::make_unique<DeviceMonitor>();
+    if (monitor->start(commands_, [this](const RawDeviceEvent &event) noexcept { route_event(event); }))
+        monitor_ = std::move(monitor);
+#endif
+    monitor_attempted_ = true;
+}
+
+template <class Endpoint> NodeId DeviceService::create_device(GraphService &graph, const DevConfig &config,
+                                                              DevFlags flags)
+{
+    assert(commands_.on_thread());
+    constexpr auto known_flags = managed_flags | DevFlags::MEMCPY;
+    const auto mode = flags & managed_flags;
+    const auto hotplug = mode == DevFlags::HOTPLUG;
+    if (!is_block_period(config.period) || config.name.find('\0') != std::string::npos ||
+        (flags & known_flags) != flags ||
+        (mode != DevFlags::NONE && mode != DevFlags::RECOVERSOFT && mode != DevFlags::RECOVERHARD && !hotplug) ||
+        (hotplug && config.name == "default"))
+        throw Error(RetCode::EPARAM);
+
+    constexpr auto capture = std::is_same<Endpoint, Capture>::value;
+    if (!valid_device_map(config.primary_map, config.channels, capture) ||
+        !valid_device_map(config.secondary_map, config.channels, capture))
+        throw Error(RetCode::EPARAM);
+
+    const std::chrono::milliseconds period(static_cast<std::uint32_t>(config.period));
+    auto endpoint = std::make_unique<Endpoint>(config.bandwidth, config.channels, period);
+    if (hotplug && std::any_of(devices_.begin(), devices_.end(), [capture](const auto &entry) {
+            return entry.second->hotplug() && entry.second->is_capture() == capture;
+        }))
+        throw Error(RetCode::BUSY);
+    if (!factory_)
+        throw Error(RetCode::IOFAILED);
+
+    if (mode != DevFlags::NONE)
+        ensure_monitor();
+    if (hotplug && !monitor_)
+        throw Error(RetCode::IOFAILED, "USB hotplug requires a device event subscription");
+
+    auto binding = std::make_shared<DeviceBinding>(*this, config, flags);
+    auto *device = binding.get();
+    const auto id = graph.add_endpoint(std::move(endpoint), std::move(binding));
+    auto rollback = make_scope_exit([&]() noexcept { graph.remove(id); });
+    devices_.emplace(id, device);
+    device->attach(id);
+    rollback.dismiss();
+    return id;
+}
+
+NodeId DeviceService::create_idev(GraphService &graph, const DevConfig &config, DevFlags flags)
+{
+    return create_device<Capture>(graph, config, flags);
+}
+
+NodeId DeviceService::create_odev(GraphService &graph, const DevConfig &config, DevFlags flags)
+{
+    return create_device<Playback>(graph, config, flags);
+}
+
+bool DeviceService::claimed_by_fixed(const std::string &name, bool capture) const
+{
+    return std::any_of(devices_.begin(), devices_.end(), [&](const auto &entry) {
+        const auto &device = *entry.second;
+        return !device.hotplug() && device.is_capture() == capture && device.selects(name);
+    });
+}
+
+void DeviceService::route_event(const RawDeviceEvent &event) noexcept
+{
+    assert(commands_.on_thread() && !event.device_id.empty());
+    auto reschedule = make_scope_exit([this]() noexcept { schedule(); });
+    const auto matches_direction = [&](const DeviceBinding &device) {
+        return event.direction == RawDeviceDirection::Any ||
+               event.direction == (device.is_capture() ? RawDeviceDirection::Capture : RawDeviceDirection::Playback);
+    };
+
+    if (event.action == RawDeviceAction::Removed)
+    {
+        for (const auto &entry : devices_)
+        {
+            auto &device = *entry.second;
+            // The worker reports failures for fixed streams without recovery.
+            if (device.managed() && matches_direction(device))
+                device.removed(event.device_id);
+        }
+        return;
+    }
+
+    const auto end = devices_.end();
+    auto capture_slot = end;
+    auto playback_slot = end;
+    if (event.is_usb)
+        for (auto it = devices_.begin(); it != end; ++it)
+        {
+            const auto &device = *it->second;
+            if (device.hotplug() && matches_direction(device) && device.wants_usb(event))
+                (device.is_capture() ? capture_slot : playback_slot) = it;
+        }
+
+    for (const auto &entry : devices_)
+    {
+        auto &device = *entry.second;
+        if (device.hotplug() || !matches_direction(device))
+            continue;
+        auto &slot = device.is_capture() ? capture_slot : playback_slot;
+        try
+        {
+            if (device.fixed_arrival(event, slot != end))
+                slot = end;
+        }
+        catch (...)
+        {
+            // Skip USB activation when a fixed device's selection cannot be checked.
+            slot = end;
+        }
+    }
+
+    if (capture_slot != end && playback_slot != end && playback_slot->first < capture_slot->first)
+        std::swap(capture_slot, playback_slot);
+    for (const auto slot : {capture_slot, playback_slot})
+        if (slot != end)
+        {
+            try
+            {
+                slot->second->select_usb(event.device_id);
+            }
+            catch (...)
+            {
+                // Leave the current stream in place if preparation or scheduling fails.
+            }
+        }
+}
+
+void DeviceService::set_callback(DeviceNotifyCallback callback, void *user_data)
+{
+    assert(commands_.on_thread());
+    notify_cb_ = callback;
+    notify_user_data_ = callback ? user_data : nullptr;
+}
+
+void DeviceService::notify(NodeId node, const std::string &name, bool online, RetCode error) const noexcept
+{
+    if (notify_cb_)
+        notify_cb_(node, name.c_str(), online, error, notify_user_data_);
+}
+
+void DeviceService::schedule() noexcept
+{
+    auto next = no_deadline;
+    bool waiting = false;
+    for (const auto &entry : devices_)
+    {
+        const auto &device = *entry.second;
+        next = std::min(next, device.reset_deadline());
+        waiting = waiting || device.waiting_to_retry();
+    }
+    if (!waiting)
+        retry_at_ = no_deadline;
+    else if (retry_at_ == no_deadline)
+        retry_at_ = CommandQueue::Clock::now() + timing_.retry;
+    commands_.wake_at(std::min(next, retry_at_));
+}
+
+void DeviceService::service_devices() noexcept
+{
+    const auto now = CommandQueue::Clock::now();
+    const bool retry_due = now >= retry_at_;
+    if (retry_due)
+        retry_at_ = no_deadline;
+    for (const auto &entry : devices_)
+        entry.second->service(now, retry_due);
+    schedule();
+}
+
+void DeviceService::shutdown() noexcept
+{
+    notify_cb_ = nullptr;
+    notify_user_data_ = nullptr;
+    monitor_.reset();
+}
+
+} // namespace aereborn
+
+===== app/device_service.h =====
+#ifndef AEREBORN_APP_DEVICE_SERVICE_H
+#define AEREBORN_APP_DEVICE_SERVICE_H
+
+#include "audio_plugins.h"
+#include "core/command_queue.h"
+#include <map>
+#include <memory>
+
+namespace aereborn
+{
+
+class DeviceMonitor;
+class GraphService;
+class ActiveBackend;
+struct RawDeviceEvent;
+
+/// @brief Manage hardware binding recovery and hotplug on the graph's control thread.
+/// @note In the command queue's stop hook, shut down the service and destroy the graph before the service.
+class DeviceService
+{
+  public:
+    /// @brief Create an unopened driver for the supplied selection or throw an Error.
+    using DriverFactory = std::unique_ptr<ActiveBackend> (*)(void *, const std::string &, const DevConfig &, DevFlags);
+    /// @brief Fixed reconnect and periodic reopen delays.
+    struct Timing
+    {
+        CommandQueue::Duration retry;
+        CommandQueue::Duration reopen;
+    };
+
+    explicit DeviceService(CommandQueue &commands);
+    /// @brief Use an internal driver provider and timing policy. Borrow its context until teardown.
+    /// @pre Construct and destroy on the command queue's control thread.
+    DeviceService(CommandQueue &commands, DriverFactory factory, void *context, Timing timing) noexcept;
+    ~DeviceService();
+
+    NodeId create_idev(GraphService &graph, const DevConfig &config, DevFlags flags);
+    NodeId create_odev(GraphService &graph, const DevConfig &config, DevFlags flags);
+
+    void set_callback(DeviceNotifyCallback callback, void *user_data);
+
+    /// @brief Disable notifications and stop device event delivery.
+    /// @pre The command queue is executing its stop hook.
+    void shutdown() noexcept;
+
+  private:
+    struct DeviceBinding;
+    template <class Endpoint> NodeId create_device(GraphService &graph, const DevConfig &config, DevFlags flags);
+
+    void ensure_monitor();
+    void route_event(const RawDeviceEvent &event) noexcept;
+    bool claimed_by_fixed(const std::string &name, bool capture) const;
+    void notify(NodeId node, const std::string &name, bool online, RetCode error) const noexcept;
+
+    void schedule() noexcept;
+    void service_devices() noexcept;
+
+    CommandQueue &commands_;
+    const DriverFactory factory_;
+    void *const factory_context_;
+    const Timing timing_;
+    std::unique_ptr<DeviceMonitor> monitor_;
+    bool monitor_attempted_ = false;
+    DeviceNotifyCallback notify_cb_ = nullptr;
+    void *notify_user_data_ = nullptr;
+    CommandQueue::Clock::time_point retry_at_ = CommandQueue::Clock::time_point::max();
+    std::map<NodeId, DeviceBinding *> devices_;
+};
+
+} // namespace aereborn
+
+#endif // AEREBORN_APP_DEVICE_SERVICE_H
+
+===== app/graph_service.cpp =====
+#include "graph_service.h"
+#include "core/command_queue.h"
+#include "diag/graph_diagnostics.h"
+#include <algorithm>
+#include <cassert>
+#include <utility>
+#include <vector>
+
+namespace aereborn
+{
+namespace
+{
+
+bool contains_node(View<const NodeId> nodes, NodeId id) noexcept
+{
+    return !nodes.empty() && std::find(nodes.begin(), nodes.end(), id) != nodes.end();
+}
+
+} // namespace
+
+DeviceStatus NodeBinding::device_status() const noexcept
+{
+    return {};
+}
+
+GraphService::GraphService(CommandQueue &commands, BlockPeriod period)
+    : commands_(commands), engine_(period)
+{
+}
+
+GraphService::~GraphService()
+{
+    assert(commands_.on_thread());
+    // External calls have already returned, so teardown can unbind directly.
+    for (auto it = bindings_.rbegin(); it != bindings_.rend(); ++it)
+        it->second->unbind();
+    engine_.stop();
+}
+
+NodeId GraphService::add_node(std::unique_ptr<Node> node)
+{
+    assert(commands_.on_thread());
+    return engine_.add_node(std::move(node));
+}
+
+NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::shared_ptr<NodeBinding> binding)
+{
+    assert(commands_.on_thread());
+    if (!endpoint || !binding)
+        throw Error(RetCode::EPARAM);
+    auto &node = *endpoint;
+    node.prepare(engine_.block_period());
+    const auto id = engine_.add_node(std::move(endpoint));
+    auto remove_node = make_scope_exit([&]() noexcept { engine_.remove_node(id); });
+    // Reserve the binding entry before bind() can create a file.
+    const auto entry = bindings_.emplace(id, nullptr).first;
+    auto unbind = make_scope_exit([&]() noexcept {
+        binding->unbind();
+        bindings_.erase(entry);
+    });
+    binding->bind(node);
+    if (binding->caller_driven())
+    {
+        const std::lock_guard<std::mutex> lock(transfers_mutex_);
+        transfers_.emplace(id, binding);
+    }
+    entry->second = std::move(binding);
+    unbind.dismiss();
+    remove_node.dismiss();
+    return id;
+}
+
+std::shared_ptr<NodeBinding> GraphService::find_transfer_binding(NodeId node) noexcept
+{
+    const std::lock_guard<std::mutex> lock(transfers_mutex_);
+    const auto entry = transfers_.find(node);
+    return entry == transfers_.end() ? nullptr : entry->second;
+}
+
+void GraphService::assert_on_thread() const noexcept
+{
+    assert(commands_.on_thread());
+}
+
+PortSpec GraphService::output_spec(NodeId port)
+{
+    assert(commands_.on_thread());
+    const auto ports = engine_.node(port.base())->outputs();
+    if (port.port() >= ports.size())
+        throw Error(RetCode::EPORT);
+    return ports[port.port()];
+}
+
+void GraphService::connect(NodeId from, NodeId to)
+{
+    assert(commands_.on_thread());
+    engine_.connect(from, to);
+}
+
+void GraphService::disconnect(NodeId from, NodeId to)
+{
+    assert(commands_.on_thread());
+    engine_.disconnect(from, to);
+}
+
+void GraphService::disconnect(NodeId to)
+{
+    assert(commands_.on_thread());
+    engine_.disconnect(to);
+}
+
+void GraphService::remove(NodeId node)
+{
+    assert(commands_.on_thread());
+    const auto entry = bindings_.find(node);
+    if (entry != bindings_.end())
+    {
+        const auto &endpoint = entry->second;
+        if (endpoint->caller_driven())
+        {
+            const std::lock_guard<std::mutex> lock(transfers_mutex_);
+            transfers_.erase(node);
+        }
+        endpoint->unbind();
+        bindings_.erase(entry);
+    }
+    engine_.remove_node(node);
+}
+
+NodeBinding *GraphService::find_binding(NodeId node) const noexcept
+{
+    const auto entry = bindings_.find(node);
+    return entry == bindings_.end() ? nullptr : entry->second.get();
+}
+
+void GraphService::commit()
+{
+    assert(commands_.on_thread());
+    if (engine_.state() != Engine::State::Running)
+    {
+        engine_.commit();
+        return;
+    }
+    if (!engine_.dirty())
+        return;
+
+    const auto plan = engine_.plan_nodes();
+    std::vector<NodeId> previous;
+    if (!plan.empty())
+        previous.assign(plan.begin(), plan.end());
+
+    engine_.commit();
+    const auto current = engine_.plan_nodes();
+    const View<const NodeId> old_plan{previous.data(), previous.size()};
+    auto rollback = make_scope_exit([this]() noexcept { stop(); });
+    for (auto it = previous.rbegin(); it != previous.rend(); ++it)
+        if (auto *endpoint = find_binding(*it))
+            if (!contains_node(current, *it))
+                endpoint->stop();
+    for (const auto id : current)
+        if (auto *endpoint = find_binding(id))
+            if (!contains_node(old_plan, id))
+                endpoint->start();
+    rollback.dismiss();
+    notify_started(current, old_plan);
+}
+
+void GraphService::start()
+{
+    assert(commands_.on_thread());
+    if (engine_.state() == Engine::State::Running)
+        throw Error(RetCode::BUSY);
+    engine_.commit();
+    auto rollback = make_scope_exit([this]() noexcept { stop(); });
+    for (const auto id : engine_.plan_nodes())
+        if (auto *endpoint = find_binding(id))
+            endpoint->start();
+    engine_.start();
+    rollback.dismiss();
+    notify_started(engine_.plan_nodes(), {});
+}
+
+void GraphService::notify_started(View<const NodeId> current, View<const NodeId> previous) noexcept
+{
+    for (const auto &entry : bindings_)
+        if (contains_node(current, entry.first) && !contains_node(previous, entry.first))
+            entry.second->on_started();
+}
+
+void GraphService::stop() noexcept
+{
+    assert(commands_.on_thread());
+    for (auto it = bindings_.rbegin(); it != bindings_.rend(); ++it)
+        it->second->stop();
+    engine_.stop();
+}
+
+void GraphService::set_paused(NodeId node, bool paused)
+{
+    assert(commands_.on_thread());
+    engine_.set_paused(node, paused);
+}
+
+std::string GraphService::dump_json()
+{
+    assert(commands_.on_thread());
+    std::vector<const Backend *> drivers;
+    std::vector<ConfiguredNode> nodes;
+    const auto draft = engine_.draft_nodes();
+    const auto connections = engine_.draft_connections();
+    nodes.reserve(draft.size());
+    for (const auto &entry : draft)
+    {
+        DeviceStatus status{};
+        if (const auto *endpoint = find_binding(entry.id))
+        {
+            status = endpoint->device_status();
+            if (const auto *backend = endpoint->backend())
+                drivers.push_back(backend);
+        }
+        nodes.push_back({entry.id, entry.node, entry.paused, status});
+    }
+    return aereborn::dump_json(engine_, {nodes.data(), nodes.size()}, {connections.data(), connections.size()},
+                              {drivers.data(), drivers.size()});
+}
+
+} // namespace aereborn
+
+===== app/graph_service.h =====
+#ifndef AEREBORN_APP_GRAPH_SERVICE_H
+#define AEREBORN_APP_GRAPH_SERVICE_H
+
+#include "core/audio_engine.h"
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+
+namespace aereborn
+{
+
+class Backend;
+class CommandQueue;
+struct DeviceStatus;
+
+struct NodeBinding
+{
+    /// @brief Enable caller-thread registration for a binding that serializes its own transfers and lifecycle.
+    explicit NodeBinding(bool caller_driven = false) noexcept : caller_driven_(caller_driven) {}
+    virtual ~NodeBinding() = default;
+    /// @brief Bind to the prepared graph endpoint on the control thread.
+    /// @note The endpoint stays alive until unbind() finishes.
+    /// @throws Error RetCode::ETYPE if the endpoint type is incompatible.
+    virtual void bind(Node &endpoint) = 0;
+    /// @brief Borrow the current backend for immediate diagnostics on the control thread.
+    /// @return The current backend, or nullptr when no backend is open.
+    virtual const Backend *backend() const noexcept = 0;
+    /// @brief Return hardware status for immediate diagnostics on the control thread.
+    /// @note Borrowed strings stay valid until the next lifecycle or device event.
+    virtual DeviceStatus device_status() const noexcept;
+    /// @brief Report whether to expose this binding through the caller-thread registry.
+    bool caller_driven() const noexcept { return caller_driven_; }
+    virtual void start() = 0;
+    /// @brief Publish a start once the entire graph operation has succeeded.
+    virtual void on_started() noexcept {}
+    virtual void stop() noexcept = 0;
+    /// @brief Release any endpoint borrowed by this binding, including after a failed bind.
+    /// @note Safe to call on the control thread when already unbound.
+    virtual void unbind() noexcept = 0;
+
+  private:
+    const bool caller_driven_;
+};
+
+/// @brief Own the engine and manage endpoint bindings on the control thread.
+/// @note Only find_transfer_binding() may be called from other threads.
+class GraphService
+{
+  public:
+    GraphService(CommandQueue &commands, BlockPeriod period);
+    /// @brief Unbind backends and stop the engine on the control thread.
+    ~GraphService();
+
+    /// @brief Prepare, bind, and publish an endpoint on the control thread.
+    /// @param binding The initially unbound backend binding to publish on success.
+    /// @throws Error RetCode::EPARAM when an argument is empty.
+    NodeId add_endpoint(std::unique_ptr<Node> endpoint, std::shared_ptr<NodeBinding> binding);
+
+    /// @brief Add a node to the draft graph.
+    /// @pre Call on the control thread.
+    NodeId add_node(std::unique_ptr<Node> node);
+
+    /// @brief Borrow a draft node as a concrete type on the control thread.
+    /// @throws Error RetCode::EPORT for a nonzero port, RetCode::ENODE for an absent node,
+    ///               or RetCode::ETYPE for a different node type.
+    /// @note Follow the node's contract for concurrent access during rendering.
+    template <class T> T &node(NodeId id)
+    {
+        assert_on_thread();
+        return *engine_.node<T>(id);
+    }
+
+    PortSpec output_spec(NodeId port);
+
+    void connect(NodeId from, NodeId to);
+    void disconnect(NodeId from, NodeId to);
+    void disconnect(NodeId to);
+    void remove(NodeId node);
+
+    void commit();
+    void start();
+    void stop() noexcept;
+
+    void set_paused(NodeId node, bool paused);
+
+    /// @brief Retain a registered caller-thread binding across a transfer or concurrent removal.
+    std::shared_ptr<NodeBinding> find_transfer_binding(NodeId node) noexcept;
+
+    std::string dump_json();
+
+  private:
+    void assert_on_thread() const noexcept;
+    NodeBinding *find_binding(NodeId node) const noexcept;
+    void notify_started(View<const NodeId> current, View<const NodeId> previous) noexcept;
+
+    CommandQueue &commands_;
+    Engine engine_;
+    std::map<NodeId, std::shared_ptr<NodeBinding>> bindings_;
+    std::mutex transfers_mutex_;
+    std::map<NodeId, std::shared_ptr<NodeBinding>> transfers_;
+};
+
+} // namespace aereborn
+
+#endif // AEREBORN_APP_GRAPH_SERVICE_H
+
+===== app/player_service.cpp =====
+#include "player_service.h"
+#include "core/audio_message.h"
+#include "backend/wav_file.h"
+#include "core/command_queue.h"
+#include "core/sinc_resampler.h"
+#include "graph_service.h"
+#include "plugins/player.h"
+#include <algorithm>
+#include <cmath>
+#include <deque>
+#include <utility>
+#include <vector>
+
+namespace aereborn
+{
+namespace
+{
+constexpr std::chrono::milliseconds refill_interval{2};
+constexpr auto micros_per_second = 1000000u;
+constexpr std::chrono::microseconds max_chunk_period = std::chrono::milliseconds(10);
+
+void apply_gain(OFBlock block, float start, float target) noexcept
+{
+    if (start == target)
+    {
+        if (target == 1.0f)
+            return;
+        if (target == 0.0f)
+        {
+            block.clear();
+            return;
+        }
+        for (std::size_t ch = 0; ch < block.channels(); ++ch)
+        {
+            auto *samples = block.channel(ch);
+            for (std::size_t frame = 0; frame < block.frames(); ++frame)
+                samples[frame] *= target;
+        }
+        return;
+    }
+
+    const auto last = block.frames() - 1;
+    const auto scale = 1.0 / block.frames();
+    for (std::size_t ch = 0; ch < block.channels(); ++ch)
+    {
+        auto *samples = block.channel(ch);
+        for (std::size_t frame = 0; frame < last; ++frame)
+        {
+            const auto gain = static_cast<float>((static_cast<double>(start) * (last - frame) +
+                                                  static_cast<double>(target) * (frame + 1)) * scale);
+            samples[frame] *= gain;
+        }
+        samples[last] = target == 0.0f ? 0.0f : samples[last] * target;
+    }
+}
+} // namespace
+
+struct PlayerService::Voice
+{
+    Voice(const Player &player, Player::Slot &slot) noexcept : player(player), slot(slot) {}
+
+    enum class Phase { Idle, Priming, Playing, Draining };
+
+    void prepare_stream(PortSpec source);
+    bool can_pump() const noexcept { return slot.available() <= refill_threshold; }
+    bool at_end() const noexcept { return !repeat && file.tell() == file.frame_count(); }
+    Result<std::size_t> read_frames() noexcept;
+    bool pump(const std::atomic<float> &default_gain) noexcept;
+    void finish_slice(bool finished) noexcept;
+    void reset_stream() noexcept;
+
+    const Player &player;
+    Player::Slot &slot;
+    // The reader mutex protects phase. A borrowed voice can finish one slice before stop resets it.
+    Phase phase = Phase::Idle;
+    std::string path;
+    WavFile file;
+    bool high_priority = false;
+    int repeat = 0;
+    std::size_t tail_remaining = 0;
+    float requested_gain = -1.0f;
+    float applied_gain = 1.0f;
+    BandWidth cached_rate = BandWidth::Unknown;
+    SincResampler resampler;
+    std::vector<std::uint8_t> pcm;
+    Buffer input;
+    Buffer output;
+    std::size_t chunk_input = 0;
+    std::size_t chunk_output = 0;
+    std::size_t refill_threshold = 0;
+};
+
+void PlayerService::Voice::prepare_stream(PortSpec source)
+{
+    if (source.bandwidth == cached_rate)
+        resampler.reset();
+    else
+    {
+        cached_rate = BandWidth::Unknown;
+        const auto dest = player.spec();
+        const auto period = std::min(player.io_period(), max_chunk_period);
+        const auto rate = static_cast<std::uint32_t>(source.bandwidth);
+        chunk_input = std::max<std::size_t>(1, period.count() * rate / micros_per_second);
+        chunk_output = SincResampler::max_output_frames(source.bandwidth, dest.bandwidth, chunk_input);
+        resampler.prepare(dest.channels, source.bandwidth, dest.bandwidth);
+        if (resampler.needs_fir())
+            input.resize(source.channels, chunk_input);
+        output.resize(dest.channels, chunk_output);
+        const auto fill_cap = std::min(player.capacity(), std::max(3 * chunk_output, 4 * player.max_block_frames()));
+        assert(chunk_output <= fill_cap);
+        refill_threshold = fill_cap - chunk_output;
+        cached_rate = source.bandwidth;
+    }
+    const auto bytes = chunk_input * source.channels * sample_bytes(source.format);
+    if (pcm.size() < bytes)
+        pcm.resize(bytes);
+    tail_remaining = 0;
+}
+
+Result<std::size_t> PlayerService::Voice::read_frames() noexcept
+{
+    if (at_end())
+    {
+        // Flush the FIR with zero input in the same slice size.
+        const auto frames = std::min(tail_remaining, chunk_input);
+        input.block(frames).clear();
+        tail_remaining -= frames;
+        return frames;
+    }
+
+    const auto spec = file.spec();
+    const auto read = file.read_looping({pcm.data(), spec, chunk_input}, repeat);
+    if (!read)
+    {
+        AUDIO_ERROR_PRINT("path=\"%s\" read failed: %s", path.c_str(), read.ret_code().what());
+        return read;
+    }
+    const auto frames = read.value();
+    decode_pcm({pcm.data(), spec, frames}, resampler.needs_fir() ? input.block(frames) : output.block(frames));
+    if (at_end())
+        tail_remaining = resampler.tail_frames();
+    return frames;
+}
+
+bool PlayerService::Voice::pump(const std::atomic<float> &default_gain) noexcept
+{
+    const auto read = read_frames();
+    auto frames = read ? read.value() : 0;
+    if (frames && resampler.needs_fir())
+    {
+        const auto transfer = resampler.process(input.block(frames), output.block(chunk_output));
+        assert(transfer.consumed == frames);
+        frames = transfer.produced;
+    }
+    if (frames)
+    {
+        const auto target = requested_gain < 0.0f ? default_gain.load(std::memory_order_relaxed) : requested_gain;
+        const auto block = output.block(frames);
+        apply_gain(block, applied_gain, target);
+        applied_gain = target;
+        const auto written = slot.write(block);
+        assert(written == frames);
+        (void)written;
+    }
+
+    const bool finished = !read || (at_end() && !tail_remaining);
+    if (finished)
+        file.close();
+    return finished;
+}
+
+void PlayerService::Voice::finish_slice(bool finished) noexcept
+{
+    if (phase == Phase::Priming)
+    {
+        // Short sounds can start as soon as their final frames are buffered.
+        const auto queued = slot.available();
+        if (queued >= player.max_block_frames() || (finished && queued))
+        {
+            slot.open(high_priority);
+            phase = Phase::Playing;
+        }
+    }
+    if (finished)
+        phase = Phase::Draining;
+}
+
+void PlayerService::Voice::reset_stream() noexcept
+{
+    file.close();
+    slot.close();
+    path.clear();
+}
+
+struct PlayerService::PlayerBinding final : NodeBinding
+{
+    explicit PlayerBinding(PlayerService &service) : service(service) {}
+
+    void bind(Node &node) override
+    {
+        assert(dynamic_cast<Player *>(&node));
+        auto &endpoint = static_cast<Player &>(node);
+        for (std::size_t i = 0; i < endpoint.voice_count(); ++i)
+            voices.emplace_back(endpoint, endpoint.slot(i));
+        const std::lock_guard<std::mutex> lock(service.reader_mutex_);
+        endpoint.attach_producer();
+        player = &endpoint;
+        service.binding_ = this;
+    }
+
+    const Backend *backend() const noexcept override { return nullptr; }
+    void start() noexcept override
+    {
+        const std::lock_guard<std::mutex> lock(service.reader_mutex_);
+        online = true;
+    }
+
+    void stop() noexcept override
+    {
+        std::unique_lock<std::mutex> lock(service.reader_mutex_);
+        online = false;
+        stop_voices(std::move(lock));
+    }
+
+    void stop_voices(std::unique_lock<std::mutex> lock) noexcept
+    {
+        using Phase = Voice::Phase;
+        for (auto &voice : voices)
+            voice.phase = Phase::Idle;
+        service.reader_cv_.wait(lock, [&] { return !service.reading_; });
+        lock.unlock();
+        for (auto &voice : voices)
+            if (!voice.path.empty())
+                voice.reset_stream();
+    }
+
+    void unbind() noexcept override
+    {
+        if (!player)
+            return;
+        std::unique_lock<std::mutex> lock(service.reader_mutex_);
+        assert(service.binding_ == this);
+        service.binding_ = nullptr;
+        online = false;
+        // Only a slice already in progress can still borrow this player's voices.
+        stop_voices(std::move(lock));
+        voices.clear();
+        player->detach_producer();
+        player = nullptr;
+    }
+
+    PlayerService &service;
+    Player *player = nullptr;
+    std::deque<Voice> voices;
+    std::size_t next_voice = 0; // Reader's round-robin position for this binding.
+    // The control thread writes under reader_mutex_; the reader scans voices while online.
+    bool online = false;
+};
+
+PlayerService::PlayerService(CommandQueue &commands) : commands_(commands) {}
+
+NodeId PlayerService::create_player(GraphService &graph, BandWidth bandwidth, std::size_t channels, std::size_t voices,
+                                    std::chrono::microseconds io_period)
+{
+    assert(commands_.on_thread());
+    if (binding_)
+        throw Error(RetCode::BUSY);
+    return graph.add_endpoint(std::make_unique<Player>(bandwidth, channels, voices, io_period),
+                              std::make_shared<PlayerBinding>(*this));
+}
+
+void PlayerService::play(const std::string &path, int repeat, bool high_priority, float gain)
+{
+    assert(commands_.on_thread());
+    if (path.empty() || path.find('\0') != std::string::npos || !std::isfinite(gain))
+        throw Error(RetCode::EPARAM);
+    if (!binding_ || !binding_->online)
+        throw Error(RetCode::ESTATE);
+
+    auto &binding = *binding_;
+    auto &voice = find_free_voice(binding, path);
+    throw_if_error(voice.file.open_read(path));
+    auto rollback = make_scope_exit([&voice]() noexcept {
+        voice.file.close();
+        voice.path.clear();
+    });
+    const auto spec = voice.file.spec();
+    if (spec.channels != binding.player->spec().channels)
+        throw Error(RetCode::INVFMT);
+    if (!voice.file.frame_count())
+        return;
+
+    voice.prepare_stream(spec);
+    voice.path = path;
+    voice.high_priority = high_priority;
+    voice.repeat = repeat;
+    voice.requested_gain = gain;
+    voice.applied_gain = gain < 0.0f ? gain_.load(std::memory_order_relaxed) : gain;
+    if (!reader_.joinable())
+        reader_ = std::thread(&PlayerService::read_loop, this);
+
+    {
+        const std::lock_guard<std::mutex> lock(reader_mutex_);
+        voice.phase = Voice::Phase::Priming;
+    }
+    rollback.dismiss();
+    AUDIO_INFO_PRINT("path=\"%s\" repeat=%d high=%d", path.c_str(), repeat, high_priority);
+    reader_cv_.notify_one();
+}
+
+PlayerService::Voice &PlayerService::find_free_voice(PlayerBinding &binding, const std::string &path)
+{
+    using Phase = Voice::Phase;
+    const std::lock_guard<std::mutex> lock(reader_mutex_);
+    Voice *free = nullptr;
+    for (auto &voice : binding.voices)
+    {
+        if (voice.phase == Phase::Draining && !voice.slot.available())
+        {
+            voice.reset_stream();
+            voice.phase = Phase::Idle;
+        }
+        if (voice.path == path)
+            throw Error(RetCode::BUSY);
+        if (voice.phase == Phase::Idle && !free)
+            free = &voice;
+    }
+    if (!free)
+        throw Error(RetCode::BUSY);
+    return *free;
+}
+
+void PlayerService::stop_play(const std::string &path)
+{
+    assert(commands_.on_thread());
+    if (!binding_ || path.empty())
+        return;
+
+    auto &voices = binding_->voices;
+    const auto found = std::find_if(voices.begin(), voices.end(), [&](const Voice &voice) { return voice.path == path; });
+    if (found == voices.end())
+        return;
+
+    auto &voice = *found;
+    std::unique_lock<std::mutex> lock(reader_mutex_);
+    voice.phase = Voice::Phase::Idle;
+    reader_cv_.wait(lock, [&] { return reading_ != &voice; });
+    lock.unlock();
+    voice.reset_stream();
+}
+
+void PlayerService::stop_play()
+{
+    assert(commands_.on_thread());
+    if (binding_)
+        binding_->stop_voices(std::unique_lock<std::mutex>(reader_mutex_));
+}
+
+void PlayerService::set_gain(float gain)
+{
+    assert(commands_.on_thread());
+    if (!std::isfinite(gain) || gain < 0.0f)
+        throw Error(RetCode::EPARAM);
+    gain_.store(gain, std::memory_order_relaxed);
+}
+
+void PlayerService::shutdown() noexcept
+{
+    assert(commands_.on_thread());
+    if (!reader_.joinable())
+        return;
+    {
+        const std::lock_guard<std::mutex> lock(reader_mutex_);
+        stopping_ = true;
+    }
+    reader_cv_.notify_one();
+    reader_.join();
+}
+
+void PlayerService::read_loop() noexcept
+{
+    using Phase = Voice::Phase;
+    std::unique_lock<std::mutex> lock(reader_mutex_);
+    while (!stopping_)
+    {
+        bool pending = false;
+        if (binding_ && binding_->online)
+        {
+            auto &voices = binding_->voices;
+            auto &next_voice = binding_->next_voice;
+            const auto start_voice = next_voice;
+            do
+            {
+                auto &voice = voices[next_voice];
+                if (++next_voice == voices.size())
+                    next_voice = 0;
+                if (voice.phase != Phase::Priming && voice.phase != Phase::Playing)
+                    continue;
+                pending = true;
+                if (voice.can_pump())
+                {
+                    reading_ = &voice;
+                    break;
+                }
+            } while (next_voice != start_voice);
+        }
+        if (!reading_)
+        {
+            if (pending)
+                reader_cv_.wait_for(lock, refill_interval);
+            else
+                reader_cv_.wait(lock);
+            continue;
+        }
+
+        // Unbind clears the binding and waits for this borrow to end.
+        auto &voice = *reading_;
+        lock.unlock();
+        const auto finished = voice.pump(gain_);
+        lock.lock();
+        const bool cancelled = voice.phase == Phase::Idle;
+        if (!cancelled)
+            voice.finish_slice(finished);
+        reading_ = nullptr;
+        if (cancelled)
+            reader_cv_.notify_one();
+    }
+}
+
+} // namespace aereborn
+
+===== app/player_service.h =====
+#ifndef AEREBORN_APP_PLAYER_SERVICE_H
+#define AEREBORN_APP_PLAYER_SERVICE_H
+
+#include "audio_types.h"
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
+namespace aereborn
+{
+
+class CommandQueue;
+class GraphService;
+
+/// @brief Manage the center's WAV player and its lazily started reader.
+/// @note Shut down the reader and destroy the graph before destroying the service.
+class PlayerService
+{
+  public:
+    explicit PlayerService(CommandQueue &commands);
+
+    NodeId create_player(GraphService &graph, BandWidth bandwidth, std::size_t channels, std::size_t voices,
+                         std::chrono::microseconds io_period);
+    void play(const std::string &path, int repeat, bool high_priority, float gain);
+    void stop_play(const std::string &path);
+    void stop_play();
+    void set_gain(float gain);
+    /// @brief Join the reader before graph teardown on the control thread.
+    void shutdown() noexcept;
+
+  private:
+    struct PlayerBinding;
+    struct Voice;
+
+    Voice &find_free_voice(PlayerBinding &binding, const std::string &path);
+    void read_loop() noexcept;
+
+    CommandQueue &commands_;
+    std::atomic<float> gain_{1.0f};
+    std::mutex reader_mutex_;
+    std::condition_variable reader_cv_;
+    // Set and cleared under reader_mutex_ before the graph releases the binding.
+    PlayerBinding *binding_ = nullptr;
+    // Borrowed only for the current slice. Stop waits for the reader to release it.
+    Voice *reading_ = nullptr;
+    bool stopping_ = false;
+    std::thread reader_;
+};
+
+} // namespace aereborn
+
+#endif // AEREBORN_APP_PLAYER_SERVICE_H
