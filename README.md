@@ -46,14 +46,17 @@ Visual Studio 等多配置生成器将程序写入配置子目录，例如 `buil
 在 Linux 或 Windows 上使用 Node.js 18+ 和 npm 构建。Windows 打包还需 Windows SDK 中的 `mt.exe`。PowerShell 中可用 `npm.cmd` 执行 npm 命令。
 
 ```sh
+cmake -S . -B build
 npm --prefix tools/render_graph ci
 cmake --build build --target render_graph
-./build/tools/render_graph/render_graph snapshot.json diagram.svg
+./build/tools/render_graph/render_graph tools/render_graph/fixtures/sankey_reference.json build/reference.svg
 ```
 
-输出在 CMake 构建目录的 `tools/render_graph/` 下，Windows 文件名为 `render_graph.exe`。也可直接运行 `npm --prefix tools/render_graph run build:exe`，产物写入 `build/tools/render_graph/`。打包时会下载并校验 QuickJS-ng 0.18.0，缓存供后续构建复用。使用本地 QuickJS-ng 时，在 npm 打包命令后追加 `-- /absolute/path/to/qjs`，并把 `LICENSE` 和 `LICENSE.mimalloc` 放在 qjs 同一目录。
+已有旧版 `build/` 时也需要先执行配置命令，更新其中的 `render_graph` 目标。构建结束会打印产物的完整路径。程序位于构建目录的 `tools/render_graph/` 下，Windows 文件名为 `render_graph.exe`。
 
-打包后的程序内置运行时，可在对应系统和架构上直接执行。省略目标路径时，程序在 JSON 同目录生成同名 SVG。支持 `--help` 和 `--licenses`。可用 `tools/render_graph/fixtures/sankey_reference.json` 试渲染，也可直接用 `node tools/render_graph/render_graph.js INPUT.json [OUTPUT.svg]` 运行脚本。示例 `wave_test` 接收两份 48 kHz 双声道 WAV，启动时将 `complex_public_scene.json` 写入工作目录，运行期间可输入 `json` 更新快照。
+也可直接运行 `npm --prefix tools/render_graph run build:exe`，产物写入 `build/tools/render_graph/`。打包时会下载并校验 QuickJS-ng 0.18.0，缓存保存在构建目录的 `quickjs-ng-0.18.0/` 下。使用本地 QuickJS-ng 时，在 npm 打包命令后追加 `-- /absolute/path/to/qjs`，并把 `LICENSE` 和 `LICENSE.mimalloc` 放在 qjs 同一目录。
+
+打包后的程序内置运行时，可在对应系统和架构上直接执行。省略目标路径时，程序在 JSON 同目录生成同名 SVG。支持 `--help` 和 `--licenses`。也可直接用 `node tools/render_graph/render_graph.js INPUT.json [OUTPUT.svg]` 运行脚本。示例 `wave_test` 接收两份 48 kHz 双声道 WAV，启动时将 `complex_public_scene.json` 写入工作目录，运行期间可输入 `json` 更新快照。
 
 ## 音频图与运行约定
 

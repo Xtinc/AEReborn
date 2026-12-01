@@ -55,7 +55,7 @@ async function download(url, destination, digest, stagingDir, mode = 0o644) {
     fs.renameSync(temporary, destination);
 }
 
-async function prepareQuickJs(outputDir, stagingDir, windows) {
+async function prepareQuickJs(buildDir, stagingDir, windows) {
     const arch = {ia32: 'x86', x64: 'x86_64', arm64: 'aarch64', arm: 'armv7', riscv64: 'riscv64'}[process.arch];
     const asset = windows ? `qjs-windows-${arch}.exe` : `qjs-linux-${arch}`;
     const digest = qjsAssets[asset];
@@ -64,7 +64,7 @@ async function prepareQuickJs(outputDir, stagingDir, windows) {
 
     if (process.env.https_proxy || process.env.HTTPS_PROXY)
         setGlobalProxyFromEnv?.();
-    const cache = path.join(outputDir, `quickjs-ng-${qjsVersion}`);
+    const cache = path.join(buildDir, `quickjs-ng-${qjsVersion}`);
     fs.mkdirSync(cache, {recursive: true});
     const qjs = path.join(cache, asset);
     await download(`https://github.com/${qjsRepo}/releases/download/v${qjsVersion}/${asset}`,
@@ -107,13 +107,16 @@ async function build() {
 
     const filename = windows ? 'render_graph.exe' : 'render_graph';
     const mt = windows ? manifestTool() : null;
+    const buildDir = path.resolve(process.env.AEREBORN_RENDER_GRAPH_BUILD_DIR
+        || path.join(__dirname, '../../build'));
     const outputDir = path.resolve(process.env.AEREBORN_RENDER_GRAPH_OUTPUT_DIR
-        || path.join(__dirname, '../../build/tools/render_graph'));
+        || path.join(buildDir, 'tools/render_graph'));
     fs.mkdirSync(outputDir, {recursive: true});
     const stagingDir = fs.mkdtempSync(path.join(outputDir, 'render_graph-'));
     try {
+        console.log(`Preparing QuickJS-ng ${qjsVersion} for ${filename}`);
         const qjs = process.argv[2] === undefined
-            ? await prepareQuickJs(outputDir, stagingDir, windows)
+            ? await prepareQuickJs(buildDir, stagingDir, windows)
             : path.resolve(process.argv[2]);
         const version = execFileSync(qjs, ['--version'], {encoding: 'utf8'}).trim();
         if (version !== qjsVersion)
@@ -135,6 +138,7 @@ async function build() {
             return `${name}\n\n${fs.readFileSync(source, 'utf8').trimEnd()}\n`;
         }).join('\n');
 
+        console.log('Bundling renderer assets');
         const bundle = path.join(stagingDir, 'app.mjs');
         buildSync({
             entryPoints: [path.join(__dirname, 'render_graph_exe.mjs')],
@@ -158,9 +162,11 @@ async function build() {
             execFileSync(mt, ['-nologo', `-inputresource:${qjs};#1`, '-manifest', manifest,
                 `-outputresource:${launcher};#1`], {stdio: 'inherit'});
         }
-        const output = path.join(stagingDir, filename);
-        execFileSync(launcher, ['--compile', bundle, '--out', output], {stdio: 'inherit'});
-        fs.renameSync(output, path.join(outputDir, filename));
+        const stagedOutput = path.join(stagingDir, filename);
+        const output = path.join(outputDir, filename);
+        execFileSync(launcher, ['--compile', bundle, '--out', stagedOutput], {stdio: 'inherit'});
+        fs.renameSync(stagedOutput, output);
+        console.log(`Built ${output}`);
     } finally {
         fs.rmSync(stagingDir, {recursive: true, force: true});
     }
