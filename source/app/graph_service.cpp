@@ -41,11 +41,10 @@ NodeId GraphService::add_node(std::unique_ptr<Node> node)
 NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::shared_ptr<NodeBinding> binding)
 {
     assert(commands_.on_thread());
-    if (!endpoint || !binding)
+    if (!binding)
         throw Error(RetCode::EPARAM);
-    auto &node = *endpoint;
-    node.prepare(engine_.block_period());
-    const auto id = engine_.add_node(std::move(endpoint));
+    auto *node = endpoint.get();
+    const auto id = engine_.add_prepared_node(std::move(endpoint));
     auto remove_node = make_scope_exit([&]() noexcept { engine_.remove_node(id); });
     // Reserve the binding entry before bind() can create a file.
     const auto entry = bindings_.emplace(id, nullptr).first;
@@ -53,7 +52,7 @@ NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::shared_pt
         binding->unbind();
         bindings_.erase(entry);
     });
-    binding->bind(node);
+    binding->bind(*node);
     if (binding->caller_driven())
     {
         const std::lock_guard<std::mutex> lock(transfers_mutex_);
@@ -90,12 +89,6 @@ void GraphService::connect(NodeId from, NodeId to)
 {
     assert(commands_.on_thread());
     engine_.connect(from, to);
-}
-
-void GraphService::disconnect(NodeId from, NodeId to)
-{
-    assert(commands_.on_thread());
-    engine_.disconnect(from, to);
 }
 
 void GraphService::disconnect(NodeId to)

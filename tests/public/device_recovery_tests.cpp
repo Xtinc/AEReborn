@@ -3,6 +3,7 @@
 #include "app/graph_service.h"
 #include "backend/pull_playback.h"
 #include "core/platform.h"
+#include "tests/support/io_fixture.h"
 #include "tests/support/test_backend.h"
 #include "tests/support/test_common.h"
 
@@ -25,15 +26,22 @@ using namespace aereborn;
 using namespace aereborn::test;
 using namespace std::chrono_literals;
 
-const DevConfig config{"", 0, BandWidth::Full, BlockPeriod::INR_05MS, 1};
+constexpr auto block_period = BlockPeriod::INR_05MS;
+const DevConfig config{"", BandWidth::Full, 1};
+
+DevConfig with_flags(DevConfig device, DevFlags flags)
+{
+    device.flags = flags;
+    return device;
+}
 
 class SimulatedDevices
 {
   public:
-    explicit SimulatedDevices(DeviceService::Timing timing)
+    explicit SimulatedDevices(DeviceService::Timing timing, BlockPeriod period = block_period)
     {
         queue.sync([&] {
-            graph = std::make_unique<GraphService>(queue, config.period);
+            graph = std::make_unique<GraphService>(queue, period);
             devices = std::make_unique<DeviceService>(queue, open, this, timing, enumerate, subscribe);
             devices->set_callback(report, this);
         });
@@ -53,7 +61,7 @@ class SimulatedDevices
     {
         auto named = config;
         named.name = "simulated";
-        return devices->create_odev(*graph, named, flags);
+        return devices->create_odev(*graph, with_flags(named, flags));
     }
 
     void emit(RawDeviceAction action, const char *id, RawDeviceDirection direction)
@@ -98,11 +106,11 @@ class SimulatedDevices
     std::map<std::string, std::size_t> device_channels;
 
   private:
-    static std::unique_ptr<ActiveBackend> open(void *context, const std::string &name, const DevConfig &, DevFlags flags)
+    static std::unique_ptr<ActiveBackend> open(void *context, const std::string &name, DevFlags flags)
     {
         auto &fixture = *static_cast<SimulatedDevices *>(context);
         ++fixture.attempts;
-        if ((flags & DevFlags::HOTPLUG) == DevFlags::HOTPLUG)
+        if (has_flag(flags, DevFlags::HOTPLUG))
             fixture.usb_attempts.push_back(name);
         const auto found = fixture.device_channels.find(name);
         auto spec = fixture.spec;
@@ -245,9 +253,6 @@ void device_parameters()
     invalid.bandwidth = BandWidth::Unknown;
     expect_error(RetCode::EPARAM, [&] { create_idev(audio, invalid); });
     invalid = config;
-    invalid.period = static_cast<BlockPeriod>(3);
-    expect_error(RetCode::EPARAM, [&] { create_odev(audio, invalid); });
-    invalid = config;
     invalid.channels = 0;
     expect_error(RetCode::EPARAM, [&] { create_idev(audio, invalid); });
     invalid = config;
@@ -259,19 +264,19 @@ void device_parameters()
     invalid.secondary_map = ChannelMap::identity(1);
     invalid.primary_map = std::move(invalid.secondary_map);
     expect_error(RetCode::EPARAM, [&] { create_odev(audio, invalid); });
-    expect_error(RetCode::EPARAM, [&] { create_odev(audio, config, static_cast<DevFlags>(16)); });
-    expect_error(RetCode::EPARAM, [&] { create_idev(audio, config, DevFlags::RECOVERSOFT | DevFlags::RECOVERHARD); });
+    expect_error(RetCode::EPARAM, [&] { create_odev(audio, with_flags(config, static_cast<DevFlags>(16))); });
+    expect_error(RetCode::EPARAM, [&] { create_idev(audio, with_flags(config, DevFlags::RECOVERSOFT | DevFlags::RECOVERHARD)); });
     for (const auto recovery : {DevFlags::RECOVERSOFT, DevFlags::RECOVERHARD})
-        expect_error(RetCode::EPARAM, [&] { create_idev(audio, config, recovery | DevFlags::HOTPLUG); });
+        expect_error(RetCode::EPARAM, [&] { create_idev(audio, with_flags(config, recovery | DevFlags::HOTPLUG)); });
     auto named = config;
     for (const auto *name : {"default", "hw:CARD=AERebornNoCard,DEV=0"})
     {
         named.name = name;
-        expect_error(RetCode::EPARAM, [&] { create_idev(audio, named, DevFlags::HOTPLUG); });
-        expect_error(RetCode::EPARAM, [&] { create_odev(audio, named, DevFlags::HOTPLUG); });
+        expect_error(RetCode::EPARAM, [&] { create_idev(audio, with_flags(named, DevFlags::HOTPLUG)); });
+        expect_error(RetCode::EPARAM, [&] { create_odev(audio, with_flags(named, DevFlags::HOTPLUG)); });
     }
 #if !defined(AEREBORN_HAS_ALSA) && !AEREBORN_OS_WINDOWS
-    expect_error(RetCode::IOFAILED, [&] { create_odev(audio, config, DevFlags::RECOVERHARD); });
+    expect_error(RetCode::IOFAILED, [&] { create_odev(audio, with_flags(config, DevFlags::RECOVERHARD)); });
 #endif
 }
 
@@ -282,43 +287,50 @@ void device_channel_map_selection()
         auto stereo = config;
         stereo.channels = 2;
         stereo.secondary_map = ChannelMap::from_mono(2);
-        auto capture = fixture.devices->create_idev(*fixture.graph, stereo, DevFlags::NONE);
+        auto capture = fixture.devices->create_idev(*fixture.graph, stereo);
         check(fixture.calls.opens == 2 && fixture.calls.closes == 1 && fixture.attempts == 1 &&
                   fixture.current->device_spec().channels == 1 && fixture.current->logical_spec().channels == 2 &&
                   fixture.current->uses_channel_map(),
               "Incompatible primary capture rolls back before the mono backup opens on the same driver");
+        check(fixture.graph->node<Capture>(capture).capacity() == 962 && QueueState::target(*fixture.current) == 481,
+              "Capture prefills to half the smaller hardware queue");
         fixture.graph->remove(capture);
 
         fixture.spec.channels = 2;
-        capture = fixture.devices->create_idev(*fixture.graph, stereo, DevFlags::NONE);
+        capture = fixture.devices->create_idev(*fixture.graph, stereo);
         check(fixture.calls.opens == 3 && !fixture.current->uses_channel_map(),
               "The default stereo route opens directly before the mono backup");
         fixture.graph->remove(capture);
 
+        stereo.channels = 0;
         stereo.primary_map = ChannelMap::select(2, {1, 0});
         stereo.secondary_map = ChannelMap::identity(2);
-        capture = fixture.devices->create_idev(*fixture.graph, stereo, DevFlags::NONE);
+        expect_error(RetCode::EPARAM, [&] { fixture.devices->create_idev(*fixture.graph, stereo); });
+        expect_error(RetCode::EPARAM, [&] { fixture.devices->create_odev(*fixture.graph, stereo); });
+        check(fixture.calls.opens == 3 && fixture.attempts == 2,
+              "Equal hardware channel counts are rejected before any device is opened");
+
+        stereo.secondary_map = ChannelMap::from_mono(2);
+        capture = fixture.devices->create_idev(*fixture.graph, stereo);
         check(fixture.calls.opens == 4 && fixture.current->uses_channel_map() &&
+                  fixture.graph->output_spec(capture).channels == 2 &&
                   fixture.graph->dump_json().find("\"channel_map\":true") != std::string::npos,
-              "The primary route wins at equal channel counts and is visible in diagnostics");
+              "Capture derives graph channels from the primary map and reports the applied mapping");
         fixture.graph->remove(capture);
         fixture.spec.channels = 4;
-        expect_error(RetCode::INVFMT, [&] {
-            fixture.devices->create_idev(*fixture.graph, stereo, DevFlags::NONE);
-        });
-        check(fixture.calls.opens == 5 && fixture.calls.closes == 5,
-              "Equal candidate counts need one failed attempt and release the backend");
 
         stereo.primary_map = ChannelMap::identity(2);
         stereo.secondary_map = ChannelMap::to_mono(2);
         expect_error(RetCode::INVFMT, [&] {
-            fixture.devices->create_odev(*fixture.graph, stereo, DevFlags::NONE);
+            fixture.devices->create_odev(*fixture.graph, stereo);
         });
-        check(fixture.calls.opens == 7 && fixture.calls.closes == 7,
+        check(fixture.calls.opens == 6 && fixture.calls.closes == 6,
               "An unsupported stream rolls back both distinct attempts");
         fixture.spec.channels = 2;
-        const auto playback = fixture.devices->create_odev(*fixture.graph, stereo, DevFlags::NONE);
+        const auto playback = fixture.devices->create_odev(*fixture.graph, stereo);
         check(!fixture.current->uses_channel_map(), "An explicit identity is a passthrough");
+        check(fixture.graph->node<Playback>(playback).capacity() == 962 && QueueState::target(*fixture.current) == 481,
+              "Playback prefills to half the smaller hardware queue");
         fixture.graph->start();
         fixture.graph->stop();
         fixture.spec.channels = 1;
@@ -328,6 +340,18 @@ void device_channel_map_selection()
               "Reopening the same endpoint selects the backup and preserves the graph channel count");
         fixture.graph->stop();
     });
+
+    SimulatedDevices fast_graph({30s, 30s}, BlockPeriod::INR_02MS);
+    fast_graph.queue.sync([&] {
+        const auto capture = fast_graph.devices->create_idev(*fast_graph.graph, config);
+        check(fast_graph.current->device_max_frames() == 240 &&
+                  fast_graph.graph->node<Capture>(capture).capacity() == 674,
+              "A 2 ms graph uses a 5 ms hardware I/O budget and the shared queue sizing rule");
+        const auto playback = fast_graph.devices->create_odev(*fast_graph.graph, config);
+        fast_graph.graph->connect(capture, playback);
+        fast_graph.graph->start();
+        fast_graph.graph->stop();
+    });
 }
 
 void device_usb_slots()
@@ -336,7 +360,7 @@ void device_usb_slots()
     unavailable.queue.sync([&] {
         unavailable.monitor_available = false;
         expect_error(RetCode::IOFAILED, [&] {
-            unavailable.devices->create_idev(*unavailable.graph, config, DevFlags::HOTPLUG);
+            unavailable.devices->create_idev(*unavailable.graph, with_flags(config, DevFlags::HOTPLUG));
         });
         check(unavailable.graph->dump_json().find("\"device_status\":") == std::string::npos,
               "An unavailable monitor rejects the slot without leaving a node behind");
@@ -347,11 +371,11 @@ void device_usb_slots()
         auto &graph = *fixture.graph;
         auto &devices = *fixture.devices;
         const auto flags = DevFlags::HOTPLUG | DevFlags::MEMCPY;
-        const auto input = devices.create_idev(graph, config, flags);
-        const auto output = devices.create_odev(graph, config, DevFlags::HOTPLUG);
+        const auto input = devices.create_idev(graph, with_flags(config, flags));
+        const auto output = devices.create_odev(graph, with_flags(config, DevFlags::HOTPLUG));
         check(input && output, "Create one empty USB slot per direction");
-        expect_error(RetCode::BUSY, [&] { devices.create_idev(graph, config, flags); });
-        expect_error(RetCode::BUSY, [&] { devices.create_odev(graph, config, flags); });
+        expect_error(RetCode::BUSY, [&] { devices.create_idev(graph, with_flags(config, flags)); });
+        expect_error(RetCode::BUSY, [&] { devices.create_odev(graph, with_flags(config, flags)); });
         check(fixture.attempts == 0 && fixture.scans == std::array<unsigned, 2>{0, 0},
               "Creating slots does not enumerate or open devices");
 
@@ -390,7 +414,7 @@ void device_usb_slots()
               "Removal reports device loss and waits without another scan");
         graph.stop();
         graph.remove(input);
-        check(static_cast<bool>(devices.create_idev(graph, config, flags)),
+        check(static_cast<bool>(devices.create_idev(graph, with_flags(config, flags))),
               "Removal releases the slot for reuse");
     });
 }
@@ -411,7 +435,7 @@ void device_usb_cold_start()
         stereo.secondary_map = ChannelMap::from_mono(2);
         fixture.capture_usb = {fixed_id, offline_id, paused_id, bad_id, mono_id};
         fixture.device_channels = {{offline_id, 0}, {bad_id, 4}};
-        const auto slot = devices.create_idev(graph, stereo, DevFlags::HOTPLUG);
+        const auto slot = devices.create_idev(graph, with_flags(stereo, DevFlags::HOTPLUG));
         check(fixture.attempts == 0 && fixture.scans[0] == 0,
               "A slot created before the fixed endpoints defers all hardware selection");
         auto named = config;
@@ -420,11 +444,11 @@ void device_usb_cold_start()
 #else
         named.name = fixed_id;
 #endif
-        const auto fixed = devices.create_idev(graph, named, DevFlags::NONE);
+        const auto fixed = devices.create_idev(graph, named);
         named.name = offline_id;
-        devices.create_idev(graph, named, DevFlags::RECOVERSOFT);
+        devices.create_idev(graph, with_flags(named, DevFlags::RECOVERSOFT));
         named.name = paused_id;
-        graph.set_paused(devices.create_idev(graph, named, DevFlags::NONE), true);
+        graph.set_paused(devices.create_idev(graph, named), true);
         graph.connect(fixed, graph.add_node(std::make_unique<Playback>(BandWidth::Full, 1, 5ms)));
         graph.connect(slot, graph.add_node(std::make_unique<Playback>(BandWidth::Full, 2, 5ms)));
         const auto previous_opens = fixture.calls.opens;
@@ -457,7 +481,7 @@ void device_usb_restart()
     SimulatedDevices fixture({30s, 30s});
     fixture.queue.sync([&] {
         auto &graph = *fixture.graph;
-        const auto slot = fixture.devices->create_odev(graph, config, DevFlags::HOTPLUG);
+        const auto slot = fixture.devices->create_odev(graph, with_flags(config, DevFlags::HOTPLUG));
         const auto first = "USB_A";
         const auto missing = "USB_Missing";
         const auto last = "USB_B";
@@ -562,9 +586,9 @@ void alsa_device_channel_maps()
     auto output = input;
     output.secondary_map = ChannelMap::to_mono(2);
 
-    AudioCenter audio(config.period);
-    const auto capture = create_idev(audio, input);
-    const auto playback = create_odev(audio, output);
+    AudioCenter audio(block_period);
+    auto capture = create_idev(audio, input);
+    auto playback = create_odev(audio, output);
     audio.connect(capture, playback);
     const auto check_maps = [&](bool mapped) {
         const auto json = audio.dump_json();
@@ -587,6 +611,14 @@ pcm.default {
     bindings.0.channel 0
 }
 )");
+    expect_error(RetCode::INVFMT, [&] { audio.start(); });
+    audio.remove(capture);
+    audio.remove(playback);
+    input.flags = DevFlags::MEMCPY;
+    output.flags = DevFlags::MEMCPY;
+    capture = create_idev(audio, input);
+    playback = create_odev(audio, output);
+    audio.connect(capture, playback);
     audio.start();
     check_maps(true);
     audio.stop();
@@ -601,10 +633,10 @@ void device_offline_recovery()
         if (online)
             *static_cast<std::atomic<bool> *>(data) = std::strcmp(name, "default") == 0;
     }, &default_reported);
-    expect_error(RetCode::DEVLOST, [&] { create_idev(audio, config, DevFlags::MEMCPY); });
-    const auto input = create_idev(audio, config, DevFlags::RECOVERSOFT | DevFlags::MEMCPY);
-    const auto output = create_odev(audio, config, DevFlags::RECOVERHARD | DevFlags::MEMCPY);
-    const auto monitor = create_opull(audio, {BandWidth::Full, 1, SampleFormat::F32LE}, 5ms);
+    expect_error(RetCode::DEVLOST, [&] { create_idev(audio, with_flags(config, DevFlags::MEMCPY)); });
+    const auto input = create_idev(audio, with_flags(config, DevFlags::RECOVERSOFT | DevFlags::MEMCPY));
+    const auto output = create_odev(audio, with_flags(config, DevFlags::RECOVERHARD | DevFlags::MEMCPY));
+    const auto monitor = create_opull(audio, {BandWidth::Full, 1, SampleFormat::F32LE});
     check(input && output && monitor, "Create offline hardware endpoints and a monitor");
     audio.connect(input, output);
     audio.connect(input, monitor);
@@ -648,7 +680,7 @@ void device_callback_registration()
     std::atomic<int> second{0};
     {
         AudioCenter audio;
-        const auto output = create_odev(audio, named, DevFlags::MEMCPY);
+        const auto output = create_odev(audio, with_flags(named, DevFlags::MEMCPY));
         set_device_callback(audio, count_status, &first);
         audio.start();
         check(first == 1 && device_has_state(audio, output, "online") &&
@@ -671,7 +703,7 @@ void device_callback_registration()
         set_device_callback(audio, count_status, &second);
         audio.remove(output);
         check(second == 2, "Removing an online endpoint emits no notification");
-        create_odev(audio, named, DevFlags::MEMCPY);
+        create_odev(audio, with_flags(named, DevFlags::MEMCPY));
         audio.commit();
         check(second == 3, "A live commit reports the new endpoint online");
     }
@@ -690,7 +722,7 @@ void device_manual_restart()
     {
         pcm.configure(faulty);
         AudioCenter audio;
-        const auto output = create_odev(audio, named, recovery | DevFlags::MEMCPY);
+        const auto output = create_odev(audio, with_flags(named, recovery | DevFlags::MEMCPY));
         audio.start();
         const auto state = recovery == DevFlags::NONE ? "failed" : "waiting";
         wait_for([&] { return device_has_state(audio, output, state, "IOFAILED"); }, "The worker reports the write failure");
@@ -707,7 +739,7 @@ void device_manual_restart()
     AudioCenter audio;
     auto defaults = config;
     defaults.name = "default";
-    const auto output = create_odev(audio, defaults, DevFlags::MEMCPY);
+    const auto output = create_odev(audio, with_flags(defaults, DevFlags::MEMCPY));
     audio.start();
     audio.stop();
     pcm.set_available(false);

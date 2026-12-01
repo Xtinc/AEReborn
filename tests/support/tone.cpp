@@ -18,7 +18,7 @@ void Tone::process(const ProcessContext &context) noexcept
         return;
     const auto spec = outputs()[0];
     const auto step = 6.28318530717958647692 * frequency_ / static_cast<std::uint32_t>(spec.bandwidth);
-    const auto start = spec.frame_position(context.block_period, context.tick_position);
+    const auto start = frame_position(spec.bandwidth, context.block_period, context.tick_position);
     const auto phase = std::fmod(static_cast<double>(start) * step, 6.28318530717958647692);
     auto *first = output.channel(0);
     for (std::size_t frame = 0; frame < frames; ++frame)

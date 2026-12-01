@@ -74,7 +74,7 @@ int main(int argc, char *argv[])
 
         // 子总线（48kHz 2ch）+ 自定义 ChannelMap（左右互换并衰减右声道）
         const auto sub_mix = create_mixer(audio, BandWidth::Full, 2, 2);
-        const auto sub_map = ChannelMap::select(2, {1, 0}).scale_output(1, 0.85f);
+        const auto sub_map = ChannelMap::dense(2, 2, {0.0f, 1.0f, 0.85f, 0.0f});
         const auto sub_fx = create_matrix(audio, BandWidth::Full, sub_map, 0.90f);
 
         // 主总线（48kHz 2ch，4 路输入，slot 3 留空）
@@ -84,8 +84,8 @@ int main(int argc, char *argv[])
         // 显式单声道混缩矩阵
         const auto mono_down = create_matrix(audio, BandWidth::Full, ChannelMap::to_mono(2));
         const auto monitor_convert =
-            create_convert(audio, {BandWidth::Full, 1, SampleFormat::F32P}, {BandWidth::Wide, 1, SampleFormat::F32P});
-        const auto segment_convert = create_convert(audio, stereo, {BandWidth::CDQuality, 2, SampleFormat::F32P});
+            create_convert(audio, BandWidth::Full, BandWidth::Wide, 1);
+        const auto segment_convert = create_convert(audio, BandWidth::Full, BandWidth::CDQuality);
 
         // 4 路异构输出（标准录盘 / 16k 单声道监听 / 44.1k 分段录盘 / 可暂停支路）
         // 单文件 create_owav 独占打开，输入检查通过后清理旧输出。

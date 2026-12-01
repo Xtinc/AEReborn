@@ -153,7 +153,7 @@ struct PortSpec
     /// @param channels Samples per frame, one per channel.
     /// @param format Sample layout and encoding.
     constexpr PortSpec(BandWidth bandwidth, std::size_t channels, SampleFormat format) noexcept
-        : channels(channels), bandwidth(bandwidth), format(format)
+        : bandwidth(bandwidth), channels(channels), format(format)
     {
     }
 
@@ -166,41 +166,8 @@ struct PortSpec
     /// @brief Check whether bandwidth, channels, and format are valid.
     bool valid() const noexcept;
 
-    /// @brief Return the maximum frame count in one block for buffer sizing.
-    /// @pre The port and block period are valid.
-    std::size_t max_frames(BlockPeriod period) const noexcept
-    {
-        const auto units = std::uint64_t{static_cast<std::uint32_t>(bandwidth)} * static_cast<std::uint32_t>(period);
-        return static_cast<std::size_t>((units + 999) / 1000);
-    }
-
-    /// @brief Return the actual frame count for a tick.
-    /// @param period Engine tick duration.
-    /// @param tick Zero-based engine tick.
-    /// @pre The port and block period are valid.
-    std::size_t frames(BlockPeriod period, std::uint64_t tick) const noexcept
-    {
-        const auto units = std::uint64_t{static_cast<std::uint32_t>(bandwidth)} * static_cast<std::uint32_t>(period);
-        const auto fraction = units % 1000;
-        if (fraction == 0)
-            return static_cast<std::size_t>(units / 1000);
-        const auto start = (tick % 1000) * fraction;
-        return static_cast<std::size_t>(units / 1000 + (start + fraction + 999) / 1000 - (start + 999) / 1000);
-    }
-
-    /// @brief Return the zero-based frame position at the start of a tick (fractional positions round up).
-    /// @param period Engine tick duration.
-    /// @param tick Zero-based engine tick.
-    /// @pre The port and block period are valid and the result fits in 64 bits.
-    std::uint64_t frame_position(BlockPeriod period, std::uint64_t tick) const noexcept
-    {
-        const auto units = std::uint64_t{static_cast<std::uint32_t>(bandwidth)} * static_cast<std::uint32_t>(period);
-        // Split ticks into groups of 1000 before converting the fractional frame count.
-        return (tick / 1000) * units + ((tick % 1000) * units + 999) / 1000;
-    }
-
-    std::size_t channels = 0;                ///< Channel count, or zero for an empty specification.
     BandWidth bandwidth = BandWidth::Unknown; ///< Sample rate.
+    std::size_t channels = 0;                 ///< Channel count, or zero for an empty specification.
     SampleFormat format{};                  ///< Sample storage format.
 };
 

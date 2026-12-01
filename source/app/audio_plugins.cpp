@@ -101,33 +101,29 @@ std::size_t transfer_pcm(AudioCenter &center, NodeId node, Byte *data, std::size
     return 0;
 }
 
-template <class Endpoint>
-NodeId add_pcm_endpoint(GraphService &graph, PortSpec spec, std::chrono::microseconds io_period,
-                        std::shared_ptr<NodeBinding> binding)
+template <class Endpoint, class Driver, class Callback>
+NodeId add_callback_endpoint(GraphService &graph, PortSpec spec, Callback callback, std::size_t frames)
 {
-    // The binding validates bandwidth. Reject sub-frame periods before allocating the queue.
-    constexpr auto micros_per_second = 1000000u;
-    const auto rate = static_cast<std::uint32_t>(spec.bandwidth);
-    const std::chrono::microseconds min_period{(micros_per_second + rate - 1) / rate};
-    if (io_period < min_period)
-        throw Error(RetCode::EPARAM);
-    auto endpoint = std::make_unique<Endpoint>(spec.bandwidth, spec.channels, io_period);
-    return graph.add_endpoint(std::move(endpoint), std::move(binding));
+    const auto batch = frames ? frames : max_block_frames(spec.bandwidth, graph.block_period());
+    auto binding = std::make_shared<ActiveBinding<Endpoint, Driver>>(spec, callback);
+    return graph.add_endpoint(
+        std::make_unique<Endpoint>(spec.bandwidth, spec.channels, graph.block_duration(), batch),
+        std::move(binding));
 }
 
 } // namespace
 
-NodeId create_idev(AudioCenter &center, const DevConfig &config, DevFlags flags)
+NodeId create_idev(AudioCenter &center, const DevConfig &config)
 {
     return CenterAccess::sync(center, [&] {
-        return CenterAccess::devices(center).create_idev(CenterAccess::graph(center), config, flags);
+        return CenterAccess::devices(center).create_idev(CenterAccess::graph(center), config);
     });
 }
 
-NodeId create_odev(AudioCenter &center, const DevConfig &config, DevFlags flags)
+NodeId create_odev(AudioCenter &center, const DevConfig &config)
 {
     return CenterAccess::sync(center, [&] {
-        return CenterAccess::devices(center).create_odev(CenterAccess::graph(center), config, flags);
+        return CenterAccess::devices(center).create_odev(CenterAccess::graph(center), config);
     });
 }
 
@@ -136,33 +132,25 @@ void set_device_callback(AudioCenter &center, DeviceNotifyCallback callback, voi
     CenterAccess::sync(center, [&] { CenterAccess::devices(center).set_callback(callback, user_data); });
 }
 
-NodeId create_player(AudioCenter &center, BandWidth bandwidth, std::size_t channels, std::size_t voices,
-                     std::chrono::microseconds io_period)
+NodeId create_player(AudioCenter &center, BandWidth bandwidth, std::size_t channels)
 {
     return CenterAccess::sync(center, [&] {
-        return CenterAccess::player(center).create_player(CenterAccess::graph(center), bandwidth, channels, voices,
-                                                          io_period);
+        return CenterAccess::player(center).create_player(CenterAccess::graph(center), bandwidth, channels);
     });
 }
 
-void play(AudioCenter &center, const std::string &path, int repeat, bool high_priority, float gain)
+void play(AudioCenter &center, NodeId player, const std::string &path, int repeat, bool high_priority, float gain)
 {
-    CenterAccess::sync(center, [&] { CenterAccess::player(center).play(path, repeat, high_priority, gain); });
+    CenterAccess::sync(center, [&] {
+        CenterAccess::player(center).play(CenterAccess::graph(center), player, path, repeat, high_priority, gain);
+    });
 }
 
-void stop_play(AudioCenter &center, const std::string &path)
+void stop_play(AudioCenter &center, NodeId player, const std::string &path)
 {
-    CenterAccess::sync(center, [&] { CenterAccess::player(center).stop_play(path); });
-}
-
-void stop_play(AudioCenter &center)
-{
-    CenterAccess::sync(center, [&] { CenterAccess::player(center).stop_play(); });
-}
-
-void set_player_gain(AudioCenter &center, float gain)
-{
-    CenterAccess::sync(center, [&] { CenterAccess::player(center).set_gain(gain); });
+    CenterAccess::sync(center, [&] {
+        CenterAccess::player(center).stop_play(CenterAccess::graph(center), player, path);
+    });
 }
 
 NodeId create_iwav(AudioCenter &center, const std::string &path, int repeat)
@@ -185,14 +173,13 @@ NodeId create_owav(AudioCenter &center, const std::string &path, PortSpec spec, 
             throw Error(RetCode::EPARAM);
         throw_if_error(WavFile::max_write_frames(spec).ret_code());
         auto endpoint = std::make_unique<Playback>(spec.bandwidth, spec.channels, wav_io_period);
-        auto binding = std::make_shared<ActiveBinding<Playback, WavPlayback>>(path, spec.format, segment_duration,
-                                                                             WavFile::WriteMode::Exclusive);
+        auto binding = std::make_shared<ActiveBinding<Playback, WavPlayback>>(path, spec.format, segment_duration);
         return CenterAccess::graph(center).add_endpoint(std::move(endpoint), std::move(binding));
     });
 }
 
 NodeId create_icallback(AudioCenter &center, PortSpec spec, AudioCallback callback, void *user_data,
-                        std::chrono::microseconds io_period)
+                        std::size_t frames)
 {
     return CenterAccess::sync(center, [&] {
         if (!callback)
@@ -200,13 +187,12 @@ NodeId create_icallback(AudioCenter &center, PortSpec spec, AudioCallback callba
         const auto transfer = [callback, user_data](OBBlock block) noexcept {
             callback(nullptr, block.byte_view().data(), block.frames(), block.spec(), user_data);
         };
-        auto binding = std::make_shared<ActiveBinding<Capture, UsrCapture>>(spec, transfer);
-        return add_pcm_endpoint<Capture>(CenterAccess::graph(center), spec, io_period, std::move(binding));
+        return add_callback_endpoint<Capture, UsrCapture>(CenterAccess::graph(center), spec, transfer, frames);
     });
 }
 
 NodeId create_ocallback(AudioCenter &center, PortSpec spec, AudioCallback callback, void *user_data,
-                        std::chrono::microseconds io_period)
+                        std::size_t frames)
 {
     return CenterAccess::sync(center, [&] {
         if (!callback)
@@ -214,24 +200,27 @@ NodeId create_ocallback(AudioCenter &center, PortSpec spec, AudioCallback callba
         const auto transfer = [callback, user_data](IBBlock block) noexcept {
             callback(block.byte_view().data(), nullptr, block.frames(), block.spec(), user_data);
         };
-        auto binding = std::make_shared<ActiveBinding<Playback, UsrPlayback>>(spec, transfer);
-        return add_pcm_endpoint<Playback>(CenterAccess::graph(center), spec, io_period, std::move(binding));
+        return add_callback_endpoint<Playback, UsrPlayback>(CenterAccess::graph(center), spec, transfer, frames);
     });
 }
 
-NodeId create_ipush(AudioCenter &center, PortSpec spec, std::chrono::microseconds io_period)
+NodeId create_ipush(AudioCenter &center, PortSpec spec)
 {
     return CenterAccess::sync(center, [&] {
+        auto &graph = CenterAccess::graph(center);
         auto binding = std::make_shared<PushBinding>(spec);
-        return add_pcm_endpoint<Capture>(CenterAccess::graph(center), spec, io_period, std::move(binding));
+        auto endpoint = std::make_unique<Capture>(spec.bandwidth, spec.channels, graph.block_duration());
+        return graph.add_endpoint(std::move(endpoint), std::move(binding));
     });
 }
 
-NodeId create_opull(AudioCenter &center, PortSpec spec, std::chrono::microseconds io_period)
+NodeId create_opull(AudioCenter &center, PortSpec spec)
 {
     return CenterAccess::sync(center, [&] {
+        auto &graph = CenterAccess::graph(center);
         auto binding = std::make_shared<PullBinding>(spec);
-        return add_pcm_endpoint<Playback>(CenterAccess::graph(center), spec, io_period, std::move(binding));
+        auto endpoint = std::make_unique<Playback>(spec.bandwidth, spec.channels, graph.block_duration());
+        return graph.add_endpoint(std::move(endpoint), std::move(binding));
     });
 }
 
@@ -262,9 +251,11 @@ NodeId create_matrix(AudioCenter &center, BandWidth bandwidth, const ChannelMap 
     });
 }
 
-NodeId create_convert(AudioCenter &center, PortSpec input, PortSpec output)
+NodeId create_convert(AudioCenter &center, BandWidth from, BandWidth to, std::size_t channels)
 {
     return CenterAccess::sync(center, [&] {
+        const PortSpec input{from, channels, SampleFormat::F32P};
+        const PortSpec output{to, channels, SampleFormat::F32P};
         return CenterAccess::graph(center).add_node(std::make_unique<Convert>(input, output));
     });
 }

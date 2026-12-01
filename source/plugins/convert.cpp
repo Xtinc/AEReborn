@@ -25,11 +25,11 @@ void Convert::prepare(BlockPeriod period)
     const auto fir = input.bandwidth != output.bandwidth;
     Buffer decoded, resampled;
     if (in_pcm && (fir || out_pcm))
-        decoded.resize(input.channels, input.max_frames(period));
+        decoded.resize(input.channels, max_block_frames(input.bandwidth, period));
     if (fir)
     {
         if (out_pcm)
-            resampled.resize(output.channels, output.max_frames(period));
+            resampled.resize(output.channels, max_block_frames(output.bandwidth, period));
         resampler_.prepare(input.channels, input.bandwidth, output.bandwidth);
     }
     decoded_ = std::move(decoded);

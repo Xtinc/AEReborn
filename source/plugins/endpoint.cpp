@@ -15,7 +15,7 @@ PortSpec endpoint_spec(BandWidth rate, std::size_t channels, std::chrono::micros
 }
 
 void prepare_ring(FrameRing &ring, PortSpec spec, BlockPeriod period, std::chrono::microseconds io_period,
-                  BlockPeriod &prepared_period, bool in_use)
+                  std::size_t io_frames, BlockPeriod &prepared_period, bool in_use)
 {
     if (!is_block_period(period))
         throw Error(RetCode::EPARAM);
@@ -23,7 +23,9 @@ void prepare_ring(FrameRing &ring, PortSpec spec, BlockPeriod period, std::chron
         return;
     if (in_use)
         throw Error(RetCode::BUSY);
-    ring.prepare(spec.channels, endpoint_ring_capacity(spec, period, io_period, max_clock_drift_ppm));
+    const auto block_frames = max_block_frames(spec.bandwidth, period);
+    const auto batch_frames = io_frames ? io_frames : io_frame_budget(spec.bandwidth, io_period, max_clock_drift_ppm);
+    ring.prepare(spec.channels, endpoint_ring_capacity(block_frames, batch_frames));
     prepared_period = period;
 }
 
@@ -56,14 +58,15 @@ void inspect_endpoint_queue(DiagWriter &out, const Endpoint &endpoint, const cha
 }
 } // namespace
 
-Capture::Capture(BandWidth rate, std::size_t channels, std::chrono::microseconds io_period)
-    : NodeT({}, {endpoint_spec(rate, channels, io_period)}), io_period_(io_period)
+Capture::Capture(BandWidth rate, std::size_t channels, std::chrono::microseconds io_period,
+                  std::size_t io_frames)
+    : NodeT({}, {endpoint_spec(rate, channels, io_period)}), io_period_(io_period), io_frames_(io_frames)
 {
 }
 
 void Capture::prepare(BlockPeriod period)
 {
-    prepare_ring(ring_, spec(), period, io_period_, period_, bound());
+    prepare_ring(ring_, spec(), period, io_period_, io_frames_, period_, bound());
 }
 
 void Capture::process(const ProcessContext &context) noexcept
@@ -102,14 +105,15 @@ void Capture::close() noexcept
     primed_.store(false, std::memory_order_release);
 }
 
-Playback::Playback(BandWidth rate, std::size_t channels, std::chrono::microseconds io_period)
-    : NodeT({endpoint_spec(rate, channels, io_period)}, {}), io_period_(io_period)
+Playback::Playback(BandWidth rate, std::size_t channels, std::chrono::microseconds io_period,
+                    std::size_t io_frames)
+    : NodeT({endpoint_spec(rate, channels, io_period)}, {}), io_period_(io_period), io_frames_(io_frames)
 {
 }
 
 void Playback::prepare(BlockPeriod period)
 {
-    prepare_ring(ring_, spec(), period, io_period_, period_, bound());
+    prepare_ring(ring_, spec(), period, io_period_, io_frames_, period_, bound());
 }
 
 void Playback::process(const ProcessContext &context) noexcept

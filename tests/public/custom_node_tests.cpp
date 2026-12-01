@@ -47,7 +47,7 @@ void custom_node()
     const auto source = add_test_node<TestSource>(audio, 1);
     const auto mix = create_mixer(audio, BandWidth::Full, 1, 1);
     const auto matrix = create_matrix(audio, BandWidth::Full, ChannelMap::identity(1), 0.5f);
-    const auto sink = create_opull(audio, {BandWidth::Full, 1, SampleFormat::S16LE}, 40ms);
+    const auto sink = create_opull(audio, {BandWidth::Full, 1, SampleFormat::S16LE});
     audio.connect(source, mix);
     audio.connect(mix, matrix);
     audio.connect(matrix, sink);

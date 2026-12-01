@@ -69,7 +69,7 @@ struct PoolSize
 
     void count(PortSpec spec, BlockPeriod period, bool unconnected)
     {
-        const auto units = pool_units_per_channel(spec.format, spec.max_frames(period));
+        const auto units = pool_units_per_channel(spec.format, max_block_frames(spec.bandwidth, period));
         const auto available = unconnected ? limit - outputs : limit - outputs - silence;
         if (spec.channels > available / units)
             throw Error(RetCode::TOOLARGE);
@@ -102,15 +102,16 @@ View<T> port_range(T *data, std::size_t first, std::size_t count) noexcept
 }
 struct NodeEntry
 {
-    NodeEntry(NodeId id, std::unique_ptr<Node> instance, View<const PortSpec> inputs, View<const PortSpec> outputs)
-        : id(id), node(std::move(instance)), inputs(inputs), outputs(outputs)
+    NodeEntry(NodeId id, std::unique_ptr<Node> instance, View<const PortSpec> inputs, View<const PortSpec> outputs,
+              bool prepared = false)
+        : id(id), node(std::move(instance)), inputs(inputs), outputs(outputs), prepared(prepared)
     {
     }
     const NodeId id;
     std::unique_ptr<Node> node;
     const View<const PortSpec> inputs;
     const View<const PortSpec> outputs;
-    bool prepared = false;
+    bool prepared;
 };
 
 struct Link
@@ -131,7 +132,7 @@ struct Topology
 class Engine::Graph
 {
   public:
-    NodeId add_node(std::unique_ptr<Node> instance)
+    NodeId add_node(std::unique_ptr<Node> instance, BlockPeriod prepare_period = {})
     {
         if (!instance)
             throw Error(RetCode::EPARAM);
@@ -148,9 +149,13 @@ class Engine::Graph
                     throw Error(RetCode::EPARAM);
         }
 
+        const bool prepare_now = prepare_period != BlockPeriod{};
+        if (prepare_now)
+            instance->prepare(prepare_period);
+
         std::vector<ConnId> links(inputs.size());
         const auto id = NodeId::make(next_identifier());
-        auto entry = std::make_shared<NodeEntry>(id, std::move(instance), inputs, outputs);
+        auto entry = std::make_shared<NodeEntry>(id, std::move(instance), inputs, outputs, prepare_now);
         nodes_.emplace(id, DraftNode{std::move(entry), std::move(links)});
         dirty_ = true;
         return id;
@@ -226,22 +231,20 @@ class Engine::Graph
         return id;
     }
 
-    void disconnect(ConnId id, const NodeId *from = nullptr)
+    void disconnect(ConnId id)
     {
         const auto found = connections_.find(id);
-        if (found == connections_.end() || (from && found->second.from != *from))
+        if (found == connections_.end())
             throw Error(RetCode::ECONN);
         erase_connection(found);
         dirty_ = true;
     }
 
-    void disconnect_input(NodeId to, const NodeId *from)
+    void disconnect_input(NodeId to)
     {
-        if (from)
-            checked_port_index(*from, find_node(from->base())->second.entry->outputs.size());
         const auto &destination = find_node(to.base())->second;
         const auto input = destination.inputs[checked_port_index(to, destination.inputs.size())];
-        disconnect(input, from);
+        disconnect(input);
     }
 
     std::vector<NodeId> draft_nodes() const
@@ -577,7 +580,7 @@ class Engine::Runner
             {
                 const auto refresh_frames = [period, tick](auto &block) noexcept {
                     const auto spec = block.spec();
-                    block = {block.byte_view().data(), spec, spec.frames(period, tick)};
+                    block = {block.byte_view().data(), spec, block_frames(spec.bandwidth, period, tick)};
                 };
                 for (auto &input : inputs)
                     refresh_frames(input);
@@ -690,7 +693,7 @@ class Engine::Runner
             for (std::size_t port = 0; port < step.output_count; ++port)
             {
                 const auto spec = entry.outputs[port];
-                const auto frames = spec.max_frames(period);
+                const auto frames = max_block_frames(spec.bandwidth, period);
                 auto &pool = layout.for_format(spec.format);
                 plan.outputs[step.first_output + port] = plan.block(spec, frames, pool.offset);
                 pool.offset += spec.channels * pool_units_per_channel(spec.format, frames);
@@ -708,7 +711,7 @@ class Engine::Runner
                 else
                 {
                     const auto spec = entry.inputs[port];
-                    plan.inputs[input_index] = plan.block(spec, spec.max_frames(period), 0);
+                    plan.inputs[input_index] = plan.block(spec, max_block_frames(spec.bandwidth, period), 0);
                 }
             }
         }
@@ -747,6 +750,12 @@ NodeId Engine::add_node(std::unique_ptr<Node> instance)
 {
     require_control_thread();
     return insert_node(std::move(instance));
+}
+
+NodeId Engine::add_prepared_node(std::unique_ptr<Node> instance)
+{
+    require_control_thread();
+    return graph_->add_node(std::move(instance), period_);
 }
 
 NodeId Engine::insert_node(std::unique_ptr<Node> instance)
@@ -808,16 +817,10 @@ void Engine::disconnect(ConnId id)
     graph_->disconnect(id);
 }
 
-void Engine::disconnect(NodeId from, NodeId to)
-{
-    require_control_thread();
-    graph_->disconnect_input(to, &from);
-}
-
 void Engine::disconnect(NodeId to)
 {
     require_control_thread();
-    graph_->disconnect_input(to, nullptr);
+    graph_->disconnect_input(to);
 }
 
 std::vector<NodeId> Engine::draft_nodes() const

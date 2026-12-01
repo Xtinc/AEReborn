@@ -76,9 +76,6 @@ class Player final : public NodeT<0, 2>
     void attach_producer() noexcept;
     /// @brief Release pinned slots on the control thread after stopping all producer writes.
     void detach_producer() noexcept;
-    std::chrono::microseconds io_period() const noexcept { return io_period_; }
-    std::size_t max_block_frames() const noexcept { return spec().max_frames(period_); }
-
   private:
     const std::chrono::microseconds io_period_;
     const std::size_t voice_count_;

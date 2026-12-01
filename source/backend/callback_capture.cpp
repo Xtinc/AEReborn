@@ -13,11 +13,11 @@ UsrCapture::UsrCapture(PortSpec spec, Callback callback)
         throw Error(RetCode::EPARAM, "UsrCapture requires valid interleaved PCM and a callback");
 }
 
-Result<PortSpec> UsrCapture::on_open(bool capture, PortSpec, std::chrono::microseconds target_period)
+Result<PortSpec> UsrCapture::on_open(bool capture, PortSpec, std::chrono::microseconds)
 {
     if (!capture)
         return RetCode::EPARAM;
-    const auto frames = frames_in_period(spec_.bandwidth, target_period);
+    const auto frames = endpoint_batch_limit(spec_.bandwidth);
     if (!frames)
         return frames.ret_code();
     set_device_max_frames(frames.value());

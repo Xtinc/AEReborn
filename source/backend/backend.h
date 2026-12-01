@@ -80,6 +80,7 @@ class Backend
 
     bool is_capture() const noexcept { return capture_ != nullptr; }
     std::chrono::microseconds endpoint_period() const noexcept;
+    Result<std::size_t> endpoint_batch_limit(BandWidth rate) const noexcept;
     void set_device_max_frames(std::size_t frames) noexcept { device_max_frames_ = frames; }
 
     bool steady() const noexcept;

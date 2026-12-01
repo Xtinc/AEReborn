@@ -298,6 +298,8 @@ void wav_seek_and_padding()
           "An empty WAV ends without seeking even with infinite repeats");
 }
 
+constexpr std::size_t drift_signal_period = 8;
+
 class CrossingRate
 {
   public:
@@ -320,7 +322,7 @@ class CrossingRate
     double scale() const
     {
         check(crossings_ > 1, "The steady signal contains measurable zero crossings");
-        return 16.0 * (crossings_ - 1) / (last_ - first_);
+        return static_cast<double>(drift_signal_period) * (crossings_ - 1) / (last_ - first_);
     }
 
   private:
@@ -329,26 +331,29 @@ class CrossingRate
     float previous_ = 0.5f;
 };
 
-void sample_clock_drift()
+void verify_sample_clock_drift(BlockPeriod graph_period, std::chrono::milliseconds batch_period)
 {
     constexpr auto sample_rate = BandWidth::Narrow;
-    constexpr auto graph_period = BlockPeriod::INR_02MS;
-    constexpr std::size_t batch_frames = 128, block_frames = 16;
+    const auto block_frames = max_block_frames(sample_rate, graph_period);
+    const auto batch_frames = static_cast<std::size_t>(sample_rate) * batch_period.count() / 1000;
+    const auto graph_seconds = static_cast<unsigned>(graph_period) / 1000.0;
+    const auto device_seconds = std::chrono::duration<double>(batch_period).count();
     const PortSpec native(sample_rate, 1, SampleFormat::F32LE), planar(sample_rate, 1, SampleFormat::F32P);
     Pcm wire_input(native, batch_frames), wire_output(native, batch_frames);
-    float graph_samples[block_frames]{}, signal[block_frames]{};
+    std::vector<float> graph_samples(block_frames), signal(block_frames);
     for (std::size_t i = 0; i < wire_input.frames; ++i)
     {
-        const auto value = static_cast<float>(0.5 + 0.25 * std::sin(two_pi * (i % block_frames) / block_frames));
+        const auto phase = two_pi * (i % drift_signal_period) / drift_signal_period;
+        const auto value = static_cast<float>(0.5 + 0.25 * std::sin(phase));
         wire_input.set(i, 0, value);
         signal[i % block_frames] = value;
     }
-    const OBBlock input(reinterpret_cast<std::uint8_t *>(graph_samples), planar, block_frames);
-    const IBBlock output(reinterpret_cast<std::uint8_t *>(signal), planar, block_frames);
+    const OBBlock input(reinterpret_cast<std::uint8_t *>(graph_samples.data()), planar, block_frames);
+    const IBBlock output(reinterpret_cast<std::uint8_t *>(signal.data()), planar, block_frames);
     for (const auto ppm : {-300, 300})
     {
-        Capture capture(sample_rate, 1, 16ms);
-        Playback playback(sample_rate, 1, 16ms);
+        Capture capture(sample_rate, 1, batch_period);
+        Playback playback(sample_rate, 1, batch_period);
         capture.prepare(graph_period);
         playback.prepare(graph_period);
         TestBackend device_in(native, batch_frames), device_out(native, batch_frames);
@@ -361,12 +366,12 @@ void sample_clock_drift()
         device_out.start();
         check(device_in.wait_for_io() && device_out.wait_for_io(), "Both external clocks reach their first batch");
         CrossingRate captured, played;
-        const auto device_period = 0.016 / (1 + ppm * 1e-6);
+        const auto device_period = device_seconds / (1 + ppm * 1e-6);
         constexpr double jitter[]{-0.000375, 0.00075, 0.0, -0.00075, 0.000375};
         std::uint64_t tick = 0, packet = 0;
         for (;;)
         {
-            const auto graph_time = (tick + 1) * 0.002 + jitter[tick % 5];
+            const auto graph_time = (tick + 1) * graph_seconds + jitter[tick % 5];
             const auto device_time = (packet + 1) * device_period + jitter[(packet + 2) % 5];
             if (std::min(graph_time, device_time) > 100)
                 break;
@@ -394,6 +399,13 @@ void sample_clock_drift()
                   device_in.last_error() == RetCode::OK && device_out.last_error() == RetCode::OK,
               "Both directions follow the device clock across jitter and signed drift");
     }
+}
+
+void sample_clock_drift()
+{
+    verify_sample_clock_drift(BlockPeriod::INR_02MS, 5ms);
+    verify_sample_clock_drift(BlockPeriod::INR_02MS, 16ms);
+    verify_sample_clock_drift(BlockPeriod::INR_10MS, 10ms);
 }
 } // namespace
 

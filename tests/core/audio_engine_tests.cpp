@@ -356,14 +356,14 @@ void fractional_frames_and_ring_wrap()
 {
     const PortSpec spec(BandWidth::CDQuality, 2, SampleFormat::F32P);
     check(spec.valid() && !PortSpec{}.valid(), "Only the configured port has a valid format");
-    check(spec.max_frames(period) == 221, "Capacity covers the largest fractional block");
+    check(max_block_frames(spec.bandwidth, period) == 221, "Capacity covers the largest fractional block");
     std::size_t total = 0;
     for (std::uint64_t tick = 0; tick < 200; ++tick)
     {
-        const auto frames = spec.frames(period, tick);
+        const auto frames = block_frames(spec.bandwidth, period, tick);
         check(frames == (tick % 2 ? 220 : 221), "44100 Hz alternates 221 and 220 frames per tick");
         total += frames;
-        check(spec.frame_position(period, tick + 1) == total, "Frame positions agree with accumulated blocks");
+        check(frame_position(spec.bandwidth, period, tick + 1) == total, "Frame positions agree with accumulated blocks");
     }
     check(total == 44100, "The graph advances exactly one second of fractional blocks");
     FrameRing ring;

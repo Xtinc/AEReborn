@@ -20,7 +20,7 @@ class DeviceService
 {
   public:
     /// @brief Create an unopened driver for the supplied selection or throw an Error.
-    using DriverFactory = std::unique_ptr<ActiveBackend> (*)(void *, const std::string &, const DevConfig &, DevFlags);
+    using DriverFactory = std::unique_ptr<ActiveBackend> (*)(void *, const std::string &, DevFlags);
     /// @brief List nonempty USB endpoint IDs for the requested direction in preference order.
     using UsbEnumerator = std::vector<std::string> (*)(void *, bool capture);
     /// @brief Start event delivery. Report false if the subscription could not be established.
@@ -40,8 +40,8 @@ class DeviceService
                   UsbEnumerator enumerator, DeviceSubscriber subscriber) noexcept;
     ~DeviceService();
 
-    NodeId create_idev(GraphService &graph, const DevConfig &config, DevFlags flags);
-    NodeId create_odev(GraphService &graph, const DevConfig &config, DevFlags flags);
+    NodeId create_idev(GraphService &graph, const DevConfig &config);
+    NodeId create_odev(GraphService &graph, const DevConfig &config);
 
     void set_callback(DeviceNotifyCallback callback, void *user_data);
 
@@ -51,7 +51,7 @@ class DeviceService
 
   private:
     struct DeviceBinding;
-    template <class Endpoint> NodeId create_device(GraphService &graph, const DevConfig &config, DevFlags flags);
+    template <class Endpoint> NodeId create_device(GraphService &graph, const DevConfig &config);
 
     void ensure_monitor();
     void route_event(const RawDeviceEvent &event) noexcept;

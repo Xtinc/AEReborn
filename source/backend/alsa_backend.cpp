@@ -22,13 +22,13 @@ RetCode alsa_error(int error) noexcept
 
 } // namespace
 
-std::string AlsaBackend::normalize_device_name(std::string card, unsigned int device)
+std::string AlsaBackend::normalize_device_name(std::string card)
 {
     if (card.empty())
         return "default";
     if (card == "default" || card.find(':') != std::string::npos)
         return card;
-    return "hw:CARD=" + card + ",DEV=" + std::to_string(device);
+    return "hw:CARD=" + card + ",DEV=0";
 }
 
 AlsaBackend::PcmDirections AlsaBackend::probe_directions(const std::string &pcm_name, PcmDirections requested) noexcept
@@ -55,15 +55,15 @@ catch (...)
     return {};
 }
 
-AlsaBackend::AlsaBackend(std::string card, unsigned int device, bool use_mmap, bool fail_on_timeout)
-    : ActiveBackend(true, fail_on_timeout), device_(normalize_device_name(std::move(card), device)), use_mmap_(use_mmap)
+AlsaBackend::AlsaBackend(std::string device, bool use_mmap, bool fail_on_timeout)
+    : ActiveBackend(true, fail_on_timeout), device_(std::move(device)), use_mmap_(use_mmap)
 {
 }
 
-Result<PortSpec> AlsaBackend::configure_pcm(snd_pcm_t *handle, bool mmap, PortSpec requested,
+Result<PortSpec> AlsaBackend::configure_pcm(snd_pcm_t *handle, PortSpec requested,
                                             std::chrono::microseconds duration) noexcept
 {
-    const auto access = mmap ? SND_PCM_ACCESS_MMAP_INTERLEAVED : SND_PCM_ACCESS_RW_INTERLEAVED;
+    const auto access = use_mmap_ ? SND_PCM_ACCESS_MMAP_INTERLEAVED : SND_PCM_ACCESS_RW_INTERLEAVED;
     snd_pcm_hw_params_t *hw;
     snd_pcm_hw_params_alloca(&hw);
     if (snd_pcm_hw_params_any(handle, hw) < 0 ||
@@ -141,13 +141,7 @@ Result<PortSpec> AlsaBackend::on_open(bool capture, PortSpec requested, std::chr
         return alsa_error(rc);
     std::unique_ptr<snd_pcm_t, decltype(&snd_pcm_close)> pcm(handle, snd_pcm_close);
 
-    auto mmap = use_mmap_;
-    auto spec = configure_pcm(handle, mmap, requested, duration);
-    if (mmap && spec.ret_code() == RetCode::INVFMT)
-    {
-        mmap = false;
-        spec = configure_pcm(handle, mmap, requested, duration);
-    }
+    const auto spec = configure_pcm(handle, requested, duration);
     if (!spec)
         return spec;
 
@@ -180,7 +174,6 @@ Result<PortSpec> AlsaBackend::on_open(bool capture, PortSpec requested, std::chr
 
     descriptors.back() = {wake, POLLIN, 0};
     poll_ = std::move(descriptors);
-    mmap_ = mmap;
     pcm_ = pcm.release();
     return spec;
 }
@@ -194,10 +187,7 @@ RetCode AlsaBackend::on_start() noexcept
     while (bytes < 0 && errno == EINTR);
     if (bytes < 0 && errno != EAGAIN)
         return RetCode::IOFAILED;
-    const auto prepared = prepare_stream();
-    if (prepared && use_mmap_ && !mmap_)
-        AUDIO_INFO_PRINT("device=\"%s\" mmap unsupported, fallback to rw", device_.c_str());
-    return prepared;
+    return prepare_stream();
 }
 
 RetCode AlsaBackend::prepare_stream() noexcept
@@ -307,7 +297,7 @@ RetCode AlsaBackend::wait_ready() noexcept
 
 Result<std::size_t> AlsaBackend::on_read(OBBlock output) noexcept
 {
-    const auto read_frames = mmap_ ? snd_pcm_mmap_readi : snd_pcm_readi;
+    const auto read_frames = use_mmap_ ? snd_pcm_mmap_readi : snd_pcm_readi;
     for (;;)
     {
         const auto ready = wait_ready();
@@ -350,7 +340,7 @@ RetCode AlsaBackend::on_write(IBBlock input) noexcept
     const auto *bytes = input.byte_view().data();
     std::size_t written = 0;
     auto count = input.frames();
-    const auto write_frames = mmap_ ? snd_pcm_mmap_writei : snd_pcm_writei;
+    const auto write_frames = use_mmap_ ? snd_pcm_mmap_writei : snd_pcm_writei;
     for (;;)
     {
         const auto rc = write_frames(pcm_, bytes + written * width, count);

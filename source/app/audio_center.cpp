@@ -16,7 +16,7 @@ AudioCenter::State::State(BlockPeriod period)
     commands_.sync([&] {
         auto graph = std::make_unique<GraphService>(commands_, period);
         auto devices = std::make_unique<DeviceService>(commands_);
-        auto player = std::make_unique<PlayerService>(commands_);
+        auto player = std::make_unique<PlayerService>();
         devices_ = std::move(devices);
         player_ = std::move(player);
         graph_ = std::move(graph);
@@ -62,11 +62,6 @@ PortSpec AudioCenter::output_spec(NodeId port) const
 void AudioCenter::connect(NodeId from, NodeId to)
 {
     state_->commands_.sync([&] { state_->graph_->connect(from, to); });
-}
-
-void AudioCenter::disconnect(NodeId from, NodeId to)
-{
-    state_->commands_.sync([&] { state_->graph_->disconnect(from, to); });
 }
 
 void AudioCenter::disconnect(NodeId to)

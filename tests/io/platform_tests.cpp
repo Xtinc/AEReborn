@@ -31,10 +31,11 @@ using namespace std::chrono_literals;
 constexpr std::size_t frames = 240;
 const PortSpec pcm(rate, 1, SampleFormat::F32LE);
 
-void exercise_device(bool capture, const DevConfig &config, DevFlags flags = DevFlags::NONE)
+void exercise_device(bool capture, DevConfig config, DevFlags flags = DevFlags::NONE)
 {
     AudioCenter audio;
-    const auto device = capture ? create_idev(audio, config, flags) : create_odev(audio, config, flags);
+    config.flags = flags;
+    const auto device = capture ? create_idev(audio, config) : create_odev(audio, config);
     NodeId monitor;
     if (capture)
     {
@@ -114,7 +115,7 @@ class MonitoredDuplex
 void alsa_duplex(bool prefer_mmap)
 {
     MonitoredDuplex graph(0.0f);
-    AlsaBackend source("plug:null", 0, prefer_mmap), sink("plug:null", 0, prefer_mmap);
+    AlsaBackend source("plug:null", prefer_mmap), sink("plug:null", prefer_mmap);
     for (int pass = 0; pass < 2; ++pass)
     {
         source.bind(graph.capture());
@@ -139,16 +140,17 @@ void alsa_prefer_mmap() { alsa_duplex(true); }
 
 void alsa_public_endpoints()
 {
-    const DevConfig virtual_pcm{"plug:null", 0, BandWidth::Full, BlockPeriod::INR_10MS, 2};
+    const DevConfig virtual_pcm{"plug:null"};
     exercise_device(true, virtual_pcm, DevFlags::RECOVERSOFT | DevFlags::MEMCPY);
     exercise_device(false, virtual_pcm);
 
     AudioCenter audio;
-    const DevConfig missing{"AERebornNoCard"};
-    const auto directions = AlsaBackend::probe_directions(AlsaBackend::normalize_device_name(missing.name, 0));
+    DevConfig missing{"AERebornNoCard"};
+    const auto directions = AlsaBackend::probe_directions(AlsaBackend::normalize_device_name(missing.name));
     check(!directions.capture && !directions.playback, "An absent card exposes neither PCM direction");
     expect_error(RetCode::DEVLOST, [&] { create_idev(audio, missing); });
-    check(static_cast<bool>(create_odev(audio, missing, DevFlags::RECOVERSOFT)), "The absent card can wait offline");
+    missing.flags = DevFlags::RECOVERSOFT;
+    check(static_cast<bool>(create_odev(audio, missing)), "The absent card can wait offline");
 }
 #endif
 
@@ -187,7 +189,7 @@ void wasapi_device_names()
 {
     AudioCenter audio;
     expect_error(RetCode::EPARAM, [&] {
-        create_idev(audio, {std::string(1, static_cast<char>(0xff))}, DevFlags::RECOVERSOFT);
+        create_idev(audio, {std::string(1, static_cast<char>(0xff)), BandWidth::Full, 2, DevFlags::RECOVERSOFT});
     });
     expect_error(RetCode::DEVLOST, [&] { create_odev(audio, {"aereborn-missing-render"}); });
     expect_error(RetCode::DEVLOST, [&] {
@@ -196,7 +198,7 @@ void wasapi_device_names()
     const auto create_default = [&](const char *name) {
         try
         {
-            create_odev(audio, {name}, DevFlags::RECOVERSOFT);
+            create_odev(audio, {name, BandWidth::Full, 2, DevFlags::RECOVERSOFT});
             return RetCode::OK;
         }
         catch (const Error &error)
@@ -263,7 +265,7 @@ DevConfig device_config(const std::wstring &id, std::wstring &friendly)
     check(SUCCEEDED(client->GetMixFormat(&raw)), "WASAPI returns the endpoint mix format");
     const std::unique_ptr<WAVEFORMATEX, decltype(&CoTaskMemFree)> format(raw, CoTaskMemFree);
     const auto logical_rate = format->nSamplesPerSec == 48000 ? BandWidth::Wide : BandWidth::Full;
-    return {utf8(id), 0, logical_rate, BlockPeriod::INR_10MS, format->nChannels};
+    return {utf8(id), logical_rate, format->nChannels};
 }
 
 void wasapi_device(bool input, const std::wstring &id)

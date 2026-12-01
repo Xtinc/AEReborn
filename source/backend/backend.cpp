@@ -158,6 +158,12 @@ std::chrono::microseconds Backend::endpoint_period() const noexcept
     return capture_ ? capture_->io_period() : playback_->io_period();
 }
 
+Result<std::size_t> Backend::endpoint_batch_limit(BandWidth rate) const noexcept
+{
+    const auto frames = capture_ ? capture_->io_frames() : playback_->io_frames();
+    return frames ? Result<std::size_t>(frames) : frames_in_period(rate, endpoint_period());
+}
+
 bool Backend::steady() const noexcept
 {
     return capture_ ? capture_->steady() : playback_->steady();
@@ -312,13 +318,12 @@ void ActiveBackend::bind_endpoint(Endpoint &endpoint, View<const float> coeffici
             coefficients = {};
     }
 
-    const auto period = endpoint_period();
-    const auto device = on_open(is_capture(), requested, period).value_or_throw();
+    const auto device = on_open(is_capture(), requested, endpoint_period()).value_or_throw();
     const auto frames = device_max_frames();
     if (!valid_pcm_spec(device) || !frames)
         throw Error(RetCode::EPARAM);
     validate_channels(requested.channels, device.channels);
-    if (frames > frames_in_period(device.bandwidth, period).value_or_throw())
+    if (frames > endpoint_batch_limit(device.bandwidth).value_or_throw())
         throw Error(RetCode::TOOLARGE);
 
     prepare(logical, device, async_ ? max_asrc_correction : 0.0, coefficients);

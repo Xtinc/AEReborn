@@ -68,6 +68,32 @@ constexpr bool is_block_period(BlockPeriod period) noexcept
     return period == BlockPeriod::INR_02MS || period == BlockPeriod::INR_05MS || period == BlockPeriod::INR_10MS ||
            period == BlockPeriod::INR_20MS || period == BlockPeriod::INR_40MS;
 }
+/// @brief Return the maximum frame count in one graph block for buffer sizing.
+inline std::size_t max_block_frames(BandWidth bandwidth, BlockPeriod period) noexcept
+{
+    const auto units = std::uint64_t{static_cast<std::uint32_t>(bandwidth)} * static_cast<std::uint32_t>(period);
+    return static_cast<std::size_t>((units + 999) / 1000);
+}
+
+/// @brief Return the actual frame count for a zero-based tick.
+inline std::size_t block_frames(BandWidth bandwidth, BlockPeriod period, std::uint64_t tick) noexcept
+{
+    const auto units = std::uint64_t{static_cast<std::uint32_t>(bandwidth)} * static_cast<std::uint32_t>(period);
+    const auto fraction = units % 1000;
+    if (fraction == 0)
+        return static_cast<std::size_t>(units / 1000);
+    const auto start = (tick % 1000) * fraction;
+    return static_cast<std::size_t>(units / 1000 + (start + fraction + 999) / 1000 - (start + 999) / 1000);
+}
+
+/// @brief Return the frame position at the start of a tick, rounded up.
+inline std::uint64_t frame_position(BandWidth bandwidth, BlockPeriod period, std::uint64_t tick) noexcept
+{
+    const auto units = std::uint64_t{static_cast<std::uint32_t>(bandwidth)} * static_cast<std::uint32_t>(period);
+    // Split ticks into groups of 1000 before converting the fractional frame count.
+    return (tick / 1000) * units + ((tick % 1000) * units + 999) / 1000;
+}
+
 /// @brief Return the sample bit depth, or zero for an unsupported format.
 constexpr unsigned int sample_bits(SampleFormat format) noexcept
 {

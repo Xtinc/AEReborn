@@ -2,6 +2,7 @@
 #define AEREBORN_APP_GRAPH_SERVICE_H
 
 #include "core/audio_engine.h"
+#include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -20,7 +21,7 @@ struct NodeBinding
     virtual ~NodeBinding() = default;
     /// @brief Bind to the prepared graph endpoint on the control thread.
     /// @note The endpoint stays alive until unbind() finishes.
-    /// @throws Error RetCode::ETYPE if the endpoint type is incompatible.
+    /// @pre The binding and endpoint types agree.
     virtual void bind(Node &endpoint) = 0;
     /// @brief Borrow the current backend for immediate diagnostics on the control thread.
     /// @return The current backend, or nullptr when no backend is open.
@@ -71,10 +72,26 @@ class GraphService
         return *engine_.node<T>(id);
     }
 
+    /// @brief Borrow a draft endpoint's binding on the control thread.
+    /// @throws Error RetCode::EPORT for a port handle, RetCode::ENODE for an absent node,
+    ///               or RetCode::ETYPE for an incompatible or absent binding.
+    template <class T> T &binding(NodeId id)
+    {
+        assert_on_thread();
+        if (auto *typed = dynamic_cast<T *>(find_binding(id)))
+            return *typed;
+        engine_.node(id); // Report an invalid handle before a type mismatch.
+        throw Error(RetCode::ETYPE);
+    }
+
+    BlockPeriod block_period() const noexcept { return engine_.block_period(); }
+    std::chrono::milliseconds block_duration() const noexcept
+    {
+        return std::chrono::milliseconds(static_cast<std::uint32_t>(block_period()));
+    }
     PortSpec output_spec(NodeId port);
 
     void connect(NodeId from, NodeId to);
-    void disconnect(NodeId from, NodeId to);
     void disconnect(NodeId to);
     void remove(NodeId node);
 

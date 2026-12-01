@@ -36,10 +36,6 @@ class AudioCenter
     /// @param to Destination input port.
     /// @throws Error RetCode::INVFMT if the port specifications differ.
     void connect(NodeId from, NodeId to);
-    /// @brief Stage removal of the given connection.
-    /// @param from Source output port.
-    /// @param to Destination input port.
-    void disconnect(NodeId from, NodeId to);
     /// @brief Stage removal of the connection at the destination input.
     /// @param to Destination input port.
     /// @note After commit, unpaused outputs without a source receive silence while the graph runs.

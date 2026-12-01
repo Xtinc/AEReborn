@@ -41,8 +41,8 @@ void Player::prepare(BlockPeriod period)
         if (slot.gate.busy())
             throw Error(RetCode::BUSY);
 
-    const auto graph_frames = spec().max_frames(period);
-    const auto capacity = endpoint_ring_capacity(spec(), period, io_period_, 0);
+    const auto graph_frames = aereborn::max_block_frames(spec().bandwidth, period);
+    const auto capacity = endpoint_ring_capacity(graph_frames, io_frame_budget(spec().bandwidth, io_period_, 0));
 
     std::deque<Slot> slots;
     for (std::size_t i = 0; i < voice_count_; ++i)

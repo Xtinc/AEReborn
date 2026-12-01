@@ -23,15 +23,15 @@ namespace
 constexpr auto recovery_flags = DevFlags::RECOVERSOFT | DevFlags::RECOVERHARD;
 constexpr auto managed_flags = recovery_flags | DevFlags::HOTPLUG;
 constexpr auto no_deadline = CommandQueue::Clock::time_point::max();
+constexpr std::chrono::milliseconds min_device_io_period{5};
 
 #if defined(AEREBORN_HAS_ALSA) || AEREBORN_OS_WINDOWS
-std::unique_ptr<ActiveBackend> make_driver(void *, const std::string &name, const DevConfig &config, DevFlags flags)
+std::unique_ptr<ActiveBackend> make_driver(void *, const std::string &name, DevFlags flags)
 {
     const auto fail_on_timeout = (flags & (DevFlags::RECOVERSOFT | DevFlags::HOTPLUG)) == DevFlags::NONE;
 #if defined(AEREBORN_HAS_ALSA)
-    return std::make_unique<AlsaBackend>(name, config.device, !has_flag(flags, DevFlags::MEMCPY), fail_on_timeout);
+    return std::make_unique<AlsaBackend>(name, !has_flag(flags, DevFlags::MEMCPY), fail_on_timeout);
 #else
-    (void)config;
     return std::make_unique<WasapiBackend>(name, fail_on_timeout);
 #endif
 }
@@ -53,13 +53,11 @@ bool valid_device_map(const ChannelMap &map, std::size_t channels, bool capture)
     return (capture ? outputs : inputs) == channels && map.coefficients().size() == inputs * outputs;
 }
 
-DevConfig normalize_config(DevConfig config, DevFlags flags)
+DevConfig normalize_config(DevConfig config)
 {
 #if defined(AEREBORN_HAS_ALSA)
-    if (!has_flag(flags, DevFlags::HOTPLUG))
-        config.name = AlsaBackend::normalize_device_name(std::move(config.name), config.device);
-#else
-    (void)flags;
+    if (!has_flag(config.flags, DevFlags::HOTPLUG))
+        config.name = AlsaBackend::normalize_device_name(std::move(config.name));
 #endif
     return config;
 }
@@ -80,8 +78,8 @@ struct DeviceService::DeviceBinding final : NodeBinding
     using Clock = CommandQueue::Clock;
     enum class Status { Stopped, Online, Waiting, Failed };
 
-    DeviceBinding(DeviceService &service, const DevConfig &config, DevFlags flags)
-        : service_(service), config_(normalize_config(config, flags)), flags_(flags), device_(config_.name)
+    DeviceBinding(DeviceService &service, const DevConfig &config)
+        : service_(service), config_(normalize_config(config)), device_(config_.name)
     {
     }
 
@@ -90,17 +88,19 @@ struct DeviceService::DeviceBinding final : NodeBinding
     void bind(Node &node) override
     {
         capture_ = dynamic_cast<Capture *>(&node);
-        playback_ = dynamic_cast<Playback *>(&node);
-        if (!capture_ && !playback_)
-            throw Error(RetCode::ETYPE);
+        if (!capture_)
+        {
+            assert(dynamic_cast<Playback *>(&node));
+            playback_ = &static_cast<Playback &>(node);
+        }
         bind_initial();
     }
 
     const Backend *backend() const noexcept override { return driver_.get(); }
 
-    bool hotplug() const noexcept { return has_flag(flags_, DevFlags::HOTPLUG); }
-    bool recovers() const noexcept { return (flags_ & recovery_flags) != DevFlags::NONE; }
-    bool managed() const noexcept { return (flags_ & managed_flags) != DevFlags::NONE; }
+    bool hotplug() const noexcept { return has_flag(config_.flags, DevFlags::HOTPLUG); }
+    bool recovers() const noexcept { return (config_.flags & recovery_flags) != DevFlags::NONE; }
+    bool managed() const noexcept { return (config_.flags & managed_flags) != DevFlags::NONE; }
     bool is_capture() const noexcept { return capture_ != nullptr; }
     bool online() const noexcept { return status_ == Status::Online; }
     bool waiting_to_retry() const noexcept { return status_ == Status::Waiting && recovers(); }
@@ -270,7 +270,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
     }
 
   private:
-    bool strict() const noexcept { return has_flag(flags_, DevFlags::RECOVERHARD); }
+    bool strict() const noexcept { return has_flag(config_.flags, DevFlags::RECOVERHARD); }
 
     void bind_initial()
     {
@@ -310,7 +310,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     void open_driver(std::string name, bool start)
     {
-        auto driver = service_.factory_(service_.provider_context_, name, config_, flags_);
+        auto driver = service_.factory_(service_.provider_context_, name, config_.flags);
         driver->set_exit_signal([](void *context) noexcept { static_cast<CommandQueue *>(context)->wake(); },
                                 &service_.commands_);
         const auto bind = [&](const ChannelMap &map) {
@@ -331,13 +331,6 @@ struct DeviceService::DeviceBinding final : NodeBinding
             if (error.code() != RetCode::INVFMT || config_.secondary_map.empty())
                 throw;
 
-            const auto stream_channels = [this](const ChannelMap &map) {
-                return is_capture() ? map.input_channels() : map.output_channels();
-            };
-            const auto primary_channels = config_.primary_map.empty() ? config_.channels
-                                                                      : stream_channels(config_.primary_map);
-            if (stream_channels(config_.secondary_map) == primary_channels)
-                throw;
             bind(config_.secondary_map);
         }
 #if AEREBORN_OS_WINDOWS
@@ -450,7 +443,6 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     DeviceService &service_;
     const DevConfig config_;
-    const DevFlags flags_;
     std::string device_;        // Current or last successfully opened device. Starts with the configured name.
     std::string target_device_; // Candidate for the next HOTPLUG start.
     NodeId id_;
@@ -502,26 +494,34 @@ void DeviceService::ensure_monitor()
     monitor_status_ = ready ? MonitorStatus::Ready : MonitorStatus::Unavailable;
 }
 
-template <class Endpoint> NodeId DeviceService::create_device(GraphService &graph, const DevConfig &config,
-                                                              DevFlags flags)
+template <class Endpoint> NodeId DeviceService::create_device(GraphService &graph, const DevConfig &config)
 {
     assert(commands_.on_thread());
+    const auto flags = config.flags;
     constexpr auto known_flags = managed_flags | DevFlags::MEMCPY;
     const auto mode = flags & managed_flags;
     const auto hotplug = mode == DevFlags::HOTPLUG;
-    if (!is_block_period(config.period) ||
-        (hotplug ? !config.name.empty() : config.name.find('\0') != std::string::npos) ||
+    if ((hotplug ? !config.name.empty() : config.name.find('\0') != std::string::npos) ||
         (flags & known_flags) != flags ||
         (mode != DevFlags::NONE && mode != DevFlags::RECOVERSOFT && mode != DevFlags::RECOVERHARD && !hotplug))
         throw Error(RetCode::EPARAM);
 
     constexpr auto capture = std::is_same<Endpoint, Capture>::value;
-    if (!valid_device_map(config.primary_map, config.channels, capture) ||
-        !valid_device_map(config.secondary_map, config.channels, capture))
+    const auto &primary = config.primary_map;
+    const auto &secondary = config.secondary_map;
+    const auto mapped_channels = capture ? primary.output_channels() : primary.input_channels();
+    const auto graph_channels = config.channels ? config.channels : mapped_channels;
+    const auto hardware_channels = [capture](const ChannelMap &map) {
+        return capture ? map.input_channels() : map.output_channels();
+    };
+    const auto primary_channels = primary.empty() ? graph_channels : hardware_channels(primary);
+    if (!valid_device_map(primary, graph_channels, capture) ||
+        !valid_device_map(secondary, graph_channels, capture) ||
+        (!secondary.empty() && hardware_channels(secondary) == primary_channels))
         throw Error(RetCode::EPARAM);
 
-    const std::chrono::milliseconds period(static_cast<std::uint32_t>(config.period));
-    auto endpoint = std::make_unique<Endpoint>(config.bandwidth, config.channels, period);
+    const auto io_period = std::max(graph.block_duration(), min_device_io_period);
+    auto endpoint = std::make_unique<Endpoint>(config.bandwidth, graph_channels, io_period);
     if (hotplug && std::any_of(devices_.begin(), devices_.end(), [capture](const auto &entry) {
             return entry.second->hotplug() && entry.second->is_capture() == capture;
         }))
@@ -534,7 +534,7 @@ template <class Endpoint> NodeId DeviceService::create_device(GraphService &grap
     if (hotplug && monitor_status_ != MonitorStatus::Ready)
         throw Error(RetCode::IOFAILED, "USB hotplug requires a device event subscription");
 
-    auto binding = std::make_shared<DeviceBinding>(*this, config, flags);
+    auto binding = std::make_shared<DeviceBinding>(*this, config);
     auto *device = binding.get();
     const auto id = graph.add_endpoint(std::move(endpoint), std::move(binding));
     auto rollback = make_scope_exit([&]() noexcept { graph.remove(id); });
@@ -544,14 +544,14 @@ template <class Endpoint> NodeId DeviceService::create_device(GraphService &grap
     return id;
 }
 
-NodeId DeviceService::create_idev(GraphService &graph, const DevConfig &config, DevFlags flags)
+NodeId DeviceService::create_idev(GraphService &graph, const DevConfig &config)
 {
-    return create_device<Capture>(graph, config, flags);
+    return create_device<Capture>(graph, config);
 }
 
-NodeId DeviceService::create_odev(GraphService &graph, const DevConfig &config, DevFlags flags)
+NodeId DeviceService::create_odev(GraphService &graph, const DevConfig &config)
 {
-    return create_device<Playback>(graph, config, flags);
+    return create_device<Playback>(graph, config);
 }
 
 std::vector<std::string> DeviceService::enumerate_usb(bool capture) const

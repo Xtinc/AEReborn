@@ -45,6 +45,10 @@ class Engine
     ///               if the port count or identifier space exceeds capacity.
     NodeId add_node(std::unique_ptr<Node> instance);
 
+    /// @brief Prepare a node for this engine's block period before adding it to the draft.
+    /// @throws Error As documented for add_node(), or if preparation fails.
+    NodeId add_prepared_node(std::unique_ptr<Node> instance);
+
     /// @brief Construct a node and add it to the draft graph.
     /// @tparam T Concrete node type derived from Node.
     /// @tparam Args Constructor argument types.
@@ -119,10 +123,6 @@ class Engine
     /// @param conn_id ID returned by connect().
     /// @throws Error RetCode::ECONN if the connection is absent.
     void disconnect(ConnId conn_id);
-
-    /// @brief Remove the connection from the given output to the given input in the draft graph.
-    /// @throws Error RetCode::ENODE or RetCode::EPORT for invalid ports, or RetCode::ECONN for an absent connection.
-    void disconnect(NodeId from, NodeId to);
 
     /// @brief Remove the connection feeding the given input in the draft graph.
     /// @throws Error RetCode::ENODE or RetCode::EPORT for an invalid input, or RetCode::ECONN when unconnected.

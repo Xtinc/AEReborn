@@ -22,8 +22,10 @@ class Capture final : public NodeT<0, 1>
     /// @param rate Graph-side sample rate.
     /// @param channels Number of output channels.
     /// @param io_period Maximum duration of one external batch, used to size the queue.
+    /// @param io_frames Exact I/O frame budget for synchronous callbacks. Zero uses the period.
     /// @throws Error RetCode::EPARAM If the port specification is invalid or the I/O period is nonpositive.
-    Capture(BandWidth rate, std::size_t channels, std::chrono::microseconds io_period);
+    Capture(BandWidth rate, std::size_t channels, std::chrono::microseconds io_period,
+             std::size_t io_frames = 0);
 
     /// @brief Prepare the queue for the graph period on the control side.
     /// @param period Graph block period.
@@ -54,6 +56,8 @@ class Capture final : public NodeT<0, 1>
 
     /// @brief Return the external batch duration budget used to size the queue.
     std::chrono::microseconds io_period() const noexcept { return io_period_; }
+
+    std::size_t io_frames() const noexcept { return io_frames_; }
 
     /// @brief Return the queue capacity in frames, or zero before preparation.
     /// @pre Serialize with prepare().
@@ -94,6 +98,7 @@ class Capture final : public NodeT<0, 1>
     std::size_t available() const noexcept { return ring_.available(); }
 
     const std::chrono::microseconds io_period_;
+    const std::size_t io_frames_;
     BlockPeriod period_{};
     FrameRing ring_;
     std::atomic<bool> backend_bound_{false};
@@ -111,8 +116,10 @@ class Playback final : public NodeT<1, 0>
     /// @param rate Graph-side sample rate.
     /// @param channels Number of input channels.
     /// @param io_period Maximum duration of one external batch, used to size the queue.
+    /// @param io_frames Exact I/O frame budget for synchronous callbacks. Zero uses the period.
     /// @throws Error RetCode::EPARAM If the port specification is invalid or the I/O period is nonpositive.
-    Playback(BandWidth rate, std::size_t channels, std::chrono::microseconds io_period);
+    Playback(BandWidth rate, std::size_t channels, std::chrono::microseconds io_period,
+             std::size_t io_frames = 0);
 
     /// @brief Prepare the queue for the graph period on the control side.
     /// @param period Graph block period.
@@ -143,6 +150,8 @@ class Playback final : public NodeT<1, 0>
 
     /// @brief Return the external batch duration budget used to size the queue.
     std::chrono::microseconds io_period() const noexcept { return io_period_; }
+
+    std::size_t io_frames() const noexcept { return io_frames_; }
 
     /// @brief Return the queue capacity in frames, or zero before preparation.
     /// @pre Serialize with prepare().
@@ -189,6 +198,7 @@ class Playback final : public NodeT<1, 0>
     std::size_t available() const noexcept { return ring_.available(); }
 
     const std::chrono::microseconds io_period_;
+    const std::size_t io_frames_;
     BlockPeriod period_{};
     FrameRing ring_;
     std::atomic<bool> backend_bound_{false};

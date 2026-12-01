@@ -471,8 +471,8 @@ static std::string node_summary(const Json &value, const Json &backend)
     {
         const auto &status = field(value, "player_status");
         const auto &voices = field(status, "voices");
-        auto result = std::string(flag(status, "online") ? "online" : "offline") + " | gain=" +
-                      decimal(status, "gain", 2) + " | voices:" + std::to_string(active_voices(voices)) + '/' +
+        auto result = std::string(flag(status, "online") ? "online" : "offline") +
+                      " | voices:" + std::to_string(active_voices(voices)) + '/' +
                       std::to_string(count(field(field(value, "player"), "slots")));
         if (voices.is_array())
             for (const auto &voice : voices)
@@ -529,17 +529,16 @@ void DiagView::render_player(std::ostream &out, std::uint64_t id, const Json &va
     const auto active = active_voices(voices);
     const auto capacity = number(player, "capacity");
     const auto online = flag(status, "online");
-    const auto gain = decimal(status, "gain", 2);
     if (detailed)
     {
-        out << "\nPlayer State\n  online=" << boolean(online) << "  default_gain=" << gain
+        out << "\nPlayer State\n  online=" << boolean(online)
             << "  slot_capacity=" << capacity << "f\n\nVoices (" << total << " slots, " << active << " active)\n";
     }
     else if (active)
-        out << "\nActive Player Voices (#" << id << " Player, gain=" << gain << ", " << active << '/' << total << " active)\n";
+        out << "\nActive Player Voices (#" << id << " Player, " << active << '/' << total << " active)\n";
     else
     {
-        out << "\nPlayer (#" << id << "): " << (online ? "online" : "offline") << ", gain=" << gain
+        out << "\nPlayer (#" << id << "): " << (online ? "online" : "offline")
             << ", 0/" << total << " active\n";
         return;
     }

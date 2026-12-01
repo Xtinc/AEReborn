@@ -4,7 +4,6 @@
 #include "audio_center.h"
 #include <chrono>
 #include <cstddef>
-#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -14,7 +13,7 @@ namespace aereborn
 /// @brief Hardware endpoint options. RECOVERSOFT, RECOVERHARD, and HOTPLUG are mutually exclusive.
 enum class DevFlags : std::uint32_t
 {
-    NONE        = 0,       ///< No options enabled.
+    NONE        = 0,       ///< Default ALSA access is MMAP_INTERLEAVED.
     RECOVERSOFT = 1u << 0, ///< Wait for unavailable devices and retry I/O failures. Keep running on timeouts.
     RECOVERHARD = 1u << 1, ///< Also recover on timeouts and reopen periodically.
     MEMCPY      = 1u << 2, ///< Force ALSA RW_INTERLEAVED. Accepted and ignored on Windows.
@@ -71,8 +70,6 @@ class ChannelMap
     /// @param input_channels Number of input channels.
     /// @param sources Input index for each output channel.
     static ChannelMap select(std::size_t input_channels, const std::vector<std::size_t> &sources);
-    /// @copydoc select(std::size_t, const std::vector<std::size_t>&)
-    static ChannelMap select(std::size_t input_channels, std::initializer_list<std::size_t> sources);
     /// @brief Route a consecutive range of inputs to the outputs.
     /// @param input_channels Number of input channels.
     /// @param first First input index in the range.
@@ -88,9 +85,6 @@ class ChannelMap
     /// @param coefficients Finite coefficients in output-major order, borrowed for the duration of the call.
     static ChannelMap dense(std::size_t input_channels, std::size_t output_channels,
                             const std::vector<float> &coefficients);
-    /// @copydoc dense(std::size_t, std::size_t, const std::vector<float>&)
-    static ChannelMap dense(std::size_t input_channels, std::size_t output_channels,
-                            std::initializer_list<float> coefficients);
 
     /// @brief Set the weight from one input to one output.
     /// @param from Input channel index.
@@ -104,13 +98,6 @@ class ChannelMap
     /// @param gain Finite total linear gain.
     /// @return This map.
     ChannelMap &mix(const std::vector<std::size_t> &from, std::size_t to, float gain = 1.0f);
-    /// @copydoc mix(const std::vector<std::size_t>&, std::size_t, float)
-    ChannelMap &mix(std::initializer_list<std::size_t> from, std::size_t to, float gain = 1.0f);
-    /// @brief Multiply the weights feeding one output by factor.
-    /// @param to Output channel index.
-    /// @param factor Finite linear multiplier.
-    /// @return This map.
-    ChannelMap &scale_output(std::size_t to, float factor);
 
     /// @brief Return the input channel count.
     std::size_t input_channels() const noexcept { return input_channels_; }
@@ -124,9 +111,6 @@ class ChannelMap
     const std::vector<float> &coefficients() const noexcept { return coefficients_; }
 
   private:
-    ChannelMap(std::size_t inputs, std::size_t outputs, const float *coefficients, std::size_t count);
-    static ChannelMap select(std::size_t input_channels, const std::size_t *sources, std::size_t count);
-    ChannelMap &mix(const std::size_t *from, std::size_t count, std::size_t to, float gain);
     float *output_row(std::size_t to);
 
     std::vector<float> coefficients_;
@@ -136,8 +120,7 @@ class ChannelMap
 
 /// @brief Graph-side configuration for a hardware audio endpoint.
 /// @note Empty name or "default" selects the system default. ALSA passes names containing ':' through
-///       and expands a bare card name to hw:CARD=<name>,DEV=<device>. WASAPI accepts an endpoint ID
-///       or a UTF-8 friendly name and ignores device.
+///       and expands a bare card name to hw:CARD=<name>,DEV=0. WASAPI accepts an endpoint ID or a UTF-8 friendly name.
 /// @note With HOTPLUG, name must be empty. The slot selects a compatible USB endpoint in its
 ///       direction, avoiding matching fixed device selections in the same center.
 ///       Linux USB slots use PCM device number 0.
@@ -148,13 +131,12 @@ class ChannelMap
 ///       the stream. WASAPI uses the shared-mode mix format.
 struct DevConfig
 {
-    std::string name;                            ///< Platform device selector.
-    unsigned int device = 0;                     ///< ALSA PCM device number when expanding a bare card name.
-    BandWidth bandwidth = BandWidth::Full;        ///< Graph-side sample rate.
-    BlockPeriod period = BlockPeriod::INR_10MS; ///< Device batch and queue budget in milliseconds.
-    std::size_t channels = 2;                     ///< Graph-side channel count.
-    ChannelMap primary_map{};                     ///< Preferred stream channel map.
-    ChannelMap secondary_map{};                   ///< Optional alternate stream channel map.
+    std::string name;                       ///< Platform device selector.
+    BandWidth bandwidth = BandWidth::Full;  ///< Graph-side sample rate.
+    std::size_t channels = 2;               ///< Graph-side channel count. Zero derives it from primary_map.
+    DevFlags flags = DevFlags::NONE;        ///< Recovery and ALSA access mode flags.
+    ChannelMap primary_map{};               ///< Preferred stream channel map.
+    ChannelMap secondary_map{};             ///< Alternate stream channel map with a distinct hardware channel count.
 };
 
 /// @brief Notify hardware endpoint status changes on AudioCenter's control thread.
@@ -170,8 +152,7 @@ using DeviceNotifyCallback = void (*)(NodeId node, const char *device, bool onli
 
 /// @brief Create a hardware capture endpoint with an F32P graph output.
 /// @param center Host that owns the graph.
-/// @param config Device selection and graph sample rate, channel count, and device I/O budget.
-/// @param flags Optional recovery and access mode flags.
+/// @param config Device selection, graph audio layout, and device options.
 /// @return A valid node handle.
 /// @note With recovery enabled, a device that fails with DEVLOST or IOFAILED can start offline.
 ///       The endpoint supplies silence while offline and retries while in the running plan.
@@ -180,17 +161,16 @@ using DeviceNotifyCallback = void (*)(NodeId node, const char *device, bool onli
 ///       tries its remembered USB target, then scans for a compatible present USB device. It waits
 ///       for events if no candidate starts. An unavailable subscription throws Error with code IOFAILED.
 ///       Invalid flag combinations and HOTPLUG with a nonempty name throw Error with code EPARAM.
-NodeId create_idev(AudioCenter &center, const DevConfig &config = {}, DevFlags flags = DevFlags::NONE);
+NodeId create_idev(AudioCenter &center, const DevConfig &config = {});
 
 /// @brief Create a hardware playback endpoint with an F32P graph input.
 /// @param center Host that owns the graph.
-/// @param config Device selection and graph sample rate, channel count, and device I/O budget.
-/// @param flags Optional recovery and access mode flags.
+/// @param config Device selection, graph audio layout, and device options.
 /// @return A valid node handle.
 /// @note With recovery enabled, a device that fails with DEVLOST or IOFAILED can start offline.
 ///       The endpoint discards input while offline and retries while in the running plan.
 /// @note At most one HOTPLUG playback slot per center. Device selection follows create_idev().
-NodeId create_odev(AudioCenter &center, const DevConfig &config = {}, DevFlags flags = DevFlags::NONE);
+NodeId create_odev(AudioCenter &center, const DevConfig &config = {});
 
 /// @brief Register, replace, or clear the hardware device status callback.
 /// @param center Host that owns the graph.
@@ -211,14 +191,14 @@ void set_device_callback(AudioCenter &center, DeviceNotifyCallback callback, voi
 /// @note Restarting resumes at the next frame to read. Recreate the node to rewind.
 NodeId create_iwav(AudioCenter &center, const std::string &path, int repeat = 0);
 
-/// @brief Create a WAV output and open its file without overwriting an existing file.
+/// @brief Create a WAV output and open its file, overwriting an existing single-file target.
 /// @param center Host that owns the graph.
 /// @param path Target file path, used as the base name for numbered segments.
 /// @param spec WAV sample rate, channels, and one of S16LE, S24_3LE, S32LE, or F32LE.
-/// @param segment_duration Zero selects one file. Positive values select numbered segments of this audio duration.
+/// @param segment_duration Zero selects one file. Positive values select numbered segments of this audio duration
+///                         and skip existing files.
 /// @return A valid node handle.
 /// @throws Error RetCode::EPARAM if the path contains NUL.
-/// @throws Error RetCode::BUSY if the target single file already exists.
 /// @note Stop drains buffered audio. Removal and destruction finalize the open file.
 NodeId create_owav(AudioCenter &center, const std::string &path, PortSpec spec = {BandWidth::Full, 2, SampleFormat::S16LE},
                    std::chrono::seconds segment_duration = std::chrono::seconds(0));
@@ -239,36 +219,34 @@ using AudioCallback = void (*)(const void *input, void *output, std::size_t fram
 /// @param spec Fixed interleaved PCM specification (S16LE, S24_3LE, S24LE, S32LE, or F32LE).
 /// @param callback Non-null function that fills a zero-initialized output buffer on a worker thread.
 /// @param user_data Caller pointer that must stay valid while the endpoint can call the callback.
-/// @param io_period Duration used to size batches and the queue. The batch frame count rounds down.
+/// @param frames Exact batch size, or zero to use the largest block at the engine period.
 /// @return A valid node handle.
 NodeId create_icallback(AudioCenter &center, PortSpec spec, AudioCallback callback, void *user_data = nullptr,
-                        std::chrono::microseconds io_period = std::chrono::milliseconds(10));
+                        std::size_t frames = 0);
 
 /// @brief Create a callback sink with an F32P graph input at spec's sample rate and channel count.
 /// @param center Host that owns the graph.
 /// @param spec Fixed interleaved PCM specification (S16LE, S24_3LE, S24LE, S32LE, or F32LE).
 /// @param callback Non-null function that receives read-only input on a worker thread.
 /// @param user_data Caller pointer that must stay valid while the endpoint can call the callback.
-/// @param io_period Duration used to size batches and the queue. The batch frame count rounds down.
+/// @param frames Exact batch size, or zero to use the largest block at the engine period.
 /// @return A valid node handle.
 /// @note Stop and committed pause drain buffered audio before returning. The last batch may be shorter.
 NodeId create_ocallback(AudioCenter &center, PortSpec spec, AudioCallback callback, void *user_data = nullptr,
-                        std::chrono::microseconds io_period = std::chrono::milliseconds(10));
+                        std::size_t frames = 0);
 
 /// @brief Create a caller-driven PCM source with an F32P graph output.
 /// @param center Host that owns the graph.
 /// @param spec Fixed sample rate, channel count, and interleaved PCM format (S16LE, S24_3LE, S24LE, S32LE, or F32LE).
-/// @param io_period Burst duration budget used to size the queue.
 /// @return A valid node handle.
-NodeId create_ipush(AudioCenter &center, PortSpec spec, std::chrono::microseconds io_period = std::chrono::milliseconds(10));
+NodeId create_ipush(AudioCenter &center, PortSpec spec = {BandWidth::Full, 2, SampleFormat::S16LE});
 
 /// @brief Create a caller-driven PCM sink with an F32P graph input.
 /// @param center Host that owns the graph.
 /// @param spec Fixed sample rate, channel count, and one of create_ipush()'s interleaved PCM formats.
-/// @param io_period Burst duration budget used to size the queue.
 /// @return A valid node handle.
 /// @note Stop and committed pause discard buffered frames.
-NodeId create_opull(AudioCenter &center, PortSpec spec, std::chrono::microseconds io_period = std::chrono::milliseconds(10));
+NodeId create_opull(AudioCenter &center, PortSpec spec = {BandWidth::Full, 2, SampleFormat::S16LE});
 
 /// @brief Offer interleaved PCM to a push source without waiting for queue space.
 /// @param center Host that owns the graph.
@@ -292,49 +270,32 @@ std::size_t push(AudioCenter &center, NodeId node, const void *data, std::size_t
 std::size_t pull(AudioCenter &center, NodeId node, void *data, std::size_t frames) noexcept;
 
 
-/// @brief Create the center's F32P WAV player with normal (port 0) and high-priority (port 1) outputs.
+/// @brief Create an independent F32P WAV player with normal (port 0) and high-priority (port 1) outputs.
 /// @param center Host that owns the graph.
 /// @param bandwidth Graph-side sample rate of both outputs.
-/// @param channels Channel count of both outputs and of WAV files played on this node.
-/// @param voices Maximum concurrent WAV files on this player, in [1, 64].
-/// @param io_period Ring sizing budget, at least one frame at bandwidth.
-/// @return A node handle. Use connect() to route either or both outputs before starting playback.
-/// @throws Error RetCode::BUSY while the center already owns a player. Remove it before creating a replacement.
-/// @throws Error RetCode::EPARAM for an invalid spec, zero voices or a sub-frame I/O period.
-/// @throws Error RetCode::TOOLARGE if the voice count or ring capacity exceeds its limit.
-NodeId create_player(AudioCenter &center, BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2, std::size_t voices = 6,
-                     std::chrono::microseconds io_period = std::chrono::milliseconds(10));
+/// @param channels Channel count of both outputs.
+/// @return A node handle. Route either or both outputs before starting playback.
+NodeId create_player(AudioCenter &center, BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2);
 
 /// @brief Schedule a WAV voice in the running graph without committing draft changes.
 /// @param center Host that owns the graph.
-/// @param path Readable WAV file with the same channel count as the player.
+/// @param player Player node handle.
+/// @param path Readable WAV file. Mono files are copied to every output channel.
 /// @param repeat Zero plays once, positive values add passes, and negative values loop indefinitely.
 /// @param high_priority True routes to port 1, false to port 0. Configure downstream Mixer priority separately.
-/// @param gain Finite linear gain. A negative value follows the gain set by set_player_gain().
-/// @throws Error RetCode::ESTATE if the center has no player or the player is outside the running plan.
+/// @param gain Finite nonnegative linear gain for this voice.
+/// @throws Error RetCode::ESTATE if the player is outside the running plan.
 /// @throws Error RetCode::IOFAILED or RetCode::INVFMT for an unreadable or incompatible WAV.
 /// @throws Error RetCode::BUSY when the path is already playing on this player or all voices are occupied.
-/// @throws Error RetCode::EPARAM for nonfinite gain, an empty path or a path containing NUL.
-void play(AudioCenter &center, const std::string &path, int repeat = 0, bool high_priority = false, float gain = -1.0f);
+/// @throws Error RetCode::EPARAM for invalid gain, an empty path or a path containing NUL.
+void play(AudioCenter &center, NodeId player, const std::string &path,
+          int repeat = 0, bool high_priority = false, float gain = 1.0f);
 
-/// @brief Stop playback of a file on the center's player.
+/// @brief Stop a file or all voices on the selected player.
 /// @param center Host that owns the graph.
-/// @param path Path originally passed to play(). An idle path has no effect.
-/// @note Has no effect before a player is created or after it is removed.
-void stop_play(AudioCenter &center, const std::string &path);
-
-/// @brief Stop all voices on the center's player.
-/// @param center Host that owns the graph.
-/// @note Has no effect when no voices are playing.
-void stop_play(AudioCenter &center);
-
-/// @brief Set the center's default player gain (initially 1) for voices that inherit it.
-/// @param center Host that owns the graph.
-/// @param gain Finite nonnegative linear gain.
-/// @note Playing voices ramp to the target over the next slice prepared by the reader.
-///       The setting is retained when the player is removed or recreated.
-/// @throws Error RetCode::EPARAM for negative or nonfinite gain.
-void set_player_gain(AudioCenter &center, float gain);
+/// @param player Player node handle.
+/// @param path Path originally passed to play(), or empty to stop all voices. An idle path has no effect.
+void stop_play(AudioCenter &center, NodeId player, const std::string &path = {});
 
 /// @brief Create an F32P mixer with 1 to 64 inputs.
 /// @param center Host that owns the graph.
@@ -342,7 +303,8 @@ void set_player_gain(AudioCenter &center, float gain);
 /// @param channels Channel count per port.
 /// @param inputs Number of input ports.
 /// @return Handle of the mixer node, also its output port.
-NodeId create_mixer(AudioCenter &center, BandWidth bandwidth, std::size_t channels, std::size_t inputs);
+NodeId create_mixer(AudioCenter &center, BandWidth bandwidth = BandWidth::Full,
+                    std::size_t channels = 2, std::size_t inputs = 8);
 /// @brief Create a node by copying a channel map and applying the given linear gain.
 /// @param center Host that owns the graph.
 /// @param bandwidth Shared sample rate of the input and output.
@@ -352,13 +314,14 @@ NodeId create_mixer(AudioCenter &center, BandWidth bandwidth, std::size_t channe
 /// @note Use ChannelMap::identity(channels) for a gain-only node.
 NodeId create_matrix(AudioCenter &center, BandWidth bandwidth, const ChannelMap &map, float gain = 1.0f);
 
-/// @brief Create a sample rate and format converter.
+/// @brief Create an F32P sample rate converter.
 /// @param center Host that owns the graph.
-/// @param input Source port specification.
-/// @param output Destination port specification with the same channel count as input.
+/// @param from Input sample rate.
+/// @param to Output sample rate.
+/// @param channels Shared channel count of both ports.
 /// @return A valid node handle.
 /// @note Use create_matrix() to change the channel count.
-NodeId create_convert(AudioCenter &center, PortSpec input, PortSpec output);
+NodeId create_convert(AudioCenter &center, BandWidth from, BandWidth to, std::size_t channels = 2);
 
 /// @brief Set a matrix's linear gain target.
 /// @param center Host that owns the graph.

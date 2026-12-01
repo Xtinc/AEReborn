@@ -49,7 +49,8 @@ endif()
 aereborn_test_group(public device_recovery_tests.cpp aereborn::aereborn ${device_tests})
 target_compile_definitions(aereborn_public_device_recovery_tests PRIVATE ${device_test_definitions})
 aereborn_test_group(public wav_player_tests.cpp aereborn::aereborn
-    player_validation_and_lifecycle player_formats_and_repeat player_priority_and_gain player_recycles_files)
+    player_validation_and_lifecycle player_instances player_formats_and_repeat player_priority_and_gain
+    player_recycles_files)
 
 aereborn_test_group(bus wav_tests.cpp aereborn_test_plugins
     four_channel_song_archive repeated_tracks_and_segments three_output_specs)

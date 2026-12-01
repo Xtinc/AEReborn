@@ -250,7 +250,7 @@ void diagnostic_reports()
           "Engine JSON reports committed nodes and connections together with detached backend status");
     check(snapshot.find("\"state\":\"Ready\"") != std::string::npos &&
               snapshot.find("\"dirty\":true") != std::string::npos &&
-              snapshot.find("\"capacity\":1920,\"frames\":720") != std::string::npos &&
+              snapshot.find("\"capacity\":962,\"frames\":720") != std::string::npos &&
               snapshot.find("\"from\":[" + muted_id + ",0],\"to\":[" + mixer_id + ",1]") != std::string::npos &&
               snapshot.find("\"id\":" + std::to_string(input.value) + ",\"from\":") != std::string::npos &&
               snapshot.find("\"gain\":0.5") != std::string::npos &&
@@ -345,7 +345,7 @@ void endpoint_diagnostics()
     sink.bind(playback);
     source.start();
     sink.start();
-    const auto frames_per_tick = mono.max_frames(period);
+    const auto frames_per_tick = max_block_frames(mono.bandwidth, period);
     const auto blocks = playback.capacity() / frames_per_tick + 1;
     for (std::size_t i = 0; i < blocks; ++i)
         clock.advance();

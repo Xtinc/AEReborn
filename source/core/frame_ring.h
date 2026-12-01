@@ -1,7 +1,7 @@
 #ifndef AEREBORN_CORE_FRAME_RING_H
 #define AEREBORN_CORE_FRAME_RING_H
 
-#include "audio_block.h"
+#include "audio_primitives.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -10,12 +10,21 @@
 
 namespace aereborn
 {
-/// @brief Size an endpoint ring for graph ticks and I/O batches with the given clock margin.
-/// @pre The port, periods, and nonzero effective clock are validated by the caller.
-inline std::size_t endpoint_ring_capacity(PortSpec spec, BlockPeriod period, std::chrono::microseconds io_period,
-                                          std::uint64_t drift_ppm)
+/// @brief Size an endpoint ring from the maximum graph block and I/O batch lengths.
+/// @pre The block length comes from a supported graph period and sample rate.
+inline std::size_t endpoint_ring_capacity(std::size_t block_frames, std::uint64_t io_frames)
 {
-    const auto rate = static_cast<std::uint32_t>(spec.bandwidth);
+    if (io_frames > std::numeric_limits<std::size_t>::max() / 2 - block_frames)
+        throw Error(RetCode::TOOLARGE);
+    // At half fill there is room for an I/O batch plus a graph block in either direction.
+    return static_cast<std::size_t>(2 * std::max<std::uint64_t>(2 * block_frames, io_frames + block_frames));
+}
+
+/// @brief Round an I/O batch up to whole frames, allowing for clock drift.
+/// @pre The sample rate and period are valid. Drift is less than one million ppm.
+inline std::uint64_t io_frame_budget(BandWidth bandwidth, std::chrono::microseconds io_period, std::uint64_t drift_ppm)
+{
+    const auto rate = static_cast<std::uint32_t>(bandwidth);
     const auto us = static_cast<std::uint64_t>(io_period.count());
     if (us > std::numeric_limits<std::uint64_t>::max() / rate)
         throw Error(RetCode::TOOLARGE);
@@ -24,12 +33,7 @@ inline std::size_t endpoint_ring_capacity(PortSpec spec, BlockPeriod period, std
     assert(drift_ppm < micros_per_second);
     const auto effective_second = micros_per_second - drift_ppm;
     const auto units = us * rate;
-    const auto io_frames = units / effective_second + (units % effective_second != 0);
-    const auto graph_frames = spec.max_frames(period);
-    const auto graph_margin = 4 * graph_frames;
-    if (io_frames > (std::numeric_limits<std::size_t>::max() - graph_margin) / 2)
-        throw Error(RetCode::TOOLARGE);
-    return static_cast<std::size_t>(std::max<std::uint64_t>(2 * graph_margin, 2 * io_frames + graph_margin));
+    return units / effective_second + (units % effective_second != 0);
 }
 
 /// @brief SPSC storage for planar float frames.

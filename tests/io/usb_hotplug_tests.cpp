@@ -58,10 +58,10 @@ class DeviceLog
     std::size_t next_ = 0;
 };
 
-NodeId start_slot(AudioCenter &audio, const DevConfig &config, bool capture, double &phase)
+NodeId start_slot(AudioCenter &audio, DevConfig config, bool capture, double &phase)
 {
-    const auto flags = DevFlags::HOTPLUG | DevFlags::MEMCPY;
-    const auto slot = capture ? create_idev(audio, config, flags) : create_odev(audio, config, flags);
+    config.flags = DevFlags::HOTPLUG | DevFlags::MEMCPY;
+    const auto slot = capture ? create_idev(audio, config) : create_odev(audio, config);
     const PortSpec pcm{config.bandwidth, config.channels, SampleFormat::F32LE};
     if (capture)
     {
@@ -195,7 +195,8 @@ void exercise_direction_isolation()
     log.subscribe(audio);
     DevConfig microphone;
     microphone.channels = 1;
-    const auto input = create_idev(audio, microphone, DevFlags::HOTPLUG | DevFlags::MEMCPY);
+    microphone.flags = DevFlags::HOTPLUG | DevFlags::MEMCPY;
+    const auto input = create_idev(audio, microphone);
     const auto sink = create_opull(audio, {microphone.bandwidth, microphone.channels, SampleFormat::F32LE});
     audio.connect(input, sink);
     const auto output = start_slot(audio, hardware_config(), false, phase);
@@ -257,7 +258,9 @@ void exercise_default_isolation()
     AudioCenter audio;
     log.subscribe(audio);
     const auto config = hardware_config();
-    const auto fixed = create_odev(audio, config, DevFlags::RECOVERSOFT);
+    auto fixed_config = config;
+    fixed_config.flags = DevFlags::RECOVERSOFT;
+    const auto fixed = create_odev(audio, fixed_config);
     check(static_cast<bool>(fixed), "Create the fixed default playback endpoint");
     const auto output = start_slot(audio, config, false, phase);
     const auto previous = log.expect(fixed, true, "The original Windows default playback did not come online");

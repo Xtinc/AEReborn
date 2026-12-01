@@ -28,18 +28,17 @@ class AlsaBackend final : public ActiveBackend
     }
 
     /// @brief Create an ALSA backend whose direction is selected when it binds.
-    /// @param card Bare card name, explicit PCM name, or empty for the default PCM.
-    /// @param device Hardware device index for a bare card name.
-    /// @param use_mmap Prefer interleaved MMAP over ordinary interleaved I/O.
+    /// @param device Resolved PCM name, including "default".
+    /// @param use_mmap Select MMAP_INTERLEAVED when true or RW_INTERLEAVED otherwise.
     /// @param fail_on_timeout Stop the worker when PCM I/O times out.
-    explicit AlsaBackend(std::string card, unsigned int device, bool use_mmap, bool fail_on_timeout = true);
+    explicit AlsaBackend(std::string device, bool use_mmap, bool fail_on_timeout = true);
     ~AlsaBackend() override
     {
         unbind();
     }
 
-    /// @brief Return the ALSA PCM name used for a configured card and device index.
-    static std::string normalize_device_name(std::string card, unsigned int device);
+    /// @brief Expand bare ALSA card names to PCM device zero.
+    static std::string normalize_device_name(std::string card);
 
     struct PcmDirections
     {
@@ -63,7 +62,7 @@ class AlsaBackend final : public ActiveBackend
     Result<std::size_t> on_wait_writable() noexcept override;
     RetCode on_write(IBBlock input) noexcept override;
 
-    Result<PortSpec> configure_pcm(_snd_pcm *pcm, bool mmap, PortSpec requested,
+    Result<PortSpec> configure_pcm(_snd_pcm *pcm, PortSpec requested,
                                    std::chrono::microseconds duration) noexcept;
     Result<PortSpec> configure_format(_snd_pcm *pcm, _snd_pcm_hw_params *hw, PortSpec requested,
                                       std::chrono::microseconds duration) noexcept;
@@ -73,7 +72,6 @@ class AlsaBackend final : public ActiveBackend
 
     std::string device_;
     const bool use_mmap_;
-    bool mmap_ = false;
     _snd_pcm *pcm_ = nullptr;
     std::vector<pollfd> poll_;
 };

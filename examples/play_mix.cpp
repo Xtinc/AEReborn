@@ -34,7 +34,7 @@ int main()
         const DevConfig device;
 
         AudioCenter audio;
-        const auto player = create_player(audio, device.bandwidth, device.channels, 1);
+        const auto player = create_player(audio, device.bandwidth, device.channels);
         const auto mix = create_mixer(audio, device.bandwidth, device.channels, 2);
         const auto output = create_odev(audio, device);
 
@@ -55,10 +55,10 @@ int main()
             if (interrupted.load(std::memory_order_relaxed))
                 return;
 
-            play(audio, path, -1, high_priority);
+            play(audio, player, path, -1, high_priority);
             std::cout << "Playing " << path << (high_priority ? " (high priority)" : " (normal priority)") << std::endl;
             std::this_thread::sleep_for(std::chrono::seconds(2));
-            stop_play(audio, path);
+            stop_play(audio, player, path);
             std::cout << "Stopped " << path << std::endl;
             if (!interrupted.load(std::memory_order_relaxed))
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));

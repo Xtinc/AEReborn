@@ -198,6 +198,15 @@ void command_queue_sync_without_heap()
 
 void passive_registry_allocation_rollback()
 {
+    struct Sink final : NodeT<1, 0>
+    {
+        Sink() : NodeT({PortSpec(pcm.bandwidth, pcm.channels, SampleFormat::F32P)}, {}) {}
+        const char *type_name() const noexcept override { return "Sink"; }
+        void prepare(BlockPeriod) override { ++preparations; }
+        void process(const ProcessContext &) noexcept override {}
+        unsigned preparations = 0;
+    };
+
     struct Binding final : NodeBinding
     {
         Binding(bool &bound, bool &unbound) : NodeBinding(true), bound(bound), unbound(unbound) {}
@@ -220,23 +229,25 @@ void passive_registry_allocation_rollback()
             bound = unbound = false;
             auto binding = std::make_shared<Binding>(bound, unbound);
             const auto *expected = binding.get();
-            auto endpoint = std::make_unique<Capture>(pcm.bandwidth, pcm.channels, 10ms);
-            NodeId source;
-            if (allocation_fails(at, [&] { source = graph.add_endpoint(std::move(endpoint), std::move(binding)); }))
+            auto endpoint = std::make_unique<Sink>();
+            NodeId sink;
+            if (allocation_fails(at, [&] { sink = graph.add_endpoint(std::move(endpoint), std::move(binding)); }))
             {
                 if (bound)
                 {
                     check(unbound, "A registry allocation failure unbinds the passive endpoint");
                     failed_registration = true;
                 }
-                check(graph.dump_json().find("\"type\":\"Capture\"") == std::string::npos,
+                check(graph.dump_json().find("\"type\":\"Sink\"") == std::string::npos,
                       "The failed passive endpoint leaves the draft");
                 continue;
             }
-            const auto retained = graph.find_transfer_binding(source);
+            const auto retained = graph.find_transfer_binding(sink);
             check(failed_registration && retained.get() == expected, "A passive registration can be retried");
-            graph.remove(source);
-            check(unbound && !graph.find_transfer_binding(source),
+            graph.commit();
+            check(graph.node<Sink>(sink).preparations == 1, "Committing reuses the preparation done at binding");
+            graph.remove(sink);
+            check(unbound && !graph.find_transfer_binding(sink),
                   "Removal unbinds and detaches the endpoint while the caller still holds it");
             return;
         }

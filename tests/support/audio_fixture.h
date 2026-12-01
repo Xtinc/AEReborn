@@ -29,7 +29,7 @@ class FloatSource : public NodeT<0, 1>
     {
         ++calls;
         const auto output = context.outputs[0].f32p_view();
-        const auto start = outputs()[0].frame_position(context.block_period, context.tick_position);
+        const auto start = frame_position(outputs()[0].bandwidth, context.block_period, context.tick_position);
         for (std::size_t ch = 0; ch < output.channels(); ++ch)
             for (std::size_t frame = 0; frame < output.frames(); ++frame)
                 output.channel(ch)[frame] = generate_(start + frame, ch);
@@ -47,7 +47,7 @@ class PacketSink final : public NodeT<1, 0>
     void prepare(BlockPeriod period) override
     {
         const auto spec = inputs()[0];
-        samples_.resize(spec.max_frames(period) * spec.channels);
+        samples_.resize(max_block_frames(spec.bandwidth, period) * spec.channels);
     }
     void process(const ProcessContext &context) noexcept override
     {

@@ -25,15 +25,6 @@ ChannelMap::ChannelMap(std::size_t input_channels, std::size_t output_channels)
     coefficients_.resize(coefficient_count(input_channels, output_channels, coefficients_.max_size()));
 }
 
-ChannelMap::ChannelMap(std::size_t inputs, std::size_t outputs, const float *coefficients, std::size_t count)
-    : input_channels_(inputs), output_channels_(outputs)
-{
-    if (count != coefficient_count(inputs, outputs, coefficients_.max_size()) ||
-        !std::all_of(coefficients, coefficients + count, [](float weight) { return std::isfinite(weight); }))
-        throw Error(RetCode::EPARAM);
-    coefficients_.assign(coefficients, coefficients + count);
-}
-
 ChannelMap &ChannelMap::operator=(const ChannelMap &other)
 {
     if (other.coefficients_.size() > coefficients_.capacity())
@@ -58,16 +49,7 @@ ChannelMap ChannelMap::identity(std::size_t channels)
 
 ChannelMap ChannelMap::select(std::size_t input_channels, const std::vector<std::size_t> &sources)
 {
-    return select(input_channels, sources.data(), sources.size());
-}
-
-ChannelMap ChannelMap::select(std::size_t input_channels, std::initializer_list<std::size_t> sources)
-{
-    return select(input_channels, sources.begin(), sources.size());
-}
-
-ChannelMap ChannelMap::select(std::size_t input_channels, const std::size_t *sources, std::size_t count)
-{
+    const auto count = sources.size();
     for (std::size_t output = 0; output < count; ++output)
         if (sources[output] >= input_channels)
             throw Error(RetCode::EPARAM);
@@ -106,13 +88,14 @@ ChannelMap ChannelMap::from_mono(std::size_t output_channels)
 ChannelMap ChannelMap::dense(std::size_t input_channels, std::size_t output_channels,
                              const std::vector<float> &coefficients)
 {
-    return {input_channels, output_channels, coefficients.data(), coefficients.size()};
-}
-
-ChannelMap ChannelMap::dense(std::size_t input_channels, std::size_t output_channels,
-                             std::initializer_list<float> coefficients)
-{
-    return {input_channels, output_channels, coefficients.begin(), coefficients.size()};
+    ChannelMap map;
+    if (coefficients.size() != coefficient_count(input_channels, output_channels, map.coefficients_.max_size()) ||
+        !std::all_of(coefficients.begin(), coefficients.end(), [](float weight) { return std::isfinite(weight); }))
+        throw Error(RetCode::EPARAM);
+    map.coefficients_ = coefficients;
+    map.input_channels_ = input_channels;
+    map.output_channels_ = output_channels;
+    return map;
 }
 
 ChannelMap &ChannelMap::route(std::size_t from, std::size_t to, float weight)
@@ -125,39 +108,18 @@ ChannelMap &ChannelMap::route(std::size_t from, std::size_t to, float weight)
 
 ChannelMap &ChannelMap::mix(const std::vector<std::size_t> &from, std::size_t to, float gain)
 {
-    return mix(from.data(), from.size(), to, gain);
-}
-
-ChannelMap &ChannelMap::mix(std::initializer_list<std::size_t> from, std::size_t to, float gain)
-{
-    return mix(from.begin(), from.size(), to, gain);
-}
-
-ChannelMap &ChannelMap::mix(const std::size_t *from, std::size_t count, std::size_t to, float gain)
-{
+    const auto count = from.size();
     auto *row = output_row(to);
     if (!count || count > input_channels_ || !std::isfinite(gain))
         throw Error(RetCode::EPARAM);
     for (std::size_t i = 0; i < count; ++i)
-        if (from[i] >= input_channels_ || std::find(from, from + i, from[i]) != from + i)
+        if (from[i] >= input_channels_ || std::find(from.begin(), from.begin() + i, from[i]) != from.begin() + i)
             throw Error(RetCode::EPARAM);
 
     const auto weight = gain / static_cast<float>(count);
     std::fill_n(row, input_channels_, 0.0f);
     for (std::size_t i = 0; i < count; ++i)
         row[from[i]] = weight;
-    return *this;
-}
-
-ChannelMap &ChannelMap::scale_output(std::size_t to, float factor)
-{
-    auto *row = output_row(to);
-    const auto end = row + input_channels_;
-    if (!std::isfinite(factor) ||
-        !std::all_of(row, end, [factor](float weight) { return std::isfinite(weight * factor); }))
-        throw Error(RetCode::EPARAM);
-    for (auto *weight = row; weight != end; ++weight)
-        *weight *= factor;
     return *this;
 }
 

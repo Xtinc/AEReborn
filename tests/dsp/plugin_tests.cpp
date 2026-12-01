@@ -25,7 +25,7 @@ void player_slots()
     Player player(rate, 2, 3);
     expect_error(RetCode::EPARAM, [&] { player.prepare(static_cast<BlockPeriod>(3)); });
     player.prepare(period);
-    check(player.capacity() == 1920, "Player capacity accounts for the graph block and I/O budget");
+    check(player.capacity() == 1440, "Player capacity accounts for the graph block and I/O budget");
     const float samples[]{1, 2, 3, 4, 5, 6};
     const IFBlock audio(samples, 2, 3, 3);
     float normal[8]{}, high[8]{};
@@ -66,7 +66,7 @@ void player_slots()
     check(pinned == &player.slot(0), "A bound producer pins the slots even while their gates are closed");
     player.detach_producer();
     player.prepare(BlockPeriod::INR_10MS);
-    check(player.voice_count() == 3 && player.capacity() == 3840 && player.slot(0).available() == 0,
+    check(player.voice_count() == 3 && player.capacity() == 1920 && player.slot(0).available() == 0,
           "Preparing for a new period rebuilds all voice queues");
 }
 
@@ -363,11 +363,11 @@ void check_convert_tail(BandWidth from, BandWidth to, std::uint64_t flush_blocks
     SincResampler reference;
     convert.prepare(tick_period);
     reference.prepare(2, from, to);
-    std::vector<float> input(2 * input_spec.max_frames(tick_period));
-    std::vector<float> output(2 * output_spec.max_frames(tick_period)), expected(output.size());
+    std::vector<float> input(2 * max_block_frames(input_spec.bandwidth, tick_period));
+    std::vector<float> output(2 * max_block_frames(output_spec.bandwidth, tick_period)), expected(output.size());
     const auto run_block = [&](std::uint64_t tick, bool active, bool expected_active) {
-        const auto frames = input_spec.frames(tick_period, tick);
-        const auto output_frames = output_spec.frames(tick_period, tick);
+        const auto frames = block_frames(input_spec.bandwidth, tick_period, tick);
+        const auto output_frames = block_frames(output_spec.bandwidth, tick_period, tick);
         const OBBlock writable(reinterpret_cast<std::uint8_t *>(input.data()), input_spec, frames);
         const IBBlock in = writable;
         const OBBlock out(reinterpret_cast<std::uint8_t *>(output.data()), output_spec, output_frames);

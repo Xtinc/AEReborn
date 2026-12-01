@@ -157,8 +157,12 @@ void repeated_tracks_and_segments()
     const auto song_b = read_wave(california, music, california_frames);
     TempWave files("segments");
     const auto base = files.path();
-    const auto first_path = files.path("-0000000001.wav");
-    const auto second_path = files.path("-0000000002.wav");
+    const auto existing = files.path("-0000000001.wav");
+    const auto first_path = files.path("-0000000002.wav");
+    const auto second_path = files.path("-0000000003.wav");
+    Pcm sentinel(music, 1);
+    sentinel.set(0, 0, 0.5f);
+    write_wave(existing, sentinel);
     Engine engine(period);
     ClockedGraph clock(engine);
     const auto a = engine.emplace_node<Capture>(rate, 2, 5ms);
@@ -208,6 +212,7 @@ void repeated_tracks_and_segments()
           "Both sources report natural completion");
     writer.unbind();
     check(writer.last_error() == RetCode::OK, "Both segments finalize");
+    check(read_wave(existing, music, 1).bytes == sentinel.bytes, "An existing numbered segment is preserved");
     const auto front = read_wave(first_path, music, segment);
     const auto back = read_wave(second_path, music, heard.frames - segment);
     check(std::equal(front.bytes.begin(), front.bytes.end(), heard.bytes.begin()) &&

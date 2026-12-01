@@ -26,7 +26,7 @@ class UsrPlayback final : public ActiveBackend
     void bind(Capture &, View<const float> = {}) = delete;
 
   private:
-    Result<PortSpec> on_open(bool capture, PortSpec logical, std::chrono::microseconds target_period) override;
+    Result<PortSpec> on_open(bool capture, PortSpec, std::chrono::microseconds) override;
     RetCode on_write(IBBlock input) noexcept override;
 
     const PortSpec spec_;
