@@ -6,7 +6,7 @@ AEReborn 是一个 C++14 音频图引擎。应用通过 `AudioCenter` 搭建音�
 
 | 路径 | 内容 |
 | --- | --- |
-| `includ/` | 公开头文件。 `audio_types.h` 定义采样规格、句柄和错误，`audio_center.h` 定义图宿主，`audio_plugins.h` 提供插件和端点接口。 |
+| `include/` | 公开头文件。 `audio_types.h` 定义采样规格、句柄和错误，`audio_center.h` 定义图宿主，`audio_plugins.h` 提供插件和端点接口。 |
 | `source/app/` | 公开 API 的实现，以及图、设备、播放器和诊断服务。 |
 | `source/core/` | 渲染计划、软件时钟、节点接口、控制队列、帧环和重采样。 |
 | `source/plugins/` | Convert、Matrix、Mixer、Player 和图侧端点。 |
@@ -89,7 +89,7 @@ cmake --build build --target render_graph
 ### 类型与接口
 
 - 使用 C++14 和 `aereborn` 命名空间。优先复用现有类型，只有需要表达独立的含义、约束、所有权或生命周期时才引入新类型。普通计数和索引沿用现有整数类型。
-- 应用通过 `aereborn::aereborn` 链接静态库，目标只公开 `includ/`。库内测试和示例需要内部头文件时，显式将 `source/` 加到目标的私有搜索路径。
+- 应用通过 `aereborn::aereborn` 链接静态库，目标只公开 `include/`。库内测试和示例需要内部头文件时，显式将 `source/` 加到目标的私有搜索路径。
 - 每项规格保留一个定义来源。`source/core/audio_primitives.h` 提供内部校验和位宽计算，样本位深与存储字节数从 `SampleFormat` 推导。端口声明采样率、声道数和格式，Engine 持有推进周期。
 - 节点操作接收端口下标为零的 `NodeId`。连接保留两端的端口下标，遍历图时用 `base()` 取得节点句柄。
 - 函数名和参数顺序应体现数据方向。公开接口集中表达调用方需要配置、传递或查询的内容，底层辅助函数和临时状态留在所属实现内。用普通函数和直接的成员状态复用共同逻辑。模板用于有编译期差异的场景，例如固定端口数。采样率和处理周期作为运行时规格传递。

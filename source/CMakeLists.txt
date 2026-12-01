@@ -29,7 +29,7 @@ add_library(aereborn STATIC
 add_library(aereborn::aereborn ALIAS aereborn)
 
 target_include_directories(aereborn
-    PUBLIC  "${PROJECT_SOURCE_DIR}/includ"
+    PUBLIC  "${PROJECT_SOURCE_DIR}/include"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
 )
 target_compile_features(aereborn PUBLIC cxx_std_14)
