@@ -544,6 +544,16 @@ class Engine::Graph
         return found->second.entry->node.get();
     }
 
+    const Node *node(NodeId id) const
+    {
+        return find_node(id)->second.entry->node.get();
+    }
+
+    bool paused(NodeId id) const
+    {
+        return find_node(id)->second.paused;
+    }
+
     ConnId connect(NodeId from, NodeId to)
     {
         const auto &source = *find_node(from.base())->second.entry;
@@ -582,12 +592,12 @@ class Engine::Graph
         disconnect(input, from);
     }
 
-    std::vector<DraftNodeInfo> draft_nodes() const
+    std::vector<NodeId> draft_nodes() const
     {
-        std::vector<DraftNodeInfo> result;
+        std::vector<NodeId> result;
         result.reserve(nodes_.size());
         for (const auto &item : nodes_)
-            result.push_back({item.first, item.second.entry->node.get(), item.second.paused});
+            result.push_back(item.first);
         return result;
     }
 
@@ -655,6 +665,14 @@ class Engine::Graph
     using Connections = std::map<ConnId, ConnectionPorts>;
     using NodeIndex = std::map<NodeId, std::size_t>;
     Nodes::iterator find_node(NodeId id)
+    {
+        const auto found = nodes_.find(id);
+        if (found == nodes_.end())
+            throw Error(RetCode::ENODE);
+        return found;
+    }
+
+    Nodes::const_iterator find_node(NodeId id) const
     {
         const auto found = nodes_.find(id);
         if (found == nodes_.end())
@@ -1112,6 +1130,20 @@ Node *Engine::node(NodeId id)
     return graph_->node(id);
 }
 
+const Node *Engine::node(NodeId id) const
+{
+    require_control_thread();
+    require_base_node_id(id);
+    return static_cast<const Graph &>(*graph_).node(id);
+}
+
+bool Engine::paused(NodeId id) const
+{
+    require_control_thread();
+    require_base_node_id(id);
+    return graph_->paused(id);
+}
+
 ConnId Engine::connect(NodeId from, NodeId to)
 {
     require_control_thread();
@@ -1136,7 +1168,7 @@ void Engine::disconnect(NodeId to)
     graph_->disconnect_input(to, nullptr);
 }
 
-std::vector<Engine::DraftNodeInfo> Engine::draft_nodes() const
+std::vector<NodeId> Engine::draft_nodes() const
 {
     require_control_thread();
     return graph_->draft_nodes();
@@ -1337,6 +1369,14 @@ class Engine
     ///       Follow the node's contract for concurrent access during rendering.
     Node *node(NodeId node_id);
 
+    /// @copydoc node(NodeId)
+    const Node *node(NodeId node_id) const;
+
+    /// @brief Report whether a draft node is staged as paused.
+    /// @param node_id ID of the node to query.
+    /// @throws Error RetCode::EPORT for a nonzero port, or RetCode::ENODE for an absent node.
+    bool paused(NodeId node_id) const;
+
     /// @brief Look up a draft node as a requested type.
     /// @tparam T Node type to cast the result to.
     /// @param node_id ID of the node to look up.
@@ -1373,17 +1413,8 @@ class Engine
     /// @throws Error RetCode::ENODE or RetCode::EPORT for an invalid input, or RetCode::ECONN when unconnected.
     void disconnect(NodeId to);
 
-    /// @brief Draft node and pause flag borrowed for a control-side snapshot.
-    struct DraftNodeInfo
-    {
-        NodeId id;
-        const Node *node;
-        bool paused;
-    };
-
-    /// @brief List draft nodes in ID order, including those outside the current plan.
-    /// @note The pointers are valid until removal, replacement, or Engine destruction.
-    std::vector<DraftNodeInfo> draft_nodes() const;
+    /// @brief List draft node IDs in ID order, including those outside the current plan.
+    std::vector<NodeId> draft_nodes() const;
 
     /// @brief Copy the configured connections in ID order, including those outside the current plan.
     std::vector<Connection> draft_connections() const;
@@ -1659,6 +1690,34 @@ bool PortSpec::valid() const noexcept
 
 namespace aereborn
 {
+
+/// @brief Return the short symbolic name of a status code for diagnostics.
+constexpr const char *ret_code_name(RetCode::Code code) noexcept
+{
+    switch (code)
+    {
+    case RetCode::OK: return "OK";
+    case RetCode::FAILED: return "FAILED";
+    case RetCode::EPARAM: return "EPARAM";
+    case RetCode::EPORT: return "EPORT";
+    case RetCode::ETYPE: return "ETYPE";
+    case RetCode::ESTATE: return "ESTATE";
+    case RetCode::BUSY: return "BUSY";
+    case RetCode::INPUTBUSY: return "INPUTBUSY";
+    case RetCode::ENODE: return "ENODE";
+    case RetCode::ECONN: return "ECONN";
+    case RetCode::IOFAILED: return "IOFAILED";
+    case RetCode::INVFMT: return "INVFMT";
+    case RetCode::TOOLARGE: return "TOOLARGE";
+    case RetCode::DUPLICATE: return "DUPLICATE";
+    case RetCode::CYCLE: return "CYCLE";
+    case RetCode::DEVLOST: return "DEVLOST";
+    case RetCode::EOS: return "EOS";
+    case RetCode::CANCELLED: return "CANCELLED";
+    case RetCode::TIMEOUT: return "TIMEOUT";
+    }
+    return "Unknown";
+}
 
 /// @brief Request the platform's audio scheduling settings for the calling worker.
 /// @param name Optional null-terminated UTF-8 thread name, at most 15 bytes on Linux and macOS.
@@ -3029,9 +3088,8 @@ double sinc_kernel(double x, double cutoff) noexcept
 
 using Coefficients = std::array<float, taps>;
 
-void calc_coffs(const float *kernel, std::size_t phase_index, float phase_frac, Coefficients &coffs) noexcept
+void calc_coffs(const float *lo_coffs, float phase_frac, Coefficients &coffs) noexcept
 {
-    const auto *lo_coffs = kernel + phase_index * taps;
     const auto *hi_coffs = lo_coffs + taps;
     for (std::size_t i = 0; i < taps; ++i)
     {
@@ -3039,8 +3097,7 @@ void calc_coffs(const float *kernel, std::size_t phase_index, float phase_frac, 
     }
 }
 
-float interpolate(const float *history, const float *input, std::size_t history_taps,
-                  const Coefficients &coffs) noexcept
+float interpolate(const float *history, const float *input, std::size_t history_taps, const float *coffs) noexcept
 {
     float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
     std::size_t i = 0;
@@ -3055,7 +3112,7 @@ float interpolate(const float *history, const float *input, std::size_t history_
         sum0 += history[i] * coffs[i];
 
     const auto input_taps = taps - history_taps;
-    const auto *input_coffs = coffs.data() + history_taps;
+    const auto *input_coffs = coffs + history_taps;
     i = 0;
     for (; i + 4 <= input_taps; i += 4)
     {
@@ -3093,8 +3150,13 @@ void filter_frame(OFBlock past, const std::vector<float> &kernel, IFBlock input,
 {
     const auto input_taps = std::min(through, taps);
     const auto input_offset = through - input_taps;
-    Coefficients coffs;
-    calc_coffs(kernel.data(), phase_index, phase_fraction, coffs);
+    const auto *coffs = kernel.data() + phase_index * taps;
+    Coefficients blended;
+    if (phase_fraction != 0.0f)
+    {
+        calc_coffs(coffs, phase_fraction, blended);
+        coffs = blended.data();
+    }
     for (std::size_t ch = 0; ch < output.channels(); ++ch)
     {
         const auto *history = past.channel(ch) + input_taps;
@@ -8906,33 +8968,6 @@ const char *format_name(SampleFormat format)
     return "?";
 }
 
-const char *error_code_name(RetCode::Code code)
-{
-    switch (code)
-    {
-    case RetCode::OK: return "OK";
-    case RetCode::FAILED: return "FAILED";
-    case RetCode::EPARAM: return "EPARAM";
-    case RetCode::EPORT: return "EPORT";
-    case RetCode::ETYPE: return "ETYPE";
-    case RetCode::TOOLARGE: return "TOOLARGE";
-    case RetCode::ESTATE: return "ESTATE";
-    case RetCode::BUSY: return "BUSY";
-    case RetCode::ENODE: return "ENODE";
-    case RetCode::ECONN: return "ECONN";
-    case RetCode::DUPLICATE: return "DUPLICATE";
-    case RetCode::INPUTBUSY: return "INPUTBUSY";
-    case RetCode::CYCLE: return "CYCLE";
-    case RetCode::INVFMT: return "INVFMT";
-    case RetCode::IOFAILED: return "IOFAILED";
-    case RetCode::DEVLOST: return "DEVLOST";
-    case RetCode::EOS: return "EOS";
-    case RetCode::CANCELLED: return "CANCELLED";
-    case RetCode::TIMEOUT: return "TIMEOUT";
-    }
-    return "Unknown";
-}
-
 void write_json_string(std::ostream &out, const char *text)
 {
     const char hex[] = "0123456789abcdef";
@@ -9032,30 +9067,19 @@ class JsonDiagWriter final : public DiagWriter
     bool first_ = false; // The enclosing object already has common fields.
 };
 
-void write_json_node(std::ostream &out, const ConfiguredNode &entry, bool in_plan)
+void write_json_node(std::ostream &out, NodeId id, const Node &node, bool in_plan, bool paused,
+                     NodeInspectHook inspect_node, void *context)
 {
-    const auto &node = *entry.node;
-    out << "{\"id\":" << entry.id.node() << ",\"type\":";
+    out << "{\"id\":" << id.node() << ",\"type\":";
     write_json_string(out, node.type_name());
-    out << ",\"in_plan\":" << in_plan << ",\"paused\":" << entry.paused << ",\"inputs\":";
+    out << ",\"in_plan\":" << in_plan << ",\"paused\":" << paused << ",\"inputs\":";
     write_json_ports(out, node.inputs());
     out << ",\"outputs\":";
     write_json_ports(out, node.outputs());
     JsonDiagWriter writer(out);
     node.inspect(writer);
-    if (entry.device.state)
-    {
-        out << ",\"device_status\":{\"state\":";
-        write_json_string(out, entry.device.state);
-        out << ",\"error\":";
-        write_json_string(out, error_code_name(entry.device.error.code()));
-        if (entry.device.device && entry.device.device[0] != '\0')
-        {
-            out << ",\"device\":";
-            write_json_string(out, entry.device.device);
-        }
-        out << '}';
-    }
+    if (inspect_node)
+        inspect_node(id, writer, context);
     out << '}';
 }
 
@@ -9076,7 +9100,7 @@ void write_json_backend(std::ostream &out, const Backend &backend, NodeId endpoi
     out << ",\"state\":";
     write_json_string(out, state_name(state));
     out << ",\"error\":";
-    write_json_string(out, error_code_name(error.code()));
+    write_json_string(out, ret_code_name(error.code()));
     out << ",\"error_message\":";
     write_json_string(out, error.what());
     out << ",\"device\":";
@@ -9095,20 +9119,20 @@ void write_json_backend(std::ostream &out, const Backend &backend, NodeId endpoi
     out << '}';
 }
 
-struct ConfiguredTopology
-{
-    View<const ConfiguredNode> nodes;
-    View<const Connection> connections;
-};
+} // namespace
 
-std::string serialize_json(const Engine &engine, View<const Backend *const> backends, const ConfiguredTopology *configured)
+std::string dump_json(const Engine &engine, View<const Backend *const> backends,
+                      DiagScope scope, NodeInspectHook inspect_node, void *context)
 {
+    const bool draft = scope == DiagScope::Draft;
     const auto plan = engine.plan_nodes();
     const auto committed_connections = engine.plan_connections();
-    const auto connections = configured ? configured->connections : committed_connections;
+    const auto draft_connections = draft ? engine.draft_connections() : std::vector<Connection>{};
+    const auto connections = draft ? View<const Connection>{draft_connections.data(), draft_connections.size()}
+                                   : committed_connections;
     std::set<const Node *> plan_nodes;
     std::set<ConnId> plan_connections;
-    if (configured)
+    if (draft)
         for (const auto &connection : committed_connections)
             plan_connections.insert(connection.id);
 
@@ -9123,7 +9147,7 @@ std::string serialize_json(const Engine &engine, View<const Backend *const> back
         << ",\"dirty\":" << engine.dirty() << "},\n  \"plan_order\":[";
     for (std::size_t i = 0; i < plan.size(); ++i)
     {
-        if (configured)
+        if (draft)
             plan_nodes.insert(&engine.plan_node_at(i));
         if (i)
             out << ',';
@@ -9132,14 +9156,17 @@ std::string serialize_json(const Engine &engine, View<const Backend *const> back
     out << "],\n  \"nodes\":[";
 
     std::map<const Node *, NodeId> endpoint_ids;
-    const auto node_count = configured ? configured->nodes.size() : plan.size();
+    const auto draft_ids = draft ? engine.draft_nodes() : std::vector<NodeId>{};
+    const auto node_count = draft ? draft_ids.size() : plan.size();
     for (std::size_t i = 0; i < node_count; ++i)
     {
-        const auto entry = configured ? configured->nodes[i] : ConfiguredNode{plan[i], &engine.plan_node_at(i), false};
+        const auto id = draft ? draft_ids[i] : plan[i];
+        const auto *node = draft ? engine.node(id) : &engine.plan_node_at(i);
         if (!backends.empty())
-            endpoint_ids.emplace(entry.node, entry.id);
+            endpoint_ids.emplace(node, id);
         out << (i ? ",\n    " : "\n    ");
-        write_json_node(out, entry, !configured || plan_nodes.count(entry.node) != 0);
+        write_json_node(out, id, *node, !draft || plan_nodes.count(node) != 0,
+                        draft && engine.paused(id), inspect_node, context);
     }
     out << "\n  ],\n  \"connections\":[";
     for (std::size_t i = 0; i < connections.size(); ++i)
@@ -9148,7 +9175,7 @@ std::string serialize_json(const Engine &engine, View<const Backend *const> back
         out << (i ? ",\n    " : "\n    ") << "{\"id\":" << connection.id.value
             << ",\"from\":[" << connection.from.node() << ',' << connection.from.port()
             << "],\"to\":[" << connection.to.node() << ',' << connection.to.port()
-            << "],\"in_plan\":" << (!configured || plan_connections.count(connection.id) != 0) << '}';
+            << "],\"in_plan\":" << (!draft || plan_connections.count(connection.id) != 0) << '}';
     }
     out << "\n  ],\n  \"backends\":[";
     bool first = true;
@@ -9165,20 +9192,6 @@ std::string serialize_json(const Engine &engine, View<const Backend *const> back
     return out.str();
 }
 
-} // namespace
-
-std::string dump_json(const Engine &engine, View<const Backend *const> backends)
-{
-    return serialize_json(engine, backends, nullptr);
-}
-
-std::string dump_json(const Engine &engine, View<const ConfiguredNode> nodes, View<const Connection> connections,
-                      View<const Backend *const> backends)
-{
-    const ConfiguredTopology configured{nodes, connections};
-    return serialize_json(engine, backends, &configured);
-}
-
 } // namespace aereborn
 
 ===== diag/graph_diagnostics.h =====
@@ -9192,32 +9205,24 @@ std::string dump_json(const Engine &engine, View<const ConfiguredNode> nodes, Vi
 namespace aereborn
 {
 
-/// @brief Return versioned JSON of the committed plan and supplied backends.
+/// @brief Topology scope exported by dump_json().
+enum class DiagScope
+{
+    Plan, ///< Export only the committed render plan.
+    Draft ///< Export the full draft topology and mark committed plan members.
+};
+
+/// @brief Optional callback emitting extra control-plane fields for a node.
+/// @note Balance nested containers and use a dedicated sub-object to avoid node field collisions.
+using NodeInspectHook = void (*)(NodeId id, DiagWriter &out, void *context);
+
+/// @brief Return versioned JSON of the engine topology and supplied backends.
 /// @pre Call on the serialized control side with live backends and endpoints.
 /// @note Metrics are sampled independently. WAV backends expose only the configured file name.
-std::string dump_json(const Engine &engine, View<const Backend *const> backends = {});
-
-/// @brief Hardware state borrowed for one diagnostic snapshot.
-struct DeviceStatus
-{
-    const char *state = nullptr;
-    RetCode error;
-    const char *device = nullptr; ///< Borrowed active or last configured hardware name.
-};
-
-/// @brief Draft node metadata and a borrowed node for one diagnostic snapshot.
-struct ConfiguredNode
-{
-    NodeId id;
-    const Node *node;
-    bool paused;
-    DeviceStatus device{};
-};
-
-/// @brief Return JSON of the caller's configured topology, marking members of the committed plan.
-/// @pre Call on the serialized control side with live node and backend pointers.
-std::string dump_json(const Engine &engine, View<const ConfiguredNode> nodes, View<const Connection> connections,
-                      View<const Backend *const> backends);
+/// @note In Draft scope, plan_order may contain IDs removed from the draft before commit.
+std::string dump_json(const Engine &engine, View<const Backend *const> backends = {},
+                      DiagScope scope = DiagScope::Plan,
+                      NodeInspectHook inspect_node = nullptr, void *context = nullptr);
 
 } // namespace aereborn
 

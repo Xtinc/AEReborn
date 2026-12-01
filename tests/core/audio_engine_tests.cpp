@@ -15,7 +15,10 @@ const PortSpec mono(rate, 1, SampleFormat::F32P);
 void graph_constraints()
 {
     Engine engine(period), other(period);
+    const Engine &draft = engine;
+    check(draft.draft_nodes().empty(), "A new engine has no draft nodes");
     ClockedGraph clock(engine);
+    const auto gate = draft.draft_nodes().front();
     expect_error(RetCode::EPARAM, [] { Engine invalid(static_cast<BlockPeriod>(0)); });
     expect_error(RetCode::ESTATE, [&] { engine.start(); });
     const auto source = engine.emplace_node<Tone>(rate, 1, 997, 0.25f);
@@ -24,6 +27,15 @@ void graph_constraints()
     const auto stereo = engine.emplace_node<Matrix>(rate, 2);
     const auto foreign = other.emplace_node<Tone>(rate, 1, 997, 0.25f);
     const auto sink = engine.emplace_node<PacketSink>(mono);
+    check(draft.draft_nodes() == std::vector<NodeId>{gate, source, first, second, stereo, sink},
+          "Draft IDs are ordered and include nodes outside the plan");
+    check(draft.node(source) == engine.node(source) && !draft.paused(second),
+          "Const draft lookup returns the current node and initial pause state");
+    for (const auto absent : {NodeId{}, foreign})
+    {
+        expect_error(RetCode::ENODE, [&] { draft.node(absent); });
+        expect_error(RetCode::ENODE, [&] { draft.paused(absent); });
+    }
     const auto input = connect(engine, source, first);
     connect(engine, first, second);
     connect(engine, second, sink);
@@ -34,8 +46,10 @@ void graph_constraints()
     expect_error(RetCode::ENODE, [&] { connect(engine, foreign, first, 1); });
     expect_error(RetCode::ETYPE, [&] { engine.node<Mixer>(source); });
     engine.set_paused(second, true);
+    check(draft.paused(second), "Draft queries expose a staged pause before commit");
     expect_error(RetCode::CYCLE, [&] { connect(engine, second, first, 1); });
     engine.set_paused(second, false);
+    check(!draft.paused(second), "Draft queries expose a staged resume before commit");
     engine.commit();
     clock.start();
     clock.advance();
@@ -46,6 +60,11 @@ void graph_constraints()
     clock.advance();
     check(result->sample(1) == 0, "An unconnected mixer input renders silence");
     expect_error(RetCode::ECONN, [&] { engine.disconnect(input); });
+    engine.remove_node(stereo);
+    expect_error(RetCode::ENODE, [&] { draft.node(stereo); });
+    expect_error(RetCode::ENODE, [&] { draft.paused(stereo); });
+    check(draft.draft_nodes() == std::vector<NodeId>{gate, source, first, second, sink},
+          "Removing a draft node preserves ID order");
 }
 
 class SplitSignal final : public NodeT<2, 2>
@@ -94,6 +113,9 @@ void composite_node_id()
     expect_error(RetCode::EPORT, [&] { engine.replace_node(mix[1], std::make_unique<Mixer>(rate, 1, 2)); });
     expect_error(RetCode::EPORT, [&] { engine.set_paused(mix[1], true); });
     expect_error(RetCode::EPORT, [&] { engine.node(mix[1]); });
+    const Engine &draft = engine;
+    expect_error(RetCode::EPORT, [&] { draft.node(mix[1]); });
+    expect_error(RetCode::EPORT, [&] { draft.paused(mix[1]); });
     expect_error(RetCode::EPORT, [&] { engine.plan_node(mix[1]); });
     check(!engine.dirty() && engine.node(mix[0]) == engine.plan_node(mix), "Rejected edits leave the graph intact");
     const auto connections = engine.plan_connections();
@@ -253,6 +275,9 @@ void commit_failure_and_retry()
     replacement->fail = false;
     const auto *new_processor = replacement.get();
     engine.replace_node(inserted, std::move(replacement));
+    const Engine &draft = engine;
+    check(draft.node(inserted) == new_processor && !draft.paused(inserted),
+          "Const draft lookup sees the replacement before publication");
     check(engine.plan_node(inserted) == processor, "The active plan keeps the old instance through a draft replacement");
     const auto generation_before_replace = engine.plan_generation();
     engine.commit();

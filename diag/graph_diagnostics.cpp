@@ -49,33 +49,6 @@ const char *format_name(SampleFormat format)
     return "?";
 }
 
-const char *error_code_name(RetCode::Code code)
-{
-    switch (code)
-    {
-    case RetCode::OK: return "OK";
-    case RetCode::FAILED: return "FAILED";
-    case RetCode::EPARAM: return "EPARAM";
-    case RetCode::EPORT: return "EPORT";
-    case RetCode::ETYPE: return "ETYPE";
-    case RetCode::TOOLARGE: return "TOOLARGE";
-    case RetCode::ESTATE: return "ESTATE";
-    case RetCode::BUSY: return "BUSY";
-    case RetCode::ENODE: return "ENODE";
-    case RetCode::ECONN: return "ECONN";
-    case RetCode::DUPLICATE: return "DUPLICATE";
-    case RetCode::INPUTBUSY: return "INPUTBUSY";
-    case RetCode::CYCLE: return "CYCLE";
-    case RetCode::INVFMT: return "INVFMT";
-    case RetCode::IOFAILED: return "IOFAILED";
-    case RetCode::DEVLOST: return "DEVLOST";
-    case RetCode::EOS: return "EOS";
-    case RetCode::CANCELLED: return "CANCELLED";
-    case RetCode::TIMEOUT: return "TIMEOUT";
-    }
-    return "Unknown";
-}
-
 void write_json_string(std::ostream &out, const char *text)
 {
     const char hex[] = "0123456789abcdef";
@@ -175,30 +148,19 @@ class JsonDiagWriter final : public DiagWriter
     bool first_ = false; // The enclosing object already has common fields.
 };
 
-void write_json_node(std::ostream &out, const ConfiguredNode &entry, bool in_plan)
+void write_json_node(std::ostream &out, NodeId id, const Node &node, bool in_plan, bool paused,
+                     NodeInspectHook inspect_node, void *context)
 {
-    const auto &node = *entry.node;
-    out << "{\"id\":" << entry.id.node() << ",\"type\":";
+    out << "{\"id\":" << id.node() << ",\"type\":";
     write_json_string(out, node.type_name());
-    out << ",\"in_plan\":" << in_plan << ",\"paused\":" << entry.paused << ",\"inputs\":";
+    out << ",\"in_plan\":" << in_plan << ",\"paused\":" << paused << ",\"inputs\":";
     write_json_ports(out, node.inputs());
     out << ",\"outputs\":";
     write_json_ports(out, node.outputs());
     JsonDiagWriter writer(out);
     node.inspect(writer);
-    if (entry.device.state)
-    {
-        out << ",\"device_status\":{\"state\":";
-        write_json_string(out, entry.device.state);
-        out << ",\"error\":";
-        write_json_string(out, error_code_name(entry.device.error.code()));
-        if (entry.device.device && entry.device.device[0] != '\0')
-        {
-            out << ",\"device\":";
-            write_json_string(out, entry.device.device);
-        }
-        out << '}';
-    }
+    if (inspect_node)
+        inspect_node(id, writer, context);
     out << '}';
 }
 
@@ -219,7 +181,7 @@ void write_json_backend(std::ostream &out, const Backend &backend, NodeId endpoi
     out << ",\"state\":";
     write_json_string(out, state_name(state));
     out << ",\"error\":";
-    write_json_string(out, error_code_name(error.code()));
+    write_json_string(out, ret_code_name(error.code()));
     out << ",\"error_message\":";
     write_json_string(out, error.what());
     out << ",\"device\":";
@@ -238,20 +200,20 @@ void write_json_backend(std::ostream &out, const Backend &backend, NodeId endpoi
     out << '}';
 }
 
-struct ConfiguredTopology
-{
-    View<const ConfiguredNode> nodes;
-    View<const Connection> connections;
-};
+} // namespace
 
-std::string serialize_json(const Engine &engine, View<const Backend *const> backends, const ConfiguredTopology *configured)
+std::string dump_json(const Engine &engine, View<const Backend *const> backends,
+                      DiagScope scope, NodeInspectHook inspect_node, void *context)
 {
+    const bool draft = scope == DiagScope::Draft;
     const auto plan = engine.plan_nodes();
     const auto committed_connections = engine.plan_connections();
-    const auto connections = configured ? configured->connections : committed_connections;
+    const auto draft_connections = draft ? engine.draft_connections() : std::vector<Connection>{};
+    const auto connections = draft ? View<const Connection>{draft_connections.data(), draft_connections.size()}
+                                   : committed_connections;
     std::set<const Node *> plan_nodes;
     std::set<ConnId> plan_connections;
-    if (configured)
+    if (draft)
         for (const auto &connection : committed_connections)
             plan_connections.insert(connection.id);
 
@@ -266,7 +228,7 @@ std::string serialize_json(const Engine &engine, View<const Backend *const> back
         << ",\"dirty\":" << engine.dirty() << "},\n  \"plan_order\":[";
     for (std::size_t i = 0; i < plan.size(); ++i)
     {
-        if (configured)
+        if (draft)
             plan_nodes.insert(&engine.plan_node_at(i));
         if (i)
             out << ',';
@@ -275,14 +237,17 @@ std::string serialize_json(const Engine &engine, View<const Backend *const> back
     out << "],\n  \"nodes\":[";
 
     std::map<const Node *, NodeId> endpoint_ids;
-    const auto node_count = configured ? configured->nodes.size() : plan.size();
+    const auto draft_ids = draft ? engine.draft_nodes() : std::vector<NodeId>{};
+    const auto node_count = draft ? draft_ids.size() : plan.size();
     for (std::size_t i = 0; i < node_count; ++i)
     {
-        const auto entry = configured ? configured->nodes[i] : ConfiguredNode{plan[i], &engine.plan_node_at(i), false};
+        const auto id = draft ? draft_ids[i] : plan[i];
+        const auto *node = draft ? engine.node(id) : &engine.plan_node_at(i);
         if (!backends.empty())
-            endpoint_ids.emplace(entry.node, entry.id);
+            endpoint_ids.emplace(node, id);
         out << (i ? ",\n    " : "\n    ");
-        write_json_node(out, entry, !configured || plan_nodes.count(entry.node) != 0);
+        write_json_node(out, id, *node, !draft || plan_nodes.count(node) != 0,
+                        draft && engine.paused(id), inspect_node, context);
     }
     out << "\n  ],\n  \"connections\":[";
     for (std::size_t i = 0; i < connections.size(); ++i)
@@ -291,7 +256,7 @@ std::string serialize_json(const Engine &engine, View<const Backend *const> back
         out << (i ? ",\n    " : "\n    ") << "{\"id\":" << connection.id.value
             << ",\"from\":[" << connection.from.node() << ',' << connection.from.port()
             << "],\"to\":[" << connection.to.node() << ',' << connection.to.port()
-            << "],\"in_plan\":" << (!configured || plan_connections.count(connection.id) != 0) << '}';
+            << "],\"in_plan\":" << (!draft || plan_connections.count(connection.id) != 0) << '}';
     }
     out << "\n  ],\n  \"backends\":[";
     bool first = true;
@@ -306,20 +271,6 @@ std::string serialize_json(const Engine &engine, View<const Backend *const> back
     }
     out << "\n  ]\n}\n";
     return out.str();
-}
-
-} // namespace
-
-std::string dump_json(const Engine &engine, View<const Backend *const> backends)
-{
-    return serialize_json(engine, backends, nullptr);
-}
-
-std::string dump_json(const Engine &engine, View<const ConfiguredNode> nodes, View<const Connection> connections,
-                      View<const Backend *const> backends)
-{
-    const ConfiguredTopology configured{nodes, connections};
-    return serialize_json(engine, backends, &configured);
 }
 
 } // namespace aereborn

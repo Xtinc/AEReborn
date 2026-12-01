@@ -1387,7 +1387,6 @@ class DeviceMonitor
 #include "backend/backend.h"
 #include "core/audio_message.h"
 #include "core/platform.h"
-#include "diag/graph_diagnostics.h"
 #include "graph_service.h"
 #include "plugins/endpoint.h"
 #if defined(AEREBORN_HAS_ALSA)
@@ -1493,7 +1492,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
     bool uses_default() const noexcept { return config_.name.empty() || config_.name == "default"; }
     Clock::time_point reset_deadline() const noexcept { return online() ? reset_at_ : no_deadline; }
 
-    DeviceStatus device_status() const noexcept override
+    void inspect(DiagWriter &out) const override
     {
         auto status = status_;
         auto error = last_error_;
@@ -1503,7 +1502,12 @@ struct DeviceService::DeviceBinding final : NodeBinding
             status = failure_status(error);
         }
         constexpr const char *names[] = {"stopped", "online", "waiting", "failed"};
-        return {names[static_cast<unsigned>(status)], error, device_.c_str()};
+        out.begin_object("device_status");
+        out.field_string("state", names[static_cast<unsigned>(status)]);
+        out.field_string("error", ret_code_name(error.code()));
+        if (!device_.empty())
+            out.field_string("device", device_.c_str());
+        out.end_object();
     }
 
     void start() override
@@ -2169,11 +2173,6 @@ bool contains_node(View<const NodeId> nodes, NodeId id) noexcept
 
 } // namespace
 
-DeviceStatus NodeBinding::device_status() const noexcept
-{
-    return {};
-}
-
 GraphService::GraphService(CommandQueue &commands, BlockPeriod period)
     : commands_(commands), engine_(period)
 {
@@ -2356,23 +2355,17 @@ std::string GraphService::dump_json()
 {
     assert(commands_.on_thread());
     std::vector<const Backend *> drivers;
-    std::vector<ConfiguredNode> nodes;
-    const auto draft = engine_.draft_nodes();
-    const auto connections = engine_.draft_connections();
-    nodes.reserve(draft.size());
-    for (const auto &entry : draft)
-    {
-        DeviceStatus status{};
-        if (const auto *endpoint = find_binding(entry.id))
-        {
-            status = endpoint->device_status();
-            if (const auto *backend = endpoint->backend())
-                drivers.push_back(backend);
-        }
-        nodes.push_back({entry.id, entry.node, entry.paused, status});
-    }
-    return aereborn::dump_json(engine_, {nodes.data(), nodes.size()}, {connections.data(), connections.size()},
-                              {drivers.data(), drivers.size()});
+    drivers.reserve(bindings_.size());
+    for (const auto &entry : bindings_)
+        if (const auto *backend = entry.second->backend())
+            drivers.push_back(backend);
+
+    const auto inspect_binding = [](NodeId id, DiagWriter &out, void *context) {
+        if (const auto *binding = static_cast<const GraphService *>(context)->find_binding(id))
+            binding->inspect(out);
+    };
+    return aereborn::dump_json(engine_, {drivers.data(), drivers.size()},
+                              DiagScope::Draft, inspect_binding, this);
 }
 
 } // namespace aereborn
@@ -2392,7 +2385,6 @@ namespace aereborn
 
 class Backend;
 class CommandQueue;
-struct DeviceStatus;
 
 struct NodeBinding
 {
@@ -2406,9 +2398,10 @@ struct NodeBinding
     /// @brief Borrow the current backend for immediate diagnostics on the control thread.
     /// @return The current backend, or nullptr when no backend is open.
     virtual const Backend *backend() const noexcept = 0;
-    /// @brief Return hardware status for immediate diagnostics on the control thread.
-    /// @note Borrowed strings stay valid until the next lifecycle or device event.
-    virtual DeviceStatus device_status() const noexcept;
+    /// @brief Emit binding-specific control-plane diagnostics on the control thread.
+    /// @note Balance all nested objects and arrays before returning.
+    ///       Place binding fields under a dedicated sub-object to avoid colliding with Node::inspect().
+    virtual void inspect(DiagWriter & /*out*/) const {}
     /// @brief Report whether to expose this binding through the caller-thread registry.
     bool caller_driven() const noexcept { return caller_driven_; }
     virtual void start() = 0;
@@ -2503,9 +2496,15 @@ namespace aereborn
 {
 namespace
 {
-constexpr std::chrono::milliseconds refill_interval{2};
+constexpr std::chrono::milliseconds refill_interval{5};
 constexpr auto micros_per_second = 1000000u;
 constexpr std::chrono::microseconds max_chunk_period = std::chrono::milliseconds(10);
+
+std::size_t file_name_offset(const std::string &path) noexcept
+{
+    const auto separator = path.find_last_of("/\\");
+    return separator == std::string::npos ? 0 : separator + 1;
+}
 
 void apply_gain(OFBlock block, float start, float target) noexcept
 {
@@ -2555,11 +2554,12 @@ struct PlayerService::Voice
     Result<std::size_t> read_frames() noexcept;
     bool pump(const std::atomic<float> &default_gain) noexcept;
     void finish_slice(bool finished) noexcept;
+    void finish_drain() noexcept;
     void reset_stream() noexcept;
 
     const Player &player;
     Player::Slot &slot;
-    // The reader mutex protects phase. A borrowed voice can finish one slice before stop resets it.
+    // The reader mutex protects phase and the reader's changes to path.
     Phase phase = Phase::Idle;
     std::string path;
     WavFile file;
@@ -2673,6 +2673,12 @@ void PlayerService::Voice::finish_slice(bool finished) noexcept
         phase = Phase::Draining;
 }
 
+void PlayerService::Voice::finish_drain() noexcept
+{
+    path.clear();
+    phase = Phase::Idle;
+}
+
 void PlayerService::Voice::reset_stream() noexcept
 {
     file.close();
@@ -2697,6 +2703,36 @@ struct PlayerService::PlayerBinding final : NodeBinding
     }
 
     const Backend *backend() const noexcept override { return nullptr; }
+
+    void inspect(DiagWriter &out) const override
+    {
+        constexpr const char *phases[] = {"idle", "priming", "playing", "draining"};
+        const auto default_gain = service.gain_.load(std::memory_order_relaxed);
+        const std::lock_guard<std::mutex> lock(service.reader_mutex_);
+        out.begin_object("player_status");
+        out.field_bool("online", online);
+        out.field_double("gain", default_gain);
+        out.begin_array("voices");
+        for (const auto &voice : voices)
+        {
+            const bool active = voice.phase != Voice::Phase::Idle;
+            out.begin_object();
+            out.field_string("phase", phases[static_cast<unsigned>(voice.phase)]);
+            if (active && !voice.path.empty())
+                out.field_string("file", voice.path.c_str() + file_name_offset(voice.path));
+            else
+                out.field_null("file");
+            out.field_bool("high", active && voice.high_priority);
+            if (active)
+                out.field_double("gain", voice.requested_gain < 0.0f ? default_gain : voice.requested_gain);
+            else
+                out.field_null("gain");
+            out.end_object();
+        }
+        out.end_array();
+        out.end_object();
+    }
+
     void start() noexcept override
     {
         const std::lock_guard<std::mutex> lock(service.reader_mutex_);
@@ -2730,7 +2766,7 @@ struct PlayerService::PlayerBinding final : NodeBinding
         assert(service.binding_ == this);
         service.binding_ = nullptr;
         online = false;
-        // Only a slice already in progress can still borrow this player's voices.
+        // Only the reader's current operation can still borrow this player's voices.
         stop_voices(std::move(lock));
         voices.clear();
         player->detach_producer();
@@ -2799,14 +2835,19 @@ void PlayerService::play(const std::string &path, int repeat, bool high_priority
 PlayerService::Voice &PlayerService::find_free_voice(PlayerBinding &binding, const std::string &path)
 {
     using Phase = Voice::Phase;
-    const std::lock_guard<std::mutex> lock(reader_mutex_);
+    std::unique_lock<std::mutex> lock(reader_mutex_);
     Voice *free = nullptr;
     for (auto &voice : binding.voices)
     {
-        if (voice.phase == Phase::Draining && !voice.slot.available())
+        if (voice.phase == Phase::Draining)
         {
-            voice.reset_stream();
-            voice.phase = Phase::Idle;
+            if (reading_ == &voice)
+                reader_cv_.wait(lock, [&] { return reading_ != &voice; });
+            else if (!voice.slot.available())
+            {
+                voice.slot.close();
+                voice.finish_drain();
+            }
         }
         if (voice.path == path)
             throw Error(RetCode::BUSY);
@@ -2824,15 +2865,17 @@ void PlayerService::stop_play(const std::string &path)
     if (!binding_ || path.empty())
         return;
 
+    std::unique_lock<std::mutex> lock(reader_mutex_);
     auto &voices = binding_->voices;
     const auto found = std::find_if(voices.begin(), voices.end(), [&](const Voice &voice) { return voice.path == path; });
     if (found == voices.end())
         return;
 
     auto &voice = *found;
-    std::unique_lock<std::mutex> lock(reader_mutex_);
     voice.phase = Voice::Phase::Idle;
     reader_cv_.wait(lock, [&] { return reading_ != &voice; });
+    if (voice.path.empty())
+        return;
     lock.unlock();
     voice.reset_stream();
 }
@@ -2882,10 +2925,10 @@ void PlayerService::read_loop() noexcept
                 auto &voice = voices[next_voice];
                 if (++next_voice == voices.size())
                     next_voice = 0;
-                if (voice.phase != Phase::Priming && voice.phase != Phase::Playing)
+                if (voice.phase == Phase::Idle)
                     continue;
                 pending = true;
-                if (voice.can_pump())
+                if (voice.phase == Phase::Draining ? !voice.slot.available() : voice.can_pump())
                 {
                     reading_ = &voice;
                     break;
@@ -2903,14 +2946,21 @@ void PlayerService::read_loop() noexcept
 
         // Unbind clears the binding and waits for this borrow to end.
         auto &voice = *reading_;
+        const auto drained = voice.phase == Phase::Draining;
         lock.unlock();
-        const auto finished = voice.pump(gain_);
+        bool finished = false;
+        if (drained)
+            voice.slot.close();
+        else
+            finished = voice.pump(gain_);
         lock.lock();
         const bool cancelled = voice.phase == Phase::Idle;
-        if (!cancelled)
+        if (drained)
+            voice.finish_drain();
+        else if (!cancelled)
             voice.finish_slice(finished);
         reading_ = nullptr;
-        if (cancelled)
+        if (drained || cancelled)
             reader_cv_.notify_one();
     }
 }
@@ -2963,7 +3013,7 @@ class PlayerService
     std::condition_variable reader_cv_;
     // Set and cleared under reader_mutex_ before the graph releases the binding.
     PlayerBinding *binding_ = nullptr;
-    // Borrowed only for the current slice. Stop waits for the reader to release it.
+    // Borrowed during a read slice or slot close. Stop waits for the reader to release it.
     Voice *reading_ = nullptr;
     bool stopping_ = false;
     std::thread reader_;

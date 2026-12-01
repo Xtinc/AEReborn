@@ -18,11 +18,6 @@ bool contains_node(View<const NodeId> nodes, NodeId id) noexcept
 
 } // namespace
 
-DeviceStatus NodeBinding::device_status() const noexcept
-{
-    return {};
-}
-
 GraphService::GraphService(CommandQueue &commands, BlockPeriod period)
     : commands_(commands), engine_(period)
 {
@@ -205,23 +200,17 @@ std::string GraphService::dump_json()
 {
     assert(commands_.on_thread());
     std::vector<const Backend *> drivers;
-    std::vector<ConfiguredNode> nodes;
-    const auto draft = engine_.draft_nodes();
-    const auto connections = engine_.draft_connections();
-    nodes.reserve(draft.size());
-    for (const auto &entry : draft)
-    {
-        DeviceStatus status{};
-        if (const auto *endpoint = find_binding(entry.id))
-        {
-            status = endpoint->device_status();
-            if (const auto *backend = endpoint->backend())
-                drivers.push_back(backend);
-        }
-        nodes.push_back({entry.id, entry.node, entry.paused, status});
-    }
-    return aereborn::dump_json(engine_, {nodes.data(), nodes.size()}, {connections.data(), connections.size()},
-                              {drivers.data(), drivers.size()});
+    drivers.reserve(bindings_.size());
+    for (const auto &entry : bindings_)
+        if (const auto *backend = entry.second->backend())
+            drivers.push_back(backend);
+
+    const auto inspect_binding = [](NodeId id, DiagWriter &out, void *context) {
+        if (const auto *binding = static_cast<const GraphService *>(context)->find_binding(id))
+            binding->inspect(out);
+    };
+    return aereborn::dump_json(engine_, {drivers.data(), drivers.size()},
+                              DiagScope::Draft, inspect_binding, this);
 }
 
 } // namespace aereborn

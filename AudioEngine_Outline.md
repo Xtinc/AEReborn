@@ -206,7 +206,9 @@ Tone / BUS（48k F32P）
 
 ### 运行态诊断
 
-`AudioCenter::dump_json()` 导出版本化诊断快照，供桑基风格的 SVG 脚本读取。草稿中的节点规格、暂停状态和连接由 Engine 提供，硬件状态由绑定提供。节点和后端在控制线程分别通过 `Node::inspect(DiagWriter &)` 和 `Backend::inspect(DiagWriter &)` 写出各自的字段，渲染和 I/O 线程继续处理音频。`in_plan` 表示节点或连线已生效，`plan_order` 按实际执行顺序列出已提交计划的节点 ID。引擎显示 `DIRTY` 时，图包含待提交的配置，`plan_order` 继续反映当前生效的计划。已提交的暂停支路仍可见，暂存的暂停用 `PAUSE PENDING` 标记。仓库内的目标可在串行控制侧通过 `diag/graph_diagnostics.h` 调用 `dump_json(engine)` 导出已提交计划。
+`AudioCenter::dump_json()` 导出版本化诊断快照，供桑基风格的 SVG 脚本读取。草稿中的节点规格、暂停状态和连接由 Engine 提供，硬件状态由绑定提供。节点、后端和绑定在控制线程分别通过 `Node::inspect(DiagWriter &)`、`Backend::inspect(DiagWriter &)` 和 `NodeBinding::inspect(DiagWriter &)` 写出各自的字段，渲染和 I/O 线程继续处理音频。绑定字段放在专属子对象下（如 `device_status`），避免与节点字段重名。`in_plan` 按节点实例或连接 ID 标记当前计划成员；替换节点但尚未提交时，新实例的 `in_plan` 为 `false`。`plan_order` 按实际执行顺序列出已提交计划的节点 ID。引擎显示 `DIRTY` 时，图包含待提交的配置，`plan_order` 继续反映当前生效的计划。已提交的暂停支路仍可见，暂存的暂停用 `PAUSE PENDING` 标记。
+
+仓库内的目标可在串行控制侧通过 `diag/graph_diagnostics.h` 调用 `dump_json(engine)` 导出已提交计划，或以 `DiagScope::Draft` 导出完整草图，通过 `NodeInspectHook` 追加控制面字段。Engine 的 `draft_nodes()` 按 ID 顺序列出草图节点，`node(id) const` 和 `paused(id)` 分别查询节点实例和暂存暂停态。删除节点但尚未提交时，`plan_order` 中仍可能保留已从草图 `nodes[]` 删除的 ID；诊断工具反查时应跳过缺失节点或标记为待移除。
 
 队列水位为近似值，`underrun` 和 `overflow` 分别累计图侧采集缺帧和播放丢帧。`missed_periods` 是时钟跳过的周期数，`tick_us` 是最近一拍含时钟收尾的估计耗时。WAV 后端只导出文件名。
 
@@ -227,6 +229,8 @@ node tools/render_graph.js build/graph-preview/complex_public_scene.json
 `tools/fixtures/sankey_reference.json` 是示意快照。`positions` 支持 `[x, y]` 和 `[x, y, width, height]`，坐标对应卡片左上角。每个输入和输出都有标记，空端口显示浅色轮廓。Mixer 的每个输入对齐对应 Slot。同一输出端口的多条流带从卡片边缘并排引出，共用一个标记。悬停标记可查看端口编号、规格和连接数。
 
 1、2、4、8、16 声道流带分别宽 7、16、20、24、32 px。暂停支路用灰色虚线显示。Mixer 用 `[HIGH]` 标记高优端口，用 `[SUPP]` 和琥珀色虚线标记被压制的普通端口及其入边。已绑定端点的卡片以 `WasapiPlayback` 等后端类型为标题，直接显示图侧和设备侧规格、ASRC ppm、文件名和错误等诊断信息。
+
+Player 卡片列出有文件名的音轨，每行显示槽位编号和文件名。
 
 ```sh
 node tools/render_graph.js tools/fixtures/sankey_reference.json build/graph-preview/reference-sankey.svg

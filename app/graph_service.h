@@ -12,7 +12,6 @@ namespace aereborn
 
 class Backend;
 class CommandQueue;
-struct DeviceStatus;
 
 struct NodeBinding
 {
@@ -26,9 +25,10 @@ struct NodeBinding
     /// @brief Borrow the current backend for immediate diagnostics on the control thread.
     /// @return The current backend, or nullptr when no backend is open.
     virtual const Backend *backend() const noexcept = 0;
-    /// @brief Return hardware status for immediate diagnostics on the control thread.
-    /// @note Borrowed strings stay valid until the next lifecycle or device event.
-    virtual DeviceStatus device_status() const noexcept;
+    /// @brief Emit binding-specific control-plane diagnostics on the control thread.
+    /// @note Balance all nested objects and arrays before returning.
+    ///       Place binding fields under a dedicated sub-object to avoid colliding with Node::inspect().
+    virtual void inspect(DiagWriter & /*out*/) const {}
     /// @brief Report whether to expose this binding through the caller-thread registry.
     bool caller_driven() const noexcept { return caller_driven_; }
     virtual void start() = 0;

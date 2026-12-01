@@ -196,6 +196,16 @@ class Engine::Graph
         return found->second.entry->node.get();
     }
 
+    const Node *node(NodeId id) const
+    {
+        return find_node(id)->second.entry->node.get();
+    }
+
+    bool paused(NodeId id) const
+    {
+        return find_node(id)->second.paused;
+    }
+
     ConnId connect(NodeId from, NodeId to)
     {
         const auto &source = *find_node(from.base())->second.entry;
@@ -234,12 +244,12 @@ class Engine::Graph
         disconnect(input, from);
     }
 
-    std::vector<DraftNodeInfo> draft_nodes() const
+    std::vector<NodeId> draft_nodes() const
     {
-        std::vector<DraftNodeInfo> result;
+        std::vector<NodeId> result;
         result.reserve(nodes_.size());
         for (const auto &item : nodes_)
-            result.push_back({item.first, item.second.entry->node.get(), item.second.paused});
+            result.push_back(item.first);
         return result;
     }
 
@@ -307,6 +317,14 @@ class Engine::Graph
     using Connections = std::map<ConnId, ConnectionPorts>;
     using NodeIndex = std::map<NodeId, std::size_t>;
     Nodes::iterator find_node(NodeId id)
+    {
+        const auto found = nodes_.find(id);
+        if (found == nodes_.end())
+            throw Error(RetCode::ENODE);
+        return found;
+    }
+
+    Nodes::const_iterator find_node(NodeId id) const
     {
         const auto found = nodes_.find(id);
         if (found == nodes_.end())
@@ -764,6 +782,20 @@ Node *Engine::node(NodeId id)
     return graph_->node(id);
 }
 
+const Node *Engine::node(NodeId id) const
+{
+    require_control_thread();
+    require_base_node_id(id);
+    return static_cast<const Graph &>(*graph_).node(id);
+}
+
+bool Engine::paused(NodeId id) const
+{
+    require_control_thread();
+    require_base_node_id(id);
+    return graph_->paused(id);
+}
+
 ConnId Engine::connect(NodeId from, NodeId to)
 {
     require_control_thread();
@@ -788,7 +820,7 @@ void Engine::disconnect(NodeId to)
     graph_->disconnect_input(to, nullptr);
 }
 
-std::vector<Engine::DraftNodeInfo> Engine::draft_nodes() const
+std::vector<NodeId> Engine::draft_nodes() const
 {
     require_control_thread();
     return graph_->draft_nodes();

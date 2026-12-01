@@ -16,6 +16,8 @@ using namespace aereborn;
 using namespace aereborn::test;
 using namespace std::chrono_literals;
 
+constexpr auto idle_voice = "{\"phase\":\"idle\",\"file\":null,\"high\":false,\"gain\":null}";
+
 void write_level(const std::string &path, std::size_t frames, float level, std::size_t channels = 1)
 {
     Pcm wave({BandWidth::Full, channels, SampleFormat::F32LE}, frames);
@@ -130,7 +132,7 @@ void player_validation_and_lifecycle()
         mono[i] = files.path(("-" + std::to_string(i) + ".wav").c_str());
         write_level(mono[i], 480, 0.125f);
     }
-    const auto &path = mono.front();
+    const auto path = "./" + mono.front();
     AudioCenter audio;
     expect_error(RetCode::ESTATE, [&] { play(audio, path); });
     stop_play(audio, path);
@@ -144,7 +146,15 @@ void player_validation_and_lifecycle()
         create_player(audio, BandWidth::Full, 1, 1, std::chrono::microseconds::max());
     });
 
-    const auto player = create_player(audio, BandWidth::Full, 1);
+    constexpr std::size_t voice_count = 6;
+    const auto player = create_player(audio, BandWidth::Full, 1, voice_count);
+    std::string idle_voices = idle_voice;
+    for (std::size_t i = 1; i < voice_count; ++i)
+        idle_voices += std::string(",") + idle_voice;
+    idle_voices += "]}";
+    check(audio.dump_json().find("\"player_status\":{\"online\":false,\"gain\":1,\"voices\":[" + idle_voices)
+              != std::string::npos,
+          "A new player reports every configured voice as idle");
     expect_error(RetCode::BUSY, [&] { create_player(audio); });
     PullAudio capture(audio, 480);
     audio.connect(player, capture.sink());
@@ -166,7 +176,8 @@ void player_validation_and_lifecycle()
     play(audio, path, -1);
     capture.collect([](float sample) { return sample == 0.125f; }, 2 * 480);
     expect_error(RetCode::BUSY, [&] { play(audio, path); });
-    for (std::size_t i = 1; i < mono.size() - 1; ++i)
+    play(audio, mono[1], -1, true, 0.25f); // Port 1 is unconnected on this player.
+    for (std::size_t i = 2; i < mono.size() - 1; ++i)
         play(audio, mono[i], -1, true); // Port 1 is unconnected on this player.
     expect_error(RetCode::BUSY, [&] { play(audio, mono.back()); });
     wait_for([&] {
@@ -183,7 +194,19 @@ void player_validation_and_lifecycle()
               backends.find("\"node\":" + std::to_string(player.node()) + ',') == std::string::npos,
           "Only actual backends appear in the backend section");
 
+    const auto normal = "{\"phase\":\"playing\",\"file\":\"" + mono.front() + "\",\"high\":false,\"gain\":";
+    const auto priority = "{\"phase\":\"playing\",\"file\":\"" + mono[1] + "\",\"high\":true,\"gain\":0.25}";
+    wait_for([&] {
+        return audio.dump_json().find("\"player_status\":{\"online\":true,\"gain\":1,\"voices\":[" +
+                                     normal + "1}," + priority) != std::string::npos;
+    }, "The first two voices report file names, priority and gain in slot order");
+    set_player_gain(audio, 0.5f);
+    check(audio.dump_json().find("\"player_status\":{\"online\":true,\"gain\":0.5,\"voices\":[" +
+                                normal + "0.5}," + priority) != std::string::npos,
+          "Changing the default updates inherited gain while preserving explicit gain");
     stop_play(audio, path);
+    check(audio.dump_json().find(std::string("\"voices\":[") + idle_voice + ',' + priority) != std::string::npos,
+          "Stopping an individual voice clears its diagnostics in place");
     stop_play(audio, path);
     stop_play(audio);
     play(audio, mono[1], -1, true);
@@ -192,8 +215,10 @@ void player_validation_and_lifecycle()
     play(audio, path, -1, true);
     stop_play(audio);
     stop_play(audio);
-    set_player_gain(audio, 0.5f);
-    check(engine_counter(audio.dump_json(), "plan") == generation, "Stopping and adjusting gain do not commit the graph");
+    const auto stopped = audio.dump_json();
+    check(stopped.find("\"player_status\":{\"online\":true,\"gain\":0.5,\"voices\":[" + idle_voices)
+              != std::string::npos && engine_counter(stopped, "plan") == generation,
+          "Stopping all voices clears their diagnostics and preserves the plan and default gain");
 
     audio.commit();
     expect_error(RetCode::ESTATE, [&] { play(audio, path); });
@@ -202,6 +227,9 @@ void player_validation_and_lifecycle()
     play(audio, path, -1);
     audio.set_paused(player, true);
     audio.commit();
+    check(audio.dump_json().find("\"player_status\":{\"online\":false,\"gain\":0.5,\"voices\":[" + idle_voices)
+              != std::string::npos,
+          "Committing a pause takes the binding offline and clears its voices");
     expect_error(RetCode::ESTATE, [&] { play(audio, path); });
     audio.set_paused(player, false);
     audio.commit();
@@ -430,8 +458,11 @@ void player_recycles_files()
 #endif
         if (pass == 0)
             wait_for([&] {
-                return audio.dump_json().find("\"slots\":[{\"online\":false,\"high\":false,\"frames\":null}]") !=
-                       std::string::npos;
+                const auto json = audio.dump_json();
+                return json.find("\"slots\":[{\"online\":false,\"high\":false,\"frames\":null}]") !=
+                           std::string::npos &&
+                       json.find(std::string("\"player_status\":{\"online\":true,\"gain\":1,\"voices\":[") +
+                                 idle_voice + "]}") != std::string::npos;
             }, "Natural completion closes the slot before any replay or stop");
         check(std::rename(path.c_str(), renamed.c_str()) == 0 && std::rename(renamed.c_str(), path.c_str()) == 0,
               "An already played file can be renamed immediately");

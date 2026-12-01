@@ -8,32 +8,24 @@
 namespace aereborn
 {
 
-/// @brief Return versioned JSON of the committed plan and supplied backends.
+/// @brief Topology scope exported by dump_json().
+enum class DiagScope
+{
+    Plan, ///< Export only the committed render plan.
+    Draft ///< Export the full draft topology and mark committed plan members.
+};
+
+/// @brief Optional callback emitting extra control-plane fields for a node.
+/// @note Balance nested containers and use a dedicated sub-object to avoid node field collisions.
+using NodeInspectHook = void (*)(NodeId id, DiagWriter &out, void *context);
+
+/// @brief Return versioned JSON of the engine topology and supplied backends.
 /// @pre Call on the serialized control side with live backends and endpoints.
 /// @note Metrics are sampled independently. WAV backends expose only the configured file name.
-std::string dump_json(const Engine &engine, View<const Backend *const> backends = {});
-
-/// @brief Hardware state borrowed for one diagnostic snapshot.
-struct DeviceStatus
-{
-    const char *state = nullptr;
-    RetCode error;
-    const char *device = nullptr; ///< Borrowed active or last configured hardware name.
-};
-
-/// @brief Draft node metadata and a borrowed node for one diagnostic snapshot.
-struct ConfiguredNode
-{
-    NodeId id;
-    const Node *node;
-    bool paused;
-    DeviceStatus device{};
-};
-
-/// @brief Return JSON of the caller's configured topology, marking members of the committed plan.
-/// @pre Call on the serialized control side with live node and backend pointers.
-std::string dump_json(const Engine &engine, View<const ConfiguredNode> nodes, View<const Connection> connections,
-                      View<const Backend *const> backends);
+/// @note In Draft scope, plan_order may contain IDs removed from the draft before commit.
+std::string dump_json(const Engine &engine, View<const Backend *const> backends = {},
+                      DiagScope scope = DiagScope::Plan,
+                      NodeInspectHook inspect_node = nullptr, void *context = nullptr);
 
 } // namespace aereborn
 

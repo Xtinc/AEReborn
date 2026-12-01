@@ -19,6 +19,12 @@ constexpr std::chrono::milliseconds refill_interval{5};
 constexpr auto micros_per_second = 1000000u;
 constexpr std::chrono::microseconds max_chunk_period = std::chrono::milliseconds(10);
 
+std::size_t file_name_offset(const std::string &path) noexcept
+{
+    const auto separator = path.find_last_of("/\\");
+    return separator == std::string::npos ? 0 : separator + 1;
+}
+
 void apply_gain(OFBlock block, float start, float target) noexcept
 {
     if (start == target)
@@ -216,6 +222,36 @@ struct PlayerService::PlayerBinding final : NodeBinding
     }
 
     const Backend *backend() const noexcept override { return nullptr; }
+
+    void inspect(DiagWriter &out) const override
+    {
+        constexpr const char *phases[] = {"idle", "priming", "playing", "draining"};
+        const auto default_gain = service.gain_.load(std::memory_order_relaxed);
+        const std::lock_guard<std::mutex> lock(service.reader_mutex_);
+        out.begin_object("player_status");
+        out.field_bool("online", online);
+        out.field_double("gain", default_gain);
+        out.begin_array("voices");
+        for (const auto &voice : voices)
+        {
+            const bool active = voice.phase != Voice::Phase::Idle;
+            out.begin_object();
+            out.field_string("phase", phases[static_cast<unsigned>(voice.phase)]);
+            if (active && !voice.path.empty())
+                out.field_string("file", voice.path.c_str() + file_name_offset(voice.path));
+            else
+                out.field_null("file");
+            out.field_bool("high", active && voice.high_priority);
+            if (active)
+                out.field_double("gain", voice.requested_gain < 0.0f ? default_gain : voice.requested_gain);
+            else
+                out.field_null("gain");
+            out.end_object();
+        }
+        out.end_array();
+        out.end_object();
+    }
+
     void start() noexcept override
     {
         const std::lock_guard<std::mutex> lock(service.reader_mutex_);

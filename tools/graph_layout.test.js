@@ -67,6 +67,35 @@ test('a bound backend supplies the endpoint title and visible diagnostics', asyn
     assert.doesNotMatch(svg, /external-backends|backend-link/);
 });
 
+test('Player rows show only voices with a file name and keep their slot indices', async () => {
+    const spec = {rate: 48000, channels: 2, format: 'F32P'};
+    const player = {id: 1, type: 'Player', in_plan: true, inputs: [], outputs: [spec, spec],
+        player: {capacity: 1920, slots: [
+            {online: true, high: false, frames: 960},
+            {online: false, high: false, frames: null},
+            {online: true, high: false, frames: 0},
+            {online: false, high: false, frames: null},
+        ]}};
+    const snapshot = {version: 1, engine: reference.engine, connections: [], backends: []};
+    const voiceRows = async node => {
+        const svg = await render({...snapshot, nodes: [node]});
+        assert.match(svg, /id="output-1-0"/);
+        assert.match(svg, /id="output-1-1"/);
+        return [...svg.matchAll(/<text\b[^>]*>(Voice [^<]*)<\/text>/g)].map(match => match[1]);
+    };
+    assert.deepEqual(await voiceRows({...player, player_status: {online: true, gain: 1, voices: [
+        {phase: 'playing', file: '提示 & <alarm>.wav', high: true, gain: 0.5},
+        {phase: 'idle', file: null, high: false, gain: null},
+        {phase: 'draining', file: 'music.wav', high: false, gain: 0},
+        {phase: 'priming', file: 'next.wav', high: false, gain: 0.800000012},
+    ]}}), [
+        'Voice 0 · 提示 &amp; &lt;alarm&gt;.wav',
+        'Voice 2 · music.wav',
+        'Voice 3 · next.wav',
+    ]);
+    assert.deepEqual(await voiceRows(player), []);
+});
+
 test('parallel ribbons share an output span and preserve distinct mixer input slots', async () => {
     const stereo = {channels: 2};
     const nodes = [

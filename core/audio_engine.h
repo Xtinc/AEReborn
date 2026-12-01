@@ -84,6 +84,14 @@ class Engine
     ///       Follow the node's contract for concurrent access during rendering.
     Node *node(NodeId node_id);
 
+    /// @copydoc node(NodeId)
+    const Node *node(NodeId node_id) const;
+
+    /// @brief Report whether a draft node is staged as paused.
+    /// @param node_id ID of the node to query.
+    /// @throws Error RetCode::EPORT for a nonzero port, or RetCode::ENODE for an absent node.
+    bool paused(NodeId node_id) const;
+
     /// @brief Look up a draft node as a requested type.
     /// @tparam T Node type to cast the result to.
     /// @param node_id ID of the node to look up.
@@ -120,17 +128,8 @@ class Engine
     /// @throws Error RetCode::ENODE or RetCode::EPORT for an invalid input, or RetCode::ECONN when unconnected.
     void disconnect(NodeId to);
 
-    /// @brief Draft node and pause flag borrowed for a control-side snapshot.
-    struct DraftNodeInfo
-    {
-        NodeId id;
-        const Node *node;
-        bool paused;
-    };
-
-    /// @brief List draft nodes in ID order, including those outside the current plan.
-    /// @note The pointers are valid until removal, replacement, or Engine destruction.
-    std::vector<DraftNodeInfo> draft_nodes() const;
+    /// @brief List draft node IDs in ID order, including those outside the current plan.
+    std::vector<NodeId> draft_nodes() const;
 
     /// @brief Copy the configured connections in ID order, including those outside the current plan.
     std::vector<Connection> draft_connections() const;

@@ -100,6 +100,13 @@ function queueDetails(queue) {
     return lines;
 }
 
+function playerVoiceDetails(node) {
+    if (node.type !== 'Player')
+        return [];
+    const voices = node.player_status?.voices ?? [];
+    return voices.flatMap((voice, i) => voice?.file ? ['Voice ' + i + ' · ' + voice.file] : []);
+}
+
 function backendDetails(backend, showRunning = false) {
     const asrc = backend.async && (Number.isFinite(backend.drift_ppm) ? `ASRC ${value(backend.drift_ppm)} ppm` : 'ASRC');
     const processing = [asrc, backend.fir && 'FIR'].filter(Boolean).join(' · ');
@@ -120,6 +127,7 @@ function makeCard(node, backend, incoming, outgoing, styles, running, position) 
     const details = nodeDetails(node);
     if (details.length && node.type !== 'Convert' && node.type !== 'Matrix')
         details[0] = `#${node.id} [${details[0]}]`;
+    details.push(...playerVoiceDetails(node));
     if (backend)
         details.push(...backendDetails(backend));
     const deviceError = node.device_status?.error;

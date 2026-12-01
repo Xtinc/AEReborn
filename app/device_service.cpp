@@ -2,7 +2,6 @@
 #include "backend/backend.h"
 #include "core/audio_message.h"
 #include "core/platform.h"
-#include "diag/graph_diagnostics.h"
 #include "graph_service.h"
 #include "plugins/endpoint.h"
 #if defined(AEREBORN_HAS_ALSA)
@@ -108,7 +107,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
     bool uses_default() const noexcept { return config_.name.empty() || config_.name == "default"; }
     Clock::time_point reset_deadline() const noexcept { return online() ? reset_at_ : no_deadline; }
 
-    DeviceStatus device_status() const noexcept override
+    void inspect(DiagWriter &out) const override
     {
         auto status = status_;
         auto error = last_error_;
@@ -118,7 +117,12 @@ struct DeviceService::DeviceBinding final : NodeBinding
             status = failure_status(error);
         }
         constexpr const char *names[] = {"stopped", "online", "waiting", "failed"};
-        return {names[static_cast<unsigned>(status)], error, device_.c_str()};
+        out.begin_object("device_status");
+        out.field_string("state", names[static_cast<unsigned>(status)]);
+        out.field_string("error", ret_code_name(error.code()));
+        if (!device_.empty())
+            out.field_string("device", device_.c_str());
+        out.end_object();
     }
 
     void start() override

@@ -1,6 +1,8 @@
 #include "backend/pull_playback.h"
 #include "backend/push_capture.h"
 #include "backend/callback_playback.h"
+#include "app/graph_service.h"
+#include "core/command_queue.h"
 #include "diag/graph_diagnostics.h"
 #include "plugins/convert.h"
 #include "plugins/matrix.h"
@@ -42,8 +44,125 @@ class SampledBackend final : public Backend
     mutable unsigned reads = 0;
 };
 
+class InspectedSink final : public NodeT<1, 0>
+{
+  public:
+    InspectedSink() : NodeT({mono}, {}) {}
+    void process(const ProcessContext &) noexcept override {}
+    void inspect(DiagWriter &out) const override
+    {
+        out.begin_object("node_details");
+        out.begin_array("items");
+        out.begin_object();
+        out.end_object();
+        out.end_array();
+        out.field_bool("ready", true);
+        out.end_object();
+    }
+};
+
+class InspectedBinding final : public NodeBinding
+{
+  public:
+    void bind(Node &) override {}
+    const Backend *backend() const noexcept override { return nullptr; }
+    void start() override {}
+    void stop() noexcept override {}
+    void unbind() noexcept override {}
+    void inspect(DiagWriter &out) const override
+    {
+        out.begin_object("binding");
+        out.field_string("label", "a\"b\n");
+        out.begin_object("empty");
+        out.end_object();
+        out.end_object();
+    }
+};
+
+void diagnostic_scopes()
+{
+    Engine engine(period);
+    const auto sink = engine.emplace_node<InspectedSink>();
+    const auto matrix = engine.emplace_node<Matrix>(rate, 1, 0.5f);
+    const auto detached = engine.emplace_node<Matrix>(rate, 1);
+    const auto route = engine.connect(matrix, sink);
+    engine.set_paused(detached, true);
+    const auto node_prefix = [](NodeId id) { return "{\"id\":" + std::to_string(id.node()) + ",\"type\":"; };
+    const auto connection_prefix = [](ConnId id) { return "{\"id\":" + std::to_string(id.value) + ",\"from\":"; };
+    check(dump_json(engine).find(node_prefix(sink)) == std::string::npos &&
+              dump_json(engine, {}, DiagScope::Draft).find(node_prefix(sink)) != std::string::npos,
+          "Only Draft diagnostics expose nodes before the initial commit");
+    engine.commit();
+    const auto order = "\"plan_order\":[" + std::to_string(matrix.node()) + ',' + std::to_string(sink.node()) + ']';
+    const auto plan = dump_json(engine);
+    check(plan == dump_json(engine, {}, DiagScope::Plan) && plan.find(order) != std::string::npos &&
+              plan.find(node_prefix(detached)) == std::string::npos,
+          "Plan remains the default and uses execution order without paused draft nodes");
+
+    engine.replace_node(matrix, std::make_unique<Matrix>(rate, 1, 0.25f));
+    const auto pending_route = engine.connect(detached, matrix);
+    const auto draft = dump_json(engine, {}, DiagScope::Draft);
+    const auto committed = dump_json(engine);
+    check(draft.find(order) != std::string::npos &&
+              draft.find(node_prefix(matrix) + "\"Matrix\",\"in_plan\":false,\"paused\":false") != std::string::npos &&
+              draft.find("\"gain\":0.25") != std::string::npos &&
+              committed.find(node_prefix(matrix) + "\"Matrix\",\"in_plan\":true,\"paused\":false") != std::string::npos &&
+              committed.find("\"gain\":0.5") != std::string::npos,
+          "Replacing a draft instance preserves the committed node and pointer-based plan membership");
+    check(draft.find(node_prefix(detached) + "\"Matrix\",\"in_plan\":false,\"paused\":true") != std::string::npos &&
+              draft.find(node_prefix(sink)) < draft.find(node_prefix(matrix)) &&
+              draft.find(node_prefix(matrix)) < draft.find(node_prefix(detached)),
+          "Draft nodes include staged pause state and stay in ID order");
+    const auto committed_route = connection_prefix(route) + '[' + std::to_string(matrix.node()) +
+                                 ",0],\"to\":[" + std::to_string(sink.node()) + ",0],\"in_plan\":true}";
+    const auto staged_route = connection_prefix(pending_route) + '[' + std::to_string(detached.node()) +
+                              ",0],\"to\":[" + std::to_string(matrix.node()) + ",0],\"in_plan\":false}";
+    check(draft.find(committed_route) != std::string::npos && draft.find(staged_route) != std::string::npos &&
+              committed.find(connection_prefix(pending_route)) == std::string::npos,
+          "Draft marks committed and pending connections while Plan excludes pending connections");
+
+    std::vector<NodeId> inspected;
+    const auto inspect_node = [](NodeId id, DiagWriter &out, void *context) {
+        static_cast<std::vector<NodeId> *>(context)->push_back(id);
+        out.begin_object("binding");
+        out.field_uint("id", id.node());
+        out.end_object();
+    };
+    const auto with_hook = dump_json(engine, {}, DiagScope::Draft, inspect_node, &inspected);
+    const auto node_fields = "\"node_details\":{\"items\":[{}],\"ready\":true}";
+    check(inspected == std::vector<NodeId>{sink, matrix, detached} &&
+              with_hook.find(std::string(node_fields) + ",\"binding\":{\"id\":" + std::to_string(sink.node()) + "}}")
+                  != std::string::npos,
+          "The hook receives each draft ID and shares the writer after nested node diagnostics");
+    inspected.clear();
+    dump_json(engine, {}, DiagScope::Plan, inspect_node, &inspected);
+    check(inspected == std::vector<NodeId>{matrix, sink}, "Plan inspection follows committed execution order");
+
+    engine.remove_node(sink);
+    const auto removed = dump_json(engine, {}, DiagScope::Draft);
+    check(removed.find(order) != std::string::npos && removed.find(node_prefix(sink)) == std::string::npos &&
+              removed.find(connection_prefix(route)) == std::string::npos &&
+              dump_json(engine).find(node_prefix(sink)) != std::string::npos,
+          "A pending removal leaves the old ID in plan_order and removes its draft node and connections");
+    engine.commit();
+    check(dump_json(engine).find("\"plan_order\":[]") != std::string::npos,
+          "Committing removal prunes the route from the plan");
+
+    CommandQueue commands;
+    commands.sync([&] {
+        GraphService graph(commands, period);
+        const auto endpoint = graph.add_endpoint(std::make_unique<InspectedSink>(), std::make_shared<InspectedBinding>());
+        const auto snapshot = graph.dump_json();
+        check(snapshot.find(node_prefix(endpoint)) != std::string::npos &&
+                  snapshot.find(std::string(node_fields) + ",\"binding\":{\"label\":\"a\\\"b\\u000a\",\"empty\":{}}}")
+                      != std::string::npos,
+              "GraphService exports binding diagnostics even without an open backend");
+    });
+}
+
 void diagnostic_reports()
 {
+    diagnostic_scopes();
     Engine engine(period);
     const auto initial = dump_json(engine);
     check(engine.plan_nodes().empty() && engine.plan_connections().empty() &&
