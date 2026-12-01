@@ -84,6 +84,15 @@ class GraphService
         throw Error(RetCode::ETYPE);
     }
 
+    /// @brief Visit published bindings on the control thread.
+    template <class Fn> void for_each_binding(Fn &&fn) const
+    {
+        assert_on_thread();
+        for (const auto &entry : bindings_)
+            if (entry.second)
+                fn(entry.first, *entry.second);
+    }
+
     BlockPeriod block_period() const noexcept { return engine_.block_period(); }
     std::chrono::milliseconds block_duration() const noexcept
     {

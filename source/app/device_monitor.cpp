@@ -14,8 +14,10 @@
 #include <libudev.h>
 #include <poll.h>
 #include <sys/eventfd.h>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <map>
 #endif
 #elif AEREBORN_OS_WINDOWS
@@ -33,126 +35,30 @@
 #include <atomic>
 #include <cwchar>
 #include <future>
-#include <mutex>
 #endif
 
 namespace aereborn
 {
 
-struct DeviceMonitor::Events
-{
-    Events(CommandQueue &commands, EventSink sink) : commands(commands), sink(std::move(sink)) {}
-
-    ~Events()
-    {
-#if defined(AEREBORN_HAS_UDEV)
-        for (const auto &entry : pending)
-            commands.cancel(entry.second.timer);
-#endif
-    }
-
-    void receive(RawDeviceEvent event) noexcept
-    {
-#if AEREBORN_OS_WINDOWS
-        if (event.action == RawDeviceAction::Added && !classify_added(event))
-            return;
-#elif defined(AEREBORN_HAS_UDEV)
-        if (event.action == RawDeviceAction::Added || event.action == RawDeviceAction::Changed)
-        {
-            debounce(std::move(event));
-            return;
-        }
-        if (event.action == RawDeviceAction::Removed)
-        {
-            const auto entry = pending.find(event.device_id);
-            if (entry != pending.end())
-            {
-                commands.cancel(entry->second.timer);
-                pending.erase(entry);
-            }
-        }
-#endif
-        deliver(std::move(event));
-    }
-
-    void deliver(RawDeviceEvent &&event) noexcept
-    {
-        AUDIO_INFO_PRINT("action=%u dir=%u usb=%d device_id=\"%s\"", static_cast<unsigned>(event.action),
-                         static_cast<unsigned>(event.direction), event.is_usb, event.device_id.c_str());
-        sink(std::move(event));
-    }
-
-    CommandQueue &commands;
-    EventSink sink;
-
-#if AEREBORN_OS_WINDOWS
-    static bool classify_added(RawDeviceEvent &event) noexcept;
-#elif defined(AEREBORN_HAS_UDEV)
-    struct Arrival
-    {
-        CommandQueue::TimerId timer = 0;
-        RawDeviceAction action;
-    };
-
-    void debounce(RawDeviceEvent event) noexcept
-    try
-    {
-        const auto entry = pending.emplace(event.device_id, Arrival{0, event.action}).first;
-        if (entry->second.action == RawDeviceAction::Added)
-            event.action = RawDeviceAction::Added;
-        const auto action = event.action;
-        auto rollback = make_scope_exit([&]() noexcept {
-            if (!entry->second.timer)
-                pending.erase(entry);
-        });
-        // These timers and their cancellation run on the same control thread.
-        const auto timer = commands.post_after(
-            std::chrono::milliseconds(200), [this, event = std::move(event)]() mutable noexcept {
-                arrive(std::move(event));
-            });
-        if (timer)
-        {
-            commands.cancel(entry->second.timer);
-            entry->second = {timer, action};
-            rollback.dismiss();
-        }
-    }
-    catch (...)
-    {
-        // Keep a previous debounce timer if its replacement could not be scheduled.
-    }
-
-    void arrive(RawDeviceEvent event) noexcept
-    {
-        pending.erase(event.device_id);
-        const auto directions = AlsaBackend::probe_directions(event.device_id);
-        if (!directions.capture && !directions.playback)
-            return;
-        if (!directions.capture)
-            event.direction = RawDeviceDirection::Playback;
-        else if (!directions.playback)
-            event.direction = RawDeviceDirection::Capture;
-        deliver(std::move(event));
-    }
-
-    std::map<std::string, Arrival> pending;
-#endif
-};
-
 bool DeviceMonitor::start(CommandQueue &commands, EventSink sink)
 {
-    auto events = std::make_shared<Events>(commands, std::move(sink));
-    if (!subscribe([&commands, owner = std::weak_ptr<Events>(events)](RawDeviceEvent event) {
+    auto receiver = std::make_shared<EventSink>(std::move(sink));
+    if (!subscribe([&commands, owner = std::weak_ptr<EventSink>(receiver)](RawDeviceEvent event) {
             commands.post([owner, event = std::move(event)]() mutable noexcept {
-                if (const auto events = owner.lock())
-                    events->receive(std::move(event));
+                if (const auto sink = owner.lock())
+                {
+                    AUDIO_INFO_PRINT("action=%u dir=%u usb=%d device_id=\"%s\"",
+                                     static_cast<unsigned>(event.action), static_cast<unsigned>(event.direction),
+                                     event.is_usb, event.device_id.c_str());
+                    (*sink)(std::move(event));
+                }
             });
         }))
     {
         AUDIO_ERROR_PRINT("device monitor subscription unavailable");
         return false;
     }
-    events_ = std::move(events);
+    sink_ = std::move(receiver);
     AUDIO_INFO_PRINT("device monitor started");
     return true;
 }
@@ -160,7 +66,7 @@ bool DeviceMonitor::start(CommandQueue &commands, EventSink sink)
 DeviceMonitor::~DeviceMonitor()
 {
     stop_subscription();
-    if (events_)
+    if (sink_)
         AUDIO_INFO_PRINT("device monitor stopped");
 }
 
@@ -231,7 +137,7 @@ template <class Visit> void visit_cards(udev *context, Visit visit)
     }
 }
 
-void receive_card(udev_monitor *monitor, CardIds &cards, const DeviceMonitor::EventSink &sink)
+template <class Sink> void receive_card(udev_monitor *monitor, CardIds &cards, const Sink &sink)
 {
     UdevPtr<udev_device, udev_device_unref> device(udev_monitor_receive_device(monitor));
     if (!device || card_number(device.get()) < 0)
@@ -261,13 +167,65 @@ void receive_card(udev_monitor *monitor, CardIds &cards, const DeviceMonitor::Ev
     }
 }
 
-void listen_for_cards(udev_monitor *monitor, CardIds &cards, int monitor_fd, int wake_fd,
+void listen_for_cards(udev *context, udev_monitor *monitor, int monitor_fd, int wake_fd,
                       const DeviceMonitor::EventSink &sink) noexcept
 {
+    CardIds cards;
+    try
+    {
+        visit_cards(context, [&](udev_device *device, long) {
+            if (const auto *path = udev_device_get_devpath(device))
+                remember_card(cards, device, path);
+        });
+    }
+    catch (...)
+    {
+        // Keep listening if some existing cards could not be cached.
+    }
+
+    using Clock = std::chrono::steady_clock;
+    constexpr std::chrono::milliseconds debounce_delay{200};
+    struct Arrival
+    {
+        RawDeviceEvent event;
+        Clock::time_point due;
+    };
+    // All arrivals use the same delay, so the front is always the next deadline.
+    std::list<Arrival> pending;
+    const auto on_card = [&](RawDeviceEvent event) {
+        const auto entry = std::find_if(pending.begin(), pending.end(), [&](const Arrival &arrival) {
+            return arrival.event.device_id == event.device_id;
+        });
+        if (event.action == RawDeviceAction::Removed)
+        {
+            if (entry != pending.end())
+                pending.erase(entry);
+            sink(std::move(event));
+            return;
+        }
+        const auto due = Clock::now() + debounce_delay;
+        if (entry == pending.end())
+            pending.push_back({std::move(event), due});
+        else
+        {
+            if (entry->event.action == RawDeviceAction::Added)
+                event.action = RawDeviceAction::Added;
+            *entry = {std::move(event), due};
+            pending.splice(pending.end(), pending, entry);
+        }
+    };
+
     pollfd fds[] = {{wake_fd, POLLIN, 0}, {monitor_fd, POLLIN, 0}};
     for (;;)
     {
-        if (::poll(fds, 2, -1) < 0)
+        int timeout = -1;
+        if (!pending.empty())
+        {
+            const auto remaining = pending.front().due - Clock::now();
+            const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(remaining);
+            timeout = remaining <= Clock::duration::zero() ? 0 : static_cast<int>(millis.count()) + 1;
+        }
+        if (::poll(fds, 2, timeout) < 0)
         {
             if (errno == EINTR)
                 continue;
@@ -277,7 +235,19 @@ void listen_for_cards(udev_monitor *monitor, CardIds &cards, int monitor_fd, int
             break;
         try
         {
-            receive_card(monitor, cards, sink);
+            if (fds[1].revents & (POLLIN | POLLERR))
+                receive_card(monitor, cards, on_card);
+            if (!pending.empty() && pending.front().due <= Clock::now())
+            {
+                auto event = std::move(pending.front().event);
+                pending.pop_front();
+                const auto directions = AlsaBackend::probe_directions(event.device_id);
+                if (!directions.capture && !directions.playback)
+                    continue;
+                if (directions.capture != directions.playback)
+                    event.direction = directions.capture ? RawDeviceDirection::Capture : RawDeviceDirection::Playback;
+                sink(std::move(event));
+            }
         }
         catch (...)
         {
@@ -333,18 +303,13 @@ bool DeviceMonitor::subscribe(EventSink sink)
     const auto monitor_fd = udev_monitor_get_fd(monitor.get());
     if (monitor_fd < 0)
         return false;
-    CardIds cards;
-    visit_cards(subscription.context.get(), [&](udev_device *device, long) {
-        if (const auto *path = udev_device_get_devpath(device))
-            remember_card(cards, device, path);
-    });
     wake_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (wake_fd_ < 0)
         return false;
 
-    worker_ = std::thread([subscription = std::move(subscription), cards = std::move(cards), sink = std::move(sink),
+    worker_ = std::thread([subscription = std::move(subscription), sink = std::move(sink),
                            monitor_fd, wake_fd = wake_fd_]() mutable {
-        listen_for_cards(subscription.monitor.get(), cards, monitor_fd, wake_fd, sink);
+        listen_for_cards(subscription.context.get(), subscription.monitor.get(), monitor_fd, wake_fd, sink);
     });
     return true;
 }
@@ -390,18 +355,6 @@ struct PropertyValue
     PROPVARIANT value{};
     ~PropertyValue() { PropVariantClear(&value); }
 };
-
-std::wstring utf16(const std::string &name)
-{
-    const auto size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.c_str(), -1, nullptr, 0);
-    if (size <= 1)
-        return {};
-    std::wstring result(static_cast<std::size_t>(size), L'\0');
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.c_str(), -1, &result[0], size))
-        return {};
-    result.pop_back();
-    return result;
-}
 
 Interface<IMMDeviceEnumerator> make_enumerator()
 {
@@ -464,12 +417,47 @@ std::string endpoint_id(IMMDevice &device)
 class NotificationClient final : public IMMNotificationClient
 {
   public:
-    explicit NotificationClient(DeviceMonitor::EventSink sink) : sink_(std::move(sink)) {}
-
-    void disable() noexcept
+    struct Notification
     {
-        const std::lock_guard<std::mutex> lock(mutex_);
-        sink_ = {};
+        RawDeviceAction action;
+        RawDeviceDirection direction;
+        std::wstring id;
+        Notification *next = nullptr;
+    };
+
+    NotificationClient() : ready_(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {}
+
+    ~NotificationClient()
+    {
+        discard(pending_.load(std::memory_order_acquire));
+        if (ready_)
+            CloseHandle(ready_);
+    }
+
+    HANDLE ready_event() const noexcept { return ready_; }
+
+    Notification *take_pending() noexcept
+    {
+        // Reverse the published list to process notifications in arrival order.
+        auto *pending = pending_.exchange(nullptr, std::memory_order_acquire);
+        Notification *ordered = nullptr;
+        while (pending)
+        {
+            auto *next = pending->next;
+            pending->next = ordered;
+            ordered = std::exchange(pending, next);
+        }
+        return ordered;
+    }
+
+    static void discard(Notification *pending) noexcept
+    {
+        while (pending)
+        {
+            auto *next = pending->next;
+            delete pending;
+            pending = next;
+        }
     }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) noexcept override
@@ -525,15 +513,19 @@ class NotificationClient final : public IMMNotificationClient
   private:
     HRESULT emit(LPCWSTR id, RawDeviceAction action, RawDeviceDirection direction = RawDeviceDirection::Any) noexcept
     {
+        if (!id || !*id)
+            return S_OK;
         try
         {
-            auto name = WasapiBackend::utf8_id(id);
-            if (!name.empty())
+            // COM callbacks publish IDs without waiting for the worker's device queries.
+            auto *notification = new Notification{action, direction, id};
+            auto *head = pending_.load(std::memory_order_relaxed);
+            do
             {
-                const std::lock_guard<std::mutex> lock(mutex_);
-                if (sink_)
-                    sink_({action, direction, std::move(name)});
-            }
+                notification->next = head;
+            } while (!pending_.compare_exchange_weak(head, notification, std::memory_order_release,
+                                                      std::memory_order_relaxed));
+            SetEvent(ready_);
         }
         catch (...)
         {
@@ -542,10 +534,66 @@ class NotificationClient final : public IMMNotificationClient
         return S_OK;
     }
 
-    std::mutex mutex_;
-    DeviceMonitor::EventSink sink_;
+    const HANDLE ready_;
+    std::atomic<Notification *> pending_{nullptr};
     std::atomic<ULONG> refs_{1};
 };
+
+bool classify_added(IMMDeviceEnumerator &enumerator, const wchar_t *id, RawDeviceEvent &event)
+{
+    IMMDevice *raw = nullptr;
+    if (FAILED(enumerator.GetDevice(id, &raw)))
+        return false;
+    const Interface<IMMDevice> device(raw);
+    DWORD state = 0;
+    if (FAILED(device->GetState(&state)) || state != DEVICE_STATE_ACTIVE)
+        return false;
+
+    IMMEndpoint *endpoint_ptr = nullptr;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&endpoint_ptr))))
+        return false;
+    const Interface<IMMEndpoint> endpoint(endpoint_ptr);
+    EDataFlow direction;
+    if (FAILED(endpoint->GetDataFlow(&direction)))
+        return false;
+    event.direction = direction_of(direction);
+    if (event.direction == RawDeviceDirection::Any)
+        return false;
+    event.is_usb = is_usb_audio(*device);
+    return true;
+}
+
+void listen_for_endpoints(NotificationClient &client, IMMDeviceEnumerator &enumerator, HANDLE stop,
+                          const DeviceMonitor::EventSink &sink) noexcept
+{
+    const HANDLE events[] = {stop, client.ready_event()};
+    while (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1)
+    {
+        auto *next = client.take_pending();
+        while (next)
+        {
+            if (WaitForSingleObject(stop, 0) == WAIT_OBJECT_0)
+            {
+                NotificationClient::discard(next);
+                return;
+            }
+            const std::unique_ptr<NotificationClient::Notification> notification(next);
+            next = notification->next;
+            try
+            {
+                const auto *id = notification->id.c_str();
+                RawDeviceEvent event{notification->action, notification->direction, WasapiBackend::utf8_id(id)};
+                if (!event.device_id.empty() &&
+                    (event.action != RawDeviceAction::Added || classify_added(enumerator, id, event)))
+                    sink(std::move(event));
+            }
+            catch (...)
+            {
+                // An event may be dropped if its data or command cannot be allocated.
+            }
+        }
+    }
+}
 
 } // namespace
 
@@ -606,10 +654,13 @@ bool DeviceMonitor::subscribe(EventSink sink)
     if (!wake_event_)
         return false;
 
-    Interface<NotificationClient> client(new NotificationClient(std::move(sink)));
+    Interface<NotificationClient> client(new NotificationClient);
+    if (!client->ready_event())
+        return false;
     std::promise<bool> ready;
     auto result = ready.get_future();
-    worker_ = std::thread([client = std::move(client), ready = std::move(ready), wake_event = wake_event_]() mutable {
+    worker_ = std::thread([client = std::move(client), sink = std::move(sink), ready = std::move(ready),
+                           wake_event = wake_event_]() mutable {
         const ComApartment apartment(COINIT_MULTITHREADED);
         const auto enumerator = SUCCEEDED(apartment.result) ? make_enumerator() : Interface<IMMDeviceEnumerator>{};
         if (!enumerator || FAILED(enumerator->RegisterEndpointNotificationCallback(client.get())))
@@ -620,8 +671,7 @@ bool DeviceMonitor::subscribe(EventSink sink)
 
         // Keep the client alive until it is unregistered on this COM thread.
         ready.set_value(true);
-        WaitForSingleObject(wake_event, INFINITE);
-        client->disable();
+        listen_for_endpoints(*client, *enumerator, wake_event, sink);
         enumerator->UnregisterEndpointNotificationCallback(client.get());
     });
     if (result.get())
@@ -632,39 +682,6 @@ bool DeviceMonitor::subscribe(EventSink sink)
     return false;
 }
 
-bool DeviceMonitor::Events::classify_added(RawDeviceEvent &event) noexcept
-try
-{
-    const ComApartment apartment(COINIT_APARTMENTTHREADED);
-    if (FAILED(apartment.result) && apartment.result != RPC_E_CHANGED_MODE)
-        return false;
-    const auto enumerator = make_enumerator();
-    const auto id = utf16(event.device_id);
-    IMMDevice *raw = nullptr;
-    if (!enumerator || id.empty() || FAILED(enumerator->GetDevice(id.c_str(), &raw)))
-        return false;
-    const Interface<IMMDevice> device(raw);
-    DWORD state = 0;
-    if (FAILED(device->GetState(&state)) || state != DEVICE_STATE_ACTIVE)
-        return false;
-
-    IMMEndpoint *endpoint_ptr = nullptr;
-    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&endpoint_ptr))))
-        return false;
-    const Interface<IMMEndpoint> endpoint(endpoint_ptr);
-    EDataFlow direction;
-    if (FAILED(endpoint->GetDataFlow(&direction)))
-        return false;
-    event.direction = direction_of(direction);
-    if (event.direction == RawDeviceDirection::Any)
-        return false;
-    event.is_usb = is_usb_audio(*device);
-    return true;
-}
-catch (...)
-{
-    return false;
-}
 #else
 
 std::vector<std::string> DeviceMonitor::enumerate_usb(bool) { return {}; }

@@ -331,6 +331,12 @@ void SincResampler::prepare(std::size_t channels, BandWidth src_fs, BandWidth ds
     if (!channels || !is_bandwidth(src_fs) || !is_bandwidth(dst_fs) || !valid_offset(offset))
         throw Error(RetCode::EPARAM);
 
+    if (channels == channels_ && src_fs == src_fs_ && dst_fs == dst_fs_ && offset == max_rate_offset_)
+    {
+        reset();
+        return;
+    }
+
     Buffer history;
     std::vector<float> kernel;
     const auto fir = needs_filter(src_fs, dst_fs, offset);

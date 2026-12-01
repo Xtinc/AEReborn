@@ -29,7 +29,6 @@ const char *state_name(ActiveBackend::State state)
     {
     case ActiveBackend::State::Stopped: return "Stopped";
     case ActiveBackend::State::Running: return "Running";
-    case ActiveBackend::State::Draining: return "Draining";
     case ActiveBackend::State::Stopping: return "Stopping";
     }
     return "?";
@@ -66,26 +65,6 @@ void write_json_string(std::ostream &out, const char *text)
     out << '"';
 }
 
-void write_json_spec(std::ostream &out, PortSpec spec)
-{
-    out << "{\"rate\":" << static_cast<std::uint32_t>(spec.bandwidth)
-        << ",\"channels\":" << spec.channels << ",\"format\":";
-    write_json_string(out, format_name(spec.format));
-    out << '}';
-}
-
-void write_json_ports(std::ostream &out, View<const PortSpec> ports)
-{
-    out << '[';
-    for (std::size_t i = 0; i < ports.size(); ++i)
-    {
-        if (i)
-            out << ',';
-        write_json_spec(out, ports[i]);
-    }
-    out << ']';
-}
-
 class JsonDiagWriter final : public DiagWriter
 {
   public:
@@ -112,7 +91,7 @@ class JsonDiagWriter final : public DiagWriter
     }
     void field_null(const char *key) override { prefix(key); out_ << "null"; }
 
-    void begin_object(const char *key) override { begin(key, '{'); }
+    void begin_object(const char *key = nullptr) override { begin(key, '{'); }
     void end_object() override { end('}'); }
     void begin_array(const char *key) override { begin(key, '['); }
     void end_array() override { end(']'); }
@@ -145,59 +124,81 @@ class JsonDiagWriter final : public DiagWriter
     }
 
     std::ostream &out_;
-    bool first_ = false; // The enclosing object already has common fields.
+    bool first_ = true;
 };
 
-void write_json_node(std::ostream &out, NodeId id, const Node &node, bool in_plan, bool paused,
-                     NodeInspectHook inspect_node, void *context)
+void write_json_spec(JsonDiagWriter &out, const char *key, PortSpec spec)
 {
-    out << "{\"id\":" << id.node() << ",\"type\":";
-    write_json_string(out, node.type_name());
-    out << ",\"in_plan\":" << in_plan << ",\"paused\":" << paused << ",\"inputs\":";
-    write_json_ports(out, node.inputs());
-    out << ",\"outputs\":";
-    write_json_ports(out, node.outputs());
-    JsonDiagWriter writer(out);
-    node.inspect(writer);
-    if (inspect_node)
-        inspect_node(id, writer, context);
-    out << '}';
+    out.begin_object(key);
+    out.field_uint("rate", static_cast<std::uint32_t>(spec.bandwidth));
+    out.field_uint("channels", spec.channels);
+    out.field_string("format", format_name(spec.format));
+    out.end_object();
 }
 
-void write_json_backend(std::ostream &out, const Backend &backend, NodeId endpoint)
+void write_json_ports(JsonDiagWriter &out, const char *key, View<const PortSpec> ports)
+{
+    out.begin_array(key);
+    for (std::size_t i = 0; i < ports.size(); ++i)
+        write_json_spec(out, nullptr, ports[i]);
+    out.end_array();
+}
+
+void write_json_node(JsonDiagWriter &out, NodeId id, const Node &node, bool in_plan, bool paused,
+                     NodeInspectHook inspect_node, void *context)
+{
+    out.begin_object();
+    out.field_uint("id", id.node());
+    out.field_string("type", node.type_name());
+    out.field_bool("in_plan", in_plan);
+    out.field_bool("paused", paused);
+    write_json_ports(out, "inputs", node.inputs());
+    write_json_ports(out, "outputs", node.outputs());
+    node.inspect(out);
+    if (inspect_node)
+        inspect_node(id, out, context);
+    out.end_object();
+}
+
+void write_json_backend(JsonDiagWriter &out, const Backend &backend, NodeId endpoint)
 {
     const auto *active = dynamic_cast<const ActiveBackend *>(&backend);
     using State = ActiveBackend::State;
     const auto state = active ? active->state() : (backend.running() ? State::Running : State::Stopped);
+    const auto draining = state == State::Stopping && active->drains_on_stop();
     const auto async = active && active->is_async();
     const auto error = backend.last_error();
-    out << "{\"type\":";
-    write_json_string(out, backend.type_name());
-    out << ",\"node\":";
+    out.begin_object();
+    out.field_string("type", backend.type_name());
     if (endpoint)
-        out << endpoint.node();
+        out.field_uint("node", endpoint.node());
     else
-        out << "null";
-    out << ",\"state\":";
-    write_json_string(out, state_name(state));
-    out << ",\"error\":";
-    write_json_string(out, ret_code_name(error.code()));
-    out << ",\"error_message\":";
-    write_json_string(out, error.what());
-    out << ",\"device\":";
-    write_json_spec(out, backend.device_spec());
-    out << ",\"max_frames\":" << backend.device_max_frames() << ",\"fir\":" << backend.uses_resampler()
-        << ",\"async\":" << async << ",\"active\":" << (active != nullptr)
-        << ",\"channel_map\":" << backend.uses_channel_map();
+        out.field_null("node");
+    out.field_string("state", draining ? "Draining" : state_name(state));
+    out.field_string("error", ret_code_name(error.code()));
+    out.field_string("error_message", error.what());
+    write_json_spec(out, "device", backend.device_spec());
+    out.field_uint("max_frames", backend.device_max_frames());
+    out.field_bool("fir", backend.uses_resampler());
+    out.field_bool("async", async);
+    out.field_bool("active", active != nullptr);
+    out.field_bool("channel_map", backend.uses_channel_map());
     if (async)
     {
         const auto drift = active->drift_ppm();
         if (std::isfinite(drift))
-            out << ",\"drift_ppm\":" << drift;
+            out.field_double("drift_ppm", drift);
     }
-    JsonDiagWriter writer(out);
-    backend.inspect(writer);
-    out << '}';
+    backend.inspect(out);
+    out.end_object();
+}
+
+void write_json_port(JsonDiagWriter &out, const char *key, NodeId port)
+{
+    out.begin_array(key);
+    out.field_uint(nullptr, port.node());
+    out.field_uint(nullptr, port.port());
+    out.end_array();
 }
 
 } // namespace
@@ -220,22 +221,29 @@ std::string dump_json(const Engine &engine, View<const Backend *const> backends,
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << std::boolalpha << std::setprecision(std::numeric_limits<float>::max_digits10);
-    out << "{\n  \"version\":1,\n  \"engine\":{\"state\":";
-    write_json_string(out, state_name(engine.state()));
-    out << ",\"period_ms\":" << static_cast<std::uint32_t>(engine.block_period())
-        << ",\"plan\":" << engine.plan_generation() << ",\"tick\":" << engine.tick_position()
-        << ",\"tick_us\":" << engine.last_tick_us() << ",\"missed_periods\":" << engine.missed_periods()
-        << ",\"dirty\":" << engine.dirty() << "},\n  \"plan_order\":[";
+    JsonDiagWriter writer(out);
+    writer.begin_object();
+    writer.field_uint("version", 1);
+    writer.begin_object("engine");
+    writer.field_string("state", state_name(engine.state()));
+    writer.field_uint("period_ms", static_cast<std::uint32_t>(engine.block_period()));
+    writer.field_uint("plan", engine.plan_generation());
+    writer.field_uint("tick", engine.tick_position());
+    writer.field_uint("tick_us", engine.last_tick_us());
+    writer.field_uint("missed_periods", engine.missed_periods());
+    writer.field_bool("dirty", engine.dirty());
+    writer.end_object();
+
+    writer.begin_array("plan_order");
     for (std::size_t i = 0; i < plan.size(); ++i)
     {
         if (draft)
             plan_nodes.insert(&engine.plan_node_at(i));
-        if (i)
-            out << ',';
-        out << plan[i].node();
+        writer.field_uint(nullptr, plan[i].node());
     }
-    out << "],\n  \"nodes\":[";
+    writer.end_array();
 
+    writer.begin_array("nodes");
     std::map<const Node *, NodeId> endpoint_ids;
     const auto draft_ids = draft ? engine.draft_nodes() : std::vector<NodeId>{};
     const auto node_count = draft ? draft_ids.size() : plan.size();
@@ -245,31 +253,34 @@ std::string dump_json(const Engine &engine, View<const Backend *const> backends,
         const auto *node = draft ? engine.node(id) : &engine.plan_node_at(i);
         if (!backends.empty())
             endpoint_ids.emplace(node, id);
-        out << (i ? ",\n    " : "\n    ");
-        write_json_node(out, id, *node, !draft || plan_nodes.count(node) != 0,
+        write_json_node(writer, id, *node, !draft || plan_nodes.count(node) != 0,
                         draft && engine.paused(id), inspect_node, context);
     }
-    out << "\n  ],\n  \"connections\":[";
-    for (std::size_t i = 0; i < connections.size(); ++i)
+    writer.end_array();
+
+    writer.begin_array("connections");
+    for (const auto &connection : connections)
     {
-        const auto &connection = connections[i];
-        out << (i ? ",\n    " : "\n    ") << "{\"id\":" << connection.id.value
-            << ",\"from\":[" << connection.from.node() << ',' << connection.from.port()
-            << "],\"to\":[" << connection.to.node() << ',' << connection.to.port()
-            << "],\"in_plan\":" << (!draft || plan_connections.count(connection.id) != 0) << '}';
+        writer.begin_object();
+        writer.field_uint("id", connection.id.value);
+        write_json_port(writer, "from", connection.from);
+        write_json_port(writer, "to", connection.to);
+        writer.field_bool("in_plan", !draft || plan_connections.count(connection.id) != 0);
+        writer.end_object();
     }
-    out << "\n  ],\n  \"backends\":[";
-    bool first = true;
+    writer.end_array();
+
+    writer.begin_array("backends");
     for (const auto *backend : backends)
     {
         if (!backend)
             continue;
-        out << (first ? "\n    " : ",\n    ");
-        first = false;
         const auto found = endpoint_ids.find(backend->endpoint_node());
-        write_json_backend(out, *backend, found == endpoint_ids.end() ? NodeId{} : found->second);
+        write_json_backend(writer, *backend, found == endpoint_ids.end() ? NodeId{} : found->second);
     }
-    out << "\n  ]\n}\n";
+    writer.end_array();
+    writer.end_object();
+    out << '\n';
     return out.str();
 }
 

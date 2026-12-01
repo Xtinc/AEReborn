@@ -4,9 +4,19 @@
 #include "audio_types.h"
 #include "audio_block.h"
 #include <cstdint>
+#include <string>
 
 namespace aereborn
 {
+
+constexpr std::uint64_t micros_per_second = 1000000;
+
+/// @brief Locate the basename in a path with Unix or Windows separators.
+inline std::size_t file_name_offset(const std::string &path) noexcept
+{
+    const auto separator = path.find_last_of("/\\");
+    return separator == std::string::npos ? 0 : separator + 1;
+}
 
 /// @brief Return the short symbolic name of a status code for diagnostics.
 constexpr const char *ret_code_name(RetCode::Code code) noexcept

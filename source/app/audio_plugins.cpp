@@ -116,14 +116,14 @@ NodeId add_callback_endpoint(GraphService &graph, PortSpec spec, Callback callba
 NodeId create_idev(AudioCenter &center, const DevConfig &config)
 {
     return CenterAccess::sync(center, [&] {
-        return CenterAccess::devices(center).create_idev(CenterAccess::graph(center), config);
+        return CenterAccess::devices(center).create_idev(config);
     });
 }
 
 NodeId create_odev(AudioCenter &center, const DevConfig &config)
 {
     return CenterAccess::sync(center, [&] {
-        return CenterAccess::devices(center).create_odev(CenterAccess::graph(center), config);
+        return CenterAccess::devices(center).create_odev(config);
     });
 }
 

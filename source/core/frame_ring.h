@@ -29,7 +29,6 @@ inline std::uint64_t io_frame_budget(BandWidth bandwidth, std::chrono::microseco
     if (us > std::numeric_limits<std::uint64_t>::max() / rate)
         throw Error(RetCode::TOOLARGE);
 
-    constexpr auto micros_per_second = 1000000u;
     assert(drift_ppm < micros_per_second);
     const auto effective_second = micros_per_second - drift_ppm;
     const auto units = us * rate;

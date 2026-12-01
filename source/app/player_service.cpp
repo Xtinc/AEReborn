@@ -1,5 +1,6 @@
 #include "player_service.h"
 #include "core/audio_message.h"
+#include "core/audio_primitives.h"
 #include "backend/wav_file.h"
 #include "core/sinc_resampler.h"
 #include "graph_service.h"
@@ -15,14 +16,7 @@ namespace aereborn
 {
 namespace
 {
-constexpr std::chrono::milliseconds refill_interval{5};
 constexpr std::chrono::milliseconds read_batch_period{10};
-
-std::size_t file_name_offset(const std::string &path) noexcept
-{
-    const auto separator = path.find_last_of("/\\");
-    return separator == std::string::npos ? 0 : separator + 1;
-}
 
 void apply_gain(OFBlock block, float gain) noexcept
 {
@@ -49,12 +43,10 @@ struct PlayerService::Voice
     enum class Phase { Idle, Priming, Playing, Draining };
 
     void prepare_stream(PortSpec source);
-    bool can_pump() const noexcept { return slot.available() <= refill_threshold; }
     bool at_end() const noexcept { return !repeat && file.tell() == file.frame_count(); }
     Result<std::size_t> read_frames() noexcept;
     bool pump() noexcept;
     void finish_slice(bool finished) noexcept;
-    void finish_drain() noexcept;
     void reset_stream() noexcept;
 
     const Player &player;
@@ -67,8 +59,6 @@ struct PlayerService::Voice
     int repeat = 0;
     std::size_t tail_remaining = 0;
     float gain = 1.0f;
-    BandWidth cached_rate = BandWidth::Unknown;
-    std::size_t cached_channels = 0;
     SincResampler resampler;
     std::vector<std::uint8_t> pcm;
     Buffer input;
@@ -80,25 +70,17 @@ struct PlayerService::Voice
 
 void PlayerService::Voice::prepare_stream(PortSpec source)
 {
-    if (source.bandwidth == cached_rate && source.channels == cached_channels)
-        resampler.reset();
-    else
-    {
-        cached_rate = BandWidth::Unknown;
-        const auto dest = player.spec();
-        const auto rate = static_cast<std::uint32_t>(source.bandwidth);
-        chunk_input = static_cast<std::size_t>(read_batch_period.count()) * rate / 1000;
-        chunk_output = SincResampler::max_output_frames(source.bandwidth, dest.bandwidth, chunk_input);
-        resampler.prepare(source.channels, source.bandwidth, dest.bandwidth);
-        if (resampler.needs_fir())
-            input.resize(source.channels, chunk_input);
-        output.resize(dest.channels, chunk_output);
-        const auto capacity = player.capacity();
-        assert(chunk_output <= capacity);
-        refill_threshold = capacity - chunk_output;
-        cached_rate = source.bandwidth;
-        cached_channels = source.channels;
-    }
+    const auto dest = player.spec();
+    const auto rate = static_cast<std::uint32_t>(source.bandwidth);
+    chunk_input = static_cast<std::size_t>(read_batch_period.count()) * rate / 1000;
+    chunk_output = SincResampler::max_output_frames(source.bandwidth, dest.bandwidth, chunk_input);
+    resampler.prepare(source.channels, source.bandwidth, dest.bandwidth);
+    if (resampler.needs_fir())
+        input.resize(source.channels, chunk_input);
+    output.resize(dest.channels, chunk_output);
+    const auto capacity = player.capacity();
+    assert(chunk_output <= capacity);
+    refill_threshold = capacity - chunk_output;
     const auto bytes = chunk_input * source.channels * sample_bytes(source.format);
     if (pcm.size() < bytes)
         pcm.resize(bytes);
@@ -135,11 +117,12 @@ Result<std::size_t> PlayerService::Voice::read_frames() noexcept
 
 bool PlayerService::Voice::pump() noexcept
 {
+    const auto channels = file.spec().channels;
     const auto read = read_frames();
     auto frames = read ? read.value() : 0;
     if (frames && resampler.needs_fir())
     {
-        const OFBlock converted(output.block(chunk_output).channel(0), cached_channels, chunk_output, chunk_output);
+        const OFBlock converted(output.block(chunk_output).channel(0), channels, chunk_output, chunk_output);
         const auto transfer = resampler.process(input.block(frames), converted);
         assert(transfer.consumed == frames);
         frames = transfer.produced;
@@ -147,7 +130,7 @@ bool PlayerService::Voice::pump() noexcept
     if (frames)
     {
         const auto block = output.block(frames);
-        if (cached_channels == 1)
+        if (channels == 1)
             for (std::size_t ch = 1; ch < block.channels(); ++ch)
                 std::copy_n(block.channel(0), frames, block.channel(ch));
         apply_gain(block, gain);
@@ -176,12 +159,6 @@ void PlayerService::Voice::finish_slice(bool finished) noexcept
     }
     if (finished)
         phase = Phase::Draining;
-}
-
-void PlayerService::Voice::finish_drain() noexcept
-{
-    path.clear();
-    phase = Phase::Idle;
 }
 
 void PlayerService::Voice::reset_stream() noexcept
@@ -254,6 +231,7 @@ struct PlayerService::PlayerBinding final : NodeBinding
         using Phase = Voice::Phase;
         for (auto &voice : voices)
             voice.phase = Phase::Idle;
+        service.reader_cv_.notify_one();
         service.reader_cv_.wait(lock, [&] { return !service.reading_ || &service.reading_->player != player; });
         lock.unlock();
         for (auto &voice : voices)
@@ -282,10 +260,11 @@ struct PlayerService::PlayerBinding final : NodeBinding
         player = nullptr;
     }
 
-    Voice *next_readable(bool &pending) noexcept
+    Voice *next_readable(std::chrono::milliseconds &wait) noexcept
     {
         if (!online)
             return nullptr;
+        const auto rate = static_cast<std::uint32_t>(player->spec().bandwidth);
         const auto start_voice = next_voice;
         do
         {
@@ -294,9 +273,12 @@ struct PlayerService::PlayerBinding final : NodeBinding
                 next_voice = 0;
             if (voice.phase == Voice::Phase::Idle)
                 continue;
-            pending = true;
-            if (voice.phase == Voice::Phase::Draining ? !voice.slot.available() : voice.can_pump())
+            const auto queued = voice.slot.available();
+            const auto threshold = voice.phase == Voice::Phase::Draining ? 0 : voice.refill_threshold;
+            if (queued <= threshold)
                 return &voice;
+            const auto millis = std::uint64_t{queued - threshold} * 1000 / rate;
+            wait = std::min(wait, std::chrono::milliseconds(millis));
         } while (next_voice != start_voice);
         return nullptr;
     }
@@ -359,26 +341,36 @@ PlayerService::Voice &PlayerService::find_free_voice(PlayerBinding &binding, con
     using Phase = Voice::Phase;
     std::unique_lock<std::mutex> lock(reader_mutex_);
     Voice *free = nullptr;
+    Voice *drained = nullptr;
     for (auto &voice : binding.voices)
     {
-        if (voice.phase == Phase::Draining)
+        if (voice.phase == Phase::Idle)
         {
-            if (reading_ == &voice)
-                reader_cv_.wait(lock, [&] { return reading_ != &voice; });
-            else if (!voice.slot.available())
-            {
-                voice.slot.close();
-                voice.finish_drain();
-            }
+            if (!free)
+                free = &voice;
+            continue;
         }
+        const auto ready = voice.phase == Phase::Draining && (reading_ == &voice || !voice.slot.available());
         if (voice.path == path)
-            throw Error(RetCode::BUSY);
-        if (voice.phase == Phase::Idle && !free)
-            free = &voice;
+        {
+            if (!ready)
+                throw Error(RetCode::BUSY);
+            drained = &voice;
+            free = nullptr;
+            break;
+        }
+        if (ready && !drained)
+            drained = &voice;
     }
-    if (!free)
+    if (free)
+        return *free;
+    if (!drained)
         throw Error(RetCode::BUSY);
-    return *free;
+
+    // The reader owns natural completion. Wait only when play needs an already emptied slot.
+    reader_cv_.notify_one();
+    reader_cv_.wait(lock, [&] { return drained->phase == Phase::Idle; });
+    return *drained;
 }
 
 void PlayerService::stop_play(GraphService &graph, NodeId player, const std::string &path)
@@ -398,6 +390,7 @@ void PlayerService::stop_play(GraphService &graph, NodeId player, const std::str
 
     auto &voice = *found;
     voice.phase = Voice::Phase::Idle;
+    reader_cv_.notify_one();
     reader_cv_.wait(lock, [&] { return reading_ != &voice; });
     if (voice.path.empty())
         return;
@@ -405,7 +398,7 @@ void PlayerService::stop_play(GraphService &graph, NodeId player, const std::str
     voice.reset_stream();
 }
 
-void PlayerService::shutdown() noexcept
+PlayerService::~PlayerService()
 {
     if (!reader_.joinable())
         return;
@@ -423,17 +416,17 @@ void PlayerService::read_loop() noexcept
     std::unique_lock<std::mutex> lock(reader_mutex_);
     while (!stopping_)
     {
-        bool pending = false;
+        auto wait = std::chrono::milliseconds::max();
         for (std::size_t scanned = 0; scanned < players_.size() && !reading_; ++scanned)
         {
-            reading_ = players_[next_player_]->next_readable(pending);
+            reading_ = players_[next_player_]->next_readable(wait);
             if (++next_player_ == players_.size())
                 next_player_ = 0;
         }
         if (!reading_)
         {
-            if (pending)
-                reader_cv_.wait_for(lock, refill_interval);
+            if (wait != std::chrono::milliseconds::max())
+                reader_cv_.wait_for(lock, std::max(std::chrono::milliseconds(1), wait));
             else
                 reader_cv_.wait(lock);
             continue;
@@ -451,7 +444,10 @@ void PlayerService::read_loop() noexcept
         lock.lock();
         const bool cancelled = voice.phase == Phase::Idle;
         if (drained)
-            voice.finish_drain();
+        {
+            voice.path.clear();
+            voice.phase = Phase::Idle;
+        }
         else if (!cancelled)
             voice.finish_slice(finished);
         reading_ = nullptr;

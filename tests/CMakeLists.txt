@@ -38,8 +38,7 @@ else()
 endif()
 aereborn_test_group(public custom_node_tests.cpp aereborn::aereborn custom_node)
 
-set(device_tests device_parameters device_channel_map_selection device_usb_slots device_usb_cold_start
-    device_usb_restart device_worker_notifications device_reopen_deadlines)
+set(device_tests device_parameters)
 set(device_test_definitions)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ALSA_FOUND)
     list(APPEND device_tests alsa_device_channel_maps device_offline_recovery

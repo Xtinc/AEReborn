@@ -22,22 +22,26 @@ namespace
 
 constexpr auto recovery_flags = DevFlags::RECOVERSOFT | DevFlags::RECOVERHARD;
 constexpr auto managed_flags = recovery_flags | DevFlags::HOTPLUG;
+constexpr std::chrono::seconds retry_interval{1};
+constexpr std::chrono::minutes reopen_interval{30};
 constexpr auto no_deadline = CommandQueue::Clock::time_point::max();
 constexpr std::chrono::milliseconds min_device_io_period{5};
 
-#if defined(AEREBORN_HAS_ALSA) || AEREBORN_OS_WINDOWS
-std::unique_ptr<ActiveBackend> make_driver(void *, const std::string &name, DevFlags flags)
+std::unique_ptr<ActiveBackend> make_driver(const std::string &name, DevFlags flags)
 {
+#if defined(AEREBORN_HAS_ALSA) || AEREBORN_OS_WINDOWS
     const auto fail_on_timeout = (flags & (DevFlags::RECOVERSOFT | DevFlags::HOTPLUG)) == DevFlags::NONE;
 #if defined(AEREBORN_HAS_ALSA)
     return std::make_unique<AlsaBackend>(name, !has_flag(flags, DevFlags::MEMCPY), fail_on_timeout);
 #else
     return std::make_unique<WasapiBackend>(name, fail_on_timeout);
 #endif
-}
 #else
-constexpr DeviceService::DriverFactory make_driver = nullptr;
+    (void)name;
+    (void)flags;
+    throw Error(RetCode::IOFAILED);
 #endif
+}
 
 bool device_unavailable(RetCode code) noexcept
 {
@@ -83,7 +87,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
     {
     }
 
-    void attach(NodeId id) noexcept { id_ = id; }
+    void set_node_id(NodeId id) noexcept { id_ = id; }
 
     void bind(Node &node) override
     {
@@ -157,15 +161,13 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     void unbind() noexcept override
     {
-        if (id_)
-        {
-            service_.devices_.erase(id_);
-            id_ = {};
-            service_.schedule();
-        }
+        const bool scheduled = reset_deadline() != no_deadline || waiting_to_retry();
         driver_.reset();
         capture_ = nullptr;
         playback_ = nullptr;
+        status_ = Status::Stopped;
+        if (scheduled)
+            service_.schedule();
     }
 
     void service(Clock::time_point now, bool retry_due) noexcept
@@ -295,7 +297,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
         if (!target_device_.empty() && try_start_usb(target_device_))
             return;
         const auto tried = std::exchange(target_device_, std::string{});
-        for (const auto &candidate : service_.enumerate_usb(is_capture()))
+        for (const auto &candidate : DeviceMonitor::enumerate_usb(is_capture()))
             if (candidate != tried && try_start_usb(candidate))
                 return;
         status_ = Status::Waiting;
@@ -310,7 +312,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     void open_driver(std::string name, bool start)
     {
-        auto driver = service_.factory_(service_.provider_context_, name, config_.flags);
+        auto driver = make_driver(name, config_.flags);
         driver->set_exit_signal([](void *context) noexcept { static_cast<CommandQueue *>(context)->wake(); },
                                 &service_.commands_);
         const auto bind = [&](const ChannelMap &map) {
@@ -358,7 +360,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
             else
                 open_driver(name, /*start=*/true);
             if (strict())
-                reset_at_ = Clock::now() + service_.timing_.reopen;
+                reset_at_ = Clock::now() + reopen_interval;
             last_error_ = {};
             status_ = Status::Online;
         }
@@ -454,47 +456,31 @@ struct DeviceService::DeviceBinding final : NodeBinding
     Clock::time_point reset_at_ = no_deadline;
 };
 
-DeviceService::DeviceService(CommandQueue &commands)
-    : DeviceService(commands, make_driver, nullptr, {std::chrono::seconds(1), std::chrono::minutes(30)},
-                    nullptr, nullptr)
-{
-}
-
-DeviceService::DeviceService(CommandQueue &commands, DriverFactory factory, void *context, Timing timing,
-                             UsbEnumerator enumerator, DeviceSubscriber subscriber) noexcept
-    : commands_(commands), factory_(factory), provider_context_(context), timing_(timing), usb_enumerator_(enumerator),
-      device_subscriber_(subscriber)
+DeviceService::DeviceService(CommandQueue &commands, GraphService &graph)
+    : commands_(commands), graph_(graph)
 {
     commands_.set_wake_handler([](void *owner) noexcept { static_cast<DeviceService *>(owner)->service_devices(); }, this);
 }
 
 DeviceService::~DeviceService()
 {
-    assert(devices_.empty() && !monitor_);
+    assert(!monitor_);
     commands_.set_wake_handler(nullptr, nullptr);
 }
 
 void DeviceService::ensure_monitor()
 {
-    if (monitor_status_ != MonitorStatus::NotStarted)
+    if (monitor_attempted_)
         return;
-    const auto sink = [this](const RawDeviceEvent &event) noexcept { route_event(event); };
-    bool ready = false;
-    if (device_subscriber_)
-        ready = device_subscriber_(provider_context_, sink);
 #if defined(AEREBORN_HAS_UDEV) || AEREBORN_OS_WINDOWS
-    else
-    {
-        auto monitor = std::make_unique<DeviceMonitor>();
-        ready = monitor->start(commands_, sink);
-        if (ready)
-            monitor_ = std::move(monitor);
-    }
+    auto monitor = std::make_unique<DeviceMonitor>();
+    if (monitor->start(commands_, [this](const RawDeviceEvent &event) noexcept { route_event(event); }))
+        monitor_ = std::move(monitor);
 #endif
-    monitor_status_ = ready ? MonitorStatus::Ready : MonitorStatus::Unavailable;
+    monitor_attempted_ = true;
 }
 
-template <class Endpoint> NodeId DeviceService::create_device(GraphService &graph, const DevConfig &config)
+template <class Endpoint> NodeId DeviceService::create_device(const DevConfig &config)
 {
     assert(commands_.on_thread());
     const auto flags = config.flags;
@@ -520,51 +506,58 @@ template <class Endpoint> NodeId DeviceService::create_device(GraphService &grap
         (!secondary.empty() && hardware_channels(secondary) == primary_channels))
         throw Error(RetCode::EPARAM);
 
-    const auto io_period = std::max(graph.block_duration(), min_device_io_period);
+    const auto io_period = std::max(graph_.block_duration(), min_device_io_period);
     auto endpoint = std::make_unique<Endpoint>(config.bandwidth, graph_channels, io_period);
-    if (hotplug && std::any_of(devices_.begin(), devices_.end(), [capture](const auto &entry) {
-            return entry.second->hotplug() && entry.second->is_capture() == capture;
-        }))
-        throw Error(RetCode::BUSY);
-    if (!factory_)
-        throw Error(RetCode::IOFAILED);
+    if (hotplug)
+    {
+        bool occupied = false;
+        for_each_device([&](NodeId, const DeviceBinding &device) {
+            occupied = occupied || (device.hotplug() && device.is_capture() == capture);
+        });
+        if (occupied)
+            throw Error(RetCode::BUSY);
+    }
+
+#if !defined(AEREBORN_HAS_ALSA) && !AEREBORN_OS_WINDOWS
+    throw Error(RetCode::IOFAILED);
+#endif
 
     if (mode != DevFlags::NONE)
         ensure_monitor();
-    if (hotplug && monitor_status_ != MonitorStatus::Ready)
+    if (hotplug && !monitor_)
         throw Error(RetCode::IOFAILED, "USB hotplug requires a device event subscription");
 
     auto binding = std::make_shared<DeviceBinding>(*this, config);
-    auto *device = binding.get();
-    const auto id = graph.add_endpoint(std::move(endpoint), std::move(binding));
-    auto rollback = make_scope_exit([&]() noexcept { graph.remove(id); });
-    devices_.emplace(id, device);
-    device->attach(id);
-    rollback.dismiss();
+    const auto id = graph_.add_endpoint(std::move(endpoint), binding);
+    binding->set_node_id(id);
     return id;
 }
 
-NodeId DeviceService::create_idev(GraphService &graph, const DevConfig &config)
+NodeId DeviceService::create_idev(const DevConfig &config)
 {
-    return create_device<Capture>(graph, config);
+    return create_device<Capture>(config);
 }
 
-NodeId DeviceService::create_odev(GraphService &graph, const DevConfig &config)
+NodeId DeviceService::create_odev(const DevConfig &config)
 {
-    return create_device<Playback>(graph, config);
+    return create_device<Playback>(config);
 }
 
-std::vector<std::string> DeviceService::enumerate_usb(bool capture) const
+template <class Fn> void DeviceService::for_each_device(Fn &&fn) const
 {
-    return usb_enumerator_ ? usb_enumerator_(provider_context_, capture) : DeviceMonitor::enumerate_usb(capture);
+    graph_.for_each_binding([&](NodeId id, NodeBinding &binding) {
+        if (auto *device = dynamic_cast<DeviceBinding *>(&binding))
+            fn(id, *device);
+    });
 }
 
 bool DeviceService::claimed_by_fixed(const std::string &name, bool capture) const
 {
-    return std::any_of(devices_.begin(), devices_.end(), [&](const auto &entry) {
-        const auto &device = *entry.second;
-        return !device.hotplug() && device.is_capture() == capture && device.selects(name);
+    bool claimed = false;
+    for_each_device([&](NodeId, const DeviceBinding &device) {
+        claimed = claimed || (!device.hotplug() && device.is_capture() == capture && device.selects(name));
     });
+    return claimed;
 }
 
 void DeviceService::route_event(const RawDeviceEvent &event) noexcept
@@ -578,53 +571,45 @@ void DeviceService::route_event(const RawDeviceEvent &event) noexcept
 
     if (event.action == RawDeviceAction::Removed)
     {
-        for (const auto &entry : devices_)
-        {
-            auto &device = *entry.second;
+        for_each_device([&](NodeId, DeviceBinding &device) {
             // The worker reports failures for fixed streams without recovery.
             if (device.managed() && matches_direction(device))
                 device.removed(event.device_id);
-        }
+        });
         return;
     }
 
-    const auto end = devices_.end();
-    auto capture_slot = end;
-    auto playback_slot = end;
+    std::pair<NodeId, DeviceBinding *> capture_slot{}, playback_slot{};
     if (event.is_usb)
-        for (auto it = devices_.begin(); it != end; ++it)
-        {
-            const auto &device = *it->second;
+        for_each_device([&](NodeId id, DeviceBinding &device) {
             if (device.hotplug() && matches_direction(device) && device.wants_usb(event))
-                (device.is_capture() ? capture_slot : playback_slot) = it;
-        }
+                (device.is_capture() ? capture_slot : playback_slot) = {id, &device};
+        });
 
-    for (const auto &entry : devices_)
-    {
-        auto &device = *entry.second;
+    for_each_device([&](NodeId, DeviceBinding &device) {
         if (device.hotplug() || !matches_direction(device))
-            continue;
+            return;
         auto &slot = device.is_capture() ? capture_slot : playback_slot;
         try
         {
-            if (device.fixed_arrival(event, slot != end))
-                slot = end;
+            if (device.fixed_arrival(event, slot.second != nullptr))
+                slot.second = nullptr;
         }
         catch (...)
         {
             // Skip USB activation when a fixed device's selection cannot be checked.
-            slot = end;
+            slot.second = nullptr;
         }
-    }
+    });
 
-    if (capture_slot != end && playback_slot != end && playback_slot->first < capture_slot->first)
+    if (playback_slot.first < capture_slot.first)
         std::swap(capture_slot, playback_slot);
-    for (const auto slot : {capture_slot, playback_slot})
-        if (slot != end)
+    for (const auto &slot : {capture_slot, playback_slot})
+        if (slot.second)
         {
             try
             {
-                slot->second->select_usb(event.device_id);
+                slot.second->select_usb(event.device_id);
             }
             catch (...)
             {
@@ -650,16 +635,14 @@ void DeviceService::schedule() noexcept
 {
     auto next = no_deadline;
     bool waiting = false;
-    for (const auto &entry : devices_)
-    {
-        const auto &device = *entry.second;
+    for_each_device([&](NodeId, const DeviceBinding &device) {
         next = std::min(next, device.reset_deadline());
         waiting = waiting || device.waiting_to_retry();
-    }
+    });
     if (!waiting)
         retry_at_ = no_deadline;
     else if (retry_at_ == no_deadline)
-        retry_at_ = CommandQueue::Clock::now() + timing_.retry;
+        retry_at_ = CommandQueue::Clock::now() + retry_interval;
     commands_.wake_at(std::min(next, retry_at_));
 }
 
@@ -669,8 +652,7 @@ void DeviceService::service_devices() noexcept
     const bool retry_due = now >= retry_at_;
     if (retry_due)
         retry_at_ = no_deadline;
-    for (const auto &entry : devices_)
-        entry.second->service(now, retry_due);
+    for_each_device([&](NodeId, DeviceBinding &device) { device.service(now, retry_due); });
     schedule();
 }
 

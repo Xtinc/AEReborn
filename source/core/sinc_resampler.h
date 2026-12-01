@@ -30,7 +30,7 @@ class SincResampler
     };
 
     /// @brief Prepare filter kernel and history for channels, rates, and rate offset in [0, 0.5).
-    /// @note Replaces filter storage and resets state on success; failure preserves previous state.
+    /// @note Reuses filter storage for matching parameters and resets state on success. Failure preserves previous state.
     void prepare(std::size_t channels, BandWidth src_fs, BandWidth dst_fs, double max_rate_offset = 0.0);
 
     /// @brief Zero input frames sufficient to flush the FIR history at end of stream.

@@ -15,7 +15,7 @@ AudioCenter::State::State(BlockPeriod period)
 {
     commands_.sync([&] {
         auto graph = std::make_unique<GraphService>(commands_, period);
-        auto devices = std::make_unique<DeviceService>(commands_);
+        auto devices = std::make_unique<DeviceService>(commands_, *graph);
         auto player = std::make_unique<PlayerService>();
         devices_ = std::move(devices);
         player_ = std::move(player);
@@ -39,7 +39,6 @@ AudioCenter::State::~State() noexcept
     diag_.reset();
     const auto shutdown = [this]() noexcept {
         devices_->shutdown();
-        player_->shutdown();
         graph_.reset();
         player_.reset();
         devices_.reset();

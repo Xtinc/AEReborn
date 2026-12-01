@@ -7,14 +7,13 @@ namespace aereborn
 namespace
 {
 constexpr unsigned graph_high = 4u;
-constexpr auto micros_per_second = 1000000u;
 
 std::size_t checked_voices(PortSpec spec, std::size_t voices, std::chrono::microseconds io_period)
 {
     if (!spec.valid() || !voices)
         throw Error(RetCode::EPARAM);
     const auto rate = static_cast<std::uint32_t>(spec.bandwidth);
-    if (io_period.count() < (micros_per_second + rate - 1) / rate)
+    if (io_period.count() < static_cast<std::chrono::microseconds::rep>((micros_per_second + rate - 1) / rate))
         throw Error(RetCode::EPARAM);
     if (voices > Player::max_voices)
         throw Error(RetCode::TOOLARGE);

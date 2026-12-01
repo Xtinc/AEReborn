@@ -26,7 +26,7 @@ struct RawDeviceEvent
     bool is_usb = false; // Set for USB arrivals only.
 };
 
-/// @brief Normalize system audio device events and deliver them on the control thread.
+/// @brief Normalize system audio device events on the listener thread and deliver them on the control thread.
 /// @note Start and destroy on that same control thread.
 class DeviceMonitor
 {
@@ -44,11 +44,10 @@ class DeviceMonitor
     static std::vector<std::string> enumerate_usb(bool capture);
 
   private:
-    struct Events;
     bool subscribe(EventSink sink);
     void stop_subscription() noexcept;
 
-    std::shared_ptr<Events> events_;
+    std::shared_ptr<EventSink> sink_;
 #if AEREBORN_OS_LINUX
     int wake_fd_ = -1;
 #elif AEREBORN_OS_WINDOWS

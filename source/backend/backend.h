@@ -161,7 +161,7 @@ class ActiveBackend : public Backend
 {
   public:
     /// @brief I/O worker lifecycle state.
-    enum class State { Stopped, Running, Draining, Stopping };
+    enum class State { Stopped, Running, Stopping };
 
     /// @brief Open the source via on_open(), prepare DSP buffers, and bind to a prepared Capture node.
     /// @param coefficients Hardware-to-graph matrix, borrowed for this call. Empty selects passthrough.
@@ -191,6 +191,8 @@ class ActiveBackend : public Backend
 
     /// @brief Read the current I/O worker state.
     State state() const noexcept { return worker_state_.load(std::memory_order_acquire); }
+    /// @brief Whether this backend drains queued audio during stop.
+    bool drains_on_stop() const noexcept { return !async_ && !is_capture(); }
 
     /// @brief Install a signal invoked by the I/O thread after it exits on its own.
     /// @pre The worker has not started or has been joined. Keep context alive until it is joined.

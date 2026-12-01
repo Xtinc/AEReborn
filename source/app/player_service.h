@@ -13,15 +13,15 @@ namespace aereborn
 class GraphService;
 
 /// @brief Manage the center's WAV players and their shared reader.
-/// @note Shut down the reader and destroy the graph before destroying the service.
+/// @note Destroy the graph before destroying the service.
 class PlayerService
 {
   public:
+    ~PlayerService();
+
     NodeId create_player(GraphService &graph, BandWidth bandwidth, std::size_t channels);
     void play(GraphService &graph, NodeId player, const std::string &path, int repeat, bool high_priority, float gain);
     void stop_play(GraphService &graph, NodeId player, const std::string &path);
-    /// @brief Join the reader before graph teardown on the control thread.
-    void shutdown() noexcept;
 
   private:
     struct PlayerBinding;

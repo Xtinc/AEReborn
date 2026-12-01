@@ -1,5 +1,6 @@
 #include "wav_backend.h"
 #include "core/audio_message.h"
+#include "core/audio_primitives.h"
 
 #include <algorithm>
 #include <limits>
@@ -11,12 +12,6 @@ namespace
 {
 
 constexpr auto segment_number_width = std::numeric_limits<std::uint32_t>::digits10 + 1;
-
-std::size_t file_name_offset(const std::string &path) noexcept
-{
-    const auto separator = path.find_last_of("/\\");
-    return separator == std::string::npos ? 0 : separator + 1;
-}
 
 } // namespace
 

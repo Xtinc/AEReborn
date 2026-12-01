@@ -413,7 +413,7 @@ void graph_service_allocation_rollback()
             {
                 const auto snapshot = graph.dump_json();
                 check(snapshot.find("\"dirty\":false") != std::string::npos &&
-                          snapshot.find("\"connections\":[\n  ]") != std::string::npos,
+                          snapshot.find("\"connections\":[]") != std::string::npos,
                       "A failed connection leaves the draft and its bookkeeping unchanged");
                 expect_error(RetCode::ECONN, [&] { graph.disconnect(sink); });
             }
@@ -426,7 +426,7 @@ void graph_service_allocation_rollback()
                 graph.commit();
                 const auto snapshot = graph.dump_json();
                 check(snapshot.find("\"type\":\"Matrix\",\"in_plan\":false") != std::string::npos &&
-                          snapshot.find("\"connections\":[\n  ]") != std::string::npos,
+                          snapshot.find("\"connections\":[]") != std::string::npos,
                       "Disconnect removes the edge and keeps the explicitly created node");
                 return;
             }

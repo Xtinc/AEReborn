@@ -251,7 +251,6 @@ OBBlock Backend::encode_from_playback(IFBlock input, OBBlock output, double scal
 
 Result<std::size_t> Backend::frames_in_period(BandWidth rate, std::chrono::microseconds period) noexcept
 {
-    constexpr std::uint64_t micros_per_second = 1000000;
     const auto hz = static_cast<std::uint32_t>(rate);
     const auto micros = static_cast<std::uint64_t>(period.count());
     const auto frames = (micros / micros_per_second) * hz + (micros % micros_per_second) * hz / micros_per_second;
@@ -428,7 +427,7 @@ void ActiveBackend::stop() noexcept
         return;
     if (running())
     {
-        const auto drain = !async_ && !is_capture();
+        const auto drain = drains_on_stop();
         if (drain)
             close_playback_graph();
 
@@ -436,8 +435,7 @@ void ActiveBackend::stop() noexcept
         {
             const std::lock_guard<std::mutex> lock(wait_mutex_);
             auto expected = State::Running;
-            stopping = worker_state_.compare_exchange_strong(expected, drain ? State::Draining : State::Stopping,
-                                                             std::memory_order_acq_rel);
+            stopping = worker_state_.compare_exchange_strong(expected, State::Stopping, std::memory_order_acq_rel);
         }
         if (stopping)
         {
@@ -671,7 +669,7 @@ RetCode ActiveBackend::run_sync_playback() noexcept
         if (!result)
             return result;
     }
-    return worker_state_.load(std::memory_order_acquire) == State::Draining ? drain_playback() : RetCode{};
+    return drain_playback();
 }
 
 RetCode ActiveBackend::drain_playback() noexcept
@@ -728,7 +726,7 @@ void ActiveBackend::run() noexcept
 {
     auto error = async_ ? run_async() : (is_capture() ? run_sync_capture() : run_sync_playback());
     on_stop();
-    if (worker_state_.load(std::memory_order_acquire) == State::Stopping)
+    if (worker_state_.load(std::memory_order_acquire) == State::Stopping && !drains_on_stop())
         error = {};
     go_offline(error);
     const auto previous = worker_state_.exchange(State::Stopped, std::memory_order_acq_rel);
