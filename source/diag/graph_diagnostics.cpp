@@ -165,7 +165,7 @@ void write_json_backend(JsonDiagWriter &out, const Backend &backend, NodeId endp
     const auto *active = dynamic_cast<const ActiveBackend *>(&backend);
     using State = ActiveBackend::State;
     const auto state = active ? active->state() : (backend.running() ? State::Running : State::Stopped);
-    const auto draining = state == State::Stopping && active->drains_on_stop();
+    const auto draining = active && state == State::Stopping && active->drains_on_stop();
     const auto async = active && active->is_async();
     const auto error = backend.last_error();
     out.begin_object();

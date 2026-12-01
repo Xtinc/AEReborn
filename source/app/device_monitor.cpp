@@ -650,15 +650,15 @@ void DeviceMonitor::stop_subscription() noexcept
 
 bool DeviceMonitor::subscribe(EventSink sink)
 {
-    wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!wake_event_)
-        return false;
-
     Interface<NotificationClient> client(new NotificationClient);
     if (!client->ready_event())
         return false;
     std::promise<bool> ready;
     auto result = ready.get_future();
+
+    wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!wake_event_)
+        return false;
     worker_ = std::thread([client = std::move(client), sink = std::move(sink), ready = std::move(ready),
                            wake_event = wake_event_]() mutable {
         const ComApartment apartment(COINIT_MULTITHREADED);

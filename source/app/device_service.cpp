@@ -520,8 +520,7 @@ template <class Endpoint> NodeId DeviceService::create_device(const DevConfig &c
 
 #if !defined(AEREBORN_HAS_ALSA) && !AEREBORN_OS_WINDOWS
     throw Error(RetCode::IOFAILED);
-#endif
-
+#else
     if (mode != DevFlags::NONE)
         ensure_monitor();
     if (hotplug && !monitor_)
@@ -531,6 +530,7 @@ template <class Endpoint> NodeId DeviceService::create_device(const DevConfig &c
     const auto id = graph_.add_endpoint(std::move(endpoint), binding);
     binding->set_node_id(id);
     return id;
+#endif
 }
 
 NodeId DeviceService::create_idev(const DevConfig &config)
