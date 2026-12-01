@@ -12,6 +12,7 @@ namespace aereborn
 {
 
 class DeviceService;
+class DiagService;
 class PlayerService;
 
 struct AudioCenter::State
@@ -23,6 +24,7 @@ struct AudioCenter::State
     std::unique_ptr<GraphService> graph_;
     std::unique_ptr<DeviceService> devices_;
     std::unique_ptr<PlayerService> player_;
+    std::unique_ptr<DiagService> diag_;
 };
 
 /// @brief Give library plugins and tests access to AudioCenter's internal services.

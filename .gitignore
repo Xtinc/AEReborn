@@ -1,4 +1,4 @@
 /build
-/asio-1.30.2
+/vendor
 /tools/node_modules/
 /tests/data/*.wav

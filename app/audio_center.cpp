@@ -2,7 +2,9 @@
 #include "center_access.h"
 #include "core/audio_message.h"
 #include "device_service.h"
+#include "diag_service.h"
 #include "player_service.h"
+#include <exception>
 #include <functional>
 #include <utility>
 
@@ -19,11 +21,22 @@ AudioCenter::State::State(BlockPeriod period)
         player_ = std::move(player);
         graph_ = std::move(graph);
     });
+    try
+    {
+        diag_ = std::make_unique<DiagService>(commands_, *graph_);
+    }
+    catch (const std::exception &error)
+    {
+        // Diagnostics are optional, including when allocation or io_context construction fails.
+        AUDIO_ERROR_PRINT("diag server unavailable: %s", error.what());
+    }
     AUDIO_INFO_PRINT("audio center created period=%ums", static_cast<unsigned>(period));
 }
 
 AudioCenter::State::~State() noexcept
 {
+    // Let any dump waiting on commands_.sync() finish before stopping the command worker.
+    diag_.reset();
     const auto shutdown = [this]() noexcept {
         devices_->shutdown();
         player_->shutdown();

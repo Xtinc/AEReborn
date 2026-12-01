@@ -1,0 +1,482 @@
+#include "app/center_access.h"
+#include "audio_plugins.h"
+#include "diag/diag_protocol.h"
+#include "tests/support/diag_test_port.h"
+#include "tests/support/test_harness.h"
+#include <asio/io_context.hpp>
+#include <asio/ip/tcp.hpp>
+#include <array>
+#include <atomic>
+#include <future>
+#include <limits>
+#include <memory>
+#include <string>
+
+namespace
+{
+using namespace aereborn;
+using namespace aereborn::test;
+using namespace std::chrono_literals;
+using asio::ip::tcp;
+
+struct Response
+{
+    DiagOpcode opcode;
+    std::string body;
+};
+
+class Client
+{
+  public:
+    explicit Client(std::uint16_t port, int receive_buffer = 0) : socket_(io_)
+    {
+        check(port != 0, "Diagnostics must start on a nonzero port");
+        socket_.open(tcp::v4());
+        if (receive_buffer)
+            socket_.set_option(asio::socket_base::receive_buffer_size(receive_buffer));
+        socket_.connect(tcp::endpoint(asio::ip::address_v4::loopback(), port));
+        socket_.non_blocking(true);
+    }
+
+    void send(const void *data, std::size_t size)
+    {
+        std::size_t sent = 0;
+        wait_for([&] {
+            asio::error_code error;
+            sent += socket_.write_some(asio::buffer(static_cast<const char *>(data) + sent, size - sent), error);
+            if (error != asio::error::would_block && error != asio::error::try_again)
+                check(!error, "Client write failed");
+            return sent == size;
+        }, "Client write timed out", 5s);
+    }
+
+    void receive(void *data, std::size_t size)
+    {
+        std::size_t received = 0;
+        wait_for([&] {
+            asio::error_code error;
+            received += socket_.read_some(asio::buffer(static_cast<char *>(data) + received, size - received), error);
+            if (error != asio::error::would_block && error != asio::error::try_again)
+                check(!error, "Client read failed");
+            return received == size;
+        }, "Client read timed out", 5s);
+    }
+
+    void request(DiagOpcode opcode = DiagOpcode::REQ_DUMP, const std::string &payload = {})
+    {
+        std::array<std::uint8_t, diag_header_size> header{};
+        encode_diag_header(header.data(), opcode, static_cast<std::uint32_t>(payload.size()));
+        send(header.data(), header.size());
+        if (!payload.empty())
+            send(payload.data(), payload.size());
+    }
+
+    DiagHeader response_header()
+    {
+        std::array<std::uint8_t, diag_header_size> bytes{};
+        receive(bytes.data(), bytes.size());
+        DiagHeader header;
+        check(decode_diag_header(bytes.data(), header), "Response header must have valid magic and version");
+        check(header.payload_len <= diag_max_response_bytes, "Response must fit the protocol limit");
+        return header;
+    }
+
+    Response response()
+    {
+        const auto header = response_header();
+        Response result{header.opcode, std::string(header.payload_len, '\0')};
+        if (!result.body.empty())
+            receive(&result.body[0], result.body.size());
+        return result;
+    }
+
+    void expect_closed(std::chrono::milliseconds timeout = 3s)
+    {
+        wait_for([&] {
+            char byte;
+            asio::error_code error;
+            const auto size = socket_.read_some(asio::buffer(&byte, 1), error);
+            check(size == 0, "Rejected connection must not receive a response");
+            if (error == asio::error::would_block || error == asio::error::try_again)
+                return false;
+            check(error == asio::error::eof || error == asio::error::connection_reset ||
+                      error == asio::error::connection_aborted,
+                  "Server must close the rejected connection");
+            return true;
+        }, "Server did not close the connection", timeout);
+    }
+
+    std::size_t drain_until_closed()
+    {
+        std::array<char, 65536> bytes{};
+        std::size_t received = 0;
+        wait_for([&] {
+            asio::error_code error;
+            received += socket_.read_some(asio::buffer(bytes), error);
+            if (error == asio::error::would_block || error == asio::error::try_again || !error)
+                return false;
+            check(error == asio::error::eof || error == asio::error::connection_reset,
+                  "Timed-out write must close the connection");
+            return true;
+        }, "Blocked writer did not time out", 5s);
+        return received;
+    }
+
+  private:
+    asio::io_context io_;
+    tcp::socket socket_;
+};
+
+struct TestCenter
+{
+    std::unique_ptr<AudioCenter> center;
+    const std::uint16_t port = capture_diag_port([this] { center = std::make_unique<AudioCenter>(); });
+};
+
+void check_snapshot(Client &client, const AudioCenter &center)
+{
+    client.request();
+    const auto result = client.response();
+    check(result.opcode == DiagOpcode::RESP_OK && result.body == center.dump_json(),
+          "Network snapshot must equal the stable public snapshot");
+}
+
+void diag_protocol()
+{
+    std::array<std::uint8_t, diag_header_size> encoded{};
+    encode_diag_header(encoded.data(), DiagOpcode::REQ_EXEC, 0x12345678u);
+    const std::array<std::uint8_t, 8> expected{{'A', 'E', 1, 2, 0x12, 0x34, 0x56, 0x78}};
+    check(encoded == expected, "Header must use exactly eight bytes and network byte order");
+    DiagHeader header;
+    check(decode_diag_header(expected.data(), header) && header.opcode == DiagOpcode::REQ_EXEC &&
+              header.payload_len == 0x12345678u, "Decode an independent wire-format fixture");
+    for (auto length : {0u, diag_max_request_bytes, diag_max_response_bytes,
+                        std::numeric_limits<std::uint32_t>::max()})
+    {
+        encode_diag_header(encoded.data(), DiagOpcode::RESP_OK, length);
+        check(decode_diag_header(encoded.data(), header) && header.payload_len == length,
+              "Lengths must round-trip without sign extension");
+    }
+    encoded[0] = 'X';
+    check(!decode_diag_header(encoded.data(), header), "Reject the wrong magic");
+    encoded[0] = 'A';
+    encoded[1] = 'X';
+    check(!decode_diag_header(encoded.data(), header), "Reject the second magic byte");
+    encoded[1] = 'E';
+    encoded[2] = 2;
+    check(!decode_diag_header(encoded.data(), header), "Reject unsupported versions");
+}
+
+void diag_snapshots()
+{
+    TestCenter server;
+    auto &center = *server.center;
+    const auto mixer = create_mixer(center, BandWidth::CDQuality, 2, 2);
+    const auto matrix = create_matrix(center, BandWidth::CDQuality, ChannelMap::identity(2));
+    center.connect(mixer, matrix);
+    center.set_paused(matrix, true);
+    center.commit();
+    Client client(server.port);
+    check_snapshot(client, center);
+    for (unsigned i = 0; i < 12; ++i)
+    {
+        set_gain(center, matrix, static_cast<float>(i) / 4);
+        center.set_paused(matrix, i % 2 == 0);
+        center.commit();
+        check_snapshot(client, center);
+    }
+    // Two complete requests in one TCP write must remain two frames on the same session.
+    const std::array<std::uint8_t, 16> requests{{'A', 'E', 1, 1, 0, 0, 0, 0,
+                                               'A', 'E', 1, 1, 0, 0, 0, 0}};
+    client.send(requests.data(), requests.size());
+    const auto expected = center.dump_json();
+    for (int i = 0; i < 2; ++i)
+    {
+        const auto result = client.response();
+        check(result.opcode == DiagOpcode::RESP_OK && result.body == expected,
+              "Coalesced frames must receive separate snapshots");
+    }
+}
+
+void diag_request_errors()
+{
+    TestCenter server;
+    Client client(server.port);
+    const auto expect = [&](DiagOpcode opcode, const std::string &payload, const char *message) {
+        client.request(opcode, payload);
+        const auto result = client.response();
+        check(result.opcode == DiagOpcode::RESP_ERR && result.body == message,
+              "Invalid requests must return their specified error");
+        check_snapshot(client, *server.center);
+    };
+    expect(DiagOpcode::REQ_DUMP, "x", "EPARAM REQ_DUMP expects empty payload");
+    expect(DiagOpcode::REQ_EXEC, "stop", "ESTATE control commands not enabled");
+    expect(DiagOpcode::REQ_EXEC, std::string(diag_max_request_bytes, 'x'),
+           "ESTATE control commands not enabled");
+    expect(static_cast<DiagOpcode>(0x7F), "unknown", "EPARAM unknown opcode");
+    expect(DiagOpcode::RESP_OK, {}, "EPARAM unknown opcode");
+}
+
+void diag_invalid_frames()
+{
+    TestCenter server;
+    const auto port = server.port;
+    {
+        Client client(port);
+        client.send("GET / HTTP/1.1\r\n", 16);
+        client.expect_closed();
+    }
+    for (int i = 0; i < 4; ++i)
+    {
+        Client client(port);
+        std::array<std::uint8_t, diag_header_size> header{{'A', 'E', 1, 1, 0, 0, 0, 0}};
+        if (i == 0)
+            header[1] = 'X';
+        else if (i == 1)
+            header[2] = 2;
+        else
+            encode_diag_header(header.data(), DiagOpcode::REQ_DUMP,
+                               i == 2 ? diag_max_request_bytes + 1 : 0xFFFFFFFFu);
+        client.send(header.data(), header.size());
+        client.expect_closed();
+    }
+    Client healthy(port);
+    check_snapshot(healthy, *server.center);
+}
+
+void diag_frame_timeouts()
+{
+    TestCenter server;
+    Client idle(server.port);
+    check_snapshot(idle, *server.center);
+
+    // Keep both partial requests and an idle connection open over the same timeout window.
+    Client partial_header(server.port);
+    partial_header.send("A", 1);
+    Client partial_payload(server.port);
+    const std::array<std::uint8_t, 8> exec{{'A', 'E', 1, 2, 0, 0, 0, 4}};
+    partial_payload.send(exec.data(), exec.size());
+    partial_payload.send("ab", 2);
+    partial_header.expect_closed(8s);
+    partial_payload.expect_closed();
+    check_snapshot(idle, *server.center);
+
+    // Fragment a valid frame to exercise exact-length reads.
+    const std::array<std::uint8_t, 8> dump{{'A', 'E', 1, 1, 0, 0, 0, 0}};
+    for (const auto byte : dump)
+    {
+        idle.send(&byte, 1);
+        std::this_thread::sleep_for(2ms);
+    }
+    check(idle.response().opcode == DiagOpcode::RESP_OK, "Fragmented frames must be accepted");
+}
+
+void diag_session_limit()
+{
+    TestCenter server;
+    auto &center = *server.center;
+    const auto port = server.port;
+    std::array<std::unique_ptr<Client>, 8> clients;
+    for (auto &client : clients)
+    {
+        client = std::make_unique<Client>(port);
+        check_snapshot(*client, center); // Response confirms admission before opening the next socket.
+    }
+    {
+        Client excess(port);
+        excess.expect_closed();
+    }
+    for (auto &client : clients)
+        check_snapshot(*client, center);
+    // A malformed frame acknowledges closure and frees a slot before the next accept.
+    clients[0]->send("X", 1);
+    clients[0]->expect_closed();
+    clients[0] = std::make_unique<Client>(port);
+    check_snapshot(*clients[0], center);
+}
+
+class InspectNode final : public NodeT<0, 1>
+{
+  public:
+    enum class Mode { Normal, Error, Exception, Large };
+
+    InspectNode() : NodeT({}, {PortSpec(BandWidth::CDQuality, 1, SampleFormat::F32P)}) {}
+    void process(const ProcessContext &) noexcept override {}
+    void inspect(DiagWriter &out) const override
+    {
+        if (mode == Mode::Error)
+            throw Error(RetCode::EPARAM, large.empty() ? RetCode(RetCode::EPARAM).what() : large.c_str());
+        if (mode == Mode::Exception)
+            throw std::runtime_error("inspection failed");
+        if (mode == Mode::Large)
+            out.field_string("large", large.c_str());
+    }
+
+    Mode mode = Mode::Normal;
+    std::string large;
+};
+
+void diag_dump_failures()
+{
+    TestCenter server;
+    auto &center = *server.center;
+    const auto node = CenterAccess::sync(center, [&] {
+        return CenterAccess::graph(center).add_node(std::make_unique<InspectNode>());
+    });
+    center.commit();
+    Client client(server.port);
+    const auto set_mode = [&](InspectNode::Mode mode) {
+        CenterAccess::sync(center, [&] { CenterAccess::graph(center).node<InspectNode>(node).mode = mode; });
+    };
+    set_mode(InspectNode::Mode::Error);
+    client.request();
+    auto result = client.response();
+    check(result.opcode == DiagOpcode::RESP_ERR && result.body ==
+              std::string("EPARAM ") + Error(RetCode::EPARAM).what(), "Preserve engine error names and details");
+    set_mode(InspectNode::Mode::Exception);
+    client.request();
+    result = client.response();
+    check(result.opcode == DiagOpcode::RESP_ERR && result.body == "FAILED dump failed",
+          "Unexpected inspection exceptions must become protocol errors");
+    CenterAccess::sync(center, [&] {
+        auto &inspect = CenterAccess::graph(center).node<InspectNode>(node);
+        inspect.large.assign(diag_max_response_bytes, 'x');
+        inspect.mode = InspectNode::Mode::Error;
+    });
+    client.request();
+    result = client.response();
+    check(result.opcode == DiagOpcode::RESP_ERR && result.body == "TOOLARGE response exceeds protocol limit",
+          "Custom exception messages must obey the response limit too");
+    CenterAccess::sync(center, [&] {
+        auto &inspect = CenterAccess::graph(center).node<InspectNode>(node);
+        inspect.mode = InspectNode::Mode::Large;
+    });
+    client.request();
+    result = client.response();
+    check(result.opcode == DiagOpcode::RESP_ERR && result.body == "TOOLARGE snapshot exceeds protocol limit",
+          "Reject snapshots exceeding the response limit");
+    set_mode(InspectNode::Mode::Normal);
+    check_snapshot(client, center);
+}
+
+void diag_write_timeout()
+{
+    TestCenter server;
+    auto &center = *server.center;
+    CenterAccess::sync(center, [&] {
+        auto node = std::make_unique<InspectNode>();
+        node->mode = InspectNode::Mode::Large;
+        node->large.assign(4 * 1024 * 1024, 'x');
+        CenterAccess::graph(center).add_node(std::move(node));
+    });
+    center.commit();
+    Client stalled(server.port, 1024);
+    stalled.request();
+    const auto header = stalled.response_header();
+    check(header.opcode == DiagOpcode::RESP_OK && header.payload_len > 4 * 1024 * 1024,
+          "The server must begin writing the large snapshot");
+    std::this_thread::sleep_for(5200ms);
+    const auto received = stalled.drain_until_closed();
+    check(received < header.payload_len,
+          "A client that stops reading must time out before the large response finishes");
+    Client healthy(server.port);
+    healthy.request(DiagOpcode::REQ_EXEC);
+    check(healthy.response().opcode == DiagOpcode::RESP_ERR, "Write timeouts must leave the listener healthy");
+}
+
+class BlockingNode final : public NodeT<0, 1>
+{
+  public:
+    BlockingNode(std::promise<void> &entered, std::shared_future<void> release)
+        : NodeT({}, {PortSpec(BandWidth::CDQuality, 1, SampleFormat::F32P)}),
+          entered_(entered), release_(std::move(release)) {}
+    void process(const ProcessContext &) noexcept override {}
+    void inspect(DiagWriter &) const override
+    {
+        entered_.set_value();
+        release_.wait();
+    }
+
+  private:
+    std::promise<void> &entered_;
+    std::shared_future<void> release_;
+};
+
+void diag_inflight_shutdown()
+{
+    std::promise<void> entered, release;
+    auto started = entered.get_future();
+    auto released = release.get_future().share();
+    TestCenter server;
+    auto &center = *server.center;
+    CenterAccess::sync(center, [&] {
+        CenterAccess::graph(center).add_node(std::make_unique<BlockingNode>(entered, released));
+    });
+    center.commit();
+    Client client(server.port);
+    client.request();
+    const auto status = started.wait_for(3s);
+    if (status != std::future_status::ready)
+    {
+        release.set_value();
+        check(false, "The dump must reach the command worker");
+    }
+    auto destroyed = std::async(std::launch::async, [owned = std::move(server.center)]() mutable { owned.reset(); });
+    const auto waiting = destroyed.wait_for(30ms);
+    release.set_value();
+    check(waiting == std::future_status::timeout, "Shutdown must retain the graph until its in-flight dump finishes");
+    check(destroyed.wait_for(3s) == std::future_status::ready, "Shutdown must join without a command-queue deadlock");
+    destroyed.get();
+}
+
+void diag_shutdown_stress()
+{
+    for (int i = 0; i < 12; ++i)
+    {
+        TestCenter server;
+        std::atomic<unsigned> responses{0};
+        auto traffic = std::async(std::launch::async, [&] {
+            try
+            {
+                Client client(server.port);
+                for (;;)
+                {
+                    client.request();
+                    if (client.response().opcode != DiagOpcode::RESP_OK)
+                        return;
+                    ++responses;
+                }
+            }
+            catch (const std::exception &)
+            {
+                // Destruction closes the socket while traffic is active.
+            }
+        });
+        wait_for([&] { return responses.load() >= 3; }, "Traffic must start before destruction");
+        const auto start = std::chrono::steady_clock::now();
+        server.center.reset();
+        check(std::chrono::steady_clock::now() - start < 3s, "Destruction must finish promptly during traffic");
+        check(traffic.wait_for(3s) == std::future_status::ready, "Shutdown must close active clients");
+        traffic.get();
+    }
+    TestCenter server;
+    Client idle(server.port);
+    server.center.reset();
+    idle.expect_closed();
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+    return run_tests(argc, argv, {{"diag_protocol", diag_protocol},
+                                {"diag_snapshots", diag_snapshots},
+                                {"diag_request_errors", diag_request_errors},
+                                {"diag_invalid_frames", diag_invalid_frames},
+                                {"diag_frame_timeouts", diag_frame_timeouts},
+                                {"diag_session_limit", diag_session_limit},
+                                {"diag_dump_failures", diag_dump_failures},
+                                {"diag_write_timeout", diag_write_timeout},
+                                {"diag_inflight_shutdown", diag_inflight_shutdown},
+                                {"diag_shutdown_stress", diag_shutdown_stress}});
+}

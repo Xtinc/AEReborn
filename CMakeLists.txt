@@ -8,6 +8,44 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Threads REQUIRED)
 
+include(FetchContent)
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/asio-1.38.2/include/asio.hpp")
+    message(STATUS "Using vendored Asio 1.38.2")
+    FetchContent_Declare(asio SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/asio-1.38.2")
+else()
+    FetchContent_Declare(asio
+        URL https://github.com/chriskohlhoff/asio/archive/refs/tags/asio-1-38-2.tar.gz
+        URL_HASH SHA256=9f2648fa483e58a6bf848d970ee0ea650ca19ed7769dfa520ed4f7b8d27af1db
+    )
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/json-3.12.0/CMakeLists.txt" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/json-3.12.0/include/nlohmann/json.hpp")
+    message(STATUS "Using vendored nlohmann_json 3.12.0")
+    FetchContent_Declare(nlohmann_json SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/json-3.12.0")
+else()
+    FetchContent_Declare(nlohmann_json
+        URL https://github.com/nlohmann/json/archive/refs/tags/v3.12.0.tar.gz
+        URL_HASH SHA256=4b92eb0c06d10683f7447ce9406cb97cd4b453be18d7279320f7b2f025c10187
+    )
+endif()
+set(JSON_BuildTests OFF CACHE INTERNAL "")
+FetchContent_MakeAvailable(asio nlohmann_json)
+
+add_library(asio INTERFACE)
+target_include_directories(asio SYSTEM INTERFACE "${asio_SOURCE_DIR}/include")
+target_compile_definitions(asio INTERFACE
+    ASIO_STANDALONE
+    ASIO_NO_DEPRECATED
+    $<$<PLATFORM_ID:Windows>:_WIN32_WINNT=0x0601>
+)
+target_link_libraries(asio INTERFACE Threads::Threads)
+if(WIN32)
+    target_link_libraries(asio INTERFACE ws2_32)
+endif()
+
 add_library(aereborn STATIC
     core/command_queue.cpp
     core/audio_engine.cpp
@@ -32,6 +70,7 @@ add_library(aereborn STATIC
     app/channel_map.cpp
     app/device_monitor.cpp
     app/device_service.cpp
+    app/diag_service.cpp
     app/graph_service.cpp
     app/player_service.cpp
 )
@@ -42,7 +81,7 @@ target_include_directories(aereborn
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
 )
 target_compile_features(aereborn PUBLIC cxx_std_14)
-target_link_libraries(aereborn PRIVATE Threads::Threads)
+target_link_libraries(aereborn PRIVATE Threads::Threads asio)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(ALSA QUIET)

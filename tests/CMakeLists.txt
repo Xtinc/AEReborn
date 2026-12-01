@@ -79,6 +79,9 @@ aereborn_test_group(io backend_tests.cpp aereborn::aereborn
     channel_map_audio device_worker_errors device_worker_ignores_timeouts wav_seek_and_padding sample_clock_drift)
 aereborn_test_group(io diagnostics_tests.cpp aereborn::aereborn
     diagnostic_reports mixer_priority_diagnostics endpoint_diagnostics)
+aereborn_test_group(io diag_service_tests.cpp "aereborn::aereborn;asio"
+    diag_protocol diag_snapshots diag_request_errors diag_invalid_frames diag_frame_timeouts
+    diag_session_limit diag_dump_failures diag_write_timeout diag_inflight_shutdown diag_shutdown_stress)
 if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
     aereborn_test_group(io platform_tests.cpp aereborn::aereborn
         wasapi_rebind_after_open_error wasapi_device_names wasapi_capture wasapi_playback)
@@ -101,5 +104,6 @@ aereborn_test_group(regression allocation_tests.cpp aereborn::aereborn
     commit_allocation_rollback backend_allocation_rollback command_queue_timer_allocation_rollback
     channel_map_allocation_failure passive_registry_allocation_rollback graph_service_binding_rollback
     graph_service_allocation_rollback graph_service_live_commit_failure
-    command_queue_sync_without_heap audio_center_stop_without_heap
+    command_queue_sync_without_heap audio_center_stop_without_heap audio_center_destroy_without_heap
+    audio_center_diag_startup_rollback
     render_and_passive_io_without_heap active_workers_without_heap player_render_without_heap)

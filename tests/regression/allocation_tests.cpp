@@ -9,6 +9,7 @@
 #include "plugins/matrix.h"
 #include "plugins/mixer.h"
 #include "plugins/player.h"
+#include "tests/support/diag_test_port.h"
 #include "tests/support/io_fixture.h"
 #include "tests/support/test_backend.h"
 #include <atomic>
@@ -276,6 +277,38 @@ void audio_center_stop_without_heap()
     check(push(audio, source, &frame, 1) == 0, "Stop takes effect when allocations are disabled");
     audio.start();
     check(push(audio, source, &frame, 1) == 1, "The same route can restart after stopping");
+}
+
+void audio_center_destroy_without_heap()
+{
+    std::unique_ptr<AudioCenter> audio;
+    const auto port = capture_diag_port([&] { audio = std::make_unique<AudioCenter>(); });
+    check(port != 0, "Exercise shutdown with a running diagnostics worker");
+    const auto restore = []() noexcept { heap::fail_all_threads = false; };
+    ScopeExit<decltype(restore)> reset(restore);
+    heap::fail_all_threads = true;
+    audio.reset();
+}
+
+void audio_center_diag_startup_rollback()
+{
+    for (int failure = 0; failure < 64; ++failure)
+    {
+        std::unique_ptr<AudioCenter> audio;
+        const auto port = capture_diag_port([&] {
+            allocation_fails(failure, [&] { audio = std::make_unique<AudioCenter>(); });
+        });
+        if (audio && port == 0)
+        {
+            const auto matrix = create_matrix(*audio, rate, ChannelMap::identity(1));
+            set_gain(*audio, matrix, 0.5f);
+            audio->commit();
+            check(audio->dump_json().find("\"gain\":0.5") != std::string::npos,
+                  "The audio graph remains usable when diagnostics allocation fails");
+            return;
+        }
+    }
+    check(false, "Visit a diagnostics startup allocation failure");
 }
 
 struct WavOutputBinding final : NodeBinding
@@ -668,6 +701,8 @@ int main(int argc, char **argv)
          {"command_queue_timer_allocation_rollback", command_queue_timer_allocation_rollback},
          {"command_queue_sync_without_heap", command_queue_sync_without_heap},
          {"audio_center_stop_without_heap", audio_center_stop_without_heap},
+         {"audio_center_destroy_without_heap", audio_center_destroy_without_heap},
+         {"audio_center_diag_startup_rollback", audio_center_diag_startup_rollback},
          {"render_and_passive_io_without_heap", render_and_passive_io_without_heap},
          {"player_render_without_heap", player_render_without_heap},
          {"active_workers_without_heap", active_workers_without_heap}});
