@@ -82,6 +82,20 @@ aereborn_test_group(io diagnostics_tests.cpp aereborn::aereborn
 aereborn_test_group(io diag_service_tests.cpp "aereborn::aereborn;asio"
     diag_protocol diag_snapshots diag_request_errors diag_invalid_frames diag_frame_timeouts
     diag_session_limit diag_dump_failures diag_write_timeout diag_inflight_shutdown diag_shutdown_stress)
+
+if(BUILD_TOOLS)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_executable(aereborn_ae_ctl_host io/ae_ctl_host.cpp)
+        target_link_libraries(aereborn_ae_ctl_host PRIVATE aereborn::aereborn)
+        foreach(case live views protocol)
+            add_test(NAME io.ae_ctl_${case} COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/io/ae_ctl_tests.py" ${case}
+                "$<TARGET_FILE:ae-ctl>" "$<TARGET_FILE:aereborn_ae_ctl_host>")
+            set_tests_properties(io.ae_ctl_${case} PROPERTIES LABELS io TIMEOUT 25)
+        endforeach()
+    endif()
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
     aereborn_test_group(io platform_tests.cpp aereborn::aereborn
         wasapi_rebind_after_open_error wasapi_device_names wasapi_capture wasapi_playback)

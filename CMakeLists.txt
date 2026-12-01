@@ -21,18 +21,7 @@ else()
         URL_HASH SHA256=9f2648fa483e58a6bf848d970ee0ea650ca19ed7769dfa520ed4f7b8d27af1db
     )
 endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/json-3.12.0/CMakeLists.txt" AND
-   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/json-3.12.0/include/nlohmann/json.hpp")
-    message(STATUS "Using vendored nlohmann_json 3.12.0")
-    FetchContent_Declare(nlohmann_json SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/json-3.12.0")
-else()
-    FetchContent_Declare(nlohmann_json
-        URL https://github.com/nlohmann/json/archive/refs/tags/v3.12.0.tar.gz
-        URL_HASH SHA256=4b92eb0c06d10683f7447ce9406cb97cd4b453be18d7279320f7b2f025c10187
-    )
-endif()
-set(JSON_BuildTests OFF CACHE INTERNAL "")
-FetchContent_MakeAvailable(asio nlohmann_json)
+FetchContent_MakeAvailable(asio)
 
 add_library(asio INTERFACE)
 target_include_directories(asio SYSTEM INTERFACE "${asio_SOURCE_DIR}/include")
@@ -110,6 +99,7 @@ endif()
 
 include(CTest)
 option(BUILD_EXAMPLES "Build AEReborn examples" ON)
+option(BUILD_TOOLS "Build AEReborn CLI tools" ON)
 
 if(BUILD_TESTING OR BUILD_EXAMPLES)
     add_subdirectory(tests/support)
@@ -119,4 +109,19 @@ if(BUILD_TESTING)
 endif()
 if(BUILD_EXAMPLES)
     add_subdirectory(examples)
+endif()
+if(BUILD_TOOLS)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/json-3.12.0/CMakeLists.txt" AND
+       EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/json-3.12.0/include/nlohmann/json.hpp")
+        message(STATUS "Using vendored nlohmann_json 3.12.0")
+        FetchContent_Declare(nlohmann_json SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/json-3.12.0")
+    else()
+        FetchContent_Declare(nlohmann_json
+            URL https://github.com/nlohmann/json/archive/refs/tags/v3.12.0.tar.gz
+            URL_HASH SHA256=4b92eb0c06d10683f7447ce9406cb97cd4b453be18d7279320f7b2f025c10187
+        )
+    endif()
+    set(JSON_BuildTests OFF CACHE INTERNAL "")
+    FetchContent_MakeAvailable(nlohmann_json)
+    add_subdirectory(ae_ctl)
 endif()
