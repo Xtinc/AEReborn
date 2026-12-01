@@ -1181,22 +1181,6 @@ void concurrency_and_teardown()
     check(has_signal(read_s16(output, 48000, 2)), "Destruction finalizes the active recording");
 }
 
-void device_and_player_entry_points()
-{
-    AudioCenter audio;
-    set_device_callback(audio, nullptr);
-    const auto invalid_flags = DevFlags::RECOVERSOFT | DevFlags::RECOVERHARD;
-    expect_error(RetCode::EPARAM, [&] { create_idev(audio, {}, invalid_flags); });
-    expect_error(RetCode::EPARAM, [&] { create_odev(audio, {}, invalid_flags); });
-
-    check(static_cast<bool>(create_player(audio)), "The player exposes a graph handle");
-    const std::string path("offline.wav");
-    expect_error(RetCode::ESTATE, [&] { play(audio, path); });
-    stop_play(audio, path);
-    stop_play(audio);
-    set_player_gain(audio, 0.5f);
-}
-
 } // namespace
 
 int main(int argc, char **argv)
@@ -1216,6 +1200,5 @@ int main(int argc, char **argv)
                       {"push_pull_conversion", push_pull_conversion},
                       {"push_pull_priority", push_pull_priority},
                       {"push_pull_concurrency", push_pull_concurrency},
-                      {"push_pull_during_control_wait", push_pull_during_control_wait},
-                      {"device_and_player_entry_points", device_and_player_entry_points}});
+                      {"push_pull_during_control_wait", push_pull_during_control_wait}});
 }

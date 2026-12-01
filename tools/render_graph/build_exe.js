@@ -107,7 +107,8 @@ async function build() {
 
     const filename = windows ? 'render_graph.exe' : 'render_graph';
     const mt = windows ? manifestTool() : null;
-    const outputDir = path.resolve(__dirname, '../build');
+    const outputDir = path.resolve(process.env.AEREBORN_RENDER_GRAPH_OUTPUT_DIR
+        || path.join(__dirname, '../../build/tools/render_graph'));
     fs.mkdirSync(outputDir, {recursive: true});
     const stagingDir = fs.mkdtempSync(path.join(outputDir, 'render_graph-'));
     try {

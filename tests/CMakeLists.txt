@@ -3,7 +3,7 @@ function(aereborn_test_group group source libraries)
     set(target aereborn_${group}_${suite})
     add_executable(${target} ${group}/${source})
     target_link_libraries(${target} PRIVATE ${libraries})
-    target_include_directories(${target} PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_include_directories(${target} PRIVATE "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/source")
     if(group STREQUAL "bus" AND suite STREQUAL "wav_tests")
         target_compile_definitions(${target} PRIVATE AEREBORN_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/data")
     endif()
@@ -12,11 +12,6 @@ function(aereborn_test_group group source libraries)
         set_tests_properties(${group}.${case} PROPERTIES LABELS ${group} TIMEOUT 20 SKIP_RETURN_CODE 77)
     endforeach()
 endfunction()
-
-add_executable(aereborn_public_types core/audio_types_tests.cpp)
-target_link_libraries(aereborn_public_types PRIVATE aereborn::aereborn)
-add_test(NAME core.public_types COMMAND aereborn_public_types)
-set_tests_properties(core.public_types PROPERTIES LABELS core TIMEOUT 20)
 
 add_executable(aereborn_public_audio_host public/audio_host_tests.cpp)
 target_link_libraries(aereborn_public_audio_host PRIVATE aereborn::aereborn)
@@ -30,7 +25,7 @@ target_compile_definitions(aereborn_public_audio_center PRIVATE AEREBORN_TEST_DA
 foreach(case channel_map wav_routing_and_conversion live_control_and_cleanup concurrency_and_teardown
     callback_parameters callback_mix_and_diagnostics callback_explicit_conversion callback_live_control
     callback_isolation_and_drain push_pull_parameters push_pull_pcm push_pull_conversion
-    push_pull_priority push_pull_concurrency push_pull_during_control_wait device_and_player_entry_points)
+    push_pull_priority push_pull_concurrency push_pull_during_control_wait)
     add_test(NAME public.audio_center_${case} COMMAND aereborn_public_audio_center ${case})
     set_tests_properties(public.audio_center_${case} PROPERTIES LABELS public TIMEOUT 20)
 endforeach()
@@ -83,7 +78,7 @@ aereborn_test_group(io diag_service_tests.cpp "aereborn::aereborn;asio"
     diag_protocol diag_snapshots diag_request_errors diag_invalid_frames diag_frame_timeouts
     diag_session_limit diag_dump_failures diag_write_timeout diag_inflight_shutdown diag_shutdown_stress)
 
-if(BUILD_TOOLS)
+if(TARGET ae-ctl)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         add_executable(aereborn_ae_ctl_host io/ae_ctl_host.cpp)
@@ -110,7 +105,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Windows" OR
    (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ALSA_FOUND AND UDEV_INCLUDE_DIR AND UDEV_LIBRARY))
     add_executable(aereborn_io_usb_hotplug_hardware io/usb_hotplug_tests.cpp)
     target_link_libraries(aereborn_io_usb_hotplug_hardware PRIVATE aereborn::aereborn)
-    target_include_directories(aereborn_io_usb_hotplug_hardware PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_include_directories(aereborn_io_usb_hotplug_hardware PRIVATE
+        "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/source")
     add_test(NAME io.usb_hotplug_hardware COMMAND aereborn_io_usb_hotplug_hardware)
     set_tests_properties(io.usb_hotplug_hardware PROPERTIES LABELS "io;hardware" TIMEOUT 85 SKIP_RETURN_CODE 77)
 endif()

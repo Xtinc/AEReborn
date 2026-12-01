@@ -12,6 +12,14 @@ using namespace aereborn::test;
 using namespace std::chrono_literals;
 const PortSpec mono(rate, 1, SampleFormat::F32P);
 
+static_assert(SampleFormat{} == SampleFormat::F32P, "Preserve the zero-initialized sample format");
+static_assert(RetCode{} == RetCode::OK && RetCode::FAILED != RetCode{}, "Status values must be distinct");
+static_assert(!NodeId::make(NodeId::max_node + 1), "Oversized node identities must not wrap");
+constexpr auto largest_port = NodeId::make(NodeId::max_node, NodeId::invalid_port - 1);
+static_assert(largest_port.node() == NodeId::max_node && largest_port.port() == NodeId::invalid_port - 1,
+              "The largest valid node and port must round-trip");
+static_assert(largest_port[0] == largest_port.base(), "Port zero is the base node handle");
+
 void graph_constraints()
 {
     Engine engine(period), other(period);
@@ -347,6 +355,8 @@ void clock_boundary_barriers()
 void fractional_frames_and_ring_wrap()
 {
     const PortSpec spec(BandWidth::CDQuality, 2, SampleFormat::F32P);
+    check(spec.valid() && !PortSpec{}.valid(), "Only the configured port has a valid format");
+    check(spec.max_frames(period) == 221, "Capacity covers the largest fractional block");
     std::size_t total = 0;
     for (std::uint64_t tick = 0; tick < 200; ++tick)
     {
