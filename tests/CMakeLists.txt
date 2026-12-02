@@ -74,6 +74,9 @@ aereborn_test_group(io backend_tests.cpp aereborn::aereborn
     channel_map_audio device_worker_errors device_worker_ignores_timeouts wav_seek_and_padding sample_clock_drift)
 aereborn_test_group(io diagnostics_tests.cpp aereborn::aereborn
     diagnostic_reports mixer_priority_diagnostics endpoint_diagnostics)
+aereborn_test_group(io network_tests.cpp "aereborn::aereborn;asio"
+    network_protocol network_jitter network_clock_drift network_loopback network_tx_tail network_rx_deadline
+    network_rx_window_recovery network_mute_window network_legacy_receive)
 aereborn_test_group(io diag_service_tests.cpp "aereborn::aereborn;asio"
     diag_protocol diag_snapshots diag_request_errors diag_invalid_frames diag_frame_timeouts
     diag_session_limit diag_dump_failures diag_write_timeout diag_inflight_shutdown diag_shutdown_stress)

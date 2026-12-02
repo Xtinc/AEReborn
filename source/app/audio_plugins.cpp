@@ -1,6 +1,7 @@
 #include "audio_plugins.h"
 #include "center_access.h"
 #include "device_service.h"
+#include "net_service.h"
 #include "player_service.h"
 #include "backend/callback_capture.h"
 #include "backend/callback_playback.h"
@@ -109,6 +110,13 @@ NodeId add_callback_endpoint(GraphService &graph, PortSpec spec, Callback callba
     return graph.add_endpoint(
         std::make_unique<Endpoint>(spec.bandwidth, spec.channels, graph.block_duration(), batch),
         std::move(binding));
+}
+
+PortSpec net_spec(BandWidth bandwidth, std::size_t channels)
+{
+    if (!is_bandwidth(bandwidth) || channels == 0 || channels > net::max_channels)
+        throw Error(RetCode::EPARAM);
+    return {bandwidth, channels, SampleFormat::F32P};
 }
 
 } // namespace
@@ -272,10 +280,59 @@ void set_muted(AudioCenter &center, NodeId mixer_port, bool muted)
     });
 }
 
-void set_high_priority(AudioCenter &center, NodeId mixer_port, bool high)
+void set_high_priority(AudioCenter &center, NodeId node_or_port, bool high)
 {
     CenterAccess::sync(center, [&] {
-        CenterAccess::graph(center).node<Mixer>(mixer_port.base()).set_high_priority(mixer_port.port(), high);
+        auto &graph = CenterAccess::graph(center);
+        auto &node = graph.node<Node>(node_or_port.base());
+        if (auto *mixer = dynamic_cast<Mixer *>(&node))
+            mixer->set_high_priority(node_or_port.port(), high);
+        else
+            NetService::set_high_priority(graph, node_or_port, high);
+    });
+}
+
+std::uint16_t configure_network(AudioCenter &center, std::uint16_t listen_port, const std::string &session_ip)
+{
+    return CenterAccess::sync(center, [&] {
+        return CenterAccess::net(center, listen_port, session_ip).listen_port();
+    });
+}
+
+NodeId create_onet(AudioCenter &center, std::uint8_t send_token, BandWidth bandwidth, std::size_t channels)
+{
+    return CenterAccess::sync(center, [&] {
+        const auto spec = net_spec(bandwidth, channels);
+        return CenterAccess::net(center).create_tx(CenterAccess::graph(center), send_token, spec);
+    });
+}
+
+NodeId create_inet(AudioCenter &center, std::uint8_t recv_token, BandWidth bandwidth, std::size_t channels)
+{
+    return CenterAccess::sync(center, [&] {
+        const auto spec = net_spec(bandwidth, channels);
+        return CenterAccess::net(center).create_rx(CenterAccess::graph(center), recv_token, spec);
+    });
+}
+
+void add_net_destination(AudioCenter &center, NodeId sender, const NetDestination &dest)
+{
+    CenterAccess::sync(center, [&] {
+        NetService::add_destination(CenterAccess::graph(center), sender, dest);
+    });
+}
+
+void remove_net_destination(AudioCenter &center, NodeId sender, const NetDestination &dest)
+{
+    CenterAccess::sync(center, [&] {
+        NetService::remove_destination(CenterAccess::graph(center), sender, dest);
+    });
+}
+
+void set_muted(AudioCenter &center, NodeId receiver, const NetSourceId &source, bool muted)
+{
+    CenterAccess::sync(center, [&] {
+        NetService::set_muted(CenterAccess::graph(center), receiver, source, muted);
     });
 }
 

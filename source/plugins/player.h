@@ -1,9 +1,8 @@
 #ifndef AEREBORN_PLUGINS_PLAYER_H
 #define AEREBORN_PLUGINS_PLAYER_H
 
-#include "core/frame_ring.h"
 #include "core/graph_node.h"
-#include "core/graph_gate.h"
+#include "playback_slot.h"
 #include <chrono>
 #include <deque>
 
@@ -32,41 +31,11 @@ class Player final : public NodeT<0, 2>
     /// @copydoc Node::process
     void process(const ProcessContext &context) noexcept override;
 
-    struct SlotStatus
-    {
-        bool online;
-        bool high_priority;
-    };
-
-    /// @brief One producer's queue to the render thread.
-    class Slot
-    {
-      public:
-        /// @brief Let the graph read buffered frames from a prepared, closed slot.
-        void open(bool high_priority) noexcept;
-        /// @brief Close the graph gate, wait for an in-flight read and clear the ring.
-        /// @pre The slot is prepared and the producer has stopped writing. Call outside the render thread.
-        void close() noexcept;
-        /// @brief Buffer frames from the producer, including while the graph gate is closed.
-        std::size_t write(IFBlock input) noexcept { return ring.write(input); }
-        /// @brief Read occupancy from the producer or after it has stopped.
-        std::size_t available() const noexcept { return ring.available(); }
-        /// @brief Sample occupancy for diagnostics during render and refills.
-        bool estimate(std::size_t &frames) const noexcept { return ring.estimate(frames); }
-        /// @brief Read the graph gate and published priority together.
-        SlotStatus status() const noexcept;
-
-      private:
-        friend class Player;
-        std::size_t read(OFBlock output, std::size_t &port) noexcept;
-
-        FrameRing ring;
-        GraphGate gate;
-    };
+    using Slot = PlaybackSlot;
 
     PortSpec spec() const noexcept { return outputs()[0]; }
     std::size_t voice_count() const noexcept { return voice_count_; }
-    std::size_t capacity() const noexcept { return slots_.empty() ? 0 : slots_.front().ring.capacity(); }
+    std::size_t capacity() const noexcept { return slots_.empty() ? 0 : slots_.front().capacity(); }
     /// @brief Borrow a prepared slot by index until the next successful period change or destruction.
     Slot &slot(std::size_t index) noexcept { return slots_[index]; }
     /// @copydoc slot(std::size_t)

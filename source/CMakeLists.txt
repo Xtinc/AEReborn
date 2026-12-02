@@ -7,6 +7,7 @@ add_library(aereborn STATIC
     plugins/endpoint.cpp
     plugins/matrix.cpp
     plugins/mixer.cpp
+    plugins/net_node.cpp
     plugins/player.cpp
     backend/backend.cpp
     backend/null_backend.cpp
@@ -17,6 +18,7 @@ add_library(aereborn STATIC
     backend/wav_backend.cpp
     backend/wav_file.cpp
     diag/graph_diagnostics.cpp
+    net/jitter_buffer.cpp
     app/audio_center.cpp
     app/audio_plugins.cpp
     app/channel_map.cpp
@@ -24,6 +26,7 @@ add_library(aereborn STATIC
     app/device_service.cpp
     app/diag_service.cpp
     app/graph_service.cpp
+    app/net_service.cpp
     app/player_service.cpp
 )
 add_library(aereborn::aereborn ALIAS aereborn)

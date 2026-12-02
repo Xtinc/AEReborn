@@ -1,0 +1,57 @@
+#ifndef AEREBORN_PLUGINS_NET_NODE_H
+#define AEREBORN_PLUGINS_NET_NODE_H
+
+#include "core/graph_node.h"
+#include "playback_slot.h"
+
+namespace aereborn
+{
+
+class NetTx final : public NodeT<1, 0>
+{
+  public:
+    explicit NetTx(PortSpec spec) : NodeT({spec}, {}) {}
+    const char *type_name() const noexcept override { return "NetTx"; }
+    void prepare(BlockPeriod period) override;
+    void process(const ProcessContext &context) noexcept override;
+
+    PortSpec spec() const noexcept { return inputs()[0]; }
+    void open() noexcept { gate_.open(); }
+    void close() noexcept;
+    std::size_t available() const noexcept { return ring_.available(); }
+    std::size_t capacity() const noexcept { return ring_.capacity(); }
+    std::size_t read(OFBlock output) noexcept { return ring_.read(output); }
+    bool input_active() const noexcept { return input_active_.load(std::memory_order_acquire); }
+    std::uint64_t overflow() const noexcept { return overflow_.load(std::memory_order_relaxed); }
+
+  private:
+    FrameRing ring_;
+    GraphGate gate_;
+    std::atomic<bool> input_active_{false};
+    std::atomic<std::uint64_t> overflow_{0};
+};
+
+class NetRx final : public NodeT<0, 2>
+{
+  public:
+    static constexpr std::size_t slot_count = 8;
+
+    explicit NetRx(PortSpec spec) : NodeT({}, {spec, spec}) {}
+    const char *type_name() const noexcept override { return "NetRx"; }
+    void prepare(BlockPeriod period) override;
+    void process(const ProcessContext &context) noexcept override;
+    PortSpec spec() const noexcept { return outputs()[0]; }
+
+    PlaybackSlot &slot(std::size_t index) noexcept { return slots_[index]; }
+    std::size_t refill_frames() const noexcept { return refill_frames_; }
+    std::size_t packet_capacity() const noexcept { return slots_.front().capacity() - refill_frames_; }
+
+  private:
+    std::array<PlaybackSlot, slot_count> slots_;
+    Buffer scratch_;
+    std::size_t refill_frames_ = 0;
+};
+
+} // namespace aereborn
+
+#endif

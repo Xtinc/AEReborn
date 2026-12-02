@@ -256,18 +256,6 @@ class ActiveBackend : public Backend
     virtual RetCode on_write_silence(OBBlock scratch) noexcept;
 
   private:
-    struct ASRC
-    {
-        double filtered_error = 0;
-        double integral = 0;
-        std::atomic<double> correction{0.0};
-
-        double scale() const noexcept { return 1.0 + correction.load(std::memory_order_relaxed); }
-        void reset() noexcept;
-        void update(std::size_t queued_before, std::size_t queued_after, std::size_t target_frames,
-                    BandWidth logical_rate, std::size_t device_frames, BandWidth device_rate) noexcept;
-    };
-
     template <class Endpoint> void bind_endpoint(Endpoint &endpoint, View<const float> coefficients);
     std::chrono::milliseconds io_timeout() const noexcept;
     void wait_backpressure() noexcept;
@@ -289,7 +277,7 @@ class ActiveBackend : public Backend
     const bool async_;
     const bool fail_on_timeout_;
     std::vector<std::uint8_t> device_bytes_;
-    ASRC asrc_;
+    AsrcController asrc_;
     std::mutex wait_mutex_;
     std::condition_variable wait_cv_;
     bool has_input_ = false;

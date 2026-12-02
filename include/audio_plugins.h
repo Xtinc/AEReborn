@@ -10,6 +10,48 @@
 namespace aereborn
 {
 
+/// @brief IPv4 unicast destination for a network sender.
+struct NetDestination
+{
+    std::string ip;
+    std::uint16_t port = 0;
+    std::uint8_t recv_token = 0;
+};
+
+/// @brief Remote sender selector. An IPv4 value of zero matches any address.
+struct NetSourceId
+{
+    std::uint32_t session_ip = 0; ///< Header IPv4 in host byte order.
+    std::uint32_t gateway_ip = 0; ///< UDP peer IPv4 in host byte order.
+    std::uint8_t send_token = 0;  ///< Exact sender token.
+};
+
+/// @brief Bind the network service and return its UDP port. Zero requests a temporary port.
+/// @note Call before endpoint creation to set an explicit port or session IPv4. A later call
+///       with the same configuration returns the bound port. Changing it throws BUSY.
+std::uint16_t configure_network(AudioCenter &center, std::uint16_t listen_port,
+                                const std::string &session_ip = {});
+
+/// @brief Create a PCM sender with one mono or stereo F32P input.
+/// @throws Error RetCode::BUSY if the send token is in use in this center.
+NodeId create_onet(AudioCenter &center, std::uint8_t send_token,
+                   BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2);
+
+/// @brief Add a UDP destination identified by its IPv4 address, port, and receive token.
+void add_net_destination(AudioCenter &center, NodeId sender, const NetDestination &dest);
+
+/// @brief Remove the given destination. An empty IP removes all destinations.
+void remove_net_destination(AudioCenter &center, NodeId sender, const NetDestination &dest = {});
+
+/// @brief Create a PCM receiver with mono or stereo F32P outputs for normal (0) and high (1) priority.
+/// @note For ducking, connect output 1 to a mixer input marked high priority.
+/// @throws Error RetCode::BUSY if the receive token is in use in this center.
+NodeId create_inet(AudioCenter &center, std::uint8_t recv_token,
+                   BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2);
+
+/// @brief Add or remove a remote source mute rule. Any matching rule keeps a source muted.
+void set_muted(AudioCenter &center, NodeId receiver, const NetSourceId &source, bool muted);
+
 /// @brief Hardware endpoint options. RECOVERSOFT, RECOVERHARD, and HOTPLUG are mutually exclusive.
 enum class DevFlags : std::uint32_t
 {
@@ -333,11 +375,11 @@ void set_gain(AudioCenter &center, NodeId matrix, float gain);
 /// @param mixer_port Handle selecting the mixer input.
 /// @param muted True to mute the input.
 void set_muted(AudioCenter &center, NodeId mixer_port, bool muted);
-/// @brief Set a mixer's high-priority flag for the given input port.
+/// @brief Set high priority on a mixer input or a network sender.
 /// @param center Host that owns the graph.
-/// @param mixer_port Handle selecting the mixer input.
-/// @param high True to give the input high priority.
-void set_high_priority(AudioCenter &center, NodeId mixer_port, bool high);
+/// @param node_or_port Mixer input or network sender with port index zero.
+/// @param high True to give the input or outgoing audio high priority.
+void set_high_priority(AudioCenter &center, NodeId node_or_port, bool high);
 
 } // namespace aereborn
 

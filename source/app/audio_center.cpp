@@ -3,6 +3,7 @@
 #include "core/audio_message.h"
 #include "device_service.h"
 #include "diag_service.h"
+#include "net_service.h"
 #include "player_service.h"
 #include <exception>
 #include <functional>
@@ -39,12 +40,33 @@ AudioCenter::State::~State() noexcept
     diag_.reset();
     const auto shutdown = [this]() noexcept {
         devices_->shutdown();
+        if (net_)
+            net_->shutdown();
         graph_.reset();
+        net_.reset();
         player_.reset();
         devices_.reset();
         AUDIO_INFO_PRINT("audio center shutdown");
     };
     commands_.stop(std::cref(shutdown)); // stop() joins before the borrowed callable goes out of scope.
+}
+
+NetService &CenterAccess::net(AudioCenter &center)
+{
+    assert(center.state_->commands_.on_thread());
+    const auto &service = center.state_->net_;
+    return service ? *service : net(center, 0, {});
+}
+
+NetService &CenterAccess::net(AudioCenter &center, std::uint16_t port, const std::string &session_ip)
+{
+    assert(center.state_->commands_.on_thread());
+    auto &service = center.state_->net_;
+    if (service)
+        service->require_configuration(port, session_ip);
+    else
+        service = std::make_unique<NetService>(port, session_ip);
+    return *service;
 }
 
 AudioCenter::AudioCenter(BlockPeriod period) : state_(std::make_unique<State>(period))

@@ -13,6 +13,7 @@ namespace aereborn
 
 class DeviceService;
 class DiagService;
+class NetService;
 class PlayerService;
 
 struct AudioCenter::State
@@ -25,6 +26,7 @@ struct AudioCenter::State
     std::unique_ptr<DeviceService> devices_;
     std::unique_ptr<PlayerService> player_;
     std::unique_ptr<DiagService> diag_;
+    std::unique_ptr<NetService> net_;
 };
 
 /// @brief Give library plugins and tests access to AudioCenter's internal services.
@@ -57,6 +59,12 @@ struct CenterAccess
         assert(center.state_->commands_.on_thread());
         return *center.state_->player_;
     }
+
+    /// @brief Borrow the network service or start it with defaults on the control thread.
+    static NetService &net(AudioCenter &center);
+
+    /// @brief Configure and borrow the network service on the control thread.
+    static NetService &net(AudioCenter &center, std::uint16_t port, const std::string &session_ip);
 
     /// @brief Retain a caller-driven transfer binding from any application thread.
     static std::shared_ptr<NodeBinding> find_transfer_binding(AudioCenter &center, NodeId node) noexcept

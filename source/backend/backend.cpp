@@ -19,9 +19,6 @@ using Clock = std::chrono::steady_clock;
 using Milliseconds = std::chrono::milliseconds;
 using Microseconds = std::chrono::microseconds;
 
-constexpr double ppm_per_unit = 1000000.0;
-constexpr double max_asrc_correction = max_clock_drift_ppm / ppm_per_unit;
-
 bool is_identity_map(std::size_t channels, View<const float> coefficients) noexcept
 {
     for (std::size_t out_ch = 0; out_ch < channels; ++out_ch)
@@ -357,7 +354,7 @@ void ActiveBackend::set_exit_signal(void (*signal)(void *), void *context) noexc
 
 float ActiveBackend::drift_ppm() const noexcept
 {
-    return static_cast<float>(asrc_.correction.load(std::memory_order_relaxed) * ppm_per_unit);
+    return static_cast<float>(asrc_.drift_ppm());
 }
 
 Milliseconds ActiveBackend::io_timeout() const noexcept
@@ -503,34 +500,6 @@ void ActiveBackend::wait_backpressure() noexcept
     const auto wait = std::max(Microseconds(200), std::min(Microseconds(2000), endpoint_period() / 2));
     std::unique_lock<std::mutex> lock(wait_mutex_);
     wait_cv_.wait_for(lock, wait, [this] { return worker_state_.load(std::memory_order_acquire) != State::Running; });
-}
-
-void ActiveBackend::ASRC::reset() noexcept
-{
-    filtered_error = 0;
-    integral = 0;
-    correction.store(0.0, std::memory_order_relaxed);
-}
-
-void ActiveBackend::ASRC::update(std::size_t queued_before, std::size_t queued_after, std::size_t target_frames,
-                           BandWidth logical_rate, std::size_t device_frames, BandWidth device_rate) noexcept
-{
-    constexpr double filter_seconds = 0.25;
-    constexpr double proportional_gain = 0.5;
-    constexpr double integral_gain = 0.06;
-
-    const auto batch_seconds = static_cast<double>(device_frames) / static_cast<std::uint32_t>(device_rate);
-    const auto fill_frames = (static_cast<double>(queued_before) + static_cast<double>(queued_after)) * 0.5;
-    const auto error_seconds =
-        (fill_frames - static_cast<double>(target_frames)) / static_cast<std::uint32_t>(logical_rate);
-    filtered_error += -std::expm1(-batch_seconds / filter_seconds) * (error_seconds - filtered_error);
-    const auto proportional = proportional_gain * filtered_error;
-    const auto next_integral = integral + integral_gain * filtered_error * batch_seconds;
-    const auto requested_correction = proportional + next_integral;
-    if (std::abs(requested_correction) <= max_asrc_correction || requested_correction * filtered_error < 0)
-        integral = next_integral;
-    const auto bounded = std::max(-max_asrc_correction, std::min(max_asrc_correction, proportional + integral));
-    correction.store(bounded, std::memory_order_relaxed);
 }
 
 OBBlock ActiveBackend::device_block(std::size_t frames) noexcept

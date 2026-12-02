@@ -2,6 +2,7 @@
 #define AEREBORN_CORE_SINC_RESAMPLER_H
 
 #include "audio_primitives.h"
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -10,6 +11,32 @@ namespace aereborn
 {
 
 constexpr std::uint64_t max_clock_drift_ppm = 2000;
+
+constexpr double ppm_per_unit = 1000000.0;
+constexpr double max_asrc_correction = max_clock_drift_ppm / ppm_per_unit;
+
+/// @brief Adjust a resampler's input step based on the mean fill of a queue.
+/// @note Updates and resets belong to one worker. The published correction can be read concurrently.
+class AsrcController
+{
+  public:
+    double scale() const noexcept { return 1.0 + correction.load(std::memory_order_relaxed); }
+    double drift_ppm() const noexcept { return correction.load(std::memory_order_relaxed) * ppm_per_unit; }
+    void reset() noexcept;
+    /// @brief Forget a queue transient and retain the accumulated drift estimate.
+    void reset_filter() noexcept
+    {
+        filtered_error = 0.0;
+        correction.store(integral, std::memory_order_relaxed);
+    }
+    void update(std::size_t queued_before, std::size_t queued_after, std::size_t target_frames,
+                BandWidth logical_rate, std::size_t device_frames, BandWidth device_rate) noexcept;
+
+  private:
+    double filtered_error = 0.0;
+    double integral = 0.0;
+    std::atomic<double> correction{0.0};
+};
 
 /// @brief Decode interleaved PCM frames into planar F32P samples.
 /// @pre is_interleaved_pcm(input.spec().format), matching channels and frames, non-overlapping buffers.
