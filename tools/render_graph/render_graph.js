@@ -80,7 +80,7 @@ function nodeStatus(node) {
     if (node.queue) {
         if (!node.queue.online)
             return ['OFFLINE', 'off'];
-        return node.queue.steady ? ['ONLINE', 'on'] : ['PREFILL', 'warn'];
+        return node.queue.steady === false ? ['PREFILL', 'warn'] : ['ONLINE', 'on'];
     }
     if (node.gain === 0)
         return ['MUTE', 'off'];
@@ -120,9 +120,16 @@ function backendDetails(backend, showRunning = false) {
         error && `Error ${error}`, message, failure].filter(Boolean);
 }
 
+function outputLabel(node, port) {
+    return `Out ${port}${node.type === 'NetRx' ? (port === 0 ? ' [Normal]' : ' [High]') : ''}`;
+}
+
 function makeCard(node, backend, incoming, outgoing, styles, running, position) {
     const type = backend?.type || node.type;
-    const title = node.name && node.name !== node.type && node.name !== type ? `${type} (${node.name})` : type;
+    let title = node.name && node.name !== node.type && node.name !== type ? `${type} (${node.name})` : type;
+    const token = node.type === 'NetTx' ? node.net_tx?.send_token : node.net_rx?.recv_token;
+    if (Number.isInteger(token))
+        title += ` [token ${token}]`;
     const status = nodeStatus(node);
     const details = nodeDetails(node);
     if (details.length && node.type !== 'Convert' && node.type !== 'Matrix')
@@ -140,7 +147,7 @@ function makeCard(node, backend, incoming, outgoing, styles, running, position) 
     const slots = slotPorts.map((_, i) => {
         if (output) {
             const linked = outgoing.some(edge => edge.from[1] === i && edge.in_plan);
-            return {label: `Out ${i}${linked ? '' : ' [Empty]'}`, tone: linked ? '' : 'off-text'};
+            return {label: outputLabel(node, i) + (linked ? '' : ' [Empty]'), tone: linked ? '' : 'off-text'};
         }
         const {high, muted, suppressed} = node.slots?.[i] ?? {};
         const linked = incoming.get(i)?.in_plan;
@@ -205,15 +212,20 @@ function nodeTitle(node, title, queue) {
     node.slots?.forEach((slot, i) => lines.push(`Slot ${i}: high=${!!slot.high}, muted=${!!slot.muted}, suppressed=${!!slot.suppressed}`));
     if (node.gain !== undefined)
         lines.push(`Gain: ${node.gain}`);
-    if (node.queue)
-        lines.push(`Bound: ${node.queue.bound}, online: ${node.queue.online}, steady: ${node.queue.steady}`,
-            ...queue, `Target: ${Math.floor(node.queue.capacity / 2)} frames`);
+    if (node.queue) {
+        const {bound, online, steady, capacity} = node.queue;
+        const hasTarget = typeof steady === 'boolean';
+        const binding = typeof bound === 'boolean' ? `Bound: ${bound}, online: ` : 'Online: ';
+        lines.push(`${binding}${online}${hasTarget ? `, steady: ${steady}` : ''}`, ...queue);
+        if (hasTarget)
+            lines.push(`Target: ${Math.floor(capacity / 2)} frames`);
+    }
     return lines.join('\n');
 }
 
 function drawPort(node, side, port, x, y, width, count, caption = '') {
     const input = side === 'input';
-    const label = `${input ? 'In' : 'Out'} ${port}`;
+    const label = input ? `In ${port}` : outputLabel(node, port);
     const spec = (input ? node.inputs : node.outputs)[port];
     const height = Math.max(portMarkHeight, width);
     const title = `${label}: ${specText(spec)}\n${count} ${count === 1 ? 'connection' : 'connections'}`;
@@ -276,7 +288,8 @@ function drawCard(card, position) {
         <g clip-path="url(#${clip})">
             ${fraction > 0 ? `<rect y="${value(waterY)}" width="${width}" height="${value(height - waterY)}"
                 fill="${warning ? '#FDE68A' : '#99F6E4'}" fill-opacity="0.58"/>` : ''}
-            ${endpoint.capacity ? `<path d="M${lineStart(targetY)} ${targetY} H${width}" class="target"/>` : ''}
+            ${endpoint.capacity && typeof endpoint.steady === 'boolean'
+                ? `<path d="M${lineStart(targetY)} ${targetY} H${width}" class="target"/>` : ''}
             ${fraction > 0 ? `<path d="M${lineStart(waterY)} ${value(Math.max(0.5, waterY))} H${width}"
                 class="water-line" stroke="${border}"/>` : ''}
         </g>` : '';
@@ -444,7 +457,10 @@ function detachedSection(backends, width, y) {
 async function render(snapshot) {
     if (snapshot.version !== 1)
         throw new Error(`Unsupported diagnostic JSON version ${snapshot.version}`);
-    const {engine, nodes, connections, backends, positions: anchors} = snapshot;
+    const {engine, connections, backends, positions: anchors} = snapshot;
+    const nodes = snapshot.nodes.map(node => node.type === 'NetTx' && node.queue && node.queue.online === undefined
+        ? {...node, queue: {...node.queue, online: engine.state === 'Running' && node.in_plan}}
+        : node);
     const nodeById = new Map(nodes.map(node => [node.id, node]));
     const backendByNode = new Map();
     const detached = [];

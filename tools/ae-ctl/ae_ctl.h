@@ -22,7 +22,7 @@ class AeCtl
     int run(std::uint16_t initial_port = 0);
 
   private:
-    enum class Command { Unknown, Connect, Disconnect, Help, Quit, Dump, Summary, Status, Nodes, Node, Backends, Graph };
+    enum class Command { Unknown, Connect, Disconnect, Help, Quit, Dump, Summary, Status, Net, Nodes, Node, Backends, Graph };
 
     bool dispatch(const std::string &line);
     bool fetch(std::string &raw);

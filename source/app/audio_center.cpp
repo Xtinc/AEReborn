@@ -55,10 +55,12 @@ NetService &CenterAccess::net(AudioCenter &center)
 {
     assert(center.state_->commands_.on_thread());
     const auto &service = center.state_->net_;
-    return service ? *service : net(center, 0, {});
+    if (!service)
+        throw Error(RetCode::ESTATE);
+    return *service;
 }
 
-NetService &CenterAccess::net(AudioCenter &center, std::uint16_t port, const std::string &session_ip)
+void CenterAccess::configure_net(AudioCenter &center, std::uint16_t port, const std::string &session_ip)
 {
     assert(center.state_->commands_.on_thread());
     auto &service = center.state_->net_;
@@ -66,7 +68,6 @@ NetService &CenterAccess::net(AudioCenter &center, std::uint16_t port, const std
         service->require_configuration(port, session_ip);
     else
         service = std::make_unique<NetService>(port, session_ip);
-    return *service;
 }
 
 AudioCenter::AudioCenter(BlockPeriod period) : state_(std::make_unique<State>(period))

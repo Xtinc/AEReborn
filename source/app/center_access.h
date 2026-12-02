@@ -60,11 +60,11 @@ struct CenterAccess
         return *center.state_->player_;
     }
 
-    /// @brief Borrow the network service or start it with defaults on the control thread.
+    /// @brief Borrow the configured network service on the control thread, or throw ESTATE.
     static NetService &net(AudioCenter &center);
 
-    /// @brief Configure and borrow the network service on the control thread.
-    static NetService &net(AudioCenter &center, std::uint16_t port, const std::string &session_ip);
+    /// @brief Configure the network service on the control thread.
+    static void configure_net(AudioCenter &center, std::uint16_t port, const std::string &session_ip);
 
     /// @brief Retain a caller-driven transfer binding from any application thread.
     static std::shared_ptr<NodeBinding> find_transfer_binding(AudioCenter &center, NodeId node) noexcept

@@ -96,6 +96,23 @@ test('Player rows show only voices with a file name and keep their slot indices'
     assert.deepEqual(await voiceRows(player), []);
 });
 
+test('network cards show tokens and distinguish the receive outputs', async () => {
+    const spec = {rate: 48000, channels: 2, format: 'F32P'};
+    const tx = {id: 2, type: 'NetTx', in_plan: true, inputs: [spec], outputs: [],
+        queue: {capacity: 1920, frames: 240}, net_tx: {send_token: 255}};
+    const rx = {id: 3, type: 'NetRx', in_plan: true, inputs: [], outputs: [spec, spec], net_rx: {recv_token: 0}};
+    const svg = await render({version: 1, engine: reference.engine, nodes: [tx, rx], backends: [],
+        connections: [{id: 1, from: [3, 1], to: [2, 0], in_plan: true}]});
+    assert.match(svg, />NetTx \[token 255\]<\/text>/);
+    assert.match(svg, />NetRx \[token 0\]<\/text>/);
+    assert.match(svg, />#2 \[48k\/2ch\/F32P\]<\/text>/);
+    assert.match(svg, />Out 0 \[Normal\] \[Empty\]<\/text>/);
+    assert.match(svg, />Out 1 \[High\]<\/text>/);
+    assert.match(svg, /id="output-3-1">\s*<title>Out 1 \[High\]:/);
+    assert.match(svg, />ONLINE<\/text>/);
+    assert.doesNotMatch(svg, /PREFILL|steady:|Bound: undefined|class="target"/);
+});
+
 test('parallel ribbons share an output span and preserve distinct mixer input slots', async () => {
     const stereo = {channels: 2};
     const nodes = [

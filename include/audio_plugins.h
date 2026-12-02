@@ -26,13 +26,16 @@ struct NetSourceId
     std::uint8_t send_token = 0;  ///< Exact sender token.
 };
 
-/// @brief Bind the network service and return its UDP port. Zero requests a temporary port.
-/// @note Call before endpoint creation to set an explicit port or session IPv4. A later call
-///       with the same configuration returns the bound port. Changing it throws BUSY.
-std::uint16_t configure_network(AudioCenter &center, std::uint16_t listen_port,
-                                const std::string &session_ip = {});
+/// @brief Bind the network service to a UDP port and set its unicast IPv4 session address.
+/// @param session_ip IPv4 address written to outgoing packet headers.
+/// @note Repeating the same configuration has no effect.
+/// @throws Error RetCode::EPARAM for port zero or an invalid, unspecified, multicast, or broadcast IPv4.
+/// @throws Error RetCode::IOFAILED if the UDP port cannot be bound.
+/// @throws Error RetCode::BUSY if already configured with a different port or session address.
+void configure_network(AudioCenter &center, std::uint16_t listen_port, const std::string &session_ip);
 
 /// @brief Create a PCM sender with one mono or stereo F32P input.
+/// @throws Error RetCode::ESTATE if the network service has yet to be configured.
 /// @throws Error RetCode::BUSY if the send token is in use in this center.
 NodeId create_onet(AudioCenter &center, std::uint8_t send_token,
                    BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2);
@@ -45,6 +48,7 @@ void remove_net_destination(AudioCenter &center, NodeId sender, const NetDestina
 
 /// @brief Create a PCM receiver with mono or stereo F32P outputs for normal (0) and high (1) priority.
 /// @note For ducking, connect output 1 to a mixer input marked high priority.
+/// @throws Error RetCode::ESTATE if the network service has yet to be configured.
 /// @throws Error RetCode::BUSY if the receive token is in use in this center.
 NodeId create_inet(AudioCenter &center, std::uint8_t recv_token,
                    BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2);

@@ -85,6 +85,7 @@ void AeCtl::render(Command command, const std::string &filter, std::uint64_t id)
         {
         case Command::Summary:  view.render_summary(out_); break;
         case Command::Status:   view.render_status(out_); break;
+        case Command::Net:      view.render_net(out_); break;
         case Command::Nodes:    view.render_nodes(out_, filter); break;
         case Command::Backends: view.render_backends(out_); break;
         case Command::Graph:    view.render_graph(out_); break;
@@ -124,7 +125,8 @@ void AeCtl::help() const
 {
     out_ << "connect (c) <port>     Connect to a local diagnostics port\n"
             "disconnect (dc)        Disconnect\n"
-            "status (st)            Show engine health and active voices\n"
+            "status (st)            Show engine health, active voices, and network summary\n"
+            "net (nt)               Show network audio and receive buffers\n"
             "nodes (ls) [type]      List nodes, optionally filtered by type\n"
             "node (n) <id>          Inspect one node\n"
             "backends (b)           List bound and detached backends\n"
@@ -148,6 +150,7 @@ bool AeCtl::dispatch(const std::string &line)
         {"quit", Command::Quit}, {"q", Command::Quit}, {"exit", Command::Quit},
         {"dump", Command::Dump},
         {"status", Command::Status}, {"st", Command::Status},
+        {"net", Command::Net}, {"nt", Command::Net},
         {"nodes", Command::Nodes}, {"ls", Command::Nodes},
         {"node", Command::Node}, {"n", Command::Node},
         {"backends", Command::Backends}, {"b", Command::Backends},

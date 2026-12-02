@@ -11,6 +11,7 @@
 #include <mstcpip.h>
 #endif
 
+#include <algorithm>
 #include <cmath>
 #include <condition_variable>
 #include <exception>
@@ -30,14 +31,17 @@ asio::ip::address_v4 parse_address(const std::string &ip)
 {
     asio::error_code error;
     const auto address = asio::ip::make_address_v4(ip, error);
-    if (error || address.is_multicast() || address == asio::ip::address_v4::broadcast())
+    if (error || ip.find('\0') != std::string::npos || address.is_unspecified() || address.is_multicast() ||
+        address == asio::ip::address_v4::broadcast())
         throw Error(RetCode::EPARAM);
     return address;
 }
 
-std::uint32_t session_address(const std::string &ip)
+std::uint16_t checked_port(std::uint16_t port)
 {
-    return ip.empty() ? 0 : parse_address(ip).to_uint();
+    if (!port)
+        throw Error(RetCode::EPARAM);
+    return port;
 }
 
 std::size_t frames_for_ms(double ms, BandWidth rate) noexcept
@@ -64,7 +68,8 @@ struct SourceSnapshot
     BandWidth rate;
     std::size_t channels;
     double target;
-    double buffered;
+    double jitter_buffer;
+    double playout_buffer;
     double drift;
     double jitter;
     double peak;
@@ -110,15 +115,13 @@ class Session
 
     void configure_format(const Packet &packet);
     void reset_playout(TimePoint now) noexcept;
-    void restart_sequence(std::uint32_t sequence, TimePoint now) noexcept;
     void trim(TimePoint now) noexcept;
     std::size_t write_pcm(const Packet &packet) noexcept;
     void write_fade() noexcept;
     std::size_t resample(IFBlock input) noexcept;
-    double buffered_ms() const noexcept
-    {
-        return frames_ms(jitter_.buffered_frames(), rate_) + frames_ms(slot_.available(), output_.bandwidth);
-    }
+    double jitter_buffer_ms() const noexcept { return frames_ms(jitter_.buffered_frames(), rate_); }
+    double playout_buffer_ms() const noexcept { return frames_ms(slot_.available(), output_.bandwidth); }
+    double buffered_ms() const noexcept { return jitter_buffer_ms() + playout_buffer_ms(); }
     double packet_ms() const noexcept { return frames_ms(packet_frames_, rate_); }
     double target_ms() const noexcept { return timing_.target_ms(packet_ms(), engine_ms_); }
     std::size_t priming_frames(double target) const noexcept
@@ -165,13 +168,6 @@ void Session::reset_playout(TimePoint now) noexcept
     missing_since_ = {};
     phase_ = Phase::Priming;
     priming_deadline_ = now + as_duration(std::max(target_ms(), engine_ms_));
-}
-
-void Session::restart_sequence(std::uint32_t sequence, TimePoint now) noexcept
-{
-    reset_playout(now);
-    jitter_.reset(sequence);
-    timing_.break_timing();
 }
 
 void Session::configure_format(const Packet &packet)
@@ -236,10 +232,11 @@ bool Session::receive(const Packet &packet, TimePoint now)
         }
     }
 
+    const bool reordered = !restart && earlier(sequence, highest_sequence_);
     if (packet.header.rate != rate_ || packet.header.channels != channels_)
     {
         // A reordered packet in the previous format must not roll back a live format change.
-        if (!restart && earlier(sequence, highest_sequence_))
+        if (reordered)
         {
             ++stats_.late;
             return false;
@@ -247,7 +244,7 @@ bool Session::receive(const Packet &packet, TimePoint now)
         configure_format(packet);
         restart = true;
     }
-    if (!restart && earlier(sequence, highest_sequence_))
+    if (reordered)
         ++stats_.reordered;
     else
     {
@@ -255,7 +252,11 @@ bool Session::receive(const Packet &packet, TimePoint now)
         packet_frames_ = packet.frames;
     }
     if (restart)
-        restart_sequence(sequence, now);
+    {
+        reset_playout(now);
+        jitter_.reset(sequence);
+        timing_.break_timing();
+    }
     jitter_.push(packet);
 
     last_arrival_ = now;
@@ -291,7 +292,7 @@ void Session::trim(TimePoint now) noexcept
     const auto keep = std::max({packet_ms(), target_ms(), engine_ms_});
     reset_playout(now);
     asrc_.reset_filter();
-    while (buffered_ms() > keep)
+    while (jitter_buffer_ms() > keep)
     {
         jitter_.skip_gap();
         jitter_.advance();
@@ -383,42 +384,41 @@ void Session::pump(TimePoint now) noexcept
         if (next == JitterBuffer::Next::Packet)
         {
             const auto before = buffered_ms();
-            const auto recovering = missing_since_ != TimePoint{};
             const auto produced = write_pcm(packet);
             jitter_.advance();
-            // Bound the deadline by the playout queue. Its reader advances in graph blocks
-            // and the resampled packet duration can differ from the sender's nominal duration.
             const auto fill = frames_ms(slot_.available(), output_.bandwidth);
-            const auto earliest = now + as_duration(std::max(0.0, fill - engine_ms_));
             const auto latest = now + as_duration(fill);
-            next_playout_ += as_duration(frames_ms(produced, output_.bandwidth));
-            next_playout_ = std::max(earliest, std::min(latest, next_playout_));
-            if (recovering)
+            if (missing_since_ != TimePoint{})
             {
                 missing_since_ = {};
                 next_playout_ = latest;
             }
-            else if (slot_.status().online)
+            else
             {
-                asrc_.update(frames_for_ms(before, output_.bandwidth),
-                             frames_for_ms(buffered_ms(), output_.bandwidth),
-                             frames_for_ms(target_ms(), output_.bandwidth),
-                             output_.bandwidth, packet.frames, rate_);
+                // The queue reader advances in graph blocks. Bound the deadline by its fill.
+                const auto earliest = now + as_duration(std::max(0.0, fill - engine_ms_));
+                const auto deadline = next_playout_ + as_duration(frames_ms(produced, output_.bandwidth));
+                next_playout_ = std::max(earliest, std::min(latest, deadline));
+                if (slot_.status().online)
+                    asrc_.update(frames_for_ms(before, output_.bandwidth),
+                                 frames_for_ms(buffered_ms(), output_.bandwidth),
+                                 frames_for_ms(target_ms(), output_.bandwidth),
+                                 output_.bandwidth, packet.frames, rate_);
             }
             continue;
         }
         if (now < next_playout_ || slot_.available() >= block_frames_)
             break;
-        if (missing_since_ != TimePoint{} && now - missing_since_ >= rebuffer_delay)
-        {
-            reset_playout(now);
-            stats_.lost += jitter_.skip_gap();
-            return;
-        }
         if (missing_since_ == TimePoint{})
         {
             missing_since_ = now;
             write_fade();
+        }
+        else if (now - missing_since_ >= rebuffer_delay)
+        {
+            reset_playout(now);
+            stats_.lost += jitter_.skip_gap();
+            return;
         }
         // A silent sender does not advance its sequence. Count loss only after a newer
         // packet confirms a gap. An empty buffer still gets one short fade and can re-prime.
@@ -438,7 +438,7 @@ SourceSnapshot Session::snapshot() const noexcept
 {
     constexpr const char *names[] = {"priming", "playing", "standby"};
     return {id, names[static_cast<unsigned>(phase_)], high_, muted_, rate_, channels_, target_ms(),
-            buffered_ms(), asrc_.drift_ppm(), timing_.jitter_ms(), timing_.peak_ms(), stats_};
+            jitter_buffer_ms(), playout_buffer_ms(), asrc_.drift_ppm(), timing_.jitter_ms(), timing_.peak_ms(), stats_};
 }
 
 struct Target
@@ -453,10 +453,7 @@ struct Target
 
 Target destination_target(const NetDestination &destination)
 {
-    const auto address = parse_address(destination.ip);
-    if (!destination.port || address.is_unspecified())
-        throw Error(RetCode::EPARAM);
-    return {udp::endpoint(address, destination.port), destination.recv_token};
+    return {udp::endpoint(parse_address(destination.ip), checked_port(destination.port)), destination.recv_token};
 }
 
 bool source_matches(const NetSourceId &selector, const SourceUUID &source) noexcept
@@ -600,10 +597,9 @@ class NetService::TxBinding final : public EndpointBinding<TxBinding, NetTx>
 {
   public:
     TxBinding(NetService &service, std::uint8_t token, PortSpec spec, BlockPeriod period)
-        : EndpointBinding(service, service.senders_[token], token), spec_(spec), period_(packet_period(spec, period)),
-          packet_frames_(max_block_frames(spec.bandwidth, period_))
+        : EndpointBinding(service, service.senders_[token], token), spec_(spec), period_(packet_period(spec, period))
     {
-        samples_.resize(spec.channels, packet_frames_);
+        samples_.resize(spec.channels, max_block_frames(spec.bandwidth, period_));
     }
 
     void on_started() noexcept override
@@ -640,8 +636,8 @@ class NetService::TxBinding final : public EndpointBinding<TxBinding, NetTx>
                     throw Error(RetCode::ECONN);
                 destinations_.erase(entry);
             }
-            if (next_poll_ != TimePoint::max() && destinations_.empty())
-                disable();
+            if (destinations_.empty())
+                close_endpoint();
         }, true);
     }
     void set_high(bool high) { service_.sync([&] { high_ = high; }); }
@@ -656,20 +652,17 @@ class NetService::TxBinding final : public EndpointBinding<TxBinding, NetTx>
         endpoint_->open();
         next_poll_ = Clock::now();
     }
-    void disable() noexcept
-    {
-        endpoint_->close();
-        next_poll_ = TimePoint::max();
-    }
     void close_endpoint() noexcept override
     {
         if (next_poll_ != TimePoint::max())
-            disable();
+        {
+            endpoint_->close();
+            next_poll_ = TimePoint::max();
+        }
     }
 
     const PortSpec spec_;
     const BlockPeriod period_;
-    const std::size_t packet_frames_;
     Buffer samples_;
     std::array<std::uint8_t, send_datagram_size> bytes_;
     std::vector<Target> destinations_;
@@ -722,14 +715,12 @@ void NetService::TxBinding::poll(TimePoint now) noexcept
 
 void NetService::TxBinding::inspect(DiagWriter &out) const
 {
-    bool online = false;
     bool high = false;
     std::size_t queued = 0;
     std::uint64_t sent = 0;
     std::uint64_t errors = 0;
     std::vector<Target> destinations;
     service_.sync([&] {
-        online = online_;
         high = high_;
         queued = endpoint_->available();
         sent = packets_sent_;
@@ -737,8 +728,6 @@ void NetService::TxBinding::inspect(DiagWriter &out) const
         destinations = destinations_;
     });
     out.begin_object("queue");
-    out.field_bool("bound", true);
-    out.field_bool("online", online);
     out.field_uint("capacity", endpoint_->capacity());
     out.field_uint("frames", queued);
     out.field_uint("overflow", endpoint_->overflow());
@@ -746,7 +735,8 @@ void NetService::TxBinding::inspect(DiagWriter &out) const
     out.begin_object("net_tx");
     out.field_uint("send_token", token_);
     out.field_bool("high_priority", high);
-    out.field_uint("packet_frames", packet_frames_);
+    out.field_uint("listen_port", service_.listen_port_);
+    out.field_uint("session_ip", service_.session_ip_);
     out.field_uint("packet_period_ms", static_cast<std::uint32_t>(period_));
     out.field_uint("packets_sent", sent);
     out.field_uint("send_errors", errors);
@@ -890,6 +880,7 @@ void NetService::RxBinding::set_muted(NetSourceId source, bool muted)
 void NetService::RxBinding::inspect(DiagWriter &out) const
 {
     std::array<SourceSnapshot, NetRx::slot_count> sources{};
+    std::vector<NetSourceId> mute_rules;
     std::size_t count = 0;
     std::uint64_t unsupported = 0;
     std::uint64_t invalid = 0;
@@ -900,6 +891,7 @@ void NetService::RxBinding::inspect(DiagWriter &out) const
         invalid = invalid_;
         dropped_sources = source_drops_;
         errors = service_.receive_errors_;
+        mute_rules = mute_rules_;
         for (const auto &session : sessions_)
             if (session)
                 sources[count++] = session->snapshot();
@@ -911,6 +903,16 @@ void NetService::RxBinding::inspect(DiagWriter &out) const
     out.field_uint("dropped_invalid_packets", invalid);
     out.field_uint("dropped_sources", dropped_sources);
     out.field_uint("receive_errors", errors);
+    out.begin_array("mute_rules");
+    for (const auto &rule : mute_rules)
+    {
+        out.begin_object();
+        out.field_uint("session_ip", rule.session_ip);
+        out.field_uint("gateway_ip", rule.gateway_ip);
+        out.field_uint("send_token", rule.send_token);
+        out.end_object();
+    }
+    out.end_array();
     out.begin_array("sources");
     for (std::size_t i = 0; i < count; ++i)
     {
@@ -925,10 +927,10 @@ void NetService::RxBinding::inspect(DiagWriter &out) const
         out.field_uint("rate", static_cast<std::uint32_t>(source.rate));
         out.field_uint("channels", source.channels);
         out.field_double("target_ms", source.target);
-        out.field_double("buffered_ms", source.buffered);
+        out.field_double("buffered_ms", source.jitter_buffer + source.playout_buffer);
+        out.field_double("jitter_buffer_ms", source.jitter_buffer);
+        out.field_double("playout_buffer_ms", source.playout_buffer);
         out.field_double("drift_ppm", source.drift);
-        const auto total = source.stats.received + source.stats.lost;
-        out.field_double("loss_pct", total ? 100.0 * source.stats.lost / total : 0.0);
         out.field_double("jitter_avg_ms", source.jitter);
         out.field_double("jitter_max_ms", source.peak);
         out.field_uint("rx_packets", source.stats.received);
@@ -944,15 +946,14 @@ void NetService::RxBinding::inspect(DiagWriter &out) const
 }
 
 NetService::NetService(std::uint16_t port, const std::string &session_ip)
-    : requested_port_(port), session_ip_(session_address(session_ip))
+    : listen_port_(checked_port(port)), session_ip_(parse_address(session_ip).to_uint())
 {
     try
     {
         socket_.open(udp::v4());
         // Keep one owner per unicast port so a second AudioCenter cannot steal datagrams.
-        socket_.bind(udp::endpoint(udp::v4(), port));
+        socket_.bind(udp::endpoint(udp::v4(), listen_port_));
         socket_.non_blocking(true);
-        listen_port_ = socket_.local_endpoint().port();
     }
     catch (const asio::system_error &error)
     {
@@ -973,6 +974,7 @@ NetService::NetService(std::uint16_t port, const std::string &session_ip)
         {
             try
             {
+                // A failed receive handler leaves the socket ready to rearm here.
                 if (!receive_pending_)
                     start_receive();
                 schedule();
@@ -1016,7 +1018,7 @@ void NetService::start_receive()
     receive_pending_ = true;
 }
 
-bool NetService::route_datagram(std::size_t size) noexcept
+bool NetService::route_datagram(std::size_t size)
 {
     if (size <= recv_token_offset)
         return false;
@@ -1024,15 +1026,7 @@ bool NetService::route_datagram(std::size_t size) noexcept
     if (!binding || !binding->online())
         return false;
 
-    try
-    {
-        return binding->receive_datagram({rx_buffer_.data(), size}, peer_.address().to_v4().to_uint(), Clock::now());
-    }
-    catch (const std::bad_alloc &)
-    {
-        ++receive_errors_;
-        return false;
-    }
+    return binding->receive_datagram({rx_buffer_.data(), size}, peer_.address().to_v4().to_uint(), Clock::now());
 }
 
 void NetService::schedule()
@@ -1084,8 +1078,9 @@ void NetService::poll_endpoints(TimePoint now) noexcept
 
 void NetService::require_configuration(std::uint16_t port, const std::string &session_ip) const
 {
-    const auto ip = session_address(session_ip);
-    if ((port != requested_port_ && port != listen_port_) || ip != session_ip_)
+    const auto valid_port = checked_port(port);
+    const auto ip = parse_address(session_ip).to_uint();
+    if (valid_port != listen_port_ || ip != session_ip_)
         throw Error(RetCode::BUSY);
 }
 

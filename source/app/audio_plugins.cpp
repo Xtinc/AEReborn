@@ -292,11 +292,9 @@ void set_high_priority(AudioCenter &center, NodeId node_or_port, bool high)
     });
 }
 
-std::uint16_t configure_network(AudioCenter &center, std::uint16_t listen_port, const std::string &session_ip)
+void configure_network(AudioCenter &center, std::uint16_t listen_port, const std::string &session_ip)
 {
-    return CenterAccess::sync(center, [&] {
-        return CenterAccess::net(center, listen_port, session_ip).listen_port();
-    });
+    CenterAccess::sync(center, [&] { CenterAccess::configure_net(center, listen_port, session_ip); });
 }
 
 NodeId create_onet(AudioCenter &center, std::uint8_t send_token, BandWidth bandwidth, std::size_t channels)

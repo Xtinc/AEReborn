@@ -26,6 +26,7 @@ class DiagView
 
     void render_summary(std::ostream &out) const;
     void render_status(std::ostream &out) const;
+    void render_net(std::ostream &out) const;
     void render_nodes(std::ostream &out, const std::string &type_filter = {}) const;
     bool render_node(std::ostream &out, std::uint64_t node_id) const;
     void render_backends(std::ostream &out) const;
@@ -41,6 +42,7 @@ class DiagView
     std::string endpoint(const Json &address) const;
     void render_ports(std::ostream &out, const Json &value, const PortRoutes &routes, bool input) const;
     void render_player(std::ostream &out, std::uint64_t id, const Json &value, bool detailed) const;
+    void render_net_node(std::ostream &out, const Json &tx, const Json &rx, const Json &queue) const;
 
     const Json doc_;
     std::map<std::uint64_t, const Json *> nodes_;

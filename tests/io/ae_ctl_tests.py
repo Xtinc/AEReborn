@@ -196,6 +196,7 @@ def views():
         node(1, "Capture", [], [spec], paused=True, in_plan=False,
              queue=dict(capacity=1920, frames=960, underrun=480),
              device_status=dict(state="waiting", error="DEVLOST", device="Mic\x1b\u4f60")),
+        node(2, "NetRx", [], [spec, spec], net_rx=dict(recv_token=0, listen_port=12345, sources=[])),
         node(3, "Mixer", [spec] * 3, [spec],
              slots=[slot(suppressed=True), slot(high=True), slot(muted=True)]),
         node(4, "Matrix", [spec], [spec], gain=0.5),
@@ -205,19 +206,22 @@ def views():
                                                                   gain=0.8)] + [idle_voice] * 8)),
         node(6, "Playback", [spec], [], queue=dict(capacity=1920, frames=None, overflow=256)),
         node(7, "Playback", [spec], [], paused=True, in_plan=False),
+        node(8, "NetTx", [spec], [], net_tx=dict(send_token=255, packet_period_ms=5),
+             queue=dict(capacity=1920, frames=240)),
         node(10, "Convert", [spec], [convert], in_plan=False),
     ]
-    doc["plan_order"] = [5, 3, 4, 9, 6]
+    doc["plan_order"] = [5, 3, 4, 9, 6, 2, 8]
     doc["connections"] = [route(1, [1, 0], [3, 0], False), route(2, [5, 1], [3, 1]), route(3, [5, 0], [3, 2]),
-                          route(4, [3, 0], [4, 0]), route(5, [4, 0], [6, 0]), route(6, [3, 0], [7, 0], False)]
+                          route(4, [3, 0], [4, 0]), route(5, [4, 0], [6, 0]), route(6, [3, 0], [7, 0], False),
+                          route(7, [2, 1], [8, 0])]
     doc["backends"] = [dict(node=6, type="WasapiPlayback", state="Running", active=True,
                             **{"async": True}, device=spec, max_frames=480, fir=True, channel_map=True,
                             drift_ppm=-8.1, error="IOFAILED", operation="GetBuffer", hresult=0xABCD),
                        dict(node=None, type="WavCapture", state="Stopped", active=True, device=spec,
                             max_frames=441, fir=True, file="intro.wav", error="EOS")]
     raw = json.dumps(doc, ensure_ascii=False).encode("utf-8") + b"\n"
-    commands = b"st\nls\nn 3\nn 5\nn 6\nb\ng\nexit\n"
-    out, err = run_peer([frame(raw)] * 8, commands)
+    commands = b"st\nls\nn 3\nn 5\nn 6\nn 2\nn 8\nb\ng\nexit\n"
+    out, err = run_peer([frame(raw)] * 10, commands)
     assert not err, err
     out.decode("ascii")
     assert b"\x1b" not in out
@@ -231,6 +235,10 @@ def views():
                    b"from PAUSE*", b"to PAUSED"):
         assert marker in out, (marker, out)
     assert re.search(rb"#1:0 Capture +#3:0 Mixer +44\.1k/2ch F32P +no +SUPP from PAUSED\r?$", out, re.M), out
+    assert b"Node #2  NetRx  [RUN]  tok=0" in out and b"Node #8  NetTx  [RUN]  tok=255" in out, out
+    assert b"out[0] 44.1k/2ch F32P  (unconnected)  (normal)" in out, out
+    assert b"out[1] 44.1k/2ch F32P  -> #8:0 NetTx  (high priority)" in out, out
+    assert b"#2:1 NetRx" in out and b"Sources (0)" in out, out
     heading = next(line for line in out.splitlines() if b"TYPE" in line and b"PORTS" in line)
     row = next(line for line in out.splitlines() if b"Convert" in line and b"rate+fmt" in line)
     # The prompt shares the first row. Discard it before comparing column offsets.
@@ -266,4 +274,101 @@ def protocol():
             assert b"timed out" in err, err
 
 
-{"live": live, "views": views, "protocol": protocol}[CASE]()
+def network_views():
+    def render(doc, *commands):
+        raw = frame(json.dumps(doc).encode())
+        requests = 1 + sum(command != "help" for command in commands)
+        out, err = run_peer([raw] * requests, ("\n".join(commands) + "\nq\n").encode())
+        assert not err, err
+        return re.split(rb"ae:\d+> ", out)[1:-1]
+
+    view, status = render(snapshot(), "net", "status")
+    assert b"Network not configured (no NetTx/NetRx nodes)." in view and b"Network (" not in status
+
+    spec = dict(rate=48000, channels=2, format="F32P")
+    tx = dict(id=9, type="NetTx", in_plan=True, paused=False, inputs=[spec], outputs=[],
+              queue=dict(capacity=960, frames=192, overflow=480),
+              net_tx=dict(send_token=255, high_priority=True, listen_port=9000, session_ip=0xC0A80114,
+                          packet_period_ms=5, packets_sent=18420, send_errors=3,
+                          destinations=[dict(ip="192.168.1.11", port=9000, recv_token=0),
+                                        dict(ip="192.168.1.12", port=9001, recv_token=1)]))
+    source = dict(session_ip=0xC0A8647C, gateway_ip=0x0A000001, send_token=3, phase="priming",
+                  high=True, muted=True, rate=16000, channels=1, target_ms=22.0, buffered_ms=15.0,
+                  jitter_buffer_ms=15.0, playout_buffer_ms=0.0, drift_ppm=-1500.0,
+                  jitter_avg_ms=4.1, jitter_max_ms=11.2, rx_packets=316, lost_packets=4,
+                  ooo_packets=2, late_packets=1, duplicate_packets=1, dropped_packets=2)
+    standby = dict(session_ip=0, gateway_ip=0, send_token=4, phase="standby", rate=48000, channels=2,
+                   buffered_ms=0, target_ms=8.5, drift_ppm=0, jitter_avg_ms=0, jitter_max_ms=0,
+                   rx_packets=3, lost_packets=0)
+    rx = dict(id=11, type="NetRx", in_plan=True, paused=False, inputs=[], outputs=[spec, spec],
+              net_rx=dict(recv_token=0, listen_port=9000, receive_errors=5, dropped_invalid_packets=2,
+                          mute_rules=[dict(session_ip=0, gateway_ip=0x0A000001, send_token=3)],
+                          sources=[source, standby]))
+    second_rx = dict(rx, id=12, net_rx=dict(recv_token=1, listen_port=9000, receive_errors=6, sources=[]))
+
+    view, = render(dict(snapshot(), nodes=[tx]), "nt")
+    assert b"udp=:9000  session_ip=192.168.1.20" in view and b"rx_err=" not in view
+    assert b"Senders (1)" in view and b"Receivers (" not in view and b"192.168.1.11" not in view
+    view, = render(dict(snapshot(), nodes=[rx]), "net")
+    assert b"udp=:9000  rx_err=5" in view and b"session_ip=" not in view and b"Senders (" not in view
+
+    doc = dict(snapshot(), nodes=[tx, rx, second_rx])
+    view, status, nodes, senders, receivers, tx_node, rx_node, help_text = render(
+        doc, "net", "status", "nodes net", "nodes nettx", "nodes netrx", "node 9", "node 11", "help")
+    assert b"rx_err=6" in view and view.count(b"rx_err=") == 1
+    assert b"Active Sources (1)" in view and b"Standby Sources (1)" in view
+    assert b"session=192.168.100.124  gw=10.0.0.1" in view and b"session=0.0.0.0  gw=0.0.0.0" in view
+    assert b"[HIGH, MUTE]" in view and b"jb=15.0ms  playout=0.0ms" in view and b"loss=1.25%" in view
+    assert b"rx=316  lost=4  ooo=2  late=1  dup=1  drop=2" in view
+    assert status.count(b"socket_rx_errors=") == 1 and b"socket_rx_errors=6" in status
+    assert b"send_errors=3  overflow=480f" in status and b"drop(codec/inv/src)=0/2/0" in status
+    assert b"tok=3 (192.168.100.124 / 10.0.0.1)" in status and b"drift=-1500.0ppm" in status
+    assert b"tx=1, rx=2, 1 active sources" in status and b"worst_loss=1.25%" in status
+    assert b"NetTx" in nodes and b"NetRx" in nodes and b"tok=255 5ms" in nodes and b"tok=0 | src:2" in nodes
+    assert b"NetTx" in senders and b"NetRx" not in senders and b"NetRx" in receivers and b"NetTx" not in receivers
+    assert b"[RUN]  tok=255  5ms  [HIGH]" in tx_node and b"Destinations (2)" in tx_node
+    assert re.search(rb"192\.168\.1\.12\s+9001\s+1", tx_node), tx_node
+    assert b"Mute Rules (1)" in rx_node and re.search(rb"\*\s+10\.0\.0\.1\s+3", rx_node), rx_node
+    assert b"Sources (2)" in rx_node and b"192.168.100.124" not in rx_node
+    assert b"net (nt)" in help_text
+    assert max(len(line) for report in (view, status, nodes, tx_node, rx_node) for line in report.splitlines()) <= 105
+
+    drift_only = dict(source, lost_packets=0, dropped_packets=0, session_ip=0x0A000001)
+    below_threshold = dict(drift_only, send_token=8, drift_ppm=1499.9)
+    rx = dict(rx, net_rx=dict(rx["net_rx"], sources=[drift_only, below_threshold]))
+    status, = render(dict(snapshot(), nodes=[rx]), "status")
+    assert b"tok=3 (10.0.0.1)" in status and b"tok=8" not in status
+
+
+def network_loopback():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as first, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as second:
+        first.bind(("127.0.0.1", 0))
+        second.bind(("127.0.0.1", 0))
+        send_port, receive_port = first.getsockname()[1], second.getsockname()[1]
+    with Process(HOST, "--network", str(send_port), str(receive_port)) as host:
+        log = host.until(b"READY")
+        send_diag, receive_diag = re.findall(rb"diag server listening on 127\.0\.0\.1:(\d+)", log)
+        tx_id, rx_id = re.search(rb"TX_NODE=(\d+) RX_NODE=(\d+)", log).groups()
+        for port, node_id, command, node_marker in ((send_diag, tx_id, b"net", b"Destinations (1)"),
+                                                    (receive_diag, rx_id, b"nt", b"Mute Rules (1)")):
+            result = subprocess.run([CLI, port.decode()],
+                input=b"status\n" + command + b"\nnodes net\nnode " + node_id + b"\nq\n",
+                capture_output=True, timeout=8)
+            out = result.stdout
+            assert result.returncode == 0 and not result.stderr, result
+            udp = send_port if port == send_diag else receive_port
+            assert f"udp=:{udp}".encode() in out and node_marker in out, out
+            if port == send_diag:
+                assert b"session_ip=127.0.0.2" in out and b"tok=9" in out and b"rx_err=" not in out, out
+            else:
+                assert b"session=127.0.0.2  gw=127.0.0.1" in out and b"tok=7" in out, out
+                assert b"jb=" in out and b"playout=" in out and b"session_ip=" not in out, out
+        host.finish()
+
+
+def network():
+    network_views()
+    network_loopback()
+
+
+{"live": live, "views": views, "protocol": protocol, "network": network}[CASE]()

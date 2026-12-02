@@ -19,6 +19,20 @@ using namespace aereborn::test;
 using namespace std::chrono_literals;
 using asio::ip::udp;
 
+std::uint16_t unused_udp_port()
+{
+    asio::io_context io;
+    const udp::socket socket(io, udp::endpoint(udp::v4(), 0));
+    return socket.local_endpoint().port();
+}
+
+udp::endpoint configure_loopback(AudioCenter &center)
+{
+    const auto port = unused_udp_port();
+    configure_network(center, port, "127.0.0.1");
+    return {asio::ip::address_v4::loopback(), port};
+}
+
 void close_to(double actual, double expected)
 {
     check(std::abs(actual - expected) < 1e-8, "Unexpected formula result");
@@ -161,19 +175,34 @@ void network_loopback()
     const PortSpec stereo{BandWidth::Wide, 2, SampleFormat::S16LE};
     AudioCenter send(BlockPeriod::INR_05MS);
     AudioCenter receive(BlockPeriod::INR_05MS);
+    expect_error(RetCode::EPARAM, [&] { create_onet(send, 9, BandWidth::Unknown, 1); });
     expect_error(RetCode::EPARAM, [&] { create_inet(receive, 9, BandWidth::Wide, 3); });
-    expect_error(RetCode::EPARAM, [&] { configure_network(receive, 0, "invalid"); });
-    const auto port = configure_network(receive, 0, "127.0.0.2");
-    check(port == configure_network(receive, port, "127.0.0.2"), "Return the same bound port");
-    expect_error(RetCode::BUSY, [&] { configure_network(receive, port, "127.0.0.3"); });
-    std::uint16_t released_port = 0;
+    expect_error(RetCode::ESTATE, [&] { create_onet(send, 9); });
+    expect_error(RetCode::ESTATE, [&] { create_inet(receive, 9); });
+
+    const auto port = unused_udp_port();
+    const auto check_invalid_configuration = [&] {
+        expect_error(RetCode::EPARAM, [&] { configure_network(receive, 0, "127.0.0.1"); });
+        const std::string invalid_addresses[]{"", "invalid", "::1", "0.0.0.0", "239.1.2.3", "255.255.255.255",
+                                              std::string("127.0.0.1") + '\0'};
+        for (const auto &ip : invalid_addresses)
+            expect_error(RetCode::EPARAM, [&] { configure_network(receive, port, ip); });
+    };
+    check_invalid_configuration();
+    expect_error(RetCode::ESTATE, [&] { create_inet(receive, 9); });
+    configure_network(receive, port, "127.0.0.1");
+    configure_network(receive, port, "127.0.0.1");
+    check_invalid_configuration();
+    expect_error(RetCode::BUSY, [&] { configure_network(receive, port, "127.0.0.2"); });
+    const auto released_port = unused_udp_port();
+    expect_error(RetCode::BUSY, [&] { configure_network(receive, released_port, "127.0.0.1"); });
     {
         AudioCenter collision;
-        expect_error(RetCode::IOFAILED, [&] { configure_network(collision, port); });
-        released_port = configure_network(collision, 0);
-        check(released_port != 0, "Retry after a bind failure");
+        expect_error(RetCode::IOFAILED, [&] { configure_network(collision, port, "127.0.0.1"); });
+        expect_error(RetCode::ESTATE, [&] { create_inet(collision, 9); });
+        configure_network(collision, released_port, "127.0.0.1");
     }
-    check(configure_network(send, released_port) == released_port, "Destroying the center releases its UDP port");
+    configure_network(send, released_port, "127.0.0.1");
 
     const auto input = create_ipush(send, mono);
     const auto tx = create_onet(send, 9, BandWidth::Full, 1);
@@ -206,6 +235,7 @@ void network_loopback()
     receive.connect(second_rx[0], sink2);
     receive.connect(second_rx[1], sink3);
     set_muted(receive, first_rx, {0, 0, 9}, true);
+    set_muted(receive, first_rx, {0x7f000001, 0x7f000002, 42}, true);
     set_high_priority(send, tx, true);
     receive.start();
     send.start();
@@ -229,6 +259,9 @@ void network_loopback()
     const auto json = receive.dump_json();
     check(json.find("\"net_rx\"") != std::string::npos && json.find("\"muted\":true") != std::string::npos,
           "Diagnostic source state is visible");
+    check(json.find("\"mute_rules\":[{\"session_ip\":0,\"gateway_ip\":0,\"send_token\":9},"
+                    "{\"session_ip\":2130706433,\"gateway_ip\":2130706434,\"send_token\":42}]") != std::string::npos &&
+          json.find("\"loss_pct\"") == std::string::npos, "Report wildcard and exact mute rules without derived loss");
 
     set_muted(receive, first_rx, {0, 0, 9}, false);
     wait_for([&] {
@@ -259,6 +292,7 @@ void network_tx_tail()
     udp::socket socket(io, udp::endpoint(udp::v4(), 0));
     socket.non_blocking(true);
     AudioCenter center(BlockPeriod::INR_05MS);
+    const auto sender = configure_loopback(center);
     const PortSpec spec{BandWidth::UltraFull, 2, SampleFormat::S16LE};
     const auto source = create_ipush(center, spec);
     const auto tx = create_onet(center, 14, spec.bandwidth, spec.channels);
@@ -286,13 +320,26 @@ void network_tx_tail()
         Packet packet;
         check(parse({bytes.data(), size}, packet) == ParseResult::Pcm && packet.frames == 192 &&
               packet.header.sequence == sequence && packet.header.recv_token == 21, "96 kHz stereo packet geometry");
+        check(peer == sender && packet.header.session_ip == sender.address().to_v4().to_uint(),
+              "Send from the configured port and include the configured session address");
         const auto data_frames = sequence == 2 ? 96u : 192u;
         for (std::size_t frame = 0; frame < packet.frames; ++frame)
             check(packet.pcm[frame * 4 + 1] == (frame < data_frames ? 32 : 0),
                   "Send tail samples followed by silence");
     }
     std::this_thread::sleep_for(15ms);
-    check(center.dump_json().find("\"packets_sent\":3") != std::string::npos, "Stop sending after one tail");
+    const auto snapshot = center.dump_json();
+    check(snapshot.find("\"packets_sent\":3") != std::string::npos, "Stop sending after one tail");
+    check(snapshot.find("\"net_tx\":{\"send_token\":14,\"high_priority\":false,\"listen_port\":" +
+                         std::to_string(sender.port()) + ",\"session_ip\":2130706433") != std::string::npos,
+          "A sender-only snapshot identifies its UDP socket and session address");
+    const auto tx_fields = snapshot.find("\"net_tx\"");
+    const auto queue_start = snapshot.rfind("\"queue\"", tx_fields);
+    check(queue_start != std::string::npos, "Expose the sender queue");
+    const auto queue = snapshot.substr(queue_start, tx_fields - queue_start);
+    check(snapshot.find("\"packet_frames\"") == std::string::npos && queue.find("\"bound\"") == std::string::npos &&
+          queue.find("\"online\"") == std::string::npos,
+          "The sender queue omits the derived binding and online fields");
 }
 
 void network_rx_deadline()
@@ -300,7 +347,7 @@ void network_rx_deadline()
     asio::io_context io;
     udp::socket socket(io, udp::endpoint(udp::v4(), 0));
     AudioCenter center(BlockPeriod::INR_05MS);
-    const udp::endpoint destination(asio::ip::address_v4::loopback(), configure_network(center, 0));
+    const auto destination = configure_loopback(center);
     const auto rx = create_inet(center, 7, BandWidth::Full, 1);
     const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
     center.connect(rx, sink);
@@ -334,7 +381,7 @@ void network_rx_window_recovery()
     asio::io_context io;
     udp::socket socket(io, udp::endpoint(udp::v4(), 0));
     AudioCenter center(BlockPeriod::INR_02MS);
-    const udp::endpoint destination(asio::ip::address_v4::loopback(), configure_network(center, 0));
+    const auto destination = configure_loopback(center);
     const auto rx = create_inet(center, 7, BandWidth::Full, 1);
     const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
     center.connect(rx, sink);
@@ -362,6 +409,7 @@ void network_rx_window_recovery()
     std::this_thread::sleep_until(last_packet + 130ms);
     for (std::size_t i = header_size + 1; i < bytes.size(); i += 2)
         bytes[i] = 32;
+    const auto resumed_at = Clock::now();
     send(resumed, 1134);
     wait_for([&] {
         const auto snapshot = center.dump_json();
@@ -369,9 +417,20 @@ void network_rx_window_recovery()
                snapshot.find("\"dropped_packets\":2") != std::string::npos &&
                snapshot.find("\"rate\":48000") != std::string::npos;
     }, "Accept the first packet beyond the window without waiting for standby");
-    send(resumed + 1, 1136);
-    send(resumed + 2, 1138);
-    wait_for([&] { return saw_signal(center, sink, 1); }, "Resume PCM after losing an entire reorder window");
+    auto sequence = resumed;
+    auto last_sent = resumed_at;
+    wait_for([&] {
+        if (saw_signal(center, sink, 1))
+            return true;
+        const auto now = Clock::now();
+        if (now - last_sent >= 2ms)
+        {
+            const auto elapsed = std::chrono::duration_cast<Milliseconds>(now - resumed_at).count();
+            send(++sequence, 1134 + static_cast<std::uint64_t>(elapsed));
+            last_sent = now;
+        }
+        return false;
+    }, "Resume PCM after losing an entire reorder window");
 }
 
 void network_mute_window()
@@ -379,7 +438,7 @@ void network_mute_window()
     asio::io_context io;
     udp::socket socket(io, udp::endpoint(udp::v4(), 0));
     AudioCenter center(BlockPeriod::INR_10MS);
-    const udp::endpoint destination(asio::ip::address_v4::loopback(), configure_network(center, 0));
+    const auto destination = configure_loopback(center);
     const auto rx = create_inet(center, 7, BandWidth::Full, 2);
     const auto sink = create_opull(center, {BandWidth::Full, 2, SampleFormat::S16LE});
     const NetSourceId source{0, 0, 5};
@@ -403,6 +462,8 @@ void network_mute_window()
     send(2);
     wait_for([&] { return center.dump_json().find("\"rx_packets\":3") != std::string::npos; },
              "Receive one packet while muted");
+    check(center.dump_json().find("\"buffered_ms\":5,\"jitter_buffer_ms\":5,\"playout_buffer_ms\":0") != std::string::npos,
+          "The muted packet resides in the jitter buffer before it is played");
     set_muted(center, rx, source, false);
     check(center.dump_json().find("\"phase\":\"priming\"") != std::string::npos,
           "One 5 ms packet is insufficient to unmute a 10 ms graph");
@@ -439,7 +500,7 @@ void network_legacy_receive()
     asio::io_context io;
     udp::socket socket(io, udp::endpoint(udp::v4(), 0));
     AudioCenter center(BlockPeriod::INR_10MS);
-    const udp::endpoint destination(asio::ip::address_v4::loopback(), configure_network(center, 0));
+    const auto destination = configure_loopback(center);
     const auto rx = create_inet(center, 17, BandWidth::Full, 1);
     const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
     center.connect(rx, sink);

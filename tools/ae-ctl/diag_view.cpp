@@ -2,6 +2,7 @@
 
 #include "audio_types.h"
 #include <algorithm>
+#include <cmath>
 #include <iomanip>
 #include <initializer_list>
 #include <locale>
@@ -47,6 +48,13 @@ static const Json &item(const Json &array, std::uint64_t index)
 static std::size_t count(const Json &array)
 {
     return array.is_array() ? array.size() : 0;
+}
+
+static const Json::array_t &array_field(const Json &object, const char *key)
+{
+    static const Json::array_t empty;
+    const auto *array = field(object, key).get_ptr<const Json::array_t *>();
+    return array ? *array : empty;
 }
 
 static std::uint64_t number(const Json &value)
@@ -134,16 +142,20 @@ static int queue_percent(const Json &frames, std::uint64_t capacity)
                                     static_cast<double>(capacity)) + 0.5);
 }
 
-static std::string queue_bar(const Json &frames, std::uint64_t capacity, bool show_frames = false)
+enum class QueueLabel { Percent, Frames, FramesAndPercent };
+
+static std::string queue_bar(const Json &frames, std::uint64_t capacity, QueueLabel label = QueueLabel::Percent)
 {
     const auto percent = queue_percent(frames, capacity);
     const auto filled = percent < 0 ? 0 : (percent + 5) / 10;
     auto result = '[' + std::string(filled, '#') + std::string(10 - filled, '-') + "] ";
-    if (show_frames)
-        return result + (frames.is_number_unsigned() ? std::to_string(number(frames)) : "-") + '/' +
-               std::to_string(capacity);
     const auto percent_text = percent < 0 ? std::string("-") : std::to_string(percent);
-    return result + (percent_text.size() == 1 ? " " : "") + percent_text + '%';
+    if (label == QueueLabel::Percent)
+        return result + (percent_text.size() == 1 ? " " : "") + percent_text + '%';
+    result += (frames.is_number_unsigned() ? std::to_string(number(frames)) : "-") + '/' + std::to_string(capacity);
+    if (label == QueueLabel::FramesAndPercent)
+        result += " (" + percent_text + "%)";
+    return result;
 }
 
 static std::string loss(const Json &queue)
@@ -263,6 +275,140 @@ static std::string device_summary(const Json &device, const Json &backend)
     return result.empty() ? "-" : result;
 }
 
+static std::string ipv4(std::uint64_t ip, bool wildcard = false)
+{
+    if (!ip && wildcard)
+        return "*";
+    return std::to_string((ip >> 24) & 255) + '.' + std::to_string((ip >> 16) & 255) + '.' +
+           std::to_string((ip >> 8) & 255) + '.' + std::to_string(ip & 255);
+}
+
+static double loss_pct(std::uint64_t received, std::uint64_t lost)
+{
+    const auto total = static_cast<double>(received) + lost;
+    return total ? 100.0 * lost / total : 0.0;
+}
+
+static bool active_phase(const Json &phase)
+{
+    return phase == "priming" || phase == "playing";
+}
+
+struct SourceStats
+{
+    double add(const Json &source, std::uint64_t lost)
+    {
+        const auto &phase = field(source, "phase");
+        active += active_phase(phase);
+        playing += phase == "playing";
+        muted += flag(source, "muted");
+        const auto loss = loss_pct(number(source, "rx_packets"), lost);
+        worst_loss = std::max(worst_loss, loss);
+        const auto &jitter = field(source, "jitter_max_ms");
+        if (jitter.is_number())
+            worst_jitter = std::max(worst_jitter, jitter.get<double>());
+        return loss;
+    }
+
+    std::size_t active = 0;
+    std::size_t playing = 0;
+    std::size_t muted = 0;
+    double worst_loss = 0;
+    double worst_jitter = 0;
+};
+
+struct NetworkEndpoint
+{
+    std::uint64_t id;
+    const Json &node;
+    const Json &data;
+};
+
+struct NetworkView
+{
+    bool add(std::uint64_t id, const Json &node)
+    {
+        const auto &tx = field(node, "net_tx");
+        const bool sender = tx.is_object();
+        const auto &data = sender ? tx : field(node, "net_rx");
+        if (!sender && !data.is_object())
+            return false;
+
+        (sender ? senders : receivers).push_back({id, node, data});
+        if (sender)
+        {
+            const auto &ip = field(tx, "session_ip");
+            if (!session_ip && ip.is_number_unsigned())
+                session_ip = &ip;
+        }
+        else
+            receive_errors = std::max(receive_errors, number(data, "receive_errors"));
+        if (!listen_port)
+            listen_port = number(data, "listen_port");
+        return true;
+    }
+
+    bool empty() const { return senders.empty() && receivers.empty(); }
+    std::string udp() const { return listen_port ? "udp=:" + std::to_string(listen_port) : "udp=-"; }
+
+    std::vector<NetworkEndpoint> senders;
+    std::vector<NetworkEndpoint> receivers;
+    const Json *session_ip = nullptr;
+    std::uint64_t receive_errors = 0;
+    std::uint64_t listen_port = 0;
+};
+
+struct ReceiveDrops
+{
+    explicit ReceiveDrops(const Json &rx)
+        : codec(number(rx, "dropped_unsupported_codec")), invalid(number(rx, "dropped_invalid_packets")),
+          sources(number(rx, "dropped_sources"))
+    {
+    }
+
+    bool any() const { return codec || invalid || sources; }
+    std::string counts() const { return std::to_string(codec) + '/' + std::to_string(invalid) + '/' + std::to_string(sources); }
+
+    std::uint64_t codec;
+    std::uint64_t invalid;
+    std::uint64_t sources;
+};
+
+static std::string source_flags(const Json &source)
+{
+    const bool high = flag(source, "high");
+    const bool muted = flag(source, "muted");
+    if (high && muted)
+        return " [HIGH, MUTE]";
+    return high ? " [HIGH]" : muted ? " [MUTE]" : "";
+}
+
+static std::string token_text(const Json &endpoint, const char *key)
+{
+    return "tok=" + std::to_string(number(endpoint, key));
+}
+
+static constexpr std::size_t network_width = 105;
+
+static void write_wrapped(std::ostream &out, const std::string &line)
+{
+    std::size_t start = 0;
+    std::size_t indent = 0;
+    while (line.size() - start > network_width - indent)
+    {
+        const auto limit = start + network_width - indent;
+        auto end = line.rfind(' ', limit);
+        if (end == std::string::npos || end <= start)
+            end = limit;
+        out << std::string(indent, ' ') << line.substr(start, end - start) << '\n';
+        start = line.find_first_not_of(' ', end);
+        if (start == std::string::npos)
+            return;
+        indent = 6;
+    }
+    out << std::string(indent, ' ') << line.substr(start) << '\n';
+}
+
 struct DiagView::Table
 {
     Table(std::initializer_list<std::string> headings, std::initializer_list<std::size_t> right = {})
@@ -272,7 +418,7 @@ struct DiagView::Table
             numeric[index] = true;
     }
 
-    void render(std::ostream &out, const char *indent = "") const
+    void render(std::ostream &out, const char *indent = "", bool wrap = false) const
     {
         std::vector<std::size_t> widths(numeric.size(), 0);
         for (const auto &row : rows)
@@ -280,19 +426,22 @@ struct DiagView::Table
                 widths[i] = std::max(widths[i], row[i].size());
         for (const auto &row : rows)
         {
-            out << indent;
+            std::string line = indent;
             for (std::size_t i = 0; i < widths.size(); ++i)
             {
                 if (i)
-                    out << "  ";
+                    line += "  ";
                 const auto pad = widths[i] - row[i].size();
                 if (numeric[i])
-                    out << std::string(pad, ' ');
-                out << row[i];
+                    line.append(pad, ' ');
+                line += row[i];
                 if (!numeric[i] && i + 1 < widths.size())
-                    out << std::string(pad, ' ');
+                    line.append(pad, ' ');
             }
-            out << '\n';
+            if (wrap)
+                write_wrapped(out, line);
+            else
+                out << line << '\n';
         }
     }
 
@@ -363,11 +512,102 @@ void DiagView::render_summary(std::ostream &out) const
     out << '\n';
 }
 
+void DiagView::render_net(std::ostream &out) const
+{
+    NetworkView net;
+    for (const auto &entry : nodes_)
+        net.add(entry.first, *entry.second);
+    if (net.empty())
+    {
+        out << "Network not configured (no NetTx/NetRx nodes).\n";
+        return;
+    }
+    out << "Network  " << net.udp();
+    if (net.session_ip)
+        out << "  session_ip=" << ipv4(number(*net.session_ip));
+    if (!net.receivers.empty())
+        out << "  rx_err=" << net.receive_errors;
+    out << '\n';
+
+    if (!net.senders.empty())
+    {
+        out << "\nSenders (" << net.senders.size() << ")\n";
+        Table table({"ID", "STATE", "TOK", "PRIO", "PKT", "DST", "QUEUE", "OVF", "SENT", "ERR"}, {0, 2, 5, 7, 8, 9});
+        for (const auto &sender : net.senders)
+        {
+            const auto &tx = sender.data;
+            const auto &queue = field(sender.node, "queue");
+            const auto overflow = number(queue, "overflow");
+            table.rows.push_back({std::to_string(sender.id), node_state(sender.node),
+                std::to_string(number(tx, "send_token")), flag(tx, "high_priority") ? "HIGH" : "normal",
+                std::to_string(number(tx, "packet_period_ms")) + "ms", std::to_string(count(field(tx, "destinations"))),
+                queue_bar(field(queue, "frames"), number(queue, "capacity")), overflow ? std::to_string(overflow) + "f" : "-",
+                std::to_string(number(tx, "packets_sent")), std::to_string(number(tx, "send_errors"))});
+        }
+        table.render(out, "  ", true);
+    }
+
+    struct SourceRow
+    {
+        std::uint64_t receiver;
+        const Json &data;
+    };
+    std::vector<SourceRow> active_sources, standby_sources;
+    if (!net.receivers.empty())
+    {
+        out << "\nReceivers (" << net.receivers.size() << ")\n";
+        Table table({"ID", "STATE", "TOK", "SRC", "MUTES", "DROP(codec/inv/src)"}, {0, 2, 3, 4});
+        for (const auto &receiver : net.receivers)
+        {
+            const auto &rx = receiver.data;
+            const auto &sources = array_field(rx, "sources");
+            table.rows.push_back({std::to_string(receiver.id), node_state(receiver.node),
+                std::to_string(number(rx, "recv_token")), std::to_string(sources.size()),
+                std::to_string(count(field(rx, "mute_rules"))), ReceiveDrops(rx).counts()});
+            for (const auto &source : sources)
+            {
+                auto &group = active_phase(field(source, "phase")) ? active_sources : standby_sources;
+                group.push_back({receiver.id, source});
+            }
+        }
+        table.render(out, "  ", true);
+    }
+
+    const auto render_sources = [&](const char *heading, const std::vector<SourceRow> &sources) {
+        if (sources.empty())
+            return;
+        out << '\n' << heading << " (" << sources.size() << ")\n";
+        for (const auto &entry : sources)
+        {
+            const auto &source = entry.data;
+            const auto received = number(source, "rx_packets");
+            const auto lost = number(source, "lost_packets");
+            write_wrapped(out, "  #" + std::to_string(entry.receiver) + "  " + token_text(source, "send_token") +
+                "  session=" + ipv4(number(source, "session_ip")) + "  gw=" + ipv4(number(source, "gateway_ip")) +
+                "  " + text(source, "phase") + "  " + rate_name(number(source, "rate")) + '/' +
+                std::to_string(number(source, "channels")) + "ch" + source_flags(source));
+            write_wrapped(out, "      buf=" + decimal(source, "buffered_ms", 1) + '/' + decimal(source, "target_ms", 1) +
+                "ms  jb=" + decimal(source, "jitter_buffer_ms", 1) + "ms  playout=" +
+                decimal(source, "playout_buffer_ms", 1) + "ms  drift=" + decimal(source, "drift_ppm", 1, true) +
+                "ppm  loss=" + fixed(loss_pct(received, lost), 2) + "%  jit=" + decimal(source, "jitter_avg_ms", 1) + '/' +
+                decimal(source, "jitter_max_ms", 1) + "ms");
+            write_wrapped(out, "      pkts: rx=" + std::to_string(received) + "  lost=" + std::to_string(lost) +
+                "  ooo=" + std::to_string(number(source, "ooo_packets")) +
+                "  late=" + std::to_string(number(source, "late_packets")) +
+                "  dup=" + std::to_string(number(source, "duplicate_packets")) +
+                "  drop=" + std::to_string(number(source, "dropped_packets")));
+        }
+    };
+    render_sources("Active Sources", active_sources);
+    render_sources("Standby Sources", standby_sources);
+}
+
 void DiagView::render_status(std::ostream &out) const
 {
     render_summary(out);
     const auto &engine = doc_["engine"];
     const auto &connections = doc_["connections"];
+    NetworkView net;
     std::vector<std::string> alerts;
     if (flag(engine, "dirty"))
         alerts.push_back("engine: draft has uncommitted changes (dirty=true)");
@@ -380,19 +620,21 @@ void DiagView::render_status(std::ostream &out) const
         const auto &value = *entry.second;
         planned_nodes += flag(value, "in_plan");
         paused_nodes += flag(value, "paused");
+        if (net.add(entry.first, value))
+            continue;
         const auto &queue = field(value, "queue");
         const auto &device = field(value, "device_status");
         const auto &driver = backend(entry.first);
         if (!queue.is_object() && !device.is_object() && driver.is_null())
             continue;
         const auto id = std::to_string(entry.first);
-        const auto type = text(value, "type");
+        const auto label = text(value, "type");
         const auto state = text(device, "state");
         const bool unavailable = state == "waiting" || state == "failed";
         const auto lost = loss(queue);
         if (unavailable || lost != "-")
         {
-            auto alert = '#' + id + ' ' + type;
+            auto alert = '#' + id + ' ' + label;
             if (unavailable)
             {
                 alert += " device " + state + " (" + text(device, "error") + ')';
@@ -403,7 +645,7 @@ void DiagView::render_status(std::ostream &out) const
                 alert += " queue loss " + lost;
             alerts.push_back(std::move(alert));
         }
-        endpoints.rows.push_back({id, type, node_state(value), queue_bar(field(queue, "frames"), number(queue, "capacity")),
+        endpoints.rows.push_back({id, label, node_state(value), queue_bar(field(queue, "frames"), number(queue, "capacity")),
                                   lost, device_summary(device, driver)});
     }
     for (const auto &driver : doc_["backends"])
@@ -413,6 +655,54 @@ void DiagView::render_status(std::ostream &out) const
             alerts.push_back((id ? '#' + std::to_string(id) + ' ' : "detached ") + text(driver, "type") +
                              " backend error " + text(driver, "error"));
         }
+    std::ostringstream network_summary;
+    for (const auto &sender : net.senders)
+    {
+        const auto &tx = sender.data;
+        const auto errors = number(tx, "send_errors");
+        const auto overflow = number(field(sender.node, "queue"), "overflow");
+        const auto id = std::to_string(sender.id);
+        if (errors || overflow)
+            alerts.push_back('#' + id + " NetTx  send_errors=" + std::to_string(errors) +
+                             "  overflow=" + std::to_string(overflow) + 'f');
+        write_wrapped(network_summary, "  TX  #" + id + "  " + token_text(tx, "send_token") + "  " +
+            std::to_string(number(tx, "packet_period_ms")) + "ms  dst=" +
+            std::to_string(count(field(tx, "destinations"))) + "  sent=" + std::to_string(number(tx, "packets_sent")) +
+            "  err=" + std::to_string(errors));
+    }
+    if (net.receive_errors)
+        alerts.push_back("Network  socket_rx_errors=" + std::to_string(net.receive_errors));
+    std::size_t active_sources = 0;
+    for (const auto &receiver : net.receivers)
+    {
+        const auto &rx = receiver.data;
+        const auto id = std::to_string(receiver.id);
+        const auto label = '#' + id + " NetRx  ";
+        const ReceiveDrops drops(rx);
+        if (drops.any())
+            alerts.push_back(label + "drop(codec/inv/src)=" + drops.counts());
+        const auto &sources = array_field(rx, "sources");
+        SourceStats stats;
+        for (const auto &source : sources)
+        {
+            const auto lost = number(source, "lost_packets");
+            const auto loss = stats.add(source, lost);
+            const auto dropped = number(source, "dropped_packets");
+            const auto &drift = field(source, "drift_ppm");
+            if (!lost && !dropped && (!drift.is_number() || std::abs(drift.get<double>()) < 1500.0))
+                continue;
+            const auto session = number(source, "session_ip");
+            const auto gateway = number(source, "gateway_ip");
+            alerts.push_back(label + token_text(source, "send_token") + " (" + ipv4(session) +
+                (session == gateway ? "" : " / " + ipv4(gateway)) + ")  loss=" + fixed(loss, 2) +
+                "% (lost=" + std::to_string(lost) + ", drop=" + std::to_string(dropped) + ")  drift=" +
+                decimal(source, "drift_ppm", 1, true) + "ppm");
+        }
+        active_sources += stats.active;
+        write_wrapped(network_summary, "  RX  #" + id + "  " + token_text(rx, "recv_token") +
+            "  src=" + std::to_string(sources.size()) + "  worst_loss=" + fixed(stats.worst_loss, 2) +
+            "%  worst_jit=" + fixed(stats.worst_jitter, 1) + "ms");
+    }
     out << "Graph   nodes=" << nodes_.size() << " (" << planned_nodes << " in plan, " << paused_nodes
         << " paused)  connections=" << connections.size() << " ("
         << std::count_if(connections.begin(), connections.end(), [](const Json &route) { return flag(route, "in_plan"); })
@@ -421,7 +711,7 @@ void DiagView::render_status(std::ostream &out) const
     {
         out << "\nAlerts (" << alerts.size() << ")\n";
         for (const auto &alert : alerts)
-            out << "  [!] " << alert << '\n';
+            write_wrapped(out, "  [!] " + alert);
     }
     out << "\nEndpoints & Devices\n";
     if (endpoints.rows.size() == 1)
@@ -431,6 +721,9 @@ void DiagView::render_status(std::ostream &out) const
     for (const auto &entry : nodes_)
         if (field(*entry.second, "type") == "Player")
             render_player(out, entry.first, *entry.second, false);
+    if (!net.empty())
+        out << "\nNetwork (" << net.udp() << ", tx=" << net.senders.size() << ", rx=" << net.receivers.size() << ", "
+            << active_sources << " active sources)\n" << network_summary.str();
 }
 
 static std::string port_summary(const Json &value)
@@ -449,6 +742,19 @@ static std::string port_summary(const Json &value)
                   std::to_string(number(output, "channels")) + "ch " + rate_name(number(output, "rate")) + ')';
     else if (from != "-" || to != "-")
         result += " (" + (from == "-" ? to : to == "-" || from == to ? from : from + " -> " + to) + ')';
+    return result;
+}
+
+static std::string queue_summary(const Json &queue)
+{
+    const auto &frames = field(queue, "frames");
+    const auto capacity = number(queue, "capacity");
+    const auto percent = queue_percent(frames, capacity);
+    auto result = "q:" + (frames.is_number_unsigned() ? std::to_string(number(frames)) : "-") + '/' +
+                  std::to_string(capacity) + " (" + (percent < 0 ? "-" : std::to_string(percent)) + "%)";
+    const auto lost = loss(queue);
+    if (lost != "-")
+        result += ' ' + lost;
     return result;
 }
 
@@ -484,18 +790,33 @@ static std::string node_summary(const Json &value, const Json &backend)
         return result;
     }
     const auto &queue = field(value, "queue");
+    const auto &tx = field(value, "net_tx");
+    if (tx.is_object())
+    {
+        auto result = token_text(tx, "send_token") + ' ' + std::to_string(number(tx, "packet_period_ms")) + "ms | dst:" +
+            std::to_string(count(field(tx, "destinations"))) + " sent:" + std::to_string(number(tx, "packets_sent"));
+        if (const auto errors = number(tx, "send_errors"))
+            result += " err:" + std::to_string(errors);
+        return result + " | " + queue_summary(queue);
+    }
+    const auto &rx = field(value, "net_rx");
+    if (rx.is_object())
+    {
+        const auto &sources = array_field(rx, "sources");
+        SourceStats stats;
+        for (const auto &source : sources)
+            stats.add(source, number(source, "lost_packets"));
+        auto result = token_text(rx, "recv_token") + " | src:" + std::to_string(sources.size()) + " (" +
+            std::to_string(stats.playing) + " playing, " + std::to_string(stats.muted) + " muted)";
+        if (stats.worst_loss > 0)
+            result += " | loss:" + fixed(stats.worst_loss, 2) + '%';
+        return result;
+    }
     const auto &device = field(value, "device_status");
     const auto description = device_summary(device, backend);
     if (!queue.is_object())
         return description;
-    const auto &frames = field(queue, "frames");
-    const auto capacity = number(queue, "capacity");
-    const auto percent = queue_percent(frames, capacity);
-    auto result = "q:" + (frames.is_number_unsigned() ? std::to_string(number(frames)) : "-") + '/' +
-                  std::to_string(capacity) + " (" + (percent < 0 ? "-" : std::to_string(percent)) + "%)";
-    const auto lost = loss(queue);
-    if (lost != "-")
-        result += ' ' + lost;
+    auto result = queue_summary(queue);
     if (description != "-")
         result += " | " + description;
     return result;
@@ -505,16 +826,19 @@ void DiagView::render_nodes(std::ostream &out, const std::string &type_filter) c
 {
     Table table({"ID", "TYPE", "STATE", "PORTS", "SUMMARY"}, {0});
     const auto filter = lower(type_filter);
+    bool has_network = false;
     for (const auto &entry : nodes_)
     {
         const auto &value = *entry.second;
-        const auto &type_value = field(value, "type");
-        if (!filter.empty() && (!type_value.is_string() || lower(type_value.get_ref<const std::string &>()) != filter))
+        const auto type = text(value, "type");
+        const bool network = type == "NetTx" || type == "NetRx";
+        if (!filter.empty() && !(filter == "net" && network) && lower(type) != filter)
             continue;
-        table.rows.push_back({std::to_string(entry.first), text(value, "type"), node_state(value),
+        has_network |= network;
+        table.rows.push_back({std::to_string(entry.first), type, node_state(value),
                               port_summary(value), node_summary(value, backend(entry.first))});
     }
-    table.render(out);
+    table.render(out, "", has_network);
     if (table.rows.size() == 1)
         out << "No matching nodes.\n";
 }
@@ -558,7 +882,7 @@ void DiagView::render_player(std::ostream &out, std::uint64_t id, const Json &va
             row.emplace_back(flag(slot, "online") ? "online" : "offline");
         row.emplace_back(running ? (flag(voice, "high") || flag(slot, "high") ? "HIGH" : "normal") : "-");
         row.push_back(decimal(voice, "gain", 2));
-        row.push_back(queue_bar(field(slot, "frames"), capacity, detailed));
+        row.push_back(queue_bar(field(slot, "frames"), capacity, detailed ? QueueLabel::Frames : QueueLabel::Percent));
         row.push_back(text(voice, "file"));
         table.rows.push_back(std::move(row));
     }
@@ -579,25 +903,76 @@ void DiagView::render_ports(std::ostream &out, const Json &value, const PortRout
     if (count(ports) == 0)
         return;
     const auto type = text(value, "type");
+    const bool network = type == "NetTx" || type == "NetRx";
     out << (input ? "Inputs (" : "Outputs (") << ports.size() << ")\n";
     for (std::size_t i = 0; i < ports.size(); ++i)
     {
-        out << "  " << (input ? "in[" : "out[") << i << "] " << spec(ports[i]);
+        auto line = std::string(input ? "  in[" : "  out[") + std::to_string(i) + "] " + spec(ports[i]);
         const auto peers = routes.equal_range(i);
         if (peers.first == peers.second)
-            out << "  (unconnected)";
+            line += "  (unconnected)";
         for (auto peer = peers.first; peer != peers.second; ++peer)
-            out << (input ? "  <- " : "  -> ") << endpoint(*peer->second);
+            line += (input ? "  <- " : "  -> ") + endpoint(*peer->second);
         if (type == "Mixer" && input)
         {
             const auto tags = mixer_tags(item(field(value, "slots"), i), true);
             if (!tags.empty())
-                out << "  " << tags;
+                line += "  " + tags;
         }
-        if (type == "Player" && !input)
-            out << (i == 0 ? "  (normal)" : "  (high priority)");
-        out << '\n';
+        if (!input && (type == "Player" || type == "NetRx"))
+            line += i == 0 ? "  (normal)" : "  (high priority)";
+        if (network)
+            write_wrapped(out, line);
+        else
+            out << line << '\n';
     }
+}
+
+void DiagView::render_net_node(std::ostream &out, const Json &tx, const Json &rx, const Json &queue) const
+{
+    if (tx.is_object())
+    {
+        out << "\nTx\n";
+        write_wrapped(out, "  queue=" + queue_bar(field(queue, "frames"), number(queue, "capacity"),
+            QueueLabel::FramesAndPercent) + "  overflow=" +
+            std::to_string(number(queue, "overflow")) + "  sent=" + std::to_string(number(tx, "packets_sent")) +
+            "  err=" + std::to_string(number(tx, "send_errors")));
+        const auto &destinations = array_field(tx, "destinations");
+        out << "\nDestinations (" << destinations.size() << ")\n";
+        if (!destinations.empty())
+        {
+            Table table({"#", "IP", "PORT", "RECV_TOK"}, {0, 2, 3});
+            for (std::size_t i = 0; i < destinations.size(); ++i)
+            {
+                const auto &destination = destinations[i];
+                table.rows.push_back({std::to_string(i), text(destination, "ip"),
+                    std::to_string(number(destination, "port")), std::to_string(number(destination, "recv_token"))});
+            }
+            table.render(out, "  ", true);
+        }
+        return;
+    }
+
+    const ReceiveDrops drops(rx);
+    if (drops.any())
+        out << "\nDrops  codec=" << drops.codec << "  invalid=" << drops.invalid << "  sources=" << drops.sources << '\n';
+    const auto &rules = array_field(rx, "mute_rules");
+    if (!rules.empty())
+    {
+        out << "\nMute Rules (" << rules.size() << ")\n";
+        Table table({"#", "SESSION_IP", "GATEWAY_IP", "SEND_TOK"}, {0, 3});
+        for (std::size_t i = 0; i < rules.size(); ++i)
+        {
+            const auto &rule = rules[i];
+            table.rows.push_back({std::to_string(i), ipv4(number(rule, "session_ip"), true),
+                ipv4(number(rule, "gateway_ip"), true), std::to_string(number(rule, "send_token"))});
+        }
+        table.render(out, "  ", true);
+    }
+    const auto sources = count(field(rx, "sources"));
+    out << "\nSources (" << sources << ")\n";
+    if (sources)
+        out << "  Use net for per-source buffer and packet statistics.\n";
 }
 
 bool DiagView::render_node(std::ostream &out, std::uint64_t id) const
@@ -606,7 +981,16 @@ bool DiagView::render_node(std::ostream &out, std::uint64_t id) const
     if (value.is_null())
         return false;
     const auto type = text(value, "type");
-    out << "Node #" << id << "  " << type << "  [" << node_state(value) << "]  (in_plan="
+    const auto &tx = field(value, "net_tx");
+    const auto &rx = field(value, "net_rx");
+    const auto &queue = field(value, "queue");
+    out << "Node #" << id << "  " << type << "  [" << node_state(value) << ']';
+    if (tx.is_object())
+        out << "  " << token_text(tx, "send_token") << "  " << number(tx, "packet_period_ms") << "ms"
+            << (flag(tx, "high_priority") ? "  [HIGH]" : "");
+    else if (rx.is_object())
+        out << "  " << token_text(rx, "recv_token");
+    out << "  (in_plan="
         << boolean(flag(value, "in_plan")) << ", paused=" << boolean(flag(value, "paused")) << ")\n"
         << std::string(72, '-') << '\n';
     PortRoutes inputs, outputs;
@@ -621,16 +1005,21 @@ bool DiagView::render_node(std::ostream &out, std::uint64_t id) const
     }
     render_ports(out, value, inputs, true);
     render_ports(out, value, outputs, false);
+    if (tx.is_object() || rx.is_object())
+    {
+        render_net_node(out, tx, rx, queue);
+        return true;
+    }
     if (type == "Player")
         render_player(out, id, value, true);
     else if (type == "Matrix" || type == "Mixer" || type == "Convert")
         out << '\n' << type << " State\n  " << node_summary(value, null_value) << '\n';
-    const auto &queue = field(value, "queue");
     if (queue.is_object())
     {
-        out << "\nQueue\n  " << queue_bar(field(queue, "frames"), number(queue, "capacity"), true)
-            << "  bound=" << boolean(flag(queue, "bound")) << "  online=" << boolean(flag(queue, "online"))
-            << "  steady=" << boolean(flag(queue, "steady"));
+        out << "\nQueue\n  " << queue_bar(field(queue, "frames"), number(queue, "capacity"), QueueLabel::Frames);
+        for (const auto *key : {"bound", "online", "steady"})
+            if (field(queue, key).is_boolean())
+                out << "  " << key << '=' << boolean(flag(queue, key));
         for (const auto *key : {"underrun", "overflow"})
             if (field(queue, key).is_number_unsigned())
                 out << "  " << key << '=' << number(queue, key) << 'f';

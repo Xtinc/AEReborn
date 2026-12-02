@@ -1,10 +1,68 @@
 #include "audio_plugins.h"
+#include "../support/test_common.h"
+#include <array>
+#include <atomic>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
+
+namespace
+{
+int network_host(std::uint16_t send_port, std::uint16_t receive_port)
+{
+    using namespace aereborn;
+    using namespace std::chrono_literals;
+    AudioCenter sender(BlockPeriod::INR_05MS);
+    AudioCenter receiver(BlockPeriod::INR_05MS);
+    configure_network(sender, send_port, "127.0.0.2");
+    configure_network(receiver, receive_port, "127.0.0.1");
+    const PortSpec pcm{BandWidth::Full, 2, SampleFormat::S16LE};
+    const auto input = create_ipush(sender, pcm);
+    const auto tx = create_onet(sender, 9);
+    const auto rx = create_inet(receiver, 7);
+    const auto output = create_opull(receiver, pcm);
+    sender.connect(input, tx);
+    receiver.connect(rx, output);
+    add_net_destination(sender, tx, {"127.0.0.1", receive_port, 7});
+    set_muted(receiver, rx, {0, 0x7f000001, 42}, true);
+    receiver.start();
+    sender.start();
+
+    constexpr std::size_t frames = 240;
+    std::array<std::uint8_t, frames * 4> audio{};
+    std::array<std::uint8_t, frames * 4> sink{};
+    for (std::size_t i = 1; i < audio.size(); i += 2)
+        audio[i] = 32;
+    const auto feed = [&] {
+        push(sender, input, audio.data(), frames);
+        pull(receiver, output, sink.data(), frames);
+        std::this_thread::sleep_for(5ms);
+    };
+    test::wait_for([&] {
+        feed();
+        return receiver.dump_json().find("\"phase\":\"playing\"") != std::string::npos;
+    }, "Start network playout before opening ae-ctl");
+
+    std::atomic<bool> running{true};
+    std::thread streaming([&] {
+        while (running)
+            feed();
+    });
+    std::cout << "TX_NODE=" << tx.node() << " RX_NODE=" << rx.node() << " READY" << std::endl;
+    std::string command;
+    std::getline(std::cin, command);
+    running = false;
+    streaming.join();
+    return 0;
+}
+} // namespace
 
 int main(int argc, char **argv)
 {
+    if (argc == 4 && std::string(argv[1]) == "--network")
+        return network_host(static_cast<std::uint16_t>(std::stoul(argv[2])),
+                            static_cast<std::uint16_t>(std::stoul(argv[3])));
     if (argc != 2)
         return 1;
     using namespace aereborn;
