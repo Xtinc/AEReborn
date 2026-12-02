@@ -27,7 +27,7 @@
 #endif
 #include <windows.h>
 #include <initguid.h>
-#include <cfgmgr32.h>
+#include <devicetopology.h>
 #include <mmdeviceapi.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <propidl.h>
@@ -349,6 +349,7 @@ struct ReleaseInterface
 };
 
 template <class T> using Interface = std::unique_ptr<T, ReleaseInterface>;
+using ComString = std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)>;
 
 struct PropertyValue
 {
@@ -373,10 +374,29 @@ RawDeviceDirection direction_of(EDataFlow flow) noexcept
     return RawDeviceDirection::Any;
 }
 
-bool is_usb_audio(IMMDevice &device)
+bool is_usb_audio(IMMDeviceEnumerator &enumerator, IMMDevice &endpoint)
 {
+    IDeviceTopology *raw_topology = nullptr;
+    if (FAILED(endpoint.Activate(__uuidof(IDeviceTopology), CLSCTX_ALL, nullptr,
+                                 reinterpret_cast<void **>(&raw_topology))))
+        return false;
+    const Interface<IDeviceTopology> topology(raw_topology);
+    IConnector *raw_connector = nullptr;
+    if (FAILED(topology->GetConnector(0, &raw_connector)))
+        return false;
+    const Interface<IConnector> connector(raw_connector);
+
+    LPWSTR raw_id = nullptr;
+    if (FAILED(connector->GetDeviceIdConnectedTo(&raw_id)))
+        return false;
+    const ComString adapter_id(raw_id, CoTaskMemFree);
+    IMMDevice *raw_adapter = nullptr;
+    if (!adapter_id || FAILED(enumerator.GetDevice(adapter_id.get(), &raw_adapter)))
+        return false;
+    const Interface<IMMDevice> adapter(raw_adapter);
+
     IPropertyStore *store = nullptr;
-    if (FAILED(device.OpenPropertyStore(STGM_READ, &store)))
+    if (FAILED(adapter->OpenPropertyStore(STGM_READ, &store)))
         return false;
     const Interface<IPropertyStore> properties(store);
     PropertyValue instance;
@@ -384,25 +404,10 @@ bool is_usb_audio(IMMDevice &device)
         instance.value.vt != VT_LPWSTR || !instance.value.pwszVal)
         return false;
 
-    DEVINST node;
-    if (CM_Locate_DevNodeW(&node, instance.value.pwszVal, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS)
-        return false;
-    for (unsigned depth = 0; depth < 32; ++depth)
-    {
-        wchar_t id[MAX_DEVICE_ID_LEN];
-        if (CM_Get_Device_IDW(node, id, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS)
-            return false;
-        if (_wcsnicmp(id, L"USB\\", 4) == 0)
-            return true;
-        // A USB Bluetooth adapter may be an ancestor of a Bluetooth audio endpoint.
-        if (_wcsnicmp(id, L"BTH", 3) == 0 || _wcsnicmp(id, L"HDAUDIO\\", 8) == 0)
-            return false;
-        DEVINST parent;
-        if (CM_Get_Parent(&parent, node, 0) != CR_SUCCESS)
-            return false;
-        node = parent;
-    }
-    return false;
+    // Match the adapter's PnP instance ID, which starts with USB\VID_xxxx&PID_yyyy for USB audio.
+    const auto *id = instance.value.pwszVal;
+    return std::wcslen(id) >= 21 && std::wcsncmp(id, L"USB\\VID_", 8) == 0 &&
+           std::wcsncmp(id + 12, L"&PID_", 5) == 0;
 }
 
 std::string endpoint_id(IMMDevice &device)
@@ -410,7 +415,7 @@ std::string endpoint_id(IMMDevice &device)
     LPWSTR raw = nullptr;
     if (FAILED(device.GetId(&raw)))
         return {};
-    const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> id(raw, CoTaskMemFree);
+    const ComString id(raw, CoTaskMemFree);
     return WasapiBackend::utf8_id(id.get());
 }
 
@@ -559,7 +564,7 @@ bool classify_added(IMMDeviceEnumerator &enumerator, const wchar_t *id, RawDevic
     event.direction = direction_of(direction);
     if (event.direction == RawDeviceDirection::Any)
         return false;
-    event.is_usb = is_usb_audio(*device);
+    event.is_usb = is_usb_audio(enumerator, *device);
     return true;
 }
 
@@ -620,7 +625,7 @@ std::vector<std::string> DeviceMonitor::enumerate_usb(bool capture)
         if (FAILED(devices->Item(i, &raw_device)))
             continue;
         const Interface<IMMDevice> device(raw_device);
-        if (!is_usb_audio(*device))
+        if (!is_usb_audio(*enumerator, *device))
             continue;
         auto id = endpoint_id(*device);
         if (!id.empty())
