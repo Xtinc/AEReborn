@@ -1084,8 +1084,12 @@ void live_control_and_cleanup()
     expect_error(RetCode::ECONN, [&] { audio.disconnect(sink); });
     audio.connect(gain, sink);
     audio.connect(source, monitor_sink);
-    expect_error(RetCode::EPORT, [&] { audio.remove(mix[1]); });
-    expect_error(RetCode::ETYPE, [&] { set_gain(audio, mix, 0.5f); });
+    const auto mix_id = std::to_string(mix.node());
+    expect_error(RetCode::EPORT, [&] { audio.output_spec(mix[1]); },
+                 {"Mixer#" + mix_id + " output port 1 out of range (count=1)"});
+    expect_error(RetCode::EPORT, [&] { audio.remove(mix[1]); }, {"node #" + mix_id + " requires port 0, got port 1"});
+    expect_error(RetCode::ETYPE, [&] { set_gain(audio, mix, 0.5f); }, {"node #" + mix_id + " (Mixer)"});
+    expect_error(RetCode::ETYPE, [&] { stop_play(audio, mix); }, {"node #" + mix_id + " (Mixer): unexpected node type"});
     expect_error(RetCode::EPORT, [&] { set_muted(audio, mix[2], true); });
     audio.start();
     advance(audio, 8);

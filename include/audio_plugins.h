@@ -63,7 +63,7 @@ void set_muted(AudioCenter &center, NodeId receiver, const NetSourceId &source, 
 /// @brief Hardware endpoint options. RECOVERSOFT, RECOVERHARD, and HOTPLUG are mutually exclusive.
 enum class DevFlags : std::uint32_t
 {
-    NONE        = 0,       ///< Default ALSA access is MMAP_INTERLEAVED.
+    NONE        = 0,       ///< No automatic retries. Default ALSA access is MMAP_INTERLEAVED.
     RECOVERSOFT = 1u << 0, ///< Wait for unavailable devices and retry I/O failures. Keep running on timeouts.
     RECOVERHARD = 1u << 1, ///< Also recover on timeouts and reopen periodically.
     MEMCPY      = 1u << 2, ///< Force ALSA RW_INTERLEAVED. Accepted and ignored on Windows.
@@ -209,7 +209,7 @@ std::vector<DeviceInfo> enumerate_devices();
 /// @param device Active, configured, or last device name. USB arrivals supply the ALSA hardware
 ///               name or the UTF-8 WASAPI endpoint ID. Never null and borrowed only for this call.
 /// @param online Whether the hardware is open and running.
-/// @param error OK when online, or the reason for going offline.
+/// @param error OK when online, or the reason the device is offline.
 /// @param user_data Caller pointer passed to set_device_callback().
 /// @note Return promptly without throwing or calling AudioCenter control methods or plugin control functions.
 using DeviceNotifyCallback = void (*)(NodeId node, const char *device, bool online, RetCode error, void *user_data);
@@ -219,8 +219,11 @@ using DeviceNotifyCallback = void (*)(NodeId node, const char *device, bool onli
 /// @param center Host that owns the graph.
 /// @param config Device selection, graph audio layout, and device options.
 /// @return A valid node handle.
-/// @note With recovery enabled, a device that fails with DEVLOST or IOFAILED can start offline.
-///       The endpoint supplies silence while offline and retries while in the running plan.
+/// @note An unavailable fixed device can be created and started offline, even with DevFlags::NONE.
+///       Offline capture supplies inactive silence. Recovery flags enable automatic retries for
+///       unavailable devices or I/O failures while in the running plan. Restarting retries an offline device.
+/// @throws Error RetCode::EPARAM for invalid configuration or device selection, or RetCode::IOFAILED
+///               if hardware audio is unavailable in this build.
 /// @note At most one HOTPLUG capture slot per center. A duplicate throws Error with code BUSY.
 ///       Creation subscribes to device events without opening a stream. When the slot starts, it
 ///       tries its remembered USB target, then scans for a compatible present USB device. It waits
@@ -232,8 +235,8 @@ NodeId create_idev(AudioCenter &center, const DevConfig &config = {});
 /// @param center Host that owns the graph.
 /// @param config Device selection, graph audio layout, and device options.
 /// @return A valid node handle.
-/// @note With recovery enabled, a device that fails with DEVLOST or IOFAILED can start offline.
-///       The endpoint discards input while offline and retries while in the running plan.
+/// @note An unavailable fixed device can be created and started offline, even with DevFlags::NONE.
+///       Offline playback discards input. Retry and configuration rules follow create_idev().
 /// @note At most one HOTPLUG playback slot per center. Device selection follows create_idev().
 NodeId create_odev(AudioCenter &center, const DevConfig &config = {});
 
@@ -241,7 +244,9 @@ NodeId create_odev(AudioCenter &center, const DevConfig &config = {});
 /// @param center Host that owns the graph.
 /// @param callback Function invoked on the control thread, or nullptr to clear it.
 /// @param user_data Caller context borrowed until the callback is replaced or cleared, or this AudioCenter is destroyed.
-/// @note Reports successful starts, reconnects, and switches, and runtime device failures.
+/// @note Reports successful starts, reconnects, switches, and runtime device failures.
+///       A fixed device that enters the running plan offline reports its failure after start() or commit().
+///       A HOTPLUG slot waiting at startup emits no status notification until it opens a device.
 ///       Planned stops, pauses, removals, and destruction emit no offline notification.
 ///       On success the previous callback and user_data are no longer used.
 void set_device_callback(AudioCenter &center, DeviceNotifyCallback callback, void *user_data = nullptr);

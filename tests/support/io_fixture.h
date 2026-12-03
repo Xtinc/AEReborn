@@ -34,6 +34,17 @@ inline void wait_for_playback(const Backend &sink, std::size_t frames)
              "Playback has room for the next graph block");
 }
 
+inline std::string device_status_error(const std::string &json, NodeId device, const char *state)
+{
+    const auto node = json.find("{\"id\":" + std::to_string(device.node()) + ',');
+    const auto field = std::string("\"device_status\":{\"state\":\"") + state + "\",\"error\":\"";
+    const auto error = json.find(field, node);
+    if (error >= json.find('\n', node))
+        return {};
+    const auto value = error + field.size();
+    return json.substr(value, json.find('"', value) - value);
+}
+
 struct Pcm
 {
     Pcm(PortSpec spec, std::size_t frames)

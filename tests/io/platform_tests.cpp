@@ -31,6 +31,13 @@ using namespace std::chrono_literals;
 constexpr std::size_t frames = 240;
 const PortSpec pcm(rate, 1, SampleFormat::F32LE);
 
+std::string stopped_device_error(const AudioCenter &audio, NodeId id)
+{
+    const auto error = device_status_error(audio.dump_json(), id, "stopped");
+    check(!error.empty(), "The device reports a stopped state and error");
+    return error;
+}
+
 void exercise_device(bool capture, DevConfig config, DevFlags flags = DevFlags::NONE)
 {
     AudioCenter audio;
@@ -150,9 +157,11 @@ void alsa_public_endpoints()
     DevConfig missing{"AERebornNoCard"};
     const auto directions = AlsaBackend::probe_directions(AlsaBackend::normalize_device_name(missing.name));
     check(!directions.capture && !directions.playback, "An absent card exposes neither PCM direction");
-    expect_error(RetCode::DEVLOST, [&] { create_idev(audio, missing); });
+    check(stopped_device_error(audio, create_idev(audio, missing)) == "DEVLOST",
+          "The absent capture card is created offline by default");
     missing.flags = DevFlags::RECOVERSOFT;
-    check(static_cast<bool>(create_odev(audio, missing)), "The absent card can wait offline");
+    check(stopped_device_error(audio, create_odev(audio, missing)) == "DEVLOST",
+          "The absent playback card is created offline with recovery");
 }
 #endif
 
@@ -193,20 +202,14 @@ void wasapi_device_names()
     expect_error(RetCode::EPARAM, [&] {
         create_idev(audio, {std::string(1, static_cast<char>(0xff)), BandWidth::Full, 2, DevFlags::RECOVERSOFT});
     });
-    expect_error(RetCode::DEVLOST, [&] { create_odev(audio, {"aereborn-missing-render"}); });
-    expect_error(RetCode::DEVLOST, [&] {
-        create_odev(audio, {"{0.0.0.00000000}.{11223344-1234-4567-9876-0123456789AB}"});
-    });
+    for (const auto *name : {"aereborn-missing-render", "{0.0.0.00000000}.{11223344-1234-4567-9876-0123456789AB}"})
+        check(stopped_device_error(audio, create_odev(audio, {name})) == "DEVLOST",
+              "Missing friendly names and endpoint IDs create offline playback endpoints");
     const auto create_default = [&](const char *name) {
-        try
-        {
-            create_odev(audio, {name, BandWidth::Full, 2, DevFlags::RECOVERSOFT});
-            return RetCode::OK;
-        }
-        catch (const Error &error)
-        {
-            return error.code();
-        }
+        const auto id = create_odev(audio, {name, BandWidth::Full, 2, DevFlags::RECOVERSOFT});
+        const auto error = stopped_device_error(audio, id);
+        audio.remove(id);
+        return error;
     };
     const auto implicit = create_default("");
     check(create_default("default") == implicit, "Empty and literal default names use the same selection rule");
@@ -307,12 +310,12 @@ void wasapi_device(bool input, const std::wstring &id)
         // A shorter name may match a different endpoint exactly, with a different channel count.
         try
         {
-            create_named();
+            const auto result = stopped_device_error(audio, create_named());
+            check(result == "OK" || result == "INVFMT", "A friendly-name substring reaches device selection");
         }
         catch (const Error &error)
         {
-            check(error.code() == RetCode::EPARAM || error.code() == RetCode::INVFMT,
-                  "A friendly-name substring reaches device selection");
+            check(error.code() == RetCode::EPARAM, "A friendly-name substring can be ambiguous");
         }
     }
 }

@@ -67,6 +67,21 @@ constexpr const char *ret_code_name(RetCode::Code code) noexcept
     return "Unknown";
 }
 
+/// @brief Return the short symbolic name of a sample format for diagnostics.
+constexpr const char *sample_format_name(SampleFormat format) noexcept
+{
+    switch (format)
+    {
+    case SampleFormat::F32P: return "F32P";
+    case SampleFormat::S16LE: return "S16LE";
+    case SampleFormat::S24_3LE: return "S24_3LE";
+    case SampleFormat::S24LE: return "S24LE";
+    case SampleFormat::S32LE: return "S32LE";
+    case SampleFormat::F32LE: return "F32LE";
+    }
+    return "?";
+}
+
 /// @brief Request the platform's audio scheduling settings for the calling worker.
 /// @param name Optional null-terminated UTF-8 thread name, at most 15 bytes on Linux and macOS.
 /// @note A successful Windows timer resolution request is released when the thread exits.

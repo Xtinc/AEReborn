@@ -11,6 +11,8 @@
 namespace aereborn
 {
 
+[[noreturn]] void throw_unexpected_node_type(NodeId id, const Node &node);
+
 /// @brief Owns an audio graph and advances it on an internal software clock.
 /// @note Serialize control calls, including node lookup, and destruction on the control side.
 ///       Control calls from the clock thread throw Error with code RetCode::BUSY.
@@ -91,6 +93,9 @@ class Engine
     /// @copydoc node(NodeId)
     const Node *node(NodeId node_id) const;
 
+    /// @brief Read a draft output port's specification, validating the port in the output direction.
+    PortSpec output_spec(NodeId port) const;
+
     /// @brief Report whether a draft node is staged as paused.
     /// @param node_id ID of the node to query.
     /// @throws Error RetCode::EPORT for a nonzero port, or RetCode::ENODE for an absent node.
@@ -104,9 +109,10 @@ class Engine
     /// @note The pointer follows the same lifetime and access rules as node(NodeId).
     template <class T> T *node(NodeId node_id)
     {
-        auto *typed_node = dynamic_cast<T *>(node(node_id));
+        auto *instance = node(node_id);
+        auto *typed_node = dynamic_cast<T *>(instance);
         if (!typed_node)
-            throw Error(RetCode::ETYPE);
+            throw_unexpected_node_type(node_id, *instance);
         return typed_node;
     }
 

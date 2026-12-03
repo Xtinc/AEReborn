@@ -35,20 +35,6 @@ const char *state_name(ActiveBackend::State state)
     return "?";
 }
 
-const char *format_name(SampleFormat format)
-{
-    switch (format)
-    {
-    case SampleFormat::F32P: return "F32P";
-    case SampleFormat::S16LE: return "S16LE";
-    case SampleFormat::S24_3LE: return "S24_3LE";
-    case SampleFormat::S24LE: return "S24LE";
-    case SampleFormat::S32LE: return "S32LE";
-    case SampleFormat::F32LE: return "F32LE";
-    }
-    return "?";
-}
-
 void write_json_string(std::ostream &out, const char *text)
 {
     const char hex[] = "0123456789abcdef";
@@ -133,7 +119,7 @@ void write_json_spec(JsonDiagWriter &out, const char *key, PortSpec spec)
     out.begin_object(key);
     out.field_uint("rate", static_cast<std::uint32_t>(spec.bandwidth));
     out.field_uint("channels", spec.channels);
-    out.field_string("format", format_name(spec.format));
+    out.field_string("format", sample_format_name(spec.format));
     out.end_object();
 }
 

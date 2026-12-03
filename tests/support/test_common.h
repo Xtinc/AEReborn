@@ -26,7 +26,8 @@ inline void check(bool condition, const char *message)
     }
 }
 
-template <class Fn> void expect_error(RetCode::Code expected, Fn &&fn)
+template <class Fn> void expect_error(RetCode::Code expected, Fn &&fn,
+                                     std::initializer_list<std::string> details = {})
 {
     try
     {
@@ -35,6 +36,8 @@ template <class Fn> void expect_error(RetCode::Code expected, Fn &&fn)
     catch (const Error &error)
     {
         check(error.code() == expected, error.what());
+        for (const auto &detail : details)
+            check(std::strstr(error.what(), detail.c_str()) != nullptr, error.what());
         return;
     }
     check(false, "Expected aereborn::Error was not thrown");

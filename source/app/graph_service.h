@@ -80,8 +80,7 @@ class GraphService
         assert_on_thread();
         if (auto *typed = dynamic_cast<T *>(find_binding(id)))
             return *typed;
-        engine_.node(id); // Report an invalid handle before a type mismatch.
-        throw Error(RetCode::ETYPE);
+        throw_unexpected_node_type(id, *engine_.node(id));
     }
 
     /// @brief Visit published bindings on the control thread.

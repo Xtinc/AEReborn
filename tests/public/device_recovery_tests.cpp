@@ -54,8 +54,13 @@ void device_parameters()
         expect_error(RetCode::EPARAM, [&] { create_idev(audio, with_flags(named, DevFlags::HOTPLUG)); });
         expect_error(RetCode::EPARAM, [&] { create_odev(audio, with_flags(named, DevFlags::HOTPLUG)); });
     }
+    named.name = std::string("default\0suffix", 14);
+    expect_error(RetCode::EPARAM, [&] { create_idev(audio, named); });
 #if !defined(AEREBORN_HAS_ALSA) && !AEREBORN_OS_WINDOWS
+    expect_error(RetCode::IOFAILED, [&] { create_idev(audio, config); });
     expect_error(RetCode::IOFAILED, [&] { create_odev(audio, with_flags(config, DevFlags::RECOVERHARD)); });
+#elif defined(AEREBORN_HAS_ALSA) && !defined(AEREBORN_HAS_UDEV)
+    expect_error(RetCode::IOFAILED, [&] { create_odev(audio, with_flags(config, DevFlags::HOTPLUG)); });
 #endif
 }
 
@@ -93,6 +98,19 @@ class VirtualPcm
         configure(available ? "pcm.default { type null }\n" : "# No default PCM\n");
     }
 
+    void set_mono() const
+    {
+        configure(R"(
+pcm.default {
+    type multi
+    slaves.a.pcm { type null }
+    slaves.a.channels 1
+    bindings.0.slave a
+    bindings.0.channel 0
+}
+)");
+    }
+
     void configure(const char *definition) const
     {
         std::ofstream next(replacement_);
@@ -112,10 +130,7 @@ class VirtualPcm
 
 bool device_has_state(const AudioCenter &audio, NodeId device, const char *state, const char *error = "OK")
 {
-    const auto json = audio.dump_json();
-    const auto node = json.find("{\"id\":" + std::to_string(device.node()) + ',');
-    const auto status = std::string("\"device_status\":{\"state\":\"") + state + "\",\"error\":\"" + error + '"';
-    return json.find(status, node) < json.find('\n', node);
+    return device_status_error(audio.dump_json(), device, state) == error;
 }
 
 void alsa_device_channel_defaults()
@@ -162,16 +177,12 @@ void alsa_device_channel_maps()
     check_maps(false);
     audio.stop();
 
-    pcm.configure(R"(
-pcm.default {
-    type multi
-    slaves.a.pcm { type null }
-    slaves.a.channels 1
-    bindings.0.slave a
-    bindings.0.channel 0
-}
-)");
-    expect_error(RetCode::INVFMT, [&] { audio.start(); });
+    pcm.set_mono();
+    audio.start();
+    check(device_has_state(audio, capture, "failed", "INVFMT") &&
+              device_has_state(audio, playback, "failed", "INVFMT"),
+          "MMAP negotiation failure leaves both mapped endpoints offline");
+    audio.stop();
     audio.remove(capture);
     audio.remove(playback);
     input.flags = DevFlags::MEMCPY;
@@ -184,16 +195,91 @@ pcm.default {
     audio.stop();
 }
 
+void device_default_offline()
+{
+    VirtualPcm pcm(false);
+    const DevConfig missing{"aereborn_missing:offline", BandWidth::Full, 1};
+    const PortSpec spec{BandWidth::Full, 1, SampleFormat::F32LE};
+    struct Status
+    {
+        NodeId capture;
+        NodeId playback;
+        int capture_offline = 0;
+        int playback_offline = 0;
+        int events = 0;
+    } status;
+    AudioCenter audio(BlockPeriod::INR_05MS);
+    set_device_callback(audio, [](NodeId id, const char *, bool online, RetCode error, void *data) {
+        auto &status = *static_cast<Status *>(data);
+        ++status.events;
+        if (online || error != RetCode::DEVLOST)
+            return;
+        if (id == status.capture)
+            ++status.capture_offline;
+        else if (id == status.playback)
+            ++status.playback_offline;
+    }, &status);
+    status.capture = create_idev(audio, missing);
+    status.playback = create_odev(audio, missing);
+    check(device_has_state(audio, status.capture, "stopped", "DEVLOST") &&
+              device_has_state(audio, status.playback, "stopped", "DEVLOST") && status.events == 0,
+          "Missing fixed devices publish stopped nodes and defer notifications until start");
+
+    const auto source = create_ipush(audio, spec);
+    const auto mix = create_mixer(audio, BandWidth::Full, 1, 2);
+    const auto sink = create_opull(audio, spec);
+    audio.connect(status.capture, mix[0]);
+    set_high_priority(audio, mix[0], true);
+    audio.connect(source, mix[1]);
+    audio.connect(mix, sink);
+    audio.connect(mix, status.playback);
+    audio.start();
+    check(device_has_state(audio, status.capture, "failed", "DEVLOST") &&
+              device_has_state(audio, status.playback, "failed", "DEVLOST"),
+          "Missing fixed devices enter the running plan with their actual open error");
+    check(status.capture_offline == 1 && status.playback_offline == 1 && status.events == 2,
+          "Each fixed device reports its failed start once");
+
+    std::array<float, 240> signal, received;
+    signal.fill(0.25f);
+    check(push(audio, source, signal.data(), signal.size()) == signal.size(), "Send a block on the healthy route");
+    wait_for([&] { return pull(audio, sink, received.data(), received.size()) == received.size() && received == signal; },
+             "An offline high-priority microphone leaves the normal input audible");
+}
+
+void device_format_failure()
+{
+    VirtualPcm pcm(false);
+    pcm.set_mono();
+    AudioCenter audio;
+    const auto fixed = create_odev(audio, {"default", BandWidth::Full, 2, DevFlags::MEMCPY});
+    const auto recovering = create_odev(audio, {"default", BandWidth::Full, 2, DevFlags::RECOVERSOFT | DevFlags::MEMCPY});
+    check(device_has_state(audio, fixed, "stopped", "INVFMT") && device_has_state(audio, recovering, "stopped", "INVFMT"),
+          "Create stereo placeholders for a mono-only PCM");
+    audio.start();
+    check(device_has_state(audio, fixed, "failed", "INVFMT") && device_has_state(audio, recovering, "failed", "INVFMT"),
+          "An incompatible format is failed in both recovery modes");
+    pcm.set_available(true);
+    std::this_thread::sleep_for(1100ms);
+    check(device_has_state(audio, recovering, "failed", "INVFMT"), "Soft recovery does not retry an incompatible format");
+}
+
 void device_offline_recovery()
 {
     VirtualPcm pcm(false);
-    std::atomic<bool> default_reported{false};
+    struct Status
+    {
+        std::atomic<bool> default_reported{false};
+        std::atomic<int> missing{0};
+    } status;
     AudioCenter audio(BlockPeriod::INR_05MS);
-    set_device_callback(audio, [](NodeId, const char *name, bool online, RetCode, void *data) {
+    set_device_callback(audio, [](NodeId, const char *name, bool online, RetCode error, void *data) {
+        auto &status = *static_cast<Status *>(data);
         if (online)
-            *static_cast<std::atomic<bool> *>(data) = std::strcmp(name, "default") == 0;
-    }, &default_reported);
-    expect_error(RetCode::DEVLOST, [&] { create_idev(audio, with_flags(config, DevFlags::MEMCPY)); });
+            status.default_reported = std::strcmp(name, "default") == 0;
+        else if (error == RetCode::DEVLOST)
+            ++status.missing;
+    }, &status);
     const auto input = create_idev(audio, with_flags(config, DevFlags::RECOVERSOFT | DevFlags::MEMCPY));
     const auto output = create_odev(audio, with_flags(config, DevFlags::RECOVERHARD | DevFlags::MEMCPY));
     const auto monitor = create_opull(audio, {BandWidth::Full, 1, SampleFormat::F32LE});
@@ -208,6 +294,7 @@ void device_offline_recovery()
     check(device_has_state(audio, input, "waiting", "DEVLOST") &&
               device_has_state(audio, output, "waiting", "DEVLOST"),
           "Both offline placeholders report the bind failure");
+    check(status.missing == 2, "Both recovery modes report their initial failure");
     check(audio.dump_json().find("\"device\":\"default\"") != std::string::npos,
           "An empty fixed name reports default in diagnostics while waiting");
 
@@ -222,7 +309,7 @@ void device_offline_recovery()
     audio.commit();
     pcm.set_available(true);
     wait_for([&] { return device_has_state(audio, input, "online"); }, "The next health check opens capture");
-    check(default_reported, "An empty fixed name reports default when capture comes online");
+    check(status.default_reported, "An empty fixed name reports default when capture comes online");
     check(std::chrono::steady_clock::now() - started >= 950ms, "Capture honors the one-second health interval");
     check(device_has_state(audio, output, "stopped", "DEVLOST"), "Paused playback keeps its last bind error");
     audio.set_paused(output, false);
@@ -296,6 +383,7 @@ void device_manual_restart()
     }
 
     pcm.set_available(true);
+    std::atomic<int> failed_commits{0};
     AudioCenter audio;
     auto defaults = config;
     defaults.name = "default";
@@ -303,21 +391,50 @@ void device_manual_restart()
     audio.start();
     audio.stop();
     pcm.set_available(false);
-    expect_error(RetCode::DEVLOST, [&] { audio.start(); });
+    audio.start();
+    check(device_has_state(audio, output, "failed", "DEVLOST"), "An unavailable default PCM starts offline");
     pcm.set_available(true);
+    std::this_thread::sleep_for(1100ms);
+    check(device_has_state(audio, output, "failed", "DEVLOST"), "An unmanaged device stays offline until manually restarted");
+    audio.stop();
     audio.start();
     check(device_has_state(audio, output, "online"), "A later restart opens the available default PCM");
 
+    set_device_callback(audio, [](NodeId, const char *, bool online, RetCode error, void *data) {
+        if (!online && error == RetCode::DEVLOST)
+            ++*static_cast<std::atomic<int> *>(data);
+    }, &failed_commits);
     audio.set_paused(output, true);
     audio.commit();
     pcm.set_available(false);
     audio.set_paused(output, false);
-    expect_error(RetCode::DEVLOST, [&] { audio.commit(); });
-    check(device_has_state(audio, output, "stopped", "DEVLOST"), "A device error during commit stops the graph");
+    audio.commit();
+    const auto snapshot = audio.dump_json();
+    check(failed_commits == 1 && device_status_error(snapshot, output, "failed") == "DEVLOST" &&
+              snapshot.find("\"state\":\"Running\"") != std::string::npos,
+          "An online commit reports the device failure once and keeps the graph running");
     pcm.set_available(true);
-    audio.start();
-    check(device_has_state(audio, output, "online"), "Restart uses the plan published by the failed commit");
+    audio.set_paused(output, true);
+    audio.commit();
+    audio.set_paused(output, false);
+    audio.commit();
+    check(device_has_state(audio, output, "online"), "A resumed endpoint reopens the PCM during an online commit");
 }
+
+#if defined(AEREBORN_HAS_UDEV)
+void device_hotplug_waiting()
+{
+    VirtualPcm pcm(false);
+    std::atomic<int> events{0};
+    AudioCenter audio;
+    set_device_callback(audio, count_status, &events);
+    const auto slot = create_odev(audio, with_flags(config, DevFlags::HOTPLUG));
+    expect_error(RetCode::BUSY, [&] { create_odev(audio, with_flags(config, DevFlags::HOTPLUG)); });
+    audio.start();
+    check(device_has_state(audio, slot, "waiting") && events == 0,
+          "A USB slot with no available PCM waits without generating an offline notification");
+}
+#endif
 
 #endif
 
@@ -329,9 +446,14 @@ int main(int argc, char **argv)
 #if defined(AEREBORN_HAS_ALSA)
                                  {"alsa_device_channel_defaults", alsa_device_channel_defaults},
                                  {"alsa_device_channel_maps", alsa_device_channel_maps},
+                                 {"device_default_offline", device_default_offline},
+                                 {"device_format_failure", device_format_failure},
                                  {"device_offline_recovery", device_offline_recovery},
                                  {"device_callback_registration", device_callback_registration},
                                  {"device_manual_restart", device_manual_restart},
+#if defined(AEREBORN_HAS_UDEV)
+                                 {"device_hotplug_waiting", device_hotplug_waiting},
+#endif
 #endif
                                  });
 }

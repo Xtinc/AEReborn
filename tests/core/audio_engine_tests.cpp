@@ -36,27 +36,43 @@ void graph_constraints()
     const auto stereo = engine.emplace_node<Matrix>(rate, 2);
     const auto foreign = other.emplace_node<Tone>(rate, 1, 997, 0.25f);
     const auto sink = engine.emplace_node<PacketSink>(mono);
+    const auto tone_name = "Tone#" + std::to_string(source.node());
+    const auto mixer_name = "Mixer#" + std::to_string(first.node());
+    const auto matrix_name = "Matrix#" + std::to_string(second.node());
+    const auto stereo_name = "Matrix#" + std::to_string(stereo.node());
     check(draft.draft_nodes() == std::vector<NodeId>{gate, source, first, second, stereo, sink},
           "Draft IDs are ordered and include nodes outside the plan");
     check(draft.node(source) == engine.node(source) && !draft.paused(second),
           "Const draft lookup returns the current node and initial pause state");
     for (const auto absent : {NodeId{}, foreign})
     {
-        expect_error(RetCode::ENODE, [&] { draft.node(absent); });
+        expect_error(RetCode::ENODE, [&] { draft.node(absent); },
+                     {"node #" + std::to_string(absent.node()) + " not found"});
         expect_error(RetCode::ENODE, [&] { draft.paused(absent); });
     }
     const auto input = connect(engine, source, first);
     connect(engine, first, second);
     connect(engine, second, sink);
-    expect_error(RetCode::DUPLICATE, [&] { connect(engine, source, first); });
-    expect_error(RetCode::INPUTBUSY, [&] { connect(engine, second, first); });
-    expect_error(RetCode::EPORT, [&] { connect(engine, source, first, 2); });
-    expect_error(RetCode::INVFMT, [&] { connect(engine, source, stereo); });
+    expect_error(RetCode::DUPLICATE, [&] { connect(engine, source, first); },
+                 {tone_name + "[0] -> " + mixer_name + "[0]: already connected"});
+    expect_error(RetCode::INPUTBUSY, [&] { connect(engine, second, first); },
+                 {matrix_name + "[0] -> " + mixer_name + "[0]", "input already connected to " + tone_name + "[0]"});
+    expect_error(RetCode::EPORT, [&] { connect(engine, source, first, 2); },
+                 {mixer_name + " input port 2 out of range (count=2)"});
+    expect_error(RetCode::INVFMT, [&] { connect(engine, source, stereo); },
+                 {tone_name + "[0](48000Hz/1ch/F32P) -> " + stereo_name + "[0](48000Hz/2ch/F32P)"});
     expect_error(RetCode::ENODE, [&] { connect(engine, foreign, first, 1); });
-    expect_error(RetCode::ETYPE, [&] { engine.node<Mixer>(source); });
+    expect_error(RetCode::ETYPE, [&] { engine.node<Mixer>(source); },
+                 {"node #" + std::to_string(source.node()) + " (Tone): unexpected node type"});
+    expect_error(RetCode::INVFMT, [&] { engine.replace_node(first, std::make_unique<Mixer>(rate, 1, 3)); },
+                 {"replace " + mixer_name + ": input port count mismatch (2 vs 3)"});
+    expect_error(RetCode::INVFMT, [&] {
+        engine.replace_node(second, std::make_unique<Matrix>(rate, 1, 2, std::initializer_list<float>{1, 1}));
+    }, {"replace " + matrix_name + ": output[0] mismatch (48000Hz/1ch/F32P vs 48000Hz/2ch/F32P)"});
     engine.set_paused(second, true);
     check(draft.paused(second), "Draft queries expose a staged pause before commit");
-    expect_error(RetCode::CYCLE, [&] { connect(engine, second, first, 1); });
+    expect_error(RetCode::CYCLE, [&] { connect(engine, second, first, 1); },
+                 {matrix_name + "[0] -> " + mixer_name + "[1]: would create a cycle"});
     engine.set_paused(second, false);
     check(!draft.paused(second), "Draft queries expose a staged resume before commit");
     engine.commit();
@@ -68,7 +84,10 @@ void graph_constraints()
     clock.commit();
     clock.advance();
     check(result->sample(1) == 0, "An unconnected mixer input renders silence");
-    expect_error(RetCode::ECONN, [&] { engine.disconnect(input); });
+    expect_error(RetCode::ECONN, [&] { engine.disconnect(input); },
+                 {"disconnect connection #" + std::to_string(input.value) + ": not found"});
+    expect_error(RetCode::ECONN, [&] { engine.disconnect(first[1]); },
+                 {"disconnect " + mixer_name + "[1]: input is not connected"});
     engine.remove_node(stereo);
     expect_error(RetCode::ENODE, [&] { draft.node(stereo); });
     expect_error(RetCode::ENODE, [&] { draft.paused(stereo); });

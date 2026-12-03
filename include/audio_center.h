@@ -46,11 +46,12 @@ class AudioCenter
     void remove(NodeId node);
 
     /// @brief Publish the draft and reconcile backend starts and stops while running.
-    /// @note Graph preparation failure retains the current plan. If a backend fails to start
-    ///       after publication, the new plan remains current and the graph stops. A backend
-    ///       may handle its own start failure when configured for recovery.
+    /// @note Graph preparation failure retains the current plan. Unavailable fixed hardware endpoints
+    ///       enter the new plan offline and the graph keeps running. If a backend throws during start
+    ///       after publication, the new plan remains current and the graph stops.
     void commit();
     /// @brief Commit pending edits, start the backends in the plan, and start the clock.
+    /// @note Unavailable fixed hardware endpoints enter the running plan offline.
     void start();
     /// @brief Stop the backends and clock.
     /// @note Each endpoint follows its own drain and resource lifetime rules.

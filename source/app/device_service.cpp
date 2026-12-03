@@ -151,8 +151,9 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     void on_started() noexcept override
     {
-        if (online())
-            notify(true);
+        const auto started_online = online();
+        if (started_online || !hotplug())
+            notify(started_online);
     }
 
     void stop() noexcept override
@@ -295,7 +296,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
         }
         catch (const Error &error)
         {
-            if (!recovers() || !device_unavailable(error.code()))
+            if (error.code() == RetCode::EPARAM)
                 throw;
             last_error_ = error.code();
             AUDIO_INFO_PRINT("device=\"%s\" initially offline: %s", config_.name.c_str(), error.what());
@@ -362,8 +363,9 @@ struct DeviceService::DeviceBinding final : NodeBinding
         driver_ = std::move(driver);
     }
 
-    RetCode start_driver(const std::string &name)
+    RetCode start_driver(const std::string &name) noexcept
     {
+        RetCode error;
         try
         {
             if (driver_)
@@ -374,22 +376,22 @@ struct DeviceService::DeviceBinding final : NodeBinding
                 reset_at_ = Clock::now() + reopen_interval;
             last_error_ = {};
             status_ = Status::Online;
+            return {};
         }
-        catch (const Error &error)
+        catch (const Error &failure)
         {
-            fail_start(name, error.code(), error.what());
+            error = failure.code();
         }
         catch (const std::bad_alloc &)
         {
-            constexpr RetCode error = RetCode::TOOLARGE;
-            fail_start(name, error, error.what());
+            error = RetCode::TOOLARGE;
         }
         catch (...)
         {
-            constexpr RetCode error = RetCode::FAILED;
-            fail_start(name, error, error.what());
+            error = RetCode::FAILED;
         }
-        return last_error_;
+        set_offline(error, failure_status(error));
+        return error;
     }
 
     void retry(const std::string &name) noexcept
@@ -410,28 +412,19 @@ struct DeviceService::DeviceBinding final : NodeBinding
                    ? Status::Waiting : Status::Failed;
     }
 
-    // Called from a start_driver() catch handler so unmanaged devices rethrow the original exception.
-    void fail_start(const std::string &name, RetCode error, const char *message)
+    void set_offline(RetCode error, Status status) noexcept
     {
         driver_.reset();
         last_error_ = error;
-        status_ = failure_status(error);
-        if (!managed())
-        {
-            AUDIO_ERROR_PRINT("device=\"%s\" start failed: %s", name.c_str(), message);
-            throw;
-        }
+        status_ = status;
     }
 
     void go_offline(RetCode error) noexcept
     {
-        driver_.reset();
-        last_error_ = error;
-        if (online())
-        {
-            status_ = failure_status(error);
+        const auto was_online = online();
+        set_offline(error, was_online ? failure_status(error) : status_);
+        if (was_online)
             notify(false);
-        }
     }
 
     void notify(bool online) const noexcept

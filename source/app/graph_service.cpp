@@ -67,10 +67,7 @@ void GraphService::assert_on_thread() const noexcept
 PortSpec GraphService::output_spec(NodeId port)
 {
     assert(commands_.on_thread());
-    const auto ports = engine_.node(port.base())->outputs();
-    if (port.port() >= ports.size())
-        throw Error(RetCode::EPORT);
-    return ports[port.port()];
+    return engine_.output_spec(port);
 }
 
 void GraphService::connect(NodeId from, NodeId to)
