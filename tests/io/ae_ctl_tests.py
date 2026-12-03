@@ -175,10 +175,21 @@ def snapshot():
                 nodes=[], connections=[], backends=[], plan_order=[])
 
 
+def render(doc, *commands):
+    raw = frame(json.dumps(doc, ensure_ascii=False).encode())
+    requests = 1 + sum(command != "help" for command in commands)
+    out, err = run_peer([raw] * requests, ("\n".join(commands) + "\nq\n").encode())
+    assert not err, err
+    out.decode("ascii")
+    return re.split(rb"ae:\d+> ", out)[1:-1]
+
+
 def views():
     doc = snapshot()
     spec = dict(rate=44100, channels=2, format="F32P")
-    convert = dict(rate=11025, channels=2, format="S16LE")
+    mono = dict(spec, channels=1)
+    converted = dict(rate=11025, channels=2, format="S16LE")
+    guid = "{0.0.0.00000000}.{803f7ed0-9b80-4264-8bdc-ea14a7a14a2f}"
 
     def node(id, type, inputs, outputs, paused=False, in_plan=True, **fields):
         return dict(id=id, type=type, inputs=inputs, outputs=outputs, paused=paused,
@@ -192,64 +203,140 @@ def views():
 
     idle = dict(online=False, high=False, frames=None)
     idle_voice = dict(phase="idle", file=None, high=False, gain=None)
+    player = dict(capacity=1920, slots=[dict(online=True, high=True, frames=1152), idle] + [idle] * 6)
     doc["nodes"] = [
+        node(16, "Convert", [spec], [spec], in_plan=False),
         node(1, "Capture", [], [spec], paused=True, in_plan=False,
-             queue=dict(capacity=1920, frames=960, underrun=480),
+             queue=dict(capacity=1920, frames=960, underrun=480, bound=True, online=False, steady=False),
              device_status=dict(state="waiting", error="DEVLOST", device="Mic\x1b\u4f60")),
-        node(2, "NetRx", [], [spec, spec], net_rx=dict(recv_token=0, listen_port=12345, sources=[])),
-        node(3, "Mixer", [spec] * 3, [spec],
-             slots=[slot(suppressed=True), slot(high=True), slot(muted=True)]),
-        node(4, "Matrix", [spec], [spec], gain=0.5),
-        node(5, "Player", [], [spec, spec], paused=True,
-             player=dict(capacity=1920, slots=[dict(online=True, high=True, frames=1152)] + [idle] * 8),
-             player_status=dict(online=True, gain=1, voices=[dict(phase="playing", file="alarm.wav", high=True,
-                                                                  gain=0.8)] + [idle_voice] * 8)),
-        node(6, "Playback", [spec], [], queue=dict(capacity=1920, frames=None, overflow=256)),
+        node(2, "Capture", [], [spec], in_plan=False, name="USB Input",
+             queue=dict(capacity=1920, frames=0, underrun=0, bound=True, online=False, steady=False),
+             device_status=dict(state="failed", error="IOFAILED", device=guid)),
+        node(3, "Mixer", [spec] * 8, [spec],
+             slots=[slot(suppressed=True), slot(high=True), slot(muted=True), slot(muted=True)] + [slot()] * 4),
+        node(4, "Matrix", [spec], [mono], gain=0.0),
+        node(5, "Player", [], [spec, spec], paused=True, player=player,
+             player_status=dict(online=True, voices=[
+                 dict(phase="playing", file="alarm.wav", high=True, gain=0.8),
+                 dict(phase="playing", file="ding.wav", high=False, gain=1.0),
+             ] + [idle_voice] * 6)),
+        node(6, "Playback", [mono], [], queue=dict(capacity=1920, frames=None, overflow=256),
+             name="default", device_status=dict(state="online", error="OK", device=guid)),
         node(7, "Playback", [spec], [], paused=True, in_plan=False),
-        node(8, "NetTx", [spec], [], net_tx=dict(send_token=255, packet_period_ms=5),
-             queue=dict(capacity=1920, frames=240)),
-        node(10, "Convert", [spec], [convert], in_plan=False),
+        node(8, "Player", [], [spec, spec], player=dict(capacity=1920, slots=[idle]),
+             player_status=dict(online=False, voices=[dict(phase="draining", file="aux.wav", high=False, gain=1.0)])),
+        node(10, "Convert", [spec], [converted], in_plan=False),
+        node(11, "Capture", [], [spec], in_plan=False),
+        node(12, "Capture", [], [spec], in_plan=False),
     ]
-    doc["plan_order"] = [5, 3, 4, 9, 6, 2, 8]
-    doc["connections"] = [route(1, [1, 0], [3, 0], False), route(2, [5, 1], [3, 1]), route(3, [5, 0], [3, 2]),
-                          route(4, [3, 0], [4, 0]), route(5, [4, 0], [6, 0]), route(6, [3, 0], [7, 0], False),
-                          route(7, [2, 1], [8, 0])]
+    doc["plan_order"] = [5, 8, 3, 4, 9, 6]
+    doc["connections"] = [
+        route(1, [1, 0], [3, 0], False), route(2, [5, 1], [3, 1]), route(3, [5, 0], [3, 2]),
+        route(4, [3, 0], [4, 0]), route(5, [4, 0], [6, 0]), route(6, [3, 0], [7, 0], False),
+        route(7, [11, 0], [10, 0], False),
+        route(8, [12, 0], [3, 4], False),
+    ]
     doc["backends"] = [dict(node=6, type="WasapiPlayback", state="Running", active=True,
-                            **{"async": True}, device=spec, max_frames=480, fir=True, channel_map=True,
-                            drift_ppm=-8.1, error="IOFAILED", operation="GetBuffer", hresult=0xABCD),
+                            **{"async": True}, device=dict(mono, format="F32LE"), max_frames=480,
+                            fir=True, channel_map=True, drift_ppm=-8.1, error="IOFAILED", operation="GetBuffer",
+                            hresult=0xABCD, error_message='GetBuffer\nfailed "again"'),
                        dict(node=None, type="WavCapture", state="Stopped", active=True, device=spec,
-                            max_frames=441, fir=True, file="intro.wav", error="EOS")]
+                            max_frames=441, fir=True, file="intro.wav", error="EOS"),
+                       dict(node=25, type="PullSink", state="Stopped", device=converted, max_frames=110)]
+
+    status, nodes, mixer, player_view, playback, capture, convert_view, passthrough, backends, graph = render(
+        doc, "st", "ls", "n 3", "n 5", "n 6", "n 2", "n 10", "n 16", "b", "g")
+    for marker in (b"10ms  plan=#4  tick=#12840  cost=142us (1.4%)  [MISSED=2]  [DIRTY]",
+                   b"Alerts (", b"missed periods=2", b"u:480f", b"o:256f", b"Mic\\x1B\\xE4\\xBD\\xA0",
+                   b"waiting (DEVLOST)", b"(failed)", b"[#####-----] 50%", b"Endpoints & Devices (6)",
+                   b"XRUN", b"BACKEND", b"DETAIL", b"Players (3 active / 9 slots)", b"#5:0", b"#5:1", b"#8:0"):
+        assert marker in status, (marker, status)
+    assert b"EOS" not in status and b"uncommitted changes" not in status and b"Network" not in status
+    assert status.count(b"\nPlayers") == 1
+
+    heading, *rows = nodes.splitlines()
+    assert heading.split() == [b"ID", b"TYPE", b"STATE", b"IO", b"SPEC", b"SUMMARY"], nodes
+    assert re.search(rb"^ 1 +Capture +PAUSED +0->1 +44\.1k/2ch +q:50% u:480f", nodes, re.M), nodes
+    assert b"4/8 in high:[1] mute:[2,3] supp:[0]" in nodes
+    assert b"44.1k 2->1ch" in nodes and b"gain=0.00 [MUTE]" in nodes
+    assert b"2/8 active (alarm.wav +1)" in nodes and b"1/1 active (aux.wav) [OFFLINE]" in nodes
+    assert b"44.1k/2ch -> 11.025k S16LE" in nodes and b"passthrough" in nodes
+    assert b"F32P" not in nodes and guid.encode() not in nodes and b"USB Input" in nodes
+    convert_row = next(line for line in rows if b"11.025k" in line)
+    assert heading.index(b"TYPE") == convert_row.index(b"Convert"), (heading, convert_row)
+    assert re.match(rb"10 +Convert", convert_row), convert_row
+    assert rows[-1].startswith(b"16"), rows
+
+    assert b"Routing (4/8 inputs connected)" in mixer and b"in[5..7]" in mixer and b"(3 unconnected)" in mixer
+    assert re.search(rb"in\[3\] *<- +\(unconnected\) +\[MUTE\]", mixer), mixer
+    assert b"[SUPP]  [off-plan]" in mixer and b"[HIGH]" in mixer
+    assert re.search(rb"out\[0\] *-> +#4:0 Matrix", mixer), mixer
+    assert re.search(rb"^ +-> +#7:0 Playback +\[off-plan\]", mixer, re.M), mixer
+    assert b"F32P" in mixer.splitlines()[0] and b"F32P" not in b"\n".join(mixer.splitlines()[1:])
+
+    assert b"[PAUSE*]  44.1k/2ch F32P" in player_view and b"Voices (2/8 active, cap=1920f)" in player_view
+    assert b"1152/1920" in player_view and b"playing !gate" in player_view
+    assert b"alarm.wav" in player_view and b"ding.wav" in player_view
+    assert b" idle" not in player_view and b"(normal)" in player_view and b"(high)" in player_view
+
+    assert b"dev=\"" + guid.encode() + b"\"" in playback and b'(cfg="default")' in playback
+    assert b"44.1k/1ch F32LE  max=480f  [FIR]  [MAP]  drift=-8.1ppm" in playback
+    assert b'native: op=GetBuffer hresult=0x0000ABCD' in playback
+    assert b'error=IOFAILED ("GetBuffer\\x0Afailed \\"again\\"")' in playback
+    assert b'(no backend) [failed]' in capture and b"(cfg=\"USB Input\")" in capture and b"[OFFLINE]" in capture
+    assert b"44.1k/2ch F32P -> 11.025k/2ch S16LE" in convert_view
+    assert re.search(rb"in\[0\] +44\.1k/2ch F32P +<-", convert_view), convert_view
+    assert re.search(rb"out\[0\] +11\.025k/2ch S16LE +->", convert_view), convert_view
+    assert b"[OFF-PLAN]  passthrough" in passthrough
+
+    assert b"WasapiPlayback" in backends and b"async,FIR,MAP" in backends, backends
+    header, *backend_rows = backends.split(b"\n\n", 1)[0].splitlines()
+    error_column = header.index(b"ERROR")
+    assert b" ".join(row[error_column:].strip() for row in backend_rows) == b"IOFAILED (0x0000ABCD)", backends
+    assert b"Offline Devices (2)" in backends and b"Detached Backends (2)" in backends
+    assert b"intro.wav" in backends and b"EOS" in backends and b"PullSink" in backends
+    assert guid.encode() not in backends and b"..." in backends and b"USB Input" in backends
+
+    assert re.search(rb"#1:0 Capture +#3:0 Mixer +44\.1k/2ch +no +SUPP, from PAUSED, src OFFLINE", graph), graph
+    assert b"from PAUSE*" in graph and b"to PAUSED" in graph
+    assert b"Pending remove (in plan until commit): #9" in graph and b"Off-Plan Nodes (7)" in graph, graph
+    assert re.search(rb"#7 +Playback +PAUSED +\(1 in, 0 out\)", graph), graph
+    assert re.search(rb"#11 +Capture +OFF-PLAN +\(no active sink\)", graph), graph
+    assert re.search(rb"#12 +Capture +OFF-PLAN +\(pending commit\)", graph), graph
+    assert re.search(rb"#16 +Convert +OFF-PLAN +\(unconnected\)", graph), graph
+
+    plan_ids = range(100, 130)
+    long_plan = dict(doc, nodes=[node(id, "Playback", [spec], []) for id in plan_ids],
+                     plan_order=list(plan_ids), connections=[], backends=[])
+    plan, = render(long_plan, "g")
+    order, _ = plan.split(b"\n\n", 1)
+    assert max(map(len, order.splitlines())) <= 90 and b"\n  -> #" in order and b"Off-Plan Nodes" not in plan
+    assert [int(id) for id in re.findall(rb"#(\d+) Playback", order)] == list(plan_ids)
+
     raw = json.dumps(doc, ensure_ascii=False).encode("utf-8") + b"\n"
-    commands = b"st\nls\nn 3\nn 5\nn 6\nn 2\nn 8\nb\ng\nexit\n"
-    out, err = run_peer([frame(raw)] * 10, commands)
-    assert not err, err
-    out.decode("ascii")
-    assert b"\x1b" not in out
-    for marker in (b"[DIRTY]", b"Alerts (", b"missed periods=2", b"u:480f", b"o:256f",
-                   b"Mic\\x1B\\xE4\\xBD\\xA0", b"[#####-----] 50%", b"[----------]  -%",
-                   b"waiting (DEVLOST)", b"44.1k/2ch F32P -> 11.025k/2ch S16LE", b"rate+fmt",
-                   b"[HIGH]", b"[MUTE]", b"[SUPP]", b"gain=0.50", b"[PAUSE*]", b"OFF-PLAN",
-                   b"1152/1920", b"alarm.wav", b"8 idle slots omitted", b"FIR,MAP", b"drift=-8.1ppm",
-                   b"operation=GetBuffer", b"hresult=0x0000ABCD", b"intro.wav (det.)",
-                   b"Pending remove (in plan until commit): #9", b"Off-Plan Nodes (3)",
-                   b"from PAUSE*", b"to PAUSED"):
-        assert marker in out, (marker, out)
-    assert re.search(rb"#1:0 Capture +#3:0 Mixer +44\.1k/2ch F32P +no +SUPP from PAUSED\r?$", out, re.M), out
-    assert b"Node #2  NetRx  [RUN]  tok=0" in out and b"Node #8  NetTx  [RUN]  tok=255" in out, out
-    assert b"out[0] 44.1k/2ch F32P  (unconnected)  (normal)" in out, out
-    assert b"out[1] 44.1k/2ch F32P  -> #8:0 NetTx  (high priority)" in out, out
-    assert b"#2:1 NetRx" in out and b"Sources (0)" in out, out
-    heading = next(line for line in out.splitlines() if b"TYPE" in line and b"PORTS" in line)
-    row = next(line for line in out.splitlines() if b"Convert" in line and b"rate+fmt" in line)
-    # The prompt shares the first row. Discard it before comparing column offsets.
-    heading = heading.split(b"> ")[-1]
-    assert heading.index(b"TYPE") == row.index(b"Convert"), (heading, row)
-    assert heading.index(b"ID") + 2 == row.index(b"10") + 2, (heading, row)
     dumped, err = run_peer([frame(raw), frame(raw)], b"dump\n")
     assert raw in dumped and not err, (dumped, err)
-    empty = frame(json.dumps(snapshot()).encode())
-    out, err = run_peer([empty] * 3, b"status\ngraph\n")
-    assert b"Endpoints & Devices\n  (none)\n" in out and b"Off-Plan Nodes" not in out and not err, (out, err)
+
+    clean = snapshot()
+    clean["engine"].update(missed_periods=0, dirty=True)
+    status, graph, backends = render(clean, "status", "graph", "backends")
+    assert b"[DIRTY]" in status and b"Alerts" not in status and b"MISSED" not in status
+    assert b"Endpoints & Devices\n  (none)\n" in status and b"Off-Plan Nodes" not in graph
+    assert b"Offline Devices" not in backends and b"Detached Backends" not in backends
+
+    clean["nodes"] = [node(2, "Player", [], [spec, spec], player=dict(capacity=1920, slots=[idle] * 2),
+                           player_status=dict(online=False, voices=[idle_voice] * 2)),
+                      node(1, "Capture", [], [spec], name="default",
+                           queue=dict(capacity=1920, frames=0, bound=True, online=True, steady=False),
+                           device_status=dict(state="online", error="OK", device="default"))]
+    clean["backends"] = [dict(node=1, type="AlsaCapture", state="Running", active=True, device=spec,
+                              max_frames=441, error="OK")]
+    status, idle_player, capture = render(clean, "st", "n 2", "n 1")
+    assert b"Players  0 active / 2 slots\n" in status and b"\nVoices (0/2 active, cap=1920f)\n  (idle)" in idle_player
+    assert b"[OFFLINE]" in idle_player and b"[PREFILL]" in capture
+    assert all(marker not in capture for marker in (b"cfg=", b"error=", b"[FIR]", b"[MAP]"))
+    for report in (nodes, status, mixer, player_view, playback, backends, graph):
+        assert max(map(len, report.splitlines())) <= 100, report
 
 
 def protocol():
@@ -275,15 +362,8 @@ def protocol():
 
 
 def network_views():
-    def render(doc, *commands):
-        raw = frame(json.dumps(doc).encode())
-        requests = 1 + sum(command != "help" for command in commands)
-        out, err = run_peer([raw] * requests, ("\n".join(commands) + "\nq\n").encode())
-        assert not err, err
-        return re.split(rb"ae:\d+> ", out)[1:-1]
-
     view, status = render(snapshot(), "net", "status")
-    assert b"Network not configured (no NetTx/NetRx nodes)." in view and b"Network (" not in status
+    assert b"Network not configured (no NetTx/NetRx nodes)." in view and b"Network" not in status
 
     spec = dict(rate=48000, channels=2, format="F32P")
     tx = dict(id=9, type="NetTx", in_plan=True, paused=False, inputs=[spec], outputs=[],
@@ -300,44 +380,61 @@ def network_views():
     standby = dict(session_ip="0.0.0.0", gateway_ip="0.0.0.0", send_token=4, phase="standby", rate=48000, channels=2,
                    buffered_ms=0, target_ms=8.5, drift_ppm=0, jitter_avg_ms=0, jitter_max_ms=0,
                    rx_packets=3, lost_packets=0)
+    direct = dict(standby, session_ip="192.168.100.123", gateway_ip="192.168.100.123", send_token=1, phase="playing")
     rx = dict(id=11, type="NetRx", in_plan=True, paused=False, inputs=[], outputs=[spec, spec],
               net_rx=dict(recv_token=0, listen_port=9000, receive_errors=5, dropped_invalid_packets=2,
                           mute_rules=[dict(session_ip="", gateway_ip="10.0.0.1", send_token=3)],
-                          sources=[source, standby]))
+                          sources=[source, standby, direct]))
     second_rx = dict(rx, id=12, net_rx=dict(recv_token=1, listen_port=9000, receive_errors=6, sources=[]))
 
     view, = render(dict(snapshot(), nodes=[tx]), "nt")
-    assert b"udp=:9000  session_ip=192.168.1.20" in view and b"rx_err=" not in view
+    assert b"udp=:9000  session=192.168.1.20" in view and b"rx_err=" not in view
     assert b"Senders (1)" in view and b"Receivers (" not in view and b"192.168.1.11" not in view
     view, = render(dict(snapshot(), nodes=[rx]), "net")
-    assert b"udp=:9000  rx_err=5" in view and b"session_ip=" not in view and b"Senders (" not in view
+    assert b"udp=:9000  rx_err=5 [!]" in view and b"session=" not in view.splitlines()[0] and b"Senders (" not in view
 
     doc = dict(snapshot(), nodes=[tx, rx, second_rx])
     view, status, nodes, senders, receivers, tx_node, rx_node, help_text = render(
         doc, "net", "status", "nodes net", "nodes nettx", "nodes netrx", "node 9", "node 11", "help")
-    assert b"rx_err=6" in view and view.count(b"rx_err=") == 1
-    assert b"Active Sources (1)" in view and b"Standby Sources (1)" in view
-    assert b"session=192.168.100.124  gw=10.0.0.1" in view and b"session=0.0.0.0  gw=0.0.0.0" in view
-    assert b"[HIGH, MUTE]" in view and b"jb=15.0ms  playout=0.0ms" in view and b"loss=1.25%" in view
-    assert b"rx=316  lost=4  ooo=2  late=1  dup=1  drop=2" in view
+    assert b"rx_err=6 [!]" in view and view.count(b"rx_err=") == 1
+    assert b"Active Sources (2)  [pkts: rx/lost/drop]" in view and b"standby" not in view
+    assert b"session=192.168.100.124 gw=10.0.0.1" in view and b"from=192.168.100.123" in view
+    assert b"[HIGH, MUTE]" in view and b"loss=1.25%" in view and b"pkts=316/4/2" in view
+    assert view.count(b"SPEC") == 2 and b"FLAGS" in view and b"F32P" not in view
+    assert re.search(rb"12 +RUN +1 +48k/2ch +0 +0 +-", view), view
     assert status.count(b"socket_rx_errors=") == 1 and b"socket_rx_errors=6" in status
     assert b"send_errors=3  overflow=480f" in status and b"drop(codec/inv/src)=0/2/0" in status
     assert b"tok=3 (192.168.100.124 / 10.0.0.1)" in status and b"drift=-1500.0ppm" in status
-    assert b"tx=1, rx=2, 1 active sources" in status and b"worst_loss=1.25%" in status
-    assert b"NetTx" in nodes and b"NetRx" in nodes and b"tok=255 5ms" in nodes and b"tok=0 | src:2" in nodes
+    assert b"Network  udp=:9000  session=192.168.1.20" in status and b"loss=1.25%  jit_max=11.2ms" in status
+    assert b"NetTx" in nodes and b"NetRx" in nodes and b"tok=255 5ms" in nodes and b"tok=0  src=3" in nodes
+    assert b"(1 playing, 1 muted)" in nodes
     assert b"NetTx" in senders and b"NetRx" not in senders and b"NetRx" in receivers and b"NetTx" not in receivers
-    assert b"[RUN]  tok=255  5ms  [HIGH]" in tx_node and b"Destinations (2)" in tx_node
+    assert b"[RUN]  48k/2ch F32P  tok=255  5ms  [HIGH]" in tx_node and b"Destinations (2)" in tx_node
     assert re.search(rb"192\.168\.1\.12\s+9001\s+1", tx_node), tx_node
     assert b"Mute Rules (1)" in rx_node and re.search(rb"\*\s+10\.0\.0\.1\s+3", rx_node), rx_node
-    assert b"Sources (2)" in rx_node and b"192.168.100.124" not in rx_node
+    assert b"Sources (3)" in rx_node and b"from=0.0.0.0" in rx_node
+    assert b"buf=15.0/22.0ms (jb=15.0 po=0.0)" in rx_node
+    assert b"pkts: rx=316  lost=4  ooo=2  late=1  dup=1  drop=2" in rx_node
     assert b"net (nt)" in help_text
-    assert max(len(line) for report in (view, status, nodes, tx_node, rx_node) for line in report.splitlines()) <= 105
+    assert max(len(line) for report in (view, status, nodes, tx_node, rx_node) for line in report.splitlines()) <= 100
 
     drift_only = dict(source, lost_packets=0, dropped_packets=0, session_ip="10.0.0.1")
     below_threshold = dict(drift_only, send_token=8, drift_ppm=1499.9)
     rx = dict(rx, net_rx=dict(rx["net_rx"], sources=[drift_only, below_threshold]))
     status, = render(dict(snapshot(), nodes=[rx]), "status")
     assert b"tok=3 (10.0.0.1)" in status and b"tok=8" not in status
+
+    healthy_tx = dict(tx, queue=dict(capacity=960, frames=0, overflow=0),
+                      net_tx=dict(tx["net_tx"], high_priority=False, send_errors=0))
+    healthy_rx = dict(rx, net_rx=dict(recv_token=0, listen_port=9000, receive_errors=0, sources=[standby]))
+    healthy = dict(snapshot(), nodes=[healthy_tx, healthy_rx])
+    healthy["engine"].update(dirty=False, missed_periods=0)
+    view, status, tx_node, rx_node = render(healthy, "net", "status", "n 9", "n 11")
+    assert all(marker not in view for marker in (b"rx_err=", b"Active Sources", b"Standby Sources"))
+    assert re.search(rb"\[----------\] +0% +- +18420 +- +-", view), view
+    assert all(marker not in status for marker in (b"Alerts", b"err=", b"loss="))
+    assert b"[HIGH]" not in tx_node
+    assert b"Drops" not in rx_node and b"Mute Rules" not in rx_node
 
 
 def network_loopback():
@@ -359,10 +456,10 @@ def network_loopback():
             udp = send_port if port == send_diag else receive_port
             assert f"udp=:{udp}".encode() in out and node_marker in out, out
             if port == send_diag:
-                assert b"session_ip=127.0.0.2" in out and b"tok=9" in out and b"rx_err=" not in out, out
+                assert b"session=127.0.0.2" in out and b"tok=9" in out and b"rx_err=" not in out, out
             else:
-                assert b"session=127.0.0.2  gw=127.0.0.1" in out and b"tok=7" in out, out
-                assert b"jb=" in out and b"playout=" in out and b"session_ip=" not in out, out
+                assert b"session=127.0.0.2 gw=127.0.0.1" in out and b"tok=7" in out, out
+                assert b"(jb=" in out and b" po=" in out and b"Network  udp=:" + str(udp).encode() + b"  session=" not in out, out
         host.finish()
 
 

@@ -40,17 +40,25 @@ class DiagView
   private:
     using Json = nlohmann::json;
     using PortRoutes = std::multimap<std::uint64_t, const Json *>;
+    struct NodeRoutes
+    {
+        PortRoutes inputs;
+        PortRoutes outputs;
+    };
 
     const Json &node(std::uint64_t id) const;
     const Json &backend(std::uint64_t id) const;
+    const NodeRoutes &routes(std::uint64_t id) const;
     std::string endpoint(const Json &address) const;
-    void render_ports(std::ostream &out, const Json &value, const PortRoutes &routes, bool input) const;
-    void render_player(std::ostream &out, std::uint64_t id, const Json &value, bool detailed) const;
-    void render_net_node(std::ostream &out, const Json &tx, const Json &rx, const Json &queue) const;
+    void render_node_routing(std::ostream &out, std::uint64_t id, const Json &value) const;
+    void render_node_runtime(std::ostream &out, std::uint64_t id, const Json &value) const;
 
     const Json doc_;
     std::map<std::uint64_t, const Json *> nodes_;
     std::map<std::uint64_t, const Json *> backends_;
+    std::vector<const Json *> detached_backends_;
+    std::map<std::uint64_t, NodeRoutes> routes_;
+    std::size_t planned_connections_ = 0;
 };
 
 } // namespace aereborn
