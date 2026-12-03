@@ -380,47 +380,59 @@ std::string endpoint_id(IMMDevice &device)
     return WasapiBackend::utf8_id(id.get());
 }
 
-class NotificationClient final : public IMMNotificationClient
+bool classify_added(IMMDeviceEnumerator &enumerator, const wchar_t *id, RawDeviceEvent &event)
+{
+    IMMDevice *raw = nullptr;
+    if (FAILED(enumerator.GetDevice(id, &raw)))
+        return false;
+    const ComPtr<IMMDevice> device(raw);
+    DWORD state = 0;
+    if (FAILED(device->GetState(&state)) || state != DEVICE_STATE_ACTIVE)
+        return false;
+
+    IMMEndpoint *endpoint_ptr = nullptr;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&endpoint_ptr))))
+        return false;
+    const ComPtr<IMMEndpoint> endpoint(endpoint_ptr);
+    EDataFlow direction;
+    if (FAILED(endpoint->GetDataFlow(&direction)))
+        return false;
+    event.direction = direction_of(direction);
+    if (event.direction == RawDeviceDirection::Any)
+        return false;
+    event.is_usb = is_usb_audio(enumerator, *device);
+    return true;
+}
+
+} // namespace
+
+class DeviceMonitor::NotificationClient final : public IMMNotificationClient
 {
   public:
-    struct Notification
-    {
-        RawDeviceAction action;
-        RawDeviceDirection direction;
-        std::wstring id;
-    };
-
     NotificationClient() noexcept
-        : queue_(CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1)),
-          ready_(CreateEventW(nullptr, FALSE, FALSE, nullptr))
+        : queue_(CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1))
     {
     }
 
     ~NotificationClient()
     {
-        if (queue_)
-        {
-            while (take_pending())
-            {
-            }
-            CloseHandle(queue_);
-        }
-        if (ready_)
-            CloseHandle(ready_);
-    }
-
-    bool valid() const noexcept { return queue_ && ready_; }
-    HANDLE ready_event() const noexcept { return ready_; }
-
-    std::unique_ptr<Notification> take_pending() noexcept
-    {
-        DWORD bytes;
+        if (!queue_)
+            return;
         ULONG_PTR payload;
-        OVERLAPPED *overlapped;
-        if (!GetQueuedCompletionStatus(queue_, &bytes, &payload, &overlapped, 0))
-            return {};
-        return std::unique_ptr<Notification>(reinterpret_cast<Notification *>(payload));
+        while (dequeue(0, payload))
+            delete reinterpret_cast<Notification *>(payload);
+        CloseHandle(queue_);
     }
+
+    bool valid() const noexcept { return queue_ != nullptr; }
+
+    void stop() noexcept
+    {
+        stopping_.store(true);
+        PostQueuedCompletionStatus(queue_, 0, 0, nullptr);
+    }
+
+    void listen(IMMDeviceEnumerator &enumerator, const EventSink &sink) noexcept;
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) noexcept override
     {
@@ -473,86 +485,81 @@ class NotificationClient final : public IMMNotificationClient
     HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) noexcept override { return S_OK; }
 
   private:
+    struct Notification
+    {
+        RawDeviceAction action;
+        RawDeviceDirection direction;
+        std::wstring id;
+    };
+
+    bool dequeue(DWORD timeout, ULONG_PTR &payload) noexcept
+    {
+        DWORD bytes;
+        OVERLAPPED *overlapped;
+        return GetQueuedCompletionStatus(queue_, &bytes, &payload, &overlapped, timeout) != FALSE;
+    }
+
     HRESULT emit(LPCWSTR id, RawDeviceAction action, RawDeviceDirection direction = RawDeviceDirection::Any) noexcept
     {
-        if (!id || !*id)
+        if (!id || !*id || stopping_.load())
             return S_OK;
         try
         {
             // IMMNotificationClient callbacks must not wait on a synchronization object.
-            auto notification = std::make_unique<Notification>(Notification{action, direction, id});
-            const auto payload = reinterpret_cast<ULONG_PTR>(notification.release());
-            if (!PostQueuedCompletionStatus(queue_, 0, payload, nullptr))
-            {
-                const auto error = GetLastError();
-                notification.reset(reinterpret_cast<Notification *>(payload));
-                return HRESULT_FROM_WIN32(error);
-            }
-            SetEvent(ready_);
+            auto *notification = new Notification{action, direction, id};
+            const auto payload = reinterpret_cast<ULONG_PTR>(notification);
+            if (PostQueuedCompletionStatus(queue_, 0, payload, nullptr))
+                return S_OK; // The receiver owns the notification as soon as it is queued.
+            const auto error = GetLastError();
+            delete notification;
+            return HRESULT_FROM_WIN32(error);
         }
         catch (...)
         {
             return E_OUTOFMEMORY;
         }
-        return S_OK;
     }
 
     const HANDLE queue_;
-    const HANDLE ready_;
+    std::atomic<bool> stopping_{false};
     std::atomic<ULONG> refs_{1};
 };
 
-bool classify_added(IMMDeviceEnumerator &enumerator, const wchar_t *id, RawDeviceEvent &event)
+void DeviceMonitor::ReleaseNotificationClient::operator()(NotificationClient *client) const noexcept
 {
-    IMMDevice *raw = nullptr;
-    if (FAILED(enumerator.GetDevice(id, &raw)))
-        return false;
-    const ComPtr<IMMDevice> device(raw);
-    DWORD state = 0;
-    if (FAILED(device->GetState(&state)) || state != DEVICE_STATE_ACTIVE)
-        return false;
-
-    IMMEndpoint *endpoint_ptr = nullptr;
-    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&endpoint_ptr))))
-        return false;
-    const ComPtr<IMMEndpoint> endpoint(endpoint_ptr);
-    EDataFlow direction;
-    if (FAILED(endpoint->GetDataFlow(&direction)))
-        return false;
-    event.direction = direction_of(direction);
-    if (event.direction == RawDeviceDirection::Any)
-        return false;
-    event.is_usb = is_usb_audio(enumerator, *device);
-    return true;
+    client->Release();
 }
 
-void listen_for_endpoints(NotificationClient &client, IMMDeviceEnumerator &enumerator, HANDLE stop,
-                          const DeviceMonitor::EventSink &sink) noexcept
+void DeviceMonitor::NotificationClient::listen(IMMDeviceEnumerator &enumerator, const EventSink &sink) noexcept
 {
-    const HANDLE events[] = {stop, client.ready_event()};
-    while (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1)
+    // Check stopping_ periodically in case posting the stop packet fails.
+    constexpr DWORD stop_check_ms = 1000;
+    for (;;)
     {
-        while (const auto notification = client.take_pending())
+        ULONG_PTR payload;
+        if (!dequeue(stop_check_ms, payload))
         {
-            if (WaitForSingleObject(stop, 0) == WAIT_OBJECT_0)
-                return;
-            try
-            {
-                const auto *id = notification->id.c_str();
-                RawDeviceEvent event{notification->action, notification->direction, WasapiBackend::utf8_id(id)};
-                if (!event.device_id.empty() &&
-                    (event.action != RawDeviceAction::Added || classify_added(enumerator, id, event)))
-                    sink(std::move(event));
-            }
-            catch (...)
-            {
-                // An event may be dropped if its data or command cannot be allocated.
-            }
+            if (GetLastError() == WAIT_TIMEOUT && !stopping_.load())
+                continue;
+            return;
+        }
+        const std::unique_ptr<Notification> notification(reinterpret_cast<Notification *>(payload));
+        if (!notification || stopping_.load())
+            return;
+        try
+        {
+            const auto *id = notification->id.c_str();
+            RawDeviceEvent event{notification->action, notification->direction, WasapiBackend::utf8_id(id)};
+            if (!event.device_id.empty() &&
+                (event.action != RawDeviceAction::Added || classify_added(enumerator, id, event)))
+                sink(std::move(event));
+        }
+        catch (...)
+        {
+            // An event may be dropped if its data or command cannot be allocated.
         }
     }
 }
-
-} // namespace
 
 std::vector<std::string> DeviceMonitor::enumerate_usb(bool capture)
 {
@@ -598,42 +605,38 @@ void DeviceMonitor::stop_subscription() noexcept
 {
     if (worker_.joinable())
     {
-        SetEvent(wake_event_);
+        notification_client_->stop();
         worker_.join();
     }
-    if (wake_event_)
-        CloseHandle(wake_event_);
+    notification_client_.reset();
 }
 
 bool DeviceMonitor::subscribe(EventSink sink)
 {
-    ComPtr<NotificationClient> client(new NotificationClient);
+    decltype(notification_client_) client(new NotificationClient);
     if (!client->valid())
         return false;
     std::promise<bool> ready;
     auto result = ready.get_future();
 
-    wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!wake_event_)
-        return false;
-    worker_ = std::thread([client = std::move(client), sink = std::move(sink), ready = std::move(ready),
-                           wake_event = wake_event_]() mutable {
+    worker_ = std::thread([client = client.get(), sink = std::move(sink), ready = std::move(ready)]() mutable {
         const ComApartment apartment(COINIT_MULTITHREADED);
         const auto enumerator = SUCCEEDED(apartment.result) ? make_enumerator() : ComPtr<IMMDeviceEnumerator>{};
-        const bool subscribed = enumerator && SUCCEEDED(enumerator->RegisterEndpointNotificationCallback(client.get()));
+        const bool subscribed = enumerator && SUCCEEDED(enumerator->RegisterEndpointNotificationCallback(client));
         ready.set_value(subscribed);
         if (subscribed)
         {
-            listen_for_endpoints(*client, *enumerator, wake_event, sink);
-            enumerator->UnregisterEndpointNotificationCallback(client.get());
+            client->listen(*enumerator, sink);
+            enumerator->UnregisterEndpointNotificationCallback(client);
         }
     });
-    if (result.get())
-        return true;
-    worker_.join();
-    CloseHandle(wake_event_);
-    wake_event_ = nullptr;
-    return false;
+    if (!result.get())
+    {
+        worker_.join();
+        return false;
+    }
+    notification_client_ = std::move(client);
+    return true;
 }
 
 #else

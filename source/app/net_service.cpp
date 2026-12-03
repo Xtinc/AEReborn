@@ -66,9 +66,9 @@ double frames_ms(std::size_t frames, BandWidth rate) noexcept
     return frames * 1000.0 / static_cast<std::uint32_t>(rate);
 }
 
-Clock::duration from_ms(double ms) noexcept
+NetClock::duration from_ms(double ms) noexcept
 {
-    return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(ms));
+    return std::chrono::duration_cast<NetClock::duration>(std::chrono::duration<double, std::milli>(ms));
 }
 
 struct RxStats
@@ -107,17 +107,17 @@ class SourceSession
           block_frames_(max_block_frames(output_.bandwidth, period)), refill_frames_(receiver.refill_frames()),
           packet_capacity_(receiver.packet_capacity()), muted_(muted)
     {
-        decoded_.resize(max_channels, max_packet_frames);
-        mapped_.resize(output_.channels, max_packet_frames);
+        decoded_.resize(net_max_channels, net_max_packet_frames);
+        mapped_.resize(output_.channels, net_max_packet_frames);
         converted_.resize(output_.channels, packet_capacity_);
     }
 
-    bool receive(const AudioPacket &packet, TimePoint now);
-    void pump(TimePoint now) noexcept;
+    bool receive(const AudioPacket &packet, NetTimePoint now);
+    void pump(NetTimePoint now) noexcept;
     void set_muted(bool muted) noexcept;
     bool standby() const noexcept { return phase_ == Phase::Standby; }
-    bool expired(TimePoint now) const noexcept { return now - last_arrival_ >= idle_timeout; }
-    TimePoint next_service(TimePoint now) const noexcept
+    bool expired(NetTimePoint now) const noexcept { return now - last_arrival_ >= idle_timeout; }
+    NetTimePoint next_service(NetTimePoint now) const noexcept
     {
         if (standby())
             return last_arrival_ + idle_timeout;
@@ -136,8 +136,8 @@ class SourceSession
     enum class Phase { Priming, Playing, Standby };
 
     void configure_format(const AudioPacket &packet);
-    void reset_playout(TimePoint now) noexcept;
-    void trim(TimePoint now) noexcept;
+    void reset_playout(NetTimePoint now) noexcept;
+    void trim(NetTimePoint now) noexcept;
     std::size_t write_pcm(const AudioPacket &packet) noexcept;
     void write_fade() noexcept;
     std::size_t resample(IFBlock input) noexcept;
@@ -155,7 +155,7 @@ class SourceSession
     PlaybackSlot &slot_;
     const PortSpec output_;
     const double engine_ms_;
-    const Clock::duration poll_interval_;
+    const NetClock::duration poll_interval_;
     const std::size_t block_frames_;
     const std::size_t refill_frames_;
     const std::size_t packet_capacity_;
@@ -166,15 +166,15 @@ class SourceSession
     Buffer decoded_;
     Buffer mapped_;
     Buffer converted_;
-    std::array<float, max_channels> last_sample_{};
+    std::array<float, net_max_channels> last_sample_{};
     RxStats stats_;
     BandWidth rate_ = BandWidth::Unknown;
     std::size_t channels_ = 0;
     std::size_t packet_frames_ = 0;
-    TimePoint last_arrival_{};
-    TimePoint next_playout_{};
-    TimePoint priming_deadline_{};
-    TimePoint missing_since_{};
+    NetTimePoint last_arrival_{};
+    NetTimePoint next_playout_{};
+    NetTimePoint priming_deadline_{};
+    NetTimePoint missing_since_{};
     std::uint32_t highest_sequence_ = 0;
     bool initial_ = true;
     bool muted_ = false;
@@ -182,7 +182,7 @@ class SourceSession
     Phase phase_ = Phase::Standby;
 };
 
-void SourceSession::reset_playout(TimePoint now) noexcept
+void SourceSession::reset_playout(NetTimePoint now) noexcept
 {
     slot_.close();
     resampler_.reset();
@@ -214,7 +214,7 @@ void SourceSession::set_muted(bool muted) noexcept
     if (standby())
         return;
 
-    const auto now = Clock::now();
+    const auto now = NetClock::now();
     reset_playout(now);
     if (muted_)
         trim(now);
@@ -225,7 +225,7 @@ void SourceSession::set_muted(bool muted) noexcept
     }
 }
 
-bool SourceSession::receive(const AudioPacket &packet, TimePoint now)
+bool SourceSession::receive(const AudioPacket &packet, NetTimePoint now)
 {
     const auto sequence = packet.header.sequence;
     const auto silence = now - last_arrival_;
@@ -242,7 +242,7 @@ bool SourceSession::receive(const AudioPacket &packet, TimePoint now)
             return false;
         case JitterBuffer::Admission::OutsideWindow:
             // A forward jump can start a new window once the old playout budget has elapsed.
-            if (silence < from_ms(std::min(max_buffer_ms, JitterBuffer::slots * packet_ms())))
+            if (silence < from_ms(std::min(net_max_buffer_ms, JitterBuffer::slots * packet_ms())))
             {
                 ++stats_.dropped;
                 return false;
@@ -254,7 +254,7 @@ bool SourceSession::receive(const AudioPacket &packet, TimePoint now)
         }
     }
 
-    const bool reordered = !restart && sequence_before(sequence, highest_sequence_);
+    const bool reordered = !restart && net_sequence_before(sequence, highest_sequence_);
     if (packet.header.rate != rate_ || packet.header.channels != channels_)
     {
         // A reordered packet in the previous format must not roll back a live format change.
@@ -289,12 +289,12 @@ bool SourceSession::receive(const AudioPacket &packet, TimePoint now)
     return true;
 }
 
-void SourceSession::trim(TimePoint now) noexcept
+void SourceSession::trim(NetTimePoint now) noexcept
 {
     if (muted_)
     {
         const auto ready = std::max(packet_frames_, priming_frames(target_ms()));
-        const auto cap = frames_for_ms(max_buffer_ms, rate_);
+        const auto cap = frames_for_ms(net_max_buffer_ms, rate_);
         while (jitter_.buffered_frames() > ready)
         {
             jitter_.skip_gap();
@@ -309,7 +309,7 @@ void SourceSession::trim(TimePoint now) noexcept
         return;
     }
 
-    if (buffered_ms() <= max_buffer_ms)
+    if (buffered_ms() <= net_max_buffer_ms)
         return;
     const auto keep = std::max({packet_ms(), target_ms(), engine_ms_});
     reset_playout(now);
@@ -343,7 +343,7 @@ std::size_t SourceSession::write_pcm(const AudioPacket &packet) noexcept
         high_ = packet.header.high;
     }
     const auto decoded = decoded_.block(frames);
-    const OFBlock input(decoded.channel(0), channels_, frames, max_packet_frames);
+    const OFBlock input(decoded.channel(0), channels_, frames, net_max_packet_frames);
     decode_pcm({packet.pcm.data(), {rate_, channels_, SampleFormat::S16LE}, frames}, input);
     const auto mapped = mapped_.block(frames);
     IFBlock samples = input;
@@ -369,7 +369,7 @@ void SourceSession::write_fade() noexcept
     resample(fade);
 }
 
-void SourceSession::pump(TimePoint now) noexcept
+void SourceSession::pump(NetTimePoint now) noexcept
 {
     if (standby())
         return;
@@ -410,7 +410,7 @@ void SourceSession::pump(TimePoint now) noexcept
             jitter_.advance();
             const auto fill = frames_ms(slot_.available(), output_.bandwidth);
             const auto latest = now + from_ms(fill);
-            if (missing_since_ != TimePoint{})
+            if (missing_since_ != NetTimePoint{})
             {
                 missing_since_ = {};
                 next_playout_ = latest;
@@ -431,7 +431,7 @@ void SourceSession::pump(TimePoint now) noexcept
         }
         if (now < next_playout_ || slot_.available() >= block_frames_)
             break;
-        if (missing_since_ == TimePoint{})
+        if (missing_since_ == NetTimePoint{})
         {
             missing_since_ = now;
             write_fade();
@@ -642,7 +642,7 @@ class NetService::TxBinding final : public EndpointBinding<NetTx>
 {
   public:
     TxBinding(NetService &service, std::uint8_t token, PortSpec spec, BlockPeriod period)
-        : EndpointBinding(service, token), spec_(spec), period_(packet_period(spec, period))
+        : EndpointBinding(service, token), spec_(spec), period_(net_packet_period(spec, period))
     {
         samples_.resize(spec.channels, max_block_frames(spec.bandwidth, period_));
     }
@@ -690,8 +690,8 @@ class NetService::TxBinding final : public EndpointBinding<NetTx>
     }
     void set_high(bool high) { service_.sync([&] { high_ = high; }); }
 
-    void poll(TimePoint now) noexcept;
-    TimePoint next_service() const noexcept { return next_poll_; }
+    void poll(NetTimePoint now) noexcept;
+    NetTimePoint next_service() const noexcept { return next_poll_; }
     void inspect(DiagWriter &out) const override;
 
   private:
@@ -713,30 +713,30 @@ class NetService::TxBinding final : public EndpointBinding<NetTx>
     void enable() noexcept
     {
         endpoint_->open();
-        next_poll_ = Clock::now();
+        next_poll_ = NetClock::now();
     }
     void close_endpoint() noexcept override
     {
-        if (next_poll_ != TimePoint::max())
+        if (next_poll_ != NetTimePoint::max())
         {
             endpoint_->close();
-            next_poll_ = TimePoint::max();
+            next_poll_ = NetTimePoint::max();
         }
     }
 
     const PortSpec spec_;
     const BlockPeriod period_;
     Buffer samples_;
-    std::array<std::uint8_t, max_tx_bytes> bytes_;
+    std::array<std::uint8_t, net_max_tx_bytes> bytes_;
     std::vector<Target> destinations_;
-    TimePoint next_poll_ = TimePoint::max();
+    NetTimePoint next_poll_ = NetTimePoint::max();
     std::uint64_t packet_index_ = 0;
     std::uint64_t packets_sent_ = 0;
     std::uint64_t send_errors_ = 0;
     bool high_ = false;
 };
 
-void NetService::TxBinding::poll(TimePoint now) noexcept
+void NetService::TxBinding::poll(NetTimePoint now) noexcept
 {
     const auto interval = milliseconds(static_cast<std::uint32_t>(period_));
 
@@ -756,16 +756,17 @@ void NetService::TxBinding::poll(TimePoint now) noexcept
         const auto samples = samples_.block(frames);
         const auto read = endpoint_->read(samples);
         samples.subblock(read, frames - read).clear();
-        const auto timestamp = std::chrono::duration_cast<milliseconds>(Clock::now().time_since_epoch()).count();
-        encode_header(bytes_.data(), {token_, 0, static_cast<std::uint8_t>(spec_.channels), spec_.bandwidth,
-                                      static_cast<std::uint32_t>(packet_index_), service_.session_ip_,
-                                      static_cast<std::uint64_t>(timestamp), high_});
+        const auto timestamp = std::chrono::duration_cast<milliseconds>(NetClock::now().time_since_epoch()).count();
+        encode_net_header(bytes_.data(), {token_, 0, static_cast<std::uint8_t>(spec_.channels), spec_.bandwidth,
+                                          static_cast<std::uint32_t>(packet_index_), service_.session_ip_,
+                                          static_cast<std::uint64_t>(timestamp), high_});
         ++packet_index_;
-        const auto size = header_size + frames * spec_.channels * sample_bytes(SampleFormat::S16LE);
-        encode_pcm(samples, {bytes_.data() + header_size, {spec_.bandwidth, spec_.channels, SampleFormat::S16LE}, frames});
+        const auto size = net_header_size + frames * spec_.channels * sample_bytes(SampleFormat::S16LE);
+        encode_pcm(samples,
+                   {bytes_.data() + net_header_size, {spec_.bandwidth, spec_.channels, SampleFormat::S16LE}, frames});
         for (const auto &destination : destinations_)
         {
-            bytes_[recv_token_offset] = destination.token;
+            bytes_[net_recv_token_offset] = destination.token;
             asio::error_code error;
             service_.socket_.send_to(asio::buffer(bytes_.data(), size), destination.endpoint, 0, error);
             if (error)
@@ -826,9 +827,9 @@ class NetService::RxBinding final : public EndpointBinding<NetRx>
     }
 
     void start() override { service_.sync([this] { online_ = true; }); }
-    bool receive_datagram(View<const std::uint8_t> datagram, std::uint32_t gateway_ip, TimePoint now);
-    void poll(TimePoint now) noexcept;
-    TimePoint next_service(TimePoint now) const noexcept;
+    bool receive_datagram(View<const std::uint8_t> datagram, std::uint32_t gateway_ip, NetTimePoint now);
+    void poll(NetTimePoint now) noexcept;
+    NetTimePoint next_service(NetTimePoint now) const noexcept;
     void set_muted(const NetSourceId &source, bool muted);
     void inspect(DiagWriter &out) const override;
 
@@ -867,10 +868,10 @@ class NetService::RxBinding final : public EndpointBinding<NetRx>
     std::uint64_t source_drops_ = 0;
 };
 
-bool NetService::RxBinding::receive_datagram(View<const std::uint8_t> datagram, std::uint32_t gateway_ip, TimePoint now)
+bool NetService::RxBinding::receive_datagram(View<const std::uint8_t> datagram, std::uint32_t gateway_ip, NetTimePoint now)
 {
     AudioPacket packet;
-    switch (parse_packet(datagram, packet))
+    switch (parse_net_packet(datagram, packet))
     {
     case ParseResult::Invalid:
         ++invalid_;
@@ -909,7 +910,7 @@ bool NetService::RxBinding::receive_datagram(View<const std::uint8_t> datagram, 
     return true;
 }
 
-void NetService::RxBinding::poll(TimePoint now) noexcept
+void NetService::RxBinding::poll(NetTimePoint now) noexcept
 {
     for (auto &session : sessions_)
         if (session)
@@ -920,9 +921,9 @@ void NetService::RxBinding::poll(TimePoint now) noexcept
         }
 }
 
-TimePoint NetService::RxBinding::next_service(TimePoint now) const noexcept
+NetTimePoint NetService::RxBinding::next_service(NetTimePoint now) const noexcept
 {
-    auto next = TimePoint::max();
+    auto next = NetTimePoint::max();
     for (const auto &session : sessions_)
         if (session)
             next = std::min(next, session->next_service(now));
@@ -1098,25 +1099,25 @@ void NetService::start_receive()
 
 bool NetService::route_datagram(std::size_t size)
 {
-    if (size <= recv_token_offset)
+    if (size <= net_recv_token_offset)
         return false;
-    auto *binding = receivers_by_token_[rx_buffer_[recv_token_offset]];
+    auto *binding = receivers_by_token_[rx_buffer_[net_recv_token_offset]];
     if (!binding || !binding->online())
         return false;
 
-    return binding->receive_datagram({rx_buffer_.data(), size}, peer_.address().to_v4().to_uint(), Clock::now());
+    return binding->receive_datagram({rx_buffer_.data(), size}, peer_.address().to_v4().to_uint(), NetClock::now());
 }
 
 void NetService::schedule()
 {
-    const auto now = Clock::now();
-    auto next = TimePoint::max();
+    const auto now = NetClock::now();
+    auto next = NetTimePoint::max();
     for (const auto *sender : senders_)
         next = std::min(next, sender->next_service());
     for (const auto *receiver : receivers_)
         next = std::min(next, receiver->next_service(now));
 
-    if (next == TimePoint::max())
+    if (next == NetTimePoint::max())
     {
         if (timer_at_ != next)
         {
@@ -1131,18 +1132,18 @@ void NetService::schedule()
 
     const auto generation = ++timer_generation_;
     timer_.expires_at(next);
-    timer_at_ = TimePoint::max();
+    timer_at_ = NetTimePoint::max();
     timer_.async_wait([this, generation](const asio::error_code &error) {
         if (error || generation != timer_generation_)
             return;
-        timer_at_ = TimePoint::max();
-        poll_endpoints(Clock::now());
+        timer_at_ = NetTimePoint::max();
+        poll_endpoints(NetClock::now());
         schedule();
     });
     timer_at_ = next;
 }
 
-void NetService::poll_endpoints(TimePoint now) noexcept
+void NetService::poll_endpoints(NetTimePoint now) noexcept
 {
     for (auto *sender : senders_)
         sender->poll(now);

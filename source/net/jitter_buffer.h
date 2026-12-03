@@ -7,12 +7,12 @@
 namespace aereborn
 {
 
-constexpr double max_buffer_ms = 120.0;
+constexpr double net_max_buffer_ms = 120.0;
 
 class JitterStats
 {
   public:
-    void observe(TimePoint arrival, std::uint64_t send_ms) noexcept;
+    void observe(NetTimePoint arrival, std::uint64_t send_ms) noexcept;
     void break_timing() noexcept { have_previous_ = false; }
     double jitter_ms() const noexcept { return jitter_ms_; }
     double peak_ms() const noexcept { return peak_ms_; }
@@ -20,7 +20,7 @@ class JitterStats
     double target_ms(double packet_ms, double engine_ms) const noexcept;
 
   private:
-    TimePoint previous_arrival_{};
+    NetTimePoint previous_arrival_{};
     std::uint64_t previous_send_ms_ = 0;
     bool have_arrival_ = false;
     bool have_previous_ = false;

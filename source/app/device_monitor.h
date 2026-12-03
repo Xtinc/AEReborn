@@ -51,7 +51,12 @@ class DeviceMonitor
 #if AEREBORN_OS_LINUX
     int wake_fd_ = -1;
 #elif AEREBORN_OS_WINDOWS
-    void *wake_event_ = nullptr;
+    class NotificationClient;
+    struct ReleaseNotificationClient
+    {
+        void operator()(NotificationClient *client) const noexcept;
+    };
+    std::unique_ptr<NotificationClient, ReleaseNotificationClient> notification_client_;
 #endif
 #if AEREBORN_OS_LINUX || AEREBORN_OS_WINDOWS
     std::thread worker_;

@@ -46,7 +46,7 @@ class NetService
     void start_receive();
     bool route_datagram(std::size_t size);
     void schedule();
-    void poll_endpoints(TimePoint now) noexcept;
+    void poll_endpoints(NetTimePoint now) noexcept;
 
     const std::uint16_t listen_port_;
     const std::uint32_t session_ip_;
@@ -58,9 +58,9 @@ class NetService
     std::vector<TxBinding *> senders_;
     std::vector<RxBinding *> receivers_;
     std::array<RxBinding *, token_count> receivers_by_token_{};
-    std::array<std::uint8_t, max_rx_bytes + 1> rx_buffer_;
+    std::array<std::uint8_t, net_max_rx_bytes + 1> rx_buffer_;
     asio::ip::udp::endpoint peer_;
-    TimePoint timer_at_ = TimePoint::max();
+    NetTimePoint timer_at_ = NetTimePoint::max();
     std::uint64_t receive_errors_ = 0;
     std::uint64_t timer_generation_ = 0;
     bool receive_pending_ = false;

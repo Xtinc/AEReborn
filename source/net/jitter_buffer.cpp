@@ -4,7 +4,7 @@
 
 using namespace aereborn;
 
-void JitterStats::observe(TimePoint arrival, std::uint64_t send_ms) noexcept
+void JitterStats::observe(NetTimePoint arrival, std::uint64_t send_ms) noexcept
 {
     const auto arrival_ms =
         have_arrival_ ? std::chrono::duration<double, std::milli>(arrival - previous_arrival_).count() : 0.0;
@@ -32,7 +32,7 @@ double JitterStats::floor_ms(double packet_ms, double engine_ms) const noexcept
 double JitterStats::target_ms(double packet_ms, double engine_ms) const noexcept
 {
     const auto floor = floor_ms(packet_ms, engine_ms);
-    return std::min(max_buffer_ms, floor + std::max(4.0 * jitter_ms_, peak_ms_));
+    return std::min(net_max_buffer_ms, floor + std::max(4.0 * jitter_ms_, peak_ms_));
 }
 
 JitterBuffer::JitterBuffer(BandWidth rate, std::size_t channels)
@@ -51,7 +51,7 @@ void JitterBuffer::reset(std::uint32_t next) noexcept
 
 JitterBuffer::Admission JitterBuffer::classify(std::uint32_t sequence) const noexcept
 {
-    if (sequence_before(sequence, next_))
+    if (net_sequence_before(sequence, next_))
         return Admission::Late;
     if (sequence - next_ >= slots)
         return Admission::OutsideWindow;

@@ -112,7 +112,7 @@ NodeId add_callback_endpoint(GraphService &graph, PortSpec spec, Callback callba
 
 PortSpec net_spec(BandWidth bandwidth, std::size_t channels)
 {
-    if (!is_bandwidth(bandwidth) || channels == 0 || channels > max_channels)
+    if (!is_bandwidth(bandwidth) || channels == 0 || channels > net_max_channels)
         throw Error(RetCode::EPARAM);
     return {bandwidth, channels, SampleFormat::F32P};
 }
