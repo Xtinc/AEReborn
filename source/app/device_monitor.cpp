@@ -568,28 +568,19 @@ std::vector<std::string> DeviceMonitor::enumerate_usb(bool capture)
         return {};
 
     const auto enumerator = make_enumerator();
-    const auto flow = capture ? eCapture : eRender;
-    IMMDeviceCollection *raw = nullptr;
-    if (!enumerator || FAILED(enumerator->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &raw)))
-        return {};
-    const ComPtr<IMMDeviceCollection> devices(raw);
-    UINT count = 0;
-    if (FAILED(devices->GetCount(&count)))
+    if (!enumerator)
         return {};
 
+    const auto flow = capture ? eCapture : eRender;
     std::vector<std::string> ids;
-    for (UINT i = 0; i < count; ++i)
-    {
-        IMMDevice *raw_device = nullptr;
-        if (FAILED(devices->Item(i, &raw_device)))
-            continue;
-        const ComPtr<IMMDevice> device(raw_device);
+    visit_active_endpoints(*enumerator, flow, [&](const ComPtr<IMMDevice> &device) {
         if (!is_usb_audio(*enumerator, *device))
-            continue;
+            return true;
         auto id = endpoint_id(*device);
         if (!id.empty())
             ids.push_back(std::move(id));
-    }
+        return true;
+    });
     IMMDevice *raw_default = nullptr;
     if (!ids.empty() && SUCCEEDED(enumerator->GetDefaultAudioEndpoint(flow, eConsole, &raw_default)))
     {

@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 struct IAudioClient;
 struct IAudioCaptureClient;
@@ -15,6 +16,8 @@ struct IAudioRenderClient;
 
 namespace aereborn
 {
+
+struct DeviceInfo;
 
 /// @brief Event-driven WASAPI backend for a Windows Vista or later SDK target.
 class WasapiBackend final : public ActiveBackend
@@ -52,6 +55,8 @@ class WasapiBackend final : public ActiveBackend
     /// @brief Resolve a configured name using the same rules as bind(), without opening an audio stream.
     /// @return The UTF-8 endpoint ID, or an empty string if the name cannot be resolved.
     static std::string resolve_device_id(const std::string &name, bool capture);
+
+    static std::vector<DeviceInfo> enumerate_devices();
 
     /// @brief Convert a native WASAPI endpoint ID to UTF-8. Return empty for a missing or invalid ID.
     static std::string utf8_id(const wchar_t *id);

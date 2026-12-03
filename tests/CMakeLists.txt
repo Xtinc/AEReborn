@@ -41,7 +41,7 @@ aereborn_test_group(public custom_node_tests.cpp aereborn::aereborn custom_node)
 set(device_tests device_parameters)
 set(device_test_definitions)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ALSA_FOUND)
-    list(APPEND device_tests alsa_device_channel_maps device_offline_recovery
+    list(APPEND device_tests alsa_device_channel_defaults alsa_device_channel_maps device_offline_recovery
         device_callback_registration device_manual_restart)
     list(APPEND device_test_definitions AEREBORN_HAS_ALSA=1)
 endif()
@@ -86,7 +86,7 @@ if(TARGET ae-ctl)
     if(Python3_Interpreter_FOUND)
         add_executable(aereborn_ae_ctl_host io/ae_ctl_host.cpp)
         target_link_libraries(aereborn_ae_ctl_host PRIVATE aereborn::aereborn)
-        foreach(case live views protocol network)
+        foreach(case live views protocol network devices)
             add_test(NAME io.ae_ctl_${case} COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/io/ae_ctl_tests.py" ${case}
                 "$<TARGET_FILE:ae-ctl>" "$<TARGET_FILE:aereborn_ae_ctl_host>")

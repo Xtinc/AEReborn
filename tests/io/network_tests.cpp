@@ -28,8 +28,7 @@ std::uint16_t unused_udp_port()
 
 udp::endpoint configure_loopback(AudioCenter &center)
 {
-    const auto port = unused_udp_port();
-    configure_network(center, port, "127.0.0.1");
+    const auto port = configure_network(center, 0, "127.0.0.1");
     return {asio::ip::address_v4::loopback(), port};
 }
 
@@ -193,27 +192,30 @@ void network_loopback()
 
     const auto port = unused_udp_port();
     const auto check_invalid_configuration = [&] {
-        expect_error(RetCode::EPARAM, [&] { configure_network(receive, 0, "127.0.0.1"); });
         const std::string invalid_addresses[]{"", "invalid", "::1", "0.0.0.0", "239.1.2.3", "255.255.255.255",
                                               std::string("127.0.0.1") + '\0'};
         for (const auto &ip : invalid_addresses)
-            expect_error(RetCode::EPARAM, [&] { configure_network(receive, port, ip); });
+            expect_error(RetCode::EPARAM, [&] { configure_network(receive, 0, ip); });
     };
     check_invalid_configuration();
     expect_error(RetCode::ESTATE, [&] { create_inet(receive, 9); });
-    configure_network(receive, port, "127.0.0.1");
-    configure_network(receive, port, "127.0.0.1");
+    check(configure_network(receive, port, "127.0.0.1") == port, "Return the requested port after binding");
+    check(configure_network(receive, 0, "127.0.0.1") == port, "Zero reuses the fixed port");
     check_invalid_configuration();
-    expect_error(RetCode::BUSY, [&] { configure_network(receive, port, "127.0.0.2"); });
-    const auto released_port = unused_udp_port();
-    expect_error(RetCode::BUSY, [&] { configure_network(receive, released_port, "127.0.0.1"); });
+    expect_error(RetCode::BUSY, [&] { configure_network(receive, 0, "127.0.0.2"); });
+    const auto send_port = configure_network(send, 0, "127.0.0.1");
+    check(send_port != 0 && send_port != port, "The system assigns a free UDP port");
+    check(configure_network(send, 0, "127.0.0.1") == send_port, "Zero reuses the assigned port");
+    check(configure_network(send, send_port, "127.0.0.1") == send_port, "The assigned port matches explicitly");
+    expect_error(RetCode::BUSY, [&] { configure_network(receive, send_port, "127.0.0.1"); });
     {
         AudioCenter collision;
         expect_error(RetCode::IOFAILED, [&] { configure_network(collision, port, "127.0.0.1"); });
         expect_error(RetCode::ESTATE, [&] { create_inet(collision, 9); });
-        configure_network(collision, released_port, "127.0.0.1");
+        const auto retry_port = configure_network(collision, 0, "127.0.0.1");
+        check(retry_port != 0 && retry_port != port && retry_port != send_port,
+              "Retry with an ephemeral port after a bind failure");
     }
-    configure_network(send, released_port, "127.0.0.1");
 
     const auto input = create_ipush(send, mono);
     const auto tx = create_onet(send, 9, BandWidth::Full, 1);
@@ -228,6 +230,7 @@ void network_loopback()
     expect_error(RetCode::EPORT, [&] { set_high_priority(send, matrix[1], true); });
     expect_error(RetCode::ETYPE, [&] { set_high_priority(send, matrix, true); });
     expect_error(RetCode::EPARAM, [&] { add_net_destination(send, tx, {"239.1.2.3", port, 9}); });
+    expect_error(RetCode::EPARAM, [&] { add_net_destination(send, tx, {"127.0.0.1", 0, 9}); });
     const NetDestination first{"127.0.0.1", port, 9};
     const NetDestination second{"127.0.0.1", port, 10};
     add_net_destination(send, tx, first);
@@ -252,7 +255,10 @@ void network_loopback()
     set_high_priority(send, tx, true);
     receive.start();
     send.start();
-    check(send.dump_json().find("\"packets_sent\":0") != std::string::npos, "Silent at startup");
+    const auto send_json = send.dump_json();
+    check(send_json.find("\"packets_sent\":0") != std::string::npos, "Silent at startup");
+    check(send_json.find("\"listen_port\":" + std::to_string(send_port) + ',') != std::string::npos,
+          "Diagnostics report the assigned port");
 
     std::array<std::uint8_t, 480> pcm{};
     for (std::size_t i = 1; i < pcm.size(); i += 2)
@@ -288,9 +294,14 @@ void network_loopback()
         feed();
         return saw_signal(receive, sink2, 2, true);
     }, "Apply priority change without committing");
+    const NetDestination incomplete[]{{"", port, 9}, {"", port, 0}, {"", 0, 9}};
+    for (const auto &destination : incomplete)
+        expect_error(RetCode::EPARAM, [&] { remove_net_destination(send, tx, destination); });
+    expect_error(RetCode::DUPLICATE, [&] { add_net_destination(send, tx, first); });
     remove_net_destination(send, tx, second);
     expect_error(RetCode::ECONN, [&] { remove_net_destination(send, tx, second); });
     remove_net_destination(send, tx);
+    expect_error(RetCode::ECONN, [&] { remove_net_destination(send, tx, first); });
     send.remove(tx); // Old running plan still holds the node until its next publication.
     check(static_cast<bool>(create_onet(send, 9, BandWidth::Full, 1)), "Reuse the send token after live remove");
     receive.remove(second_rx);

@@ -12,12 +12,6 @@ int main(int argc, char **argv)
 {
     try
     {
-        const auto port = argc == 2 ? aereborn::parse_port(argv[1]) : std::uint16_t{0};
-        if (argc > 2 || (argc == 2 && port == 0))
-        {
-            std::cerr << "Usage: ae-ctl [port] (1-65535)\n";
-            return 1;
-        }
 #ifdef _WIN32
         // Preserve raw dump bytes when stdout goes to a pipe or file.
         const auto output = ::_fileno(stdout);
@@ -27,7 +21,7 @@ int main(int argc, char **argv)
             return 1;
         }
 #endif
-        return aereborn::AeCtl(std::cin, std::cout, std::cerr).run(port);
+        return aereborn::AeCtl::run(argc, argv, std::cin, std::cout, std::cerr);
     }
     catch (const std::exception &error)
     {

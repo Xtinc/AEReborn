@@ -1,5 +1,6 @@
 #include "ae_ctl.h"
 
+#include "audio_plugins.h"
 #include "diag_view.h"
 #include <fstream>
 #include <limits>
@@ -23,7 +24,7 @@ static std::uint64_t parse_id(const std::string &text)
     return value;
 }
 
-std::uint16_t aereborn::parse_port(const std::string &text)
+static std::uint16_t parse_port(const std::string &text)
 {
     const auto port = parse_id(text);
     return port <= std::numeric_limits<std::uint16_t>::max() ? static_cast<std::uint16_t>(port) : 0;
@@ -33,7 +34,23 @@ AeCtl::AeCtl(std::istream &in, std::ostream &out, std::ostream &err) : in_(in), 
 {
 }
 
-int AeCtl::run(std::uint16_t initial_port)
+int AeCtl::run(int argc, const char *const *argv, std::istream &in, std::ostream &out, std::ostream &err)
+{
+    const std::string argument = argc == 2 ? argv[1] : "";
+    if (parse_command(argument) == Command::Devices)
+        return list_devices(out, err);
+
+    const auto initial_port = parse_port(argument);
+    if (argc > 2 || (argc == 2 && initial_port == 0))
+    {
+        err << "Usage: ae-ctl [port] (1-65535)\n"
+               "       ae-ctl devices | dev\n";
+        return 1;
+    }
+    return AeCtl(in, out, err).run_shell(initial_port);
+}
+
+int AeCtl::run_shell(std::uint16_t initial_port)
 {
     if (initial_port)
         connect(initial_port);
@@ -120,6 +137,20 @@ void AeCtl::dump(const std::string &path)
         out_ << "Wrote " << raw.size() << " bytes to " << terminal_text(path) << '\n';
 }
 
+int AeCtl::list_devices(std::ostream &out, std::ostream &err)
+{
+    try
+    {
+        render_devices(out, enumerate_devices());
+        return 0;
+    }
+    catch (const Error &error)
+    {
+        err << "Could not list hardware audio devices: " << terminal_text(error.what()) << '\n';
+        return 1;
+    }
+}
+
 void AeCtl::help() const
 {
     out_ << "connect (c) <port>     Connect to a local diagnostics port\n"
@@ -129,19 +160,15 @@ void AeCtl::help() const
             "nodes (ls) [type]      List nodes, optionally filtered by type\n"
             "node (n) <id>          Inspect one node\n"
             "backends (b)           List bound and detached backends\n"
+            "devices (dev)          List local hardware audio devices\n"
             "graph (g)              Show execution order and routes\n"
             "dump [file_path]       Print or save the original JSON\n"
             "help (?)               Show commands\n"
             "quit (q, exit)         Exit\n";
 }
 
-bool AeCtl::dispatch(const std::string &line)
+AeCtl::Command AeCtl::parse_command(const std::string &name)
 {
-    std::istringstream input(line);
-    std::string name, arg, extra;
-    if (!(input >> name))
-        return true;
-
     static constexpr std::pair<const char *, Command> commands[] = {
         {"connect", Command::Connect}, {"c", Command::Connect},
         {"disconnect", Command::Disconnect}, {"dc", Command::Disconnect},
@@ -153,15 +180,23 @@ bool AeCtl::dispatch(const std::string &line)
         {"nodes", Command::Nodes}, {"ls", Command::Nodes},
         {"node", Command::Node}, {"n", Command::Node},
         {"backends", Command::Backends}, {"b", Command::Backends},
+        {"devices", Command::Devices}, {"dev", Command::Devices},
         {"graph", Command::Graph}, {"g", Command::Graph}
     };
-    auto command = Command::Unknown;
     for (const auto &entry : commands)
         if (name == entry.first)
-        {
-            command = entry.second;
-            break;
-        }
+            return entry.second;
+    return Command::Unknown;
+}
+
+bool AeCtl::dispatch(const std::string &line)
+{
+    std::istringstream input(line);
+    std::string name, arg, extra;
+    if (!(input >> name))
+        return true;
+
+    const auto command = parse_command(name);
     if (command == Command::Unknown)
     {
         err_ << "Unknown command: " << terminal_text(name) << ". Type help for commands.\n";
@@ -213,6 +248,8 @@ bool AeCtl::dispatch(const std::string &line)
         help();
     else if (command == Command::Disconnect)
         client_.disconnect();
+    else if (command == Command::Devices)
+        list_devices(out_, err_);
     else
         render(command, arg);
     return true;

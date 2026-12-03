@@ -1,6 +1,6 @@
 #include "diag_view.h"
 
-#include "audio_types.h"
+#include "audio_plugins.h"
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
@@ -397,7 +397,10 @@ static void write_wrapped(std::ostream &out, const std::string &line)
     out << std::string(indent, ' ') << line.substr(start) << '\n';
 }
 
-struct DiagView::Table
+namespace
+{
+
+struct Table
 {
     Table(std::initializer_list<std::string> headings, std::initializer_list<std::size_t> right = {})
         : rows{headings}, numeric(headings.size(), false)
@@ -436,6 +439,23 @@ struct DiagView::Table
     std::vector<std::vector<std::string>> rows;
     std::vector<bool> numeric;
 };
+
+} // namespace
+
+void render_devices(std::ostream &out, const std::vector<DeviceInfo> &devices)
+{
+    Table table({"DIRECTION", "DEVICE", "SELECTOR"});
+    for (const auto &device : devices)
+    {
+        const auto *direction = device.capture && device.playback ? "Capture / Playback"
+                              : device.capture ? "Capture" : "Playback";
+        table.rows.push_back({direction, device.description.empty() ? "-" : terminal_text(device.description),
+                              terminal_text(device.name)});
+    }
+    table.render(out);
+    if (devices.empty())
+        out << "No hardware audio devices found.\n";
+}
 
 static bool route_address(const Json &address)
 {

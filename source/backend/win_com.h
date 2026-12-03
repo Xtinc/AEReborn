@@ -68,6 +68,35 @@ inline ComPtr<IMMDeviceEnumerator> make_enumerator(HRESULT *result = nullptr) no
     return SUCCEEDED(rc) ? ComPtr<IMMDeviceEnumerator>(enumerator) : ComPtr<IMMDeviceEnumerator>{};
 }
 
+struct EndpointEnumerationResult
+{
+    HRESULT result;
+    const char *operation;
+};
+
+/// @brief Visit the active endpoints in one direction. Return false from the visitor to stop early.
+template <class Visit>
+EndpointEnumerationResult visit_active_endpoints(IMMDeviceEnumerator &enumerator, EDataFlow flow, Visit visit)
+{
+    IMMDeviceCollection *raw_collection = nullptr;
+    auto result = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &raw_collection);
+    if (FAILED(result))
+        return {result, "EnumAudioEndpoints"};
+    const ComPtr<IMMDeviceCollection> collection(raw_collection);
+    UINT count = 0;
+    result = collection->GetCount(&count);
+    if (FAILED(result))
+        return {result, "IMMDeviceCollection::GetCount"};
+
+    for (UINT i = 0; i < count; ++i)
+    {
+        IMMDevice *raw = nullptr;
+        if (SUCCEEDED(collection->Item(i, &raw)) && !visit(ComPtr<IMMDevice>(raw)))
+            break;
+    }
+    return {S_OK, nullptr};
+}
+
 } // namespace aereborn
 
 #endif // AEREBORN_BACKEND_WIN_COM_H

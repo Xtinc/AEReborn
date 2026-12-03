@@ -31,7 +31,7 @@ int main()
     {
         const std::string dukou = AEREBORN_TEST_DATA "/dukou_excerpt.wav";
         const std::string california = AEREBORN_TEST_DATA "/california_hotel_excerpt.wav";
-        const DevConfig device;
+        const DevConfig device{"", BandWidth::Full, 2};
 
         AudioCenter audio;
         const auto player = create_player(audio, device.bandwidth, device.channels);

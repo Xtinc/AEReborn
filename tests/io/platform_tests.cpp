@@ -37,9 +37,11 @@ void exercise_device(bool capture, DevConfig config, DevFlags flags = DevFlags::
     config.flags = flags;
     const auto device = capture ? create_idev(audio, config) : create_odev(audio, config);
     NodeId monitor;
+    PortSpec spec;
     if (capture)
     {
-        const PortSpec spec(config.bandwidth, config.channels, SampleFormat::F32LE);
+        spec = audio.output_spec(device);
+        spec.format = SampleFormat::F32LE;
         monitor = create_opull(audio, spec);
         audio.connect(device, monitor);
     }
@@ -51,7 +53,7 @@ void exercise_device(bool capture, DevConfig config, DevFlags flags = DevFlags::
     }, "The public endpoint exchanges frames and reports drift");
     if (capture)
     {
-        std::vector<float> samples(frames * config.channels);
+        std::vector<float> samples(frames * spec.channels);
         wait_for([&] { return pull(audio, monitor, samples.data(), frames) > 0; }, "Public capture supplies frames");
     }
     audio.stop();

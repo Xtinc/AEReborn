@@ -26,6 +26,7 @@ class NetService
     NetService(std::uint16_t port, const std::string &session_ip);
     ~NetService() noexcept;
     void require_configuration(std::uint16_t port, const std::string &session_ip) const;
+    std::uint16_t listen_port() const noexcept { return listen_port_; }
     void shutdown() noexcept;
 
     NodeId create_tx(GraphService &graph, std::uint8_t token, PortSpec spec);
@@ -48,7 +49,7 @@ class NetService
     void schedule();
     void poll_endpoints(NetTimePoint now) noexcept;
 
-    const std::uint16_t listen_port_;
+    std::uint16_t listen_port_;
     const std::uint32_t session_ip_;
     asio::io_context io_{1};
     asio::executor_work_guard<asio::io_context::executor_type> work_{io_.get_executor()};

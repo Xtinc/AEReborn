@@ -77,6 +77,17 @@ bool matches_name(const std::string &name, const std::string &id) noexcept
 
 } // namespace
 
+std::vector<DeviceInfo> aereborn::enumerate_devices()
+{
+#if defined(AEREBORN_HAS_ALSA)
+    return AlsaBackend::enumerate_devices();
+#elif AEREBORN_OS_WINDOWS
+    return WasapiBackend::enumerate_devices();
+#else
+    throw Error(RetCode::IOFAILED, "Hardware audio enumeration is unavailable in this build");
+#endif
+}
+
 struct DeviceService::DeviceBinding final : NodeBinding
 {
     using Clock = CommandQueue::Clock;
@@ -486,8 +497,9 @@ template <class Endpoint> NodeId DeviceService::create_device(const DevConfig &c
     constexpr auto capture = std::is_same<Endpoint, Capture>::value;
     const auto &primary = config.primary_map;
     const auto &secondary = config.secondary_map;
-    const auto mapped_channels = capture ? primary.output_channels() : primary.input_channels();
-    const auto graph_channels = config.channels ? config.channels : mapped_channels;
+    auto graph_channels = config.channels;
+    if (graph_channels == 0)
+        graph_channels = primary.empty() ? 2 : (capture ? primary.output_channels() : primary.input_channels());
     const auto hardware_channels = [capture](const ChannelMap &map) {
         return capture ? map.input_channels() : map.output_channels();
     };

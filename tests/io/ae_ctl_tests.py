@@ -371,4 +371,34 @@ def network():
     network_loopback()
 
 
-{"live": live, "views": views, "protocol": protocol, "network": network}[CASE]()
+def devices():
+    heading = rb"DIRECTION +DEVICE +SELECTOR"
+    unavailable = b"Hardware audio enumeration is unavailable in this build"
+    statuses = []
+    for command in ("devices", "dev"):
+        result = subprocess.run([CLI, command], capture_output=True, timeout=5)
+        statuses.append(result.returncode)
+        if result.returncode == 0:
+            header, *rows = result.stdout.splitlines()
+            assert re.fullmatch(heading, header) and rows and not result.stderr, result
+            if rows != [b"No hardware audio devices found."]:
+                device_column = header.index(b"DEVICE")
+                selector_column = header.index(b"SELECTOR")
+                for row in rows:
+                    assert row[:device_column].strip() in (b"Capture", b"Playback", b"Capture / Playback"), row
+                    assert row[device_column:selector_column].strip() and row[selector_column:].strip(), row
+        else:
+            assert result.returncode == 1 and not result.stdout and unavailable in result.stderr, result
+        assert b"ae> " not in result.stdout, result
+    assert statuses[0] == statuses[1], statuses
+
+    shell = subprocess.run([CLI], input=b"help\ndev extra\ndevices\ndev\nq\n", capture_output=True, timeout=5)
+    assert shell.returncode == 0 and b"devices (dev)" in shell.stdout, shell
+    assert b"Unexpected arguments for dev" in shell.stderr and b"not connected" not in shell.stderr, shell
+    if statuses[0] == 0:
+        assert len(re.findall(heading, shell.stdout)) == 2, shell
+    else:
+        assert shell.stderr.count(unavailable) == 2, shell
+
+
+{"live": live, "views": views, "protocol": protocol, "network": network, "devices": devices}[CASE]()

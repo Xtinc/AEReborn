@@ -1,4 +1,5 @@
 #include "wasapi_backend.h"
+#include "audio_plugins.h"
 #include "core/audio_message.h"
 
 #if !AEREBORN_OS_WINDOWS
@@ -72,55 +73,44 @@ Result<ComPtr<IMMDeviceEnumerator>> open_enumerator(WasapiBackend::Failure &fail
     return enumerator;
 }
 
+bool read_friendly_name(IMMDevice &device, PropertyValue &friendly) noexcept
+{
+    IPropertyStore *properties_ptr = nullptr;
+    if (FAILED(device.OpenPropertyStore(STGM_READ, &properties_ptr)))
+        return false;
+    const ComPtr<IPropertyStore> properties(properties_ptr);
+    return SUCCEEDED(properties->GetValue(PKEY_Device_FriendlyName, &friendly.value)) &&
+           friendly.value.vt == VT_LPWSTR && friendly.value.pwszVal;
+}
+
 Result<ComPtr<IMMDevice>> find_friendly_name(IMMDeviceEnumerator &enumerator, const std::wstring &name,
                                                 EDataFlow direction, WasapiBackend::Failure &failure)
 {
-    IMMDeviceCollection *devices_ptr = nullptr;
-    auto rc = enumerator.EnumAudioEndpoints(direction, DEVICE_STATE_ACTIVE, &devices_ptr);
-    if (FAILED(rc))
-        return record_failure(failure, "EnumAudioEndpoints", rc);
-    const ComPtr<IMMDeviceCollection> devices(devices_ptr);
-    UINT count = 0;
-    rc = devices->GetCount(&count);
-    if (FAILED(rc))
-        return record_failure(failure, "IMMDeviceCollection::GetCount", rc);
-
     ComPtr<IMMDevice> match;
     bool exact = false;
     bool ambiguous = false;
-    for (UINT i = 0; i < count; ++i)
-    {
-        IMMDevice *device_ptr = nullptr;
-        rc = devices->Item(i, &device_ptr);
-        if (FAILED(rc))
-            continue;
-        ComPtr<IMMDevice> device(device_ptr);
-        IPropertyStore *properties_ptr = nullptr;
-        rc = device->OpenPropertyStore(STGM_READ, &properties_ptr);
-        if (FAILED(rc))
-            continue;
-        const ComPtr<IPropertyStore> properties(properties_ptr);
+    const auto enumeration = visit_active_endpoints(enumerator, direction, [&](ComPtr<IMMDevice> device) {
         PropertyValue friendly;
-        rc = properties->GetValue(PKEY_Device_FriendlyName, &friendly.value);
-        if (FAILED(rc) || friendly.value.vt != VT_LPWSTR || !friendly.value.pwszVal)
-            continue;
+        if (!read_friendly_name(*device, friendly))
+            return true;
 
         const auto *value = friendly.value.pwszVal;
         const auto exact_name = name == value;
         if (!exact_name && (exact || !std::wcsstr(value, name.c_str())))
-            continue;
+            return true;
 
         if (match && exact_name == exact)
         {
             ambiguous = true;
-            if (exact)
-                break;
-            continue;
+            return !exact;
         }
         match = std::move(device);
         exact = exact_name;
         ambiguous = false;
-    }
+        return true;
+    });
+    if (FAILED(enumeration.result))
+        return record_failure(failure, enumeration.operation, enumeration.result);
     if (ambiguous)
         return record_failure(failure, "Ambiguous WASAPI friendly name", E_INVALIDARG);
     if (match)
@@ -270,6 +260,37 @@ std::string WasapiBackend::resolve_device_id(const std::string &name, bool captu
         return {};
     const auto id = get_endpoint_id(*device.value(), failure);
     return id ? utf8_id(id.value().get()) : std::string{};
+}
+
+std::vector<DeviceInfo> WasapiBackend::enumerate_devices()
+{
+    const ComApartment com(COINIT_APARTMENTTHREADED);
+    if (FAILED(com.result) && com.result != RPC_E_CHANGED_MODE)
+        throw Error(RetCode::IOFAILED, "Could not initialize COM for WASAPI enumeration");
+
+    Failure failure;
+    const auto enumerator = open_enumerator(failure);
+    if (!enumerator)
+        throw Error(RetCode::IOFAILED, "Could not create the WASAPI device enumerator");
+
+    std::vector<DeviceInfo> devices;
+    for (const auto flow : {eCapture, eRender})
+    {
+        const auto enumeration = visit_active_endpoints(*enumerator.value(), flow, [&](const ComPtr<IMMDevice> &device) {
+            const auto id = get_endpoint_id(*device, failure);
+            auto name = id ? utf8_id(id.value().get()) : std::string{};
+            if (name.empty())
+                return true;
+
+            PropertyValue friendly;
+            auto description = read_friendly_name(*device, friendly) ? utf8_id(friendly.value.pwszVal) : std::string{};
+            devices.push_back({std::move(name), std::move(description), flow == eCapture, flow == eRender});
+            return true;
+        });
+        if (FAILED(enumeration.result))
+            throw Error(RetCode::IOFAILED, enumeration.operation);
+    }
+    return devices;
 }
 
 Result<PortSpec> WasapiBackend::on_open(bool capture, PortSpec requested, std::chrono::microseconds period)

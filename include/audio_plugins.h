@@ -27,12 +27,14 @@ struct NetSourceId
 };
 
 /// @brief Bind the network service to a UDP port and set its unicast IPv4 session address.
+/// @param listen_port Local UDP port, or zero to let the system choose a port.
 /// @param session_ip IPv4 address written to outgoing packet headers.
-/// @note Repeating the same configuration has no effect.
-/// @throws Error RetCode::EPARAM for port zero or an invalid, unspecified, multicast, or broadcast IPv4.
+/// @return The bound UDP port.
+/// @note With the same session address, passing zero or the bound port reuses the existing binding.
+/// @throws Error RetCode::EPARAM for an invalid, unspecified, multicast, or broadcast IPv4.
 /// @throws Error RetCode::IOFAILED if the UDP port cannot be bound.
-/// @throws Error RetCode::BUSY if already configured with a different port or session address.
-void configure_network(AudioCenter &center, std::uint16_t listen_port, const std::string &session_ip);
+/// @throws Error RetCode::BUSY if already configured and given a different nonzero port or session address.
+std::uint16_t configure_network(AudioCenter &center, std::uint16_t listen_port, const std::string &session_ip);
 
 /// @brief Create a PCM sender with one mono or stereo F32P input.
 /// @throws Error RetCode::ESTATE if the network service has yet to be configured.
@@ -43,7 +45,8 @@ NodeId create_onet(AudioCenter &center, std::uint8_t send_token,
 /// @brief Add a UDP destination identified by its IPv4 address, port, and receive token.
 void add_net_destination(AudioCenter &center, NodeId sender, const NetDestination &dest);
 
-/// @brief Remove the given destination. An empty IP removes all destinations.
+/// @brief Remove the given destination. Pass an empty IP, zero port and zero receive token to remove all.
+/// @throws Error RetCode::EPARAM if the IP is empty and the port or receive token is nonzero.
 void remove_net_destination(AudioCenter &center, NodeId sender, const NetDestination &dest = {});
 
 /// @brief Create a PCM receiver with mono or stereo F32P outputs for normal (0) and high (1) priority.
@@ -174,17 +177,32 @@ class ChannelMap
 /// @note Capture maps hardware to graph and playback maps graph to hardware. An unset primary map
 ///       requests a stream with the graph channel count and passes it through. An incompatible primary
 ///       stream falls back to the secondary map if it requests a different channel count.
+/// @note When channels is zero, the graph channel count comes from the primary map if set, or defaults to two.
 /// @note ALSA hw: applies the stream channel count to the hardware. ALSA PCM plugins can convert below
 ///       the stream. WASAPI uses the shared-mode mix format.
 struct DevConfig
 {
     std::string name;                       ///< Platform device selector.
     BandWidth bandwidth = BandWidth::Full;  ///< Graph-side sample rate.
-    std::size_t channels = 2;               ///< Graph-side channel count. Zero derives it from primary_map.
+    std::size_t channels = 0;               ///< Graph-side channel count, or zero to select it automatically.
     DevFlags flags = DevFlags::NONE;        ///< Recovery and ALSA access mode flags.
     ChannelMap primary_map{};               ///< Preferred stream channel map.
     ChannelMap secondary_map{};             ///< Alternate stream channel map with a distinct hardware channel count.
 };
+
+/// @brief A hardware PCM device or an active WASAPI endpoint.
+struct DeviceInfo
+{
+    std::string name;        ///< Device selector accepted by DevConfig::name.
+    std::string description; ///< Human-readable device name, when available.
+    bool capture = false;    ///< The device exposes a capture endpoint.
+    bool playback = false;   ///< The device exposes a playback endpoint.
+};
+
+/// @brief List local hardware audio devices and their directions without opening audio streams.
+/// @return The current ALSA hardware PCM devices or active WASAPI endpoints. An empty list means none were found.
+/// @throws Error RetCode::IOFAILED if hardware enumeration is unavailable or cannot be initialized.
+std::vector<DeviceInfo> enumerate_devices();
 
 /// @brief Notify hardware endpoint status changes on AudioCenter's control thread.
 /// @param node Logical hardware endpoint handle.

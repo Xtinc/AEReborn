@@ -39,6 +39,8 @@ cmake --build build --config Release --target ae-ctl
 
 每个 `AudioCenter` 会尝试启动本地诊断服务。启动成功后，日志中的 `diag server listening on 127.0.0.1:<port>` 给出端口。运行 `ae-ctl <port>` 直接连接，或者从工具内执行 `connect <port>`。用 `status` 查看引擎状态，`nodes`、`node <id>` 和 `backends` 查看节点及后端，`graph` 查看执行顺序与路由，`dump snapshot.json` 保存原始快照。运行 `help` 可查看全部命令。
 
+运行 `ae-ctl dev` 或在交互界面输入 `devices`（简写 `dev`），可直接列出本机的 ALSA 硬件 PCM 或 WASAPI 活动端点，无需连接诊断服务。按 `DIRECTION` 列选中所需设备后，将 `SELECTOR` 列的值填入 `DevConfig::name`。应用也可以直接调用 `enumerate_devices()` 获取这份列表。
+
 Visual Studio 等多配置生成器将程序写入配置子目录，例如 `build/tools/ae-ctl/Release/ae-ctl.exe`。
 
 ### render_graph
@@ -64,7 +66,7 @@ cmake --build build --target render_graph
 - **草稿与提交**。图编辑写入草稿，`commit()` 校验并发布执行计划。`start()` 提交待处理的草稿并启动图。运行中的计划在音频块边界切换，准备失败时保留当前计划。公开控制接口串行派发到控制线程，可以阻塞。控制错误通过 `Error::code()` 查询，析构前应结束对实例的外部调用。
 - **时钟与缓冲**。每个引擎由一条软件时钟线程推进。基础周期固定，端口按累计帧位置计算每块帧数，例如 44.1 kHz 在 5 ms 周期交替处理 221 和 220 帧。渲染侧使用预分配缓冲，硬件和文件 I/O 通过有界队列交接，异步硬件后端按队列水位补偿设备时钟漂移。
 - **PCM 端点**。硬件、WAV、回调和推拉端点在图侧使用 F32P，并在后端交接 PCM。回调和推拉接口接收交错小端 PCM，推拉返回实际传输帧数。硬件、推拉和播放器的缓冲由引擎周期推导。应用 PCM 回调在端点工作线程执行，批次用精确帧数指定。传入零时使用对应采样率下最大的引擎块帧数，例如 44.1 kHz 和 5 ms 对应 221 帧。
-- **设备与恢复**。设备标志通过 `DevConfig::flags` 设置，ALSA 默认使用 MMAP，需要 RW 时设置 `MEMCPY`。裸 ALSA 卡名对应 `DEV=0`，其他子设备可写完整 PCM 名。硬件 I/O 的请求周期至少为 5 ms，引擎可按 2 ms 渲染。队列容量按渲染块和 I/O 批次计算，硬件预填充和时钟漂移以容量的 50% 为目标。可通过 `ChannelMap` 配置主映射和备用映射，两者的硬件声道数须不同。将 `channels` 设为零可从主映射推导图侧声道数。设备状态回调由控制线程执行。`RECOVERSOFT` 可在设备或 I/O 失败后重连，`RECOVERHARD` 还处理超时和定期重开。`HOTPLUG` 使用空设备名创建按方向匹配的 USB 槽位，与固定恢复模式互斥。设备离线时保留图连接，受影响的分支补静音或丢弃输出。
+- **设备与恢复**。设备标志通过 `DevConfig::flags` 设置，ALSA 默认使用 MMAP，需要 RW 时设置 `MEMCPY`。裸 ALSA 卡名对应 `DEV=0`，其他子设备可写完整 PCM 名。硬件 I/O 的请求周期至少为 5 ms，引擎可按 2 ms 渲染。队列容量按渲染块和 I/O 批次计算，硬件预填充和时钟漂移以容量的 50% 为目标。可通过 `ChannelMap` 配置主映射和备用映射，两者的硬件声道数须不同。`channels` 默认为 `0`，此时图侧声道数由 `primary_map` 推导，未设置 `primary_map` 时使用双声道。设备状态回调由控制线程执行。`RECOVERSOFT` 可在设备或 I/O 失败后重连，`RECOVERHARD` 还处理超时和定期重开。`HOTPLUG` 使用空设备名创建按方向匹配的 USB 槽位，与固定恢复模式互斥。设备离线时保留图连接，受影响的分支补静音或丢弃输出。
 - **WAV 播放与录制**。一个图宿主可创建多个独立 Player，调用 `play(audio, player, path)` 选定节点并按需传入本次播放的非负增益。单声道 WAV 会复制到播放器的各声道。读盘以约 10 ms 音频为一批，缓冲达到补帧水位后开播，短音频可在读完后直接播放。普通和高优音轨分别从 `player[0]`、`player[1]` 输出。配置了高优输入的 Mixer 会在一块内压低普通输入，在高优消失后恢复。`stop_play(audio, player)` 停止该节点的全部音轨。单文件 WAV 输出在创建时覆盖已有目标文件，编号分卷会跳过已有文件。
 - **诊断**。`AudioCenter::dump_json()` 返回版本化快照，包括草稿节点、端口、连接、后端状态和已提交的 `plan_order`。`in_plan` 标记节点实例或连接是否属于当前计划。队列水位是估计值，`underrun` 和 `overflow` 分别计入采集缺帧和播放丢帧。
 

@@ -95,6 +95,7 @@ NodeId start_slot(AudioCenter &audio, DevConfig config, bool capture, double &ph
 DevConfig hardware_config()
 {
     DevConfig config;
+    config.channels = 2;
     if (const auto *channels = std::getenv("AEREBORN_USB_HOTPLUG_CHANNELS"))
     {
         std::size_t parsed = 0;
@@ -176,6 +177,7 @@ void exercise_cold_map()
     const auto sink = create_opull(audio, {fixed_config.bandwidth, fixed_config.channels, SampleFormat::F32LE});
     audio.connect(fixed, sink);
     DevConfig stereo;
+    stereo.channels = 2;
     stereo.secondary_map = ChannelMap::from_mono(2);
     const auto slot = start_slot(audio, stereo, true, phase);
     const auto fixed_name = log.expect(fixed, true, "The fixed capture endpoint did not start");

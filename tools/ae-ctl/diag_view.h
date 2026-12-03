@@ -11,8 +11,13 @@
 namespace aereborn
 {
 
+struct DeviceInfo;
+
 /// @brief Escape non-ASCII bytes and terminal control characters in displayed text.
 std::string terminal_text(const std::string &text);
+
+/// @brief Render the local audio devices in the same table format as diagnostics listings.
+void render_devices(std::ostream &out, const std::vector<DeviceInfo> &devices);
 
 /// @brief Render text diagnostics directly from an indexed JSON snapshot.
 class DiagView
@@ -33,7 +38,6 @@ class DiagView
     void render_graph(std::ostream &out) const;
 
   private:
-    struct Table;
     using Json = nlohmann::json;
     using PortRoutes = std::multimap<std::uint64_t, const Json *>;
 

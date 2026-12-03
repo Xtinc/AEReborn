@@ -14,6 +14,8 @@ struct _snd_pcm_hw_params;
 namespace aereborn
 {
 
+struct DeviceInfo;
+
 /// @brief External-clock Linux ALSA backend supporting both Capture and Playback.
 /// @note An empty card name or "default" selects the ALSA default PCM. PCM names such as hw: or plug:
 ///       are passed through. A bare card name is expanded to hw:CARD=<card>,DEV=<device>.
@@ -39,6 +41,8 @@ class AlsaBackend final : public ActiveBackend
 
     /// @brief Expand bare ALSA card names to PCM device zero.
     static std::string normalize_device_name(std::string card);
+
+    static std::vector<DeviceInfo> enumerate_devices();
 
     struct PcmDirections
     {

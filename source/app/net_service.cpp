@@ -49,13 +49,6 @@ asio::ip::address_v4 parse_unicast_address(const std::string &ip)
     return address;
 }
 
-std::uint16_t checked_port(std::uint16_t port)
-{
-    if (!port)
-        throw Error(RetCode::EPARAM);
-    return port;
-}
-
 std::size_t frames_for_ms(double ms, BandWidth rate) noexcept
 {
     return static_cast<std::size_t>(std::ceil(ms * static_cast<std::uint32_t>(rate) / 1000.0));
@@ -475,7 +468,9 @@ struct Target
 
 Target destination_target(const NetDestination &destination)
 {
-    return {udp::endpoint(parse_unicast_address(destination.ip), checked_port(destination.port)), destination.recv_token};
+    if (destination.port == 0)
+        throw Error(RetCode::EPARAM);
+    return {udp::endpoint(parse_unicast_address(destination.ip), destination.port), destination.recv_token};
 }
 
 constexpr auto any_source_address = std::uint64_t{1} << 32;
@@ -671,7 +666,7 @@ class NetService::TxBinding final : public EndpointBinding<NetTx>
     }
     void remove(const NetDestination &destination)
     {
-        const auto all = destination.ip.empty();
+        const auto all = destination.ip.empty() && destination.port == 0 && destination.recv_token == 0;
         const auto target = all ? Target{} : destination_target(destination);
         service_.sync([&] {
             if (all)
@@ -1025,13 +1020,15 @@ void NetService::RxBinding::inspect(DiagWriter &out) const
 }
 
 NetService::NetService(std::uint16_t port, const std::string &session_ip)
-    : listen_port_(checked_port(port)), session_ip_(parse_unicast_address(session_ip).to_uint())
+    : listen_port_(port), session_ip_(parse_unicast_address(session_ip).to_uint())
 {
     try
     {
         socket_.open(udp::v4());
         // Keep one owner per unicast port so a second AudioCenter cannot steal datagrams.
-        socket_.bind(udp::endpoint(udp::v4(), listen_port_));
+        socket_.bind(udp::endpoint(udp::v4(), port));
+        if (port == 0)
+            listen_port_ = socket_.local_endpoint().port();
         socket_.non_blocking(true);
     }
     catch (const asio::system_error &error)
@@ -1153,9 +1150,8 @@ void NetService::poll_endpoints(NetTimePoint now) noexcept
 
 void NetService::require_configuration(std::uint16_t port, const std::string &session_ip) const
 {
-    const auto valid_port = checked_port(port);
     const auto ip = parse_unicast_address(session_ip).to_uint();
-    if (valid_port != listen_port_ || ip != session_ip_)
+    if ((port != 0 && port != listen_port_) || ip != session_ip_)
         throw Error(RetCode::BUSY);
 }
 

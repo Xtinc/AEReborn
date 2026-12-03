@@ -35,9 +35,6 @@ void device_parameters()
     invalid.bandwidth = BandWidth::Unknown;
     expect_error(RetCode::EPARAM, [&] { create_idev(audio, invalid); });
     invalid = config;
-    invalid.channels = 0;
-    expect_error(RetCode::EPARAM, [&] { create_idev(audio, invalid); });
-    invalid = config;
     invalid.primary_map = ChannelMap::identity(2);
     expect_error(RetCode::EPARAM, [&] { create_idev(audio, invalid); });
     invalid = config;
@@ -121,11 +118,30 @@ bool device_has_state(const AudioCenter &audio, NodeId device, const char *state
     return json.find(status, node) < json.find('\n', node);
 }
 
+void alsa_device_channel_defaults()
+{
+    VirtualPcm pcm(true);
+    const auto check_channels = [](const DevConfig &input, const DevConfig &output, std::size_t channels) {
+        AudioCenter audio;
+        const auto capture = create_idev(audio, input);
+        const auto playback = create_odev(audio, output);
+        check(audio.output_spec(capture).channels == channels, "Capture exposes the expected graph channel count");
+        audio.connect(capture, playback);
+    };
+
+    check_channels({}, {}, 2);
+    check_channels(config, config, 1);
+    DevConfig input;
+    input.primary_map = ChannelMap::to_mono(2);
+    DevConfig output;
+    output.primary_map = ChannelMap::from_mono(2);
+    check_channels(input, output, 1);
+}
+
 void alsa_device_channel_maps()
 {
     VirtualPcm pcm(true);
-    auto input = config;
-    input.channels = 2;
+    DevConfig input;
     input.secondary_map = ChannelMap::from_mono(2);
     auto output = input;
     output.secondary_map = ChannelMap::to_mono(2);
@@ -311,6 +327,7 @@ int main(int argc, char **argv)
 {
     return run_tests(argc, argv, {{"device_parameters", device_parameters},
 #if defined(AEREBORN_HAS_ALSA)
+                                 {"alsa_device_channel_defaults", alsa_device_channel_defaults},
                                  {"alsa_device_channel_maps", alsa_device_channel_maps},
                                  {"device_offline_recovery", device_offline_recovery},
                                  {"device_callback_registration", device_callback_registration},
