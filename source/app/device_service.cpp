@@ -138,6 +138,8 @@ struct DeviceService::DeviceBinding final : NodeBinding
         if (!device_.empty())
             out.field_string("device", device_.c_str());
         out.end_object();
+        if (!config_.name.empty())
+            out.field_string("name", config_.name.c_str());
     }
 
     void start() override
