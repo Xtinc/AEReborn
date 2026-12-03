@@ -288,21 +288,21 @@ def network_views():
     spec = dict(rate=48000, channels=2, format="F32P")
     tx = dict(id=9, type="NetTx", in_plan=True, paused=False, inputs=[spec], outputs=[],
               queue=dict(capacity=960, frames=192, overflow=480),
-              net_tx=dict(send_token=255, high_priority=True, listen_port=9000, session_ip=0xC0A80114,
+              net_tx=dict(send_token=255, high_priority=True, listen_port=9000, session_ip="192.168.1.20",
                           packet_period_ms=5, packets_sent=18420, send_errors=3,
                           destinations=[dict(ip="192.168.1.11", port=9000, recv_token=0),
                                         dict(ip="192.168.1.12", port=9001, recv_token=1)]))
-    source = dict(session_ip=0xC0A8647C, gateway_ip=0x0A000001, send_token=3, phase="priming",
+    source = dict(session_ip="192.168.100.124", gateway_ip="10.0.0.1", send_token=3, phase="priming",
                   high=True, muted=True, rate=16000, channels=1, target_ms=22.0, buffered_ms=15.0,
                   jitter_buffer_ms=15.0, playout_buffer_ms=0.0, drift_ppm=-1500.0,
                   jitter_avg_ms=4.1, jitter_max_ms=11.2, rx_packets=316, lost_packets=4,
                   ooo_packets=2, late_packets=1, duplicate_packets=1, dropped_packets=2)
-    standby = dict(session_ip=0, gateway_ip=0, send_token=4, phase="standby", rate=48000, channels=2,
+    standby = dict(session_ip="0.0.0.0", gateway_ip="0.0.0.0", send_token=4, phase="standby", rate=48000, channels=2,
                    buffered_ms=0, target_ms=8.5, drift_ppm=0, jitter_avg_ms=0, jitter_max_ms=0,
                    rx_packets=3, lost_packets=0)
     rx = dict(id=11, type="NetRx", in_plan=True, paused=False, inputs=[], outputs=[spec, spec],
               net_rx=dict(recv_token=0, listen_port=9000, receive_errors=5, dropped_invalid_packets=2,
-                          mute_rules=[dict(session_ip=0, gateway_ip=0x0A000001, send_token=3)],
+                          mute_rules=[dict(session_ip="", gateway_ip="10.0.0.1", send_token=3)],
                           sources=[source, standby]))
     second_rx = dict(rx, id=12, net_rx=dict(recv_token=1, listen_port=9000, receive_errors=6, sources=[]))
 
@@ -333,7 +333,7 @@ def network_views():
     assert b"net (nt)" in help_text
     assert max(len(line) for report in (view, status, nodes, tx_node, rx_node) for line in report.splitlines()) <= 105
 
-    drift_only = dict(source, lost_packets=0, dropped_packets=0, session_ip=0x0A000001)
+    drift_only = dict(source, lost_packets=0, dropped_packets=0, session_ip="10.0.0.1")
     below_threshold = dict(drift_only, send_token=8, drift_ppm=1499.9)
     rx = dict(rx, net_rx=dict(rx["net_rx"], sources=[drift_only, below_threshold]))
     status, = render(dict(snapshot(), nodes=[rx]), "status")

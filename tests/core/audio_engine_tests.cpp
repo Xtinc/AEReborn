@@ -3,6 +3,7 @@
 #include "core/frame_ring.h"
 #include "plugins/matrix.h"
 #include "plugins/mixer.h"
+#include <algorithm>
 #include <future>
 
 namespace
@@ -124,8 +125,9 @@ void composite_node_id()
     const Engine &draft = engine;
     expect_error(RetCode::EPORT, [&] { draft.node(mix[1]); });
     expect_error(RetCode::EPORT, [&] { draft.paused(mix[1]); });
-    expect_error(RetCode::EPORT, [&] { engine.plan_node(mix[1]); });
-    check(!engine.dirty() && engine.node(mix[0]) == engine.plan_node(mix), "Rejected edits leave the graph intact");
+    const auto plan = engine.plan_nodes();
+    check(!engine.dirty() && std::find(plan.begin(), plan.end(), mix) != plan.end(),
+          "Rejected edits leave the graph intact");
     const auto connections = engine.plan_connections();
     check(connections.size() == 3 && connections[1].id == route && connections[1].from == split[1] &&
               connections[1].to == mix[1],
@@ -286,10 +288,16 @@ void commit_failure_and_retry()
     const Engine &draft = engine;
     check(draft.node(inserted) == new_processor && !draft.paused(inserted),
           "Const draft lookup sees the replacement before publication");
-    check(engine.plan_node(inserted) == processor, "The active plan keeps the old instance through a draft replacement");
+    const auto planned_processor = [&]() -> const Node * {
+        const auto nodes = engine.plan_nodes();
+        const auto position = std::find(nodes.begin(), nodes.end(), inserted);
+        return position == nodes.end() ? nullptr
+                                       : &engine.plan_node_at(static_cast<std::size_t>(position - nodes.begin()));
+    };
+    check(planned_processor() == processor, "The active plan keeps the old instance through a draft replacement");
     const auto generation_before_replace = engine.plan_generation();
     engine.commit();
-    check(engine.plan_node(inserted) == new_processor && engine.plan_generation() == generation_before_replace + 1,
+    check(planned_processor() == new_processor && engine.plan_generation() == generation_before_replace + 1,
           "Publication changes the borrowed instance and generation together");
 }
 

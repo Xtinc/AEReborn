@@ -2,14 +2,12 @@
 #include <cmath>
 #include <cstring>
 
-namespace aereborn
-{
-namespace net
-{
+using namespace aereborn;
 
 void JitterStats::observe(TimePoint arrival, std::uint64_t send_ms) noexcept
 {
-    const auto arrival_ms = have_arrival_ ? milliseconds(arrival - previous_arrival_) : 0.0;
+    const auto arrival_ms =
+        have_arrival_ ? std::chrono::duration<double, std::milli>(arrival - previous_arrival_).count() : 0.0;
     peak_ms_ *= std::exp(-arrival_ms / 8000.0);
     if (have_previous_)
     {
@@ -53,14 +51,14 @@ void JitterBuffer::reset(std::uint32_t next) noexcept
 
 JitterBuffer::Admission JitterBuffer::classify(std::uint32_t sequence) const noexcept
 {
-    if (earlier(sequence, next_))
+    if (sequence_before(sequence, next_))
         return Admission::Late;
     if (sequence - next_ >= slots)
         return Admission::OutsideWindow;
     return packets_[sequence % slots].frames ? Admission::Duplicate : Admission::Accept;
 }
 
-void JitterBuffer::push(const Packet &packet) noexcept
+void JitterBuffer::push(const AudioPacket &packet) noexcept
 {
     const auto index = packet.header.sequence % slots;
     assert(packet.pcm.size() <= stride_);
@@ -69,7 +67,7 @@ void JitterBuffer::push(const Packet &packet) noexcept
     frames_ += packet.frames;
 }
 
-JitterBuffer::Next JitterBuffer::front(Packet &packet) const noexcept
+JitterBuffer::Next JitterBuffer::front(AudioPacket &packet) const noexcept
 {
     const auto index = next_ % slots;
     const auto &slot = packets_[index];
@@ -108,6 +106,3 @@ std::uint32_t JitterBuffer::skip_gap() noexcept
             ++next_;
     return next_ - start;
 }
-
-} // namespace net
-} // namespace aereborn

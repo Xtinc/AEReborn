@@ -29,7 +29,7 @@ struct AudioCenter::State
     std::unique_ptr<NetService> net_;
 };
 
-/// @brief Give library plugins and tests access to AudioCenter's internal services.
+/// @brief Give library plugins access to AudioCenter's internal services.
 struct CenterAccess
 {
     /// @brief Execute fn synchronously on the control thread.
@@ -67,9 +67,9 @@ struct CenterAccess
     static void configure_net(AudioCenter &center, std::uint16_t port, const std::string &session_ip);
 
     /// @brief Retain a caller-driven transfer binding from any application thread.
-    static std::shared_ptr<NodeBinding> find_transfer_binding(AudioCenter &center, NodeId node) noexcept
+    template <class T> static std::shared_ptr<T> find_transfer_binding(AudioCenter &center, NodeId node) noexcept
     {
-        return center.state_->graph_->find_transfer_binding(node);
+        return center.state_->graph_->find_transfer_binding<T>(node);
     }
 };
 

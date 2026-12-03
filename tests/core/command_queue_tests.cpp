@@ -107,137 +107,49 @@ void command_queue_sync_and_post()
     expect_exception<CommandFailure>([&] { queue.sync([] { throw CommandFailure("command failed"); }); });
 }
 
-void timer_order_and_cancel()
+void command_queue_wake_between_batches()
 {
-    Gate gate;
-    std::promise<void> finished;
-    auto complete = finished.get_future();
-    std::vector<int> order;
-    CommandQueue queue;
-    queue.post([&] { gate.enter(); });
-    gate.wait();
-    const auto longest = CommandQueue::Duration::max();
-    check(queue.post_after(longest, [&] { order.push_back(-1); }) != 0 &&
-              queue.post_every(longest, [&] { order.push_back(-2); }) != 0,
-          "Register long timers without overflowing the clock");
-    check(queue.post_after(100ms, [&] { order.push_back(2); }) != 0, "Register the later timer first");
-    const auto cancelled = queue.post_after(100ms, [&] { order.push_back(3); });
-    check(cancelled != 0, "Register a timer to cancel");
-    check(queue.post_after(-1ms, [&] {
-              order.push_back(1);
-              queue.cancel(cancelled);
-          }) != 0,
-          "Clamp negative delays to zero");
-    check(queue.post_after(100ms, [&] { finished.set_value(); }) != 0, "Register the last timer");
-    std::this_thread::sleep_until(CommandQueue::Clock::now() + 100ms);
-    gate.open();
-    check(complete.wait_for(timeout) == std::future_status::ready, "The last timer fires");
-    queue.stop();
-    check(order == std::vector<int>({1, 2}), "Overdue timers follow deadlines and long delays remain pending");
-}
-
-void timer_between_batches()
-{
-    Gate gate;
-    std::promise<int> fired;
-    auto at_fire = fired.get_future();
-    int count = 0;
+    struct WakeState
+    {
+        int commands = 0;
+        int commands_at_wake = 0;
+        int calls = 0;
+    } state;
     CommandQueue::Task refill;
     CommandQueue queue;
     refill = [&] {
-        if (++count < 20)
+        if (++state.commands < 20)
             queue.post(refill);
     };
-    queue.post([&] {
-        refill();
-        gate.enter();
-    });
-    gate.wait();
-    check(queue.post_after(0ms, [&] { fired.set_value(count); }) != 0, "Register an already-due timer");
-    gate.open();
-    check(at_fire.wait_for(timeout) == std::future_status::ready && at_fire.get() == 1,
-          "An overdue timer gets a turn after one immediate batch even while the queue is refilled");
-}
-
-void periodic_cancellation()
-{
-    Gate running;
-    std::promise<void> self_cancelled, repeated;
-    auto cancelled = self_cancelled.get_future();
-    auto unexpected = repeated.get_future();
-    std::vector<int> values;
-    bool completed = false;
-    int calls = 0;
-    CommandQueue::TimerId id = 0;
-    CommandQueue queue;
-    check(queue.post_after(0ms, {}) == 0 && queue.post_every(1ms, {}) == 0 &&
-              queue.post_every(0ms, [] {}) == 0 && queue.post_every(-1ms, [] {}) == 0,
-          "Reject empty timer tasks and nonpositive intervals");
     queue.sync([&] {
-        id = queue.post_every(1ms, [&, count = 0]() mutable {
-            values.push_back(++count);
-            if (count == 3)
-            {
-                queue.cancel(id);
-                self_cancelled.set_value();
-            }
-        });
-        check(id != 0, "Register a self-cancelling timer");
+        queue.set_wake_handler(
+            [](void *context) noexcept {
+                auto &wake = *static_cast<WakeState *>(context);
+                wake.commands_at_wake = wake.commands;
+                ++wake.calls;
+            },
+            &state);
+        queue.wake_at(CommandQueue::Clock::now());
+        refill();
     });
-    check(cancelled.wait_for(timeout) == std::future_status::ready, "The mutable callback reaches its third firing");
-
-    const auto external = queue.post_every(1ms, [&] {
-        if (++calls == 1)
-        {
-            running.enter();
-            completed = true;
-        }
-        else if (calls == 2)
-            repeated.set_value();
+    queue.sync([&] {
+        check(state.calls == 1 && state.commands_at_wake == 1,
+              "A due wake runs once before the next batch while commands keep arriving");
     });
-    check(external != 0, "Register a timer to cancel from another thread");
-    running.wait();
-    queue.cancel(external);
-    running.open();
-    queue.sync([&] { check(completed, "Cancellation lets the in-flight callback finish"); });
-    check(unexpected.wait_for(40ms) == std::future_status::timeout, "External cancellation prevents rearming");
-    queue.stop();
-    check(values == std::vector<int>({1, 2, 3}), "The same callback state survives and self-cancellation stops it");
-}
-
-void pending_timer_cleanup()
-{
-    std::atomic<bool> reentered{false};
-    CommandQueue queue;
-    const auto release = [&]() noexcept {
-        queue.cancel(1);
-        queue.post([&] { reentered = true; });
-    };
-    auto guard = std::make_shared<ScopeExit<decltype(release)>>(release);
-    const auto id = queue.post_after(1h, [guard = std::move(guard)] { (void)guard; });
-    check(id != 0, "Register a delayed callback with an owned capture");
-    queue.cancel(id);
-    queue.sync([] {});
-    check(reentered, "Releasing a pending timer can reenter cancel and post");
-}
-
-void command_queue_timers()
-{
-    timer_order_and_cancel();
-    timer_between_batches();
-    periodic_cancellation();
-    pending_timer_cleanup();
 }
 
 void command_queue_stop_and_concurrency()
 {
-    Gate running;
+    struct WakeState
+    {
+        Gate running;
+        int calls = 0;
+    } wake;
     std::atomic<int> calls{0};
     std::atomic<int> sync_calls{0};
     std::atomic<bool> all_on_worker{true};
     std::vector<int> shutdown;
-    shutdown.reserve(4);
-    int periodic_calls = 0;
+    shutdown.reserve(2);
     CommandQueue queue;
     const auto command = [&] {
         if (!queue.on_thread())
@@ -260,24 +172,19 @@ void command_queue_stop_and_concurrency()
     queue.sync([] {});
     check(all_on_worker && calls == 800, "All producers' commands run on the queue worker");
 
-    check(queue.post_every(1ms, [&] {
-              if (++periodic_calls == 1)
-                  running.enter();
-          }) != 0,
-          "Start a periodic callback to hold the worker during shutdown");
-    running.wait();
+    queue.sync([&] {
+        queue.set_wake_handler(
+            [](void *context) noexcept {
+                auto &state = *static_cast<WakeState *>(context);
+                if (++state.calls == 1)
+                    state.running.enter();
+            },
+            &wake);
+    });
+    queue.wake();
+    wake.running.wait();
     check(queue.post([&] { shutdown.push_back(1); }), "An immediate task is accepted before shutdown");
-    const auto release = [&]() noexcept {
-        const bool on_worker = queue.on_thread();
-        const bool rejected = !queue.post([] {});
-        shutdown.push_back(on_worker && rejected ? 2 : -2);
-    };
-    auto guard = std::make_shared<ScopeExit<decltype(release)>>(release);
-    check(queue.post_after(0ms, [&, guard = std::move(guard)] {
-              (void)guard;
-              shutdown.push_back(-1);
-          }) != 0,
-          "An overdue timer is pending during shutdown");
+    queue.wake();
 
     auto syncing = std::async(std::launch::async, [&] {
         try
@@ -292,7 +199,7 @@ void command_queue_stop_and_concurrency()
         }
     });
     auto stopping = std::async(std::launch::async, [&] {
-        queue.stop([&] { shutdown.push_back(queue.sync([&] { return queue.on_thread() ? 3 : -3; })); });
+        queue.stop([&] { shutdown.push_back(queue.sync([&] { return queue.on_thread() ? 2 : -2; })); });
     });
     const auto deadline = CommandQueue::Clock::now() + timeout;
     bool closed = false;
@@ -306,22 +213,21 @@ void command_queue_stop_and_concurrency()
         std::this_thread::sleep_for(1ms);
     }
     const bool waited = stopping.wait_for(0ms) == std::future_status::timeout;
-    running.open();
+    wake.running.open();
     stopping.get();
-    check(closed && waited && periodic_calls == 1, "Stop waits for the in-flight callback and prevents rearming");
+    check(closed && waited && wake.calls == 1, "Stop waits for the in-flight wake and discards the pending wake");
     check(sync_calls == (syncing.get() ? 1 : 0), "A sync racing stop runs exactly once if accepted");
-    check(shutdown == std::vector<int>({1, 2, 3}), "Stop drains, drops pending timers, then runs the cleanup");
+    check(shutdown == std::vector<int>({1, 2}), "Stop drains accepted commands before running cleanup on the worker");
 
     const auto verify_closed = [&] {
         check(!queue.on_thread(), "A stopped worker has no thread identity");
         expect_error(RetCode::ESTATE, [&] { queue.sync([] {}); });
-        check(!queue.post([] {}) && queue.post_after(0ms, [] {}) == 0 && queue.post_every(1ms, [] {}) == 0,
-              "A stopped queue rejects all external submissions");
+        check(!queue.post([] {}), "A stopped queue rejects new asynchronous commands");
     };
     verify_closed();
     std::async(std::launch::async, verify_closed).get();
-    queue.stop([&] { shutdown.push_back(4); });
-    check(shutdown.size() == 3, "Repeated stop ignores a new cleanup");
+    queue.stop([&] { shutdown.push_back(3); });
+    check(shutdown.size() == 2, "Repeated stop ignores a new cleanup");
 }
 
 class Meter final : public NodeT<1, 0>
@@ -381,7 +287,7 @@ int main(int argc, char **argv)
 {
     return aereborn::test::run_tests(argc, argv, {{"scope_exit_move", scope_exit_move},
                                                 {"command_queue_sync_and_post", command_queue_sync_and_post},
-                                                {"command_queue_timers", command_queue_timers},
+                                                {"command_queue_wake_between_batches", command_queue_wake_between_batches},
                                                 {"command_queue_stop_and_concurrency", command_queue_stop_and_concurrency},
                                                 {"command_queue_engine_control", command_queue_engine_control}});
 }

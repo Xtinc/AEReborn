@@ -12,10 +12,11 @@
 #include <utility>
 #include <vector>
 
-namespace aereborn
-{
+using namespace aereborn;
+
 namespace
 {
+
 constexpr std::chrono::milliseconds read_batch_period{10};
 
 void apply_gain(OFBlock block, float gain) noexcept
@@ -184,7 +185,6 @@ struct PlayerService::PlayerBinding final : NodeBinding
         player = &endpoint;
     }
 
-    const Backend *backend() const noexcept override { return nullptr; }
 
     void inspect(DiagWriter &out) const override
     {
@@ -293,8 +293,7 @@ struct PlayerService::PlayerBinding final : NodeBinding
 
 NodeId PlayerService::create_player(GraphService &graph, BandWidth bandwidth, std::size_t channels)
 {
-    constexpr std::size_t voices = 8;
-    return graph.add_endpoint(std::make_unique<Player>(bandwidth, channels, voices, read_batch_period),
+    return graph.add_endpoint(std::make_unique<Player>(bandwidth, channels, Player::default_voices, read_batch_period),
                               std::make_shared<PlayerBinding>(*this));
 }
 
@@ -455,5 +454,3 @@ void PlayerService::read_loop() noexcept
             reader_cv_.notify_one();
     }
 }
-
-} // namespace aereborn

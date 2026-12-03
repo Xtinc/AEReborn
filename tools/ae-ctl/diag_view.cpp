@@ -275,14 +275,6 @@ static std::string device_summary(const Json &device, const Json &backend)
     return result.empty() ? "-" : result;
 }
 
-static std::string ipv4(std::uint64_t ip, bool wildcard = false)
-{
-    if (!ip && wildcard)
-        return "*";
-    return std::to_string((ip >> 24) & 255) + '.' + std::to_string((ip >> 16) & 255) + '.' +
-           std::to_string((ip >> 8) & 255) + '.' + std::to_string(ip & 255);
-}
-
 static double loss_pct(std::uint64_t received, std::uint64_t lost)
 {
     const auto total = static_cast<double>(received) + lost;
@@ -335,14 +327,10 @@ struct NetworkView
             return false;
 
         (sender ? senders : receivers).push_back({id, node, data});
-        if (sender)
-        {
-            const auto &ip = field(tx, "session_ip");
-            if (!session_ip && ip.is_number_unsigned())
-                session_ip = &ip;
-        }
-        else
+        if (!sender)
             receive_errors = std::max(receive_errors, number(data, "receive_errors"));
+        else if (session_ip.empty())
+            session_ip = text(tx, "session_ip", "");
         if (!listen_port)
             listen_port = number(data, "listen_port");
         return true;
@@ -353,7 +341,7 @@ struct NetworkView
 
     std::vector<NetworkEndpoint> senders;
     std::vector<NetworkEndpoint> receivers;
-    const Json *session_ip = nullptr;
+    std::string session_ip;
     std::uint64_t receive_errors = 0;
     std::uint64_t listen_port = 0;
 };
@@ -523,8 +511,8 @@ void DiagView::render_net(std::ostream &out) const
         return;
     }
     out << "Network  " << net.udp();
-    if (net.session_ip)
-        out << "  session_ip=" << ipv4(number(*net.session_ip));
+    if (!net.session_ip.empty())
+        out << "  session_ip=" << net.session_ip;
     if (!net.receivers.empty())
         out << "  rx_err=" << net.receive_errors;
     out << '\n';
@@ -583,7 +571,7 @@ void DiagView::render_net(std::ostream &out) const
             const auto received = number(source, "rx_packets");
             const auto lost = number(source, "lost_packets");
             write_wrapped(out, "  #" + std::to_string(entry.receiver) + "  " + token_text(source, "send_token") +
-                "  session=" + ipv4(number(source, "session_ip")) + "  gw=" + ipv4(number(source, "gateway_ip")) +
+                "  session=" + text(source, "session_ip") + "  gw=" + text(source, "gateway_ip") +
                 "  " + text(source, "phase") + "  " + rate_name(number(source, "rate")) + '/' +
                 std::to_string(number(source, "channels")) + "ch" + source_flags(source));
             write_wrapped(out, "      buf=" + decimal(source, "buffered_ms", 1) + '/' + decimal(source, "target_ms", 1) +
@@ -691,10 +679,10 @@ void DiagView::render_status(std::ostream &out) const
             const auto &drift = field(source, "drift_ppm");
             if (!lost && !dropped && (!drift.is_number() || std::abs(drift.get<double>()) < 1500.0))
                 continue;
-            const auto session = number(source, "session_ip");
-            const auto gateway = number(source, "gateway_ip");
-            alerts.push_back(label + token_text(source, "send_token") + " (" + ipv4(session) +
-                (session == gateway ? "" : " / " + ipv4(gateway)) + ")  loss=" + fixed(loss, 2) +
+            const auto session = text(source, "session_ip");
+            const auto gateway = text(source, "gateway_ip");
+            alerts.push_back(label + token_text(source, "send_token") + " (" + session +
+                (session == gateway ? "" : " / " + gateway) + ")  loss=" + fixed(loss, 2) +
                 "% (lost=" + std::to_string(lost) + ", drop=" + std::to_string(dropped) + ")  drift=" +
                 decimal(source, "drift_ppm", 1, true) + "ppm");
         }
@@ -964,8 +952,10 @@ void DiagView::render_net_node(std::ostream &out, const Json &tx, const Json &rx
         for (std::size_t i = 0; i < rules.size(); ++i)
         {
             const auto &rule = rules[i];
-            table.rows.push_back({std::to_string(i), ipv4(number(rule, "session_ip"), true),
-                ipv4(number(rule, "gateway_ip"), true), std::to_string(number(rule, "send_token"))});
+            const auto session = text(rule, "session_ip", "");
+            const auto gateway = text(rule, "gateway_ip", "");
+            table.rows.push_back({std::to_string(i), session.empty() ? "*" : session,
+                gateway.empty() ? "*" : gateway, std::to_string(number(rule, "send_token"))});
         }
         table.render(out, "  ", true);
     }

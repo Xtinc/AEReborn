@@ -51,15 +51,12 @@ class WavPlayback final : public ActiveBackend
 
     void inspect(DiagWriter &out) const override;
 
-    /// @brief Record to one file, truncating its existing contents at bind time.
-    /// @throws Error If the format is unsupported for WAV output.
-    explicit WavPlayback(std::string path, SampleFormat format);
-    /// @brief Record numbered segments of the given audio duration. Zero selects a single file.
-    /// @param write_mode Open mode for a single file.
+    /// @brief Record to one file or to numbered segments of the given audio duration.
+    /// @note A zero duration opens one file and truncates any existing contents at bind time.
     /// @note Numbered segments are created exclusively and existing numbers are skipped.
     /// @throws Error If the format is unsupported for WAV output or the duration is negative.
-    WavPlayback(std::string path, SampleFormat format, std::chrono::seconds segment_duration,
-                WavFile::WriteMode write_mode = WavFile::WriteMode::Truncate);
+    WavPlayback(std::string path, SampleFormat format,
+                std::chrono::seconds segment_duration = std::chrono::seconds::zero());
     ~WavPlayback() override { unbind(); }
     using ActiveBackend::bind;
     void bind(Capture &, View<const float> = {}) = delete;
@@ -76,7 +73,6 @@ class WavPlayback final : public ActiveBackend
     std::string path_;
     const SampleFormat format_;
     const std::chrono::seconds segment_duration_;
-    const WavFile::WriteMode write_mode_;
     WavFile file_;
     std::string segment_path_;
     std::size_t segment_number_offset_ = 0;

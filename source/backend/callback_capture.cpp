@@ -3,8 +3,7 @@
 #include <cstring>
 #include <utility>
 
-namespace aereborn
-{
+using namespace aereborn;
 
 UsrCapture::UsrCapture(PortSpec spec, Callback callback)
     : ActiveBackend(false), spec_(spec), callback_(std::move(callback))
@@ -31,5 +30,3 @@ Result<std::size_t> UsrCapture::on_read(OBBlock output) noexcept
     callback_(output);
     return output.frames();
 }
-
-} // namespace aereborn

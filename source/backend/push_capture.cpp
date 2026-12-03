@@ -2,8 +2,7 @@
 
 #include <algorithm>
 
-namespace aereborn
-{
+using namespace aereborn;
 
 PushSource::PushSource(PortSpec input_spec) : input_spec_(input_spec)
 {
@@ -51,5 +50,3 @@ std::size_t PushSource::transfer_pcm(const std::uint8_t *bytes, std::size_t tota
     }
     return accepted;
 }
-
-} // namespace aereborn

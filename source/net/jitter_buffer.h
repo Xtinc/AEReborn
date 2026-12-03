@@ -3,33 +3,11 @@
 
 #include "net_protocol.h"
 #include <array>
-#include <chrono>
 
 namespace aereborn
 {
-namespace net
-{
 
-using Clock = std::chrono::steady_clock;
-using Milliseconds = std::chrono::milliseconds;
-using TimePoint = Clock::time_point;
 constexpr double max_buffer_ms = 120.0;
-constexpr auto standby_delay = Milliseconds(150);
-constexpr auto idle_timeout = Milliseconds(10000);
-constexpr auto rebuffer_delay = Milliseconds(40);
-
-inline double milliseconds(Clock::duration duration) noexcept
-{
-    return std::chrono::duration<double, std::milli>(duration).count();
-}
-inline double frames_ms(std::size_t frames, BandWidth rate) noexcept
-{
-    return frames * 1000.0 / static_cast<std::uint32_t>(rate);
-}
-inline Clock::duration as_duration(double ms) noexcept
-{
-    return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(ms));
-}
 
 class JitterStats
 {
@@ -62,8 +40,8 @@ class JitterBuffer
     void reset(std::uint32_t next) noexcept;
     Admission classify(std::uint32_t sequence) const noexcept;
     // The packet matches the prepared format and its sequence has been admitted.
-    void push(const Packet &packet) noexcept;
-    Next front(Packet &packet) const noexcept;
+    void push(const AudioPacket &packet) noexcept;
+    Next front(AudioPacket &packet) const noexcept;
     void advance() noexcept;
     std::size_t buffered_frames() const noexcept { return frames_; }
     std::size_t contiguous_frames() const noexcept;
@@ -74,7 +52,7 @@ class JitterBuffer
   private:
     struct Slot
     {
-        Header header{};
+        PacketHeader header{};
         std::size_t frames = 0;
     };
     std::array<Slot, slots> packets_{};
@@ -85,7 +63,6 @@ class JitterBuffer
     std::uint32_t next_ = 0;
 };
 
-} // namespace net
 } // namespace aereborn
 
 #endif

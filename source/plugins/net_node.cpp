@@ -1,11 +1,12 @@
 #include "net_node.h"
 #include "core/sinc_resampler.h"
 
-namespace aereborn
-{
+using namespace aereborn;
 
 void NetTx::prepare(BlockPeriod period)
 {
+    if (!is_block_period(period))
+        throw Error(RetCode::EPARAM);
     const auto block = max_block_frames(spec().bandwidth, period);
     ring_.prepare(spec().channels, endpoint_ring_capacity(block, block));
 }
@@ -35,6 +36,8 @@ void NetTx::process(const ProcessContext &context) noexcept
 
 void NetRx::prepare(BlockPeriod period)
 {
+    if (!is_block_period(period))
+        throw Error(RetCode::EPARAM);
     const auto block = max_block_frames(spec().bandwidth, period);
     const auto largest_packet = SincResampler::max_output_frames(BandWidth::Narrow, spec().bandwidth,
         max_block_frames(BandWidth::Narrow, BlockPeriod::INR_40MS), max_asrc_correction);
@@ -48,5 +51,3 @@ void NetRx::process(const ProcessContext &context) noexcept
 {
     mix_playback_slots(context, scratch_, slots_);
 }
-
-} // namespace aereborn

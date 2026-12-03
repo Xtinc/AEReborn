@@ -10,8 +10,8 @@
 #include <cstring>
 #include <limits>
 
-namespace aereborn
-{
+using namespace aereborn;
+
 namespace
 {
 
@@ -332,12 +332,10 @@ void ActiveBackend::bind_endpoint(Endpoint &endpoint, View<const float> coeffici
     complete_binding(device);
     last_error_.store({}, std::memory_order_release);
     rollback.dismiss();
-    // DeviceService logs its bindings once the device has started.
-    if (!exit_signal_)
-        AUDIO_INFO_PRINT("type=%s logical=%uHz/%zuch dev=%uHz/%zuch/fmt=%u max_frames=%zu async=%d fir=%d map=%d",
-                         type_name(), static_cast<unsigned>(logical.bandwidth), logical.channels,
-                         static_cast<unsigned>(device.bandwidth), device.channels, static_cast<unsigned>(device.format),
-                         frames, async_, uses_resampler(), uses_channel_map());
+    AUDIO_INFO_PRINT("type=%s logical=%uHz/%zuch dev=%uHz/%zuch/fmt=%u max_frames=%zu async=%d fir=%d map=%d",
+                     type_name(), static_cast<unsigned>(logical.bandwidth), logical.channels,
+                     static_cast<unsigned>(device.bandwidth), device.channels, static_cast<unsigned>(device.format),
+                     frames, async_, uses_resampler(), uses_channel_map());
 }
 
 bool ActiveBackend::running() const noexcept
@@ -412,8 +410,7 @@ void ActiveBackend::start()
     if (!start_result)
     {
         worker_.join();
-        if (!exit_signal_)
-            AUDIO_ERROR_PRINT("type=%s start failed: %s", type_name(), start_result.what());
+        AUDIO_ERROR_PRINT("type=%s start failed: %s", type_name(), start_result.what());
         throw Error(start_result);
     }
 }
@@ -469,7 +466,7 @@ void ActiveBackend::record_io_error(RetCode error) noexcept
 
     // Finalization can report the same failure as the transfer that ended the stream.
     const auto previous = last_error_.exchange(error, std::memory_order_release);
-    if (exit_signal_ || previous == error)
+    if (previous == error)
         return;
 
     if (error == RetCode::EOS)
@@ -702,5 +699,3 @@ void ActiveBackend::run() noexcept
     if (previous == State::Running && exit_signal_)
         exit_signal_(exit_context_);
 }
-
-} // namespace aereborn

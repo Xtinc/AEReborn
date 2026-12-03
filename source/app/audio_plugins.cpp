@@ -16,10 +16,9 @@
 #include <mutex>
 #include <utility>
 
-namespace aereborn
-{
 namespace
 {
+using namespace aereborn;
 
 constexpr std::chrono::milliseconds wav_io_period{10};
 
@@ -96,9 +95,8 @@ std::size_t transfer_pcm(AudioCenter &center, NodeId node, Byte *data, std::size
 {
     if (!data || !frames)
         return 0;
-    const auto binding = CenterAccess::find_transfer_binding(center, node);
-    if (auto *endpoint = dynamic_cast<Binding *>(binding.get()))
-        return endpoint->transfer_pcm(data, frames);
+    if (const auto binding = CenterAccess::find_transfer_binding<Binding>(center, node))
+        return binding->transfer_pcm(data, frames);
     return 0;
 }
 
@@ -114,12 +112,15 @@ NodeId add_callback_endpoint(GraphService &graph, PortSpec spec, Callback callba
 
 PortSpec net_spec(BandWidth bandwidth, std::size_t channels)
 {
-    if (!is_bandwidth(bandwidth) || channels == 0 || channels > net::max_channels)
+    if (!is_bandwidth(bandwidth) || channels == 0 || channels > max_channels)
         throw Error(RetCode::EPARAM);
     return {bandwidth, channels, SampleFormat::F32P};
 }
 
 } // namespace
+
+namespace aereborn
+{
 
 NodeId create_idev(AudioCenter &center, const DevConfig &config)
 {

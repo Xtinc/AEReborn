@@ -15,8 +15,8 @@
 #include <type_traits>
 #include <utility>
 
-namespace aereborn
-{
+using namespace aereborn;
+
 namespace
 {
 
@@ -425,22 +425,13 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     void notify(bool online) const noexcept
     {
+        const auto node = static_cast<unsigned long long>(id_.node());
         if (online)
-        {
-            const auto logical = driver_->logical_spec();
-            const auto device = driver_->device_spec();
-            AUDIO_INFO_PRINT("node=%llu online device=\"%s\" type=%s logical=%uHz/%zuch dev=%uHz/%zuch/fmt=%u "
-                             "max_frames=%zu async=%d fir=%d map=%d",
-                             static_cast<unsigned long long>(id_.node()), device_.c_str(), driver_->type_name(),
-                             static_cast<unsigned>(logical.bandwidth), logical.channels,
-                             static_cast<unsigned>(device.bandwidth), device.channels,
-                             static_cast<unsigned>(device.format), driver_->device_max_frames(),
-                             driver_->is_async(), driver_->uses_resampler(), driver_->uses_channel_map());
-        }
+            AUDIO_INFO_PRINT("node=%llu online device=\"%s\"", node, device_.c_str());
         else
-            AUDIO_ERROR_PRINT("node=%llu offline device=\"%s\" err=%s",
-                              static_cast<unsigned long long>(id_.node()), device_.c_str(), last_error_.what());
-        service_.notify(id_, device_, online, last_error_);
+            AUDIO_ERROR_PRINT("node=%llu offline device=\"%s\" err=%s", node, device_.c_str(), last_error_.what());
+        if (service_.notify_cb_)
+            service_.notify_cb_(id_, device_.c_str(), online, last_error_, service_.notify_user_data_);
     }
 
     DeviceService &service_;
@@ -625,12 +616,6 @@ void DeviceService::set_callback(DeviceNotifyCallback callback, void *user_data)
     notify_user_data_ = callback ? user_data : nullptr;
 }
 
-void DeviceService::notify(NodeId node, const std::string &name, bool online, RetCode error) const noexcept
-{
-    if (notify_cb_)
-        notify_cb_(node, name.c_str(), online, error, notify_user_data_);
-}
-
 void DeviceService::schedule() noexcept
 {
     auto next = no_deadline;
@@ -662,5 +647,3 @@ void DeviceService::shutdown() noexcept
     notify_user_data_ = nullptr;
     monitor_.reset();
 }
-
-} // namespace aereborn

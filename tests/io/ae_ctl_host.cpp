@@ -25,7 +25,7 @@ int network_host(std::uint16_t send_port, std::uint16_t receive_port)
     sender.connect(input, tx);
     receiver.connect(rx, output);
     add_net_destination(sender, tx, {"127.0.0.1", receive_port, 7});
-    set_muted(receiver, rx, {0, 0x7f000001, 42}, true);
+    set_muted(receiver, rx, {"", "127.0.0.1", 42}, true);
     receiver.start();
     sender.start();
 

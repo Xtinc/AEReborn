@@ -3,8 +3,7 @@
 #include <algorithm>
 #include <cstring>
 
-namespace aereborn
-{
+using namespace aereborn;
 
 Convert::Convert(PortSpec input, PortSpec output)
     : NodeT({input}, {output}), same_spec_(input == output)
@@ -92,5 +91,3 @@ void Convert::reset() noexcept
     resampler_.reset();
     tail_remaining_ = 0;
 }
-
-} // namespace aereborn

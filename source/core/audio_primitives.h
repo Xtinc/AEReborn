@@ -5,11 +5,32 @@
 #include "audio_block.h"
 #include <cstdint>
 #include <string>
+#include <type_traits>
 
 namespace aereborn
 {
 
 constexpr std::uint64_t micros_per_second = 1000000;
+
+/// @brief Read an unsigned integer from little-endian bytes, with optional zero extension.
+template <class UInt, std::size_t Bytes = sizeof(UInt)> UInt read_le(const std::uint8_t *src) noexcept
+{
+    static_assert(std::is_unsigned<UInt>::value && !std::is_same<UInt, bool>::value, "Expected an unsigned integer");
+    static_assert(Bytes > 0 && Bytes <= sizeof(UInt), "Invalid little-endian field width");
+    UInt value = 0;
+    for (std::size_t i = 0; i < Bytes; ++i)
+        value |= static_cast<UInt>(src[i]) << (8 * i);
+    return value;
+}
+
+/// @brief Write the least significant Bytes of an unsigned integer in little-endian order.
+template <class UInt, std::size_t Bytes = sizeof(UInt)> void write_le(std::uint8_t *dst, UInt value) noexcept
+{
+    static_assert(std::is_unsigned<UInt>::value && !std::is_same<UInt, bool>::value, "Expected an unsigned integer");
+    static_assert(Bytes > 0 && Bytes <= sizeof(UInt), "Invalid little-endian field width");
+    for (std::size_t i = 0; i < Bytes; ++i)
+        dst[i] = static_cast<std::uint8_t>(value >> (8 * i));
+}
 
 /// @brief Locate the basename in a path with Unix or Windows separators.
 inline std::size_t file_name_offset(const std::string &path) noexcept

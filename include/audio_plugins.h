@@ -18,12 +18,12 @@ struct NetDestination
     std::uint8_t recv_token = 0;
 };
 
-/// @brief Remote sender selector. An IPv4 value of zero matches any address.
+/// @brief Remote sender selector. An empty IPv4 string matches any address in that field.
 struct NetSourceId
 {
-    std::uint32_t session_ip = 0; ///< Header IPv4 in host byte order.
-    std::uint32_t gateway_ip = 0; ///< UDP peer IPv4 in host byte order.
-    std::uint8_t send_token = 0;  ///< Exact sender token.
+    std::string session_ip;      ///< Header IPv4 in dotted decimal.
+    std::string gateway_ip;      ///< UDP peer IPv4 in dotted decimal.
+    std::uint8_t send_token = 0; ///< Exact sender token.
 };
 
 /// @brief Bind the network service to a UDP port and set its unicast IPv4 session address.
@@ -54,6 +54,7 @@ NodeId create_inet(AudioCenter &center, std::uint8_t recv_token,
                    BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2);
 
 /// @brief Add or remove a remote source mute rule. Any matching rule keeps a source muted.
+/// @throws Error RetCode::EPARAM if either nonempty address is not a valid IPv4 address.
 void set_muted(AudioCenter &center, NodeId receiver, const NetSourceId &source, bool muted);
 
 /// @brief Hardware endpoint options. RECOVERSOFT, RECOVERHARD, and HOTPLUG are mutually exclusive.

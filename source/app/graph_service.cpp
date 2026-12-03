@@ -6,17 +6,12 @@
 #include <utility>
 #include <vector>
 
-namespace aereborn
-{
-namespace
-{
+using namespace aereborn;
 
-bool contains_node(View<const NodeId> nodes, NodeId id) noexcept
+static bool contains_node(View<const NodeId> nodes, NodeId id) noexcept
 {
-    return !nodes.empty() && std::find(nodes.begin(), nodes.end(), id) != nodes.end();
+    return std::find(nodes.begin(), nodes.end(), id) != nodes.end();
 }
-
-} // namespace
 
 GraphService::GraphService(CommandQueue &commands, BlockPeriod period)
     : commands_(commands), engine_(period)
@@ -64,13 +59,6 @@ NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::shared_pt
     return id;
 }
 
-std::shared_ptr<NodeBinding> GraphService::find_transfer_binding(NodeId node) noexcept
-{
-    const std::lock_guard<std::mutex> lock(transfers_mutex_);
-    const auto entry = transfers_.find(node);
-    return entry == transfers_.end() ? nullptr : entry->second;
-}
-
 void GraphService::assert_on_thread() const noexcept
 {
     assert(commands_.on_thread());
@@ -103,14 +91,14 @@ void GraphService::remove(NodeId node)
     const auto entry = bindings_.find(node);
     if (entry != bindings_.end())
     {
-        const auto &endpoint = entry->second;
+        auto endpoint = std::move(entry->second);
+        bindings_.erase(entry);
         if (endpoint->caller_driven())
         {
             const std::lock_guard<std::mutex> lock(transfers_mutex_);
             transfers_.erase(node);
         }
         endpoint->unbind();
-        bindings_.erase(entry);
     }
     engine_.remove_node(node);
 }
@@ -205,5 +193,3 @@ std::string GraphService::dump_json()
     return aereborn::dump_json(engine_, {drivers.data(), drivers.size()},
                               DiagScope::Draft, inspect_binding, this);
 }
-
-} // namespace aereborn

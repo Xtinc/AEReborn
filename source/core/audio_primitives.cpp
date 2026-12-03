@@ -16,12 +16,9 @@
 #include <timeapi.h>
 #endif
 
-namespace aereborn
-{
-namespace
-{
+using namespace aereborn;
 
-std::size_t find_unity_source(const float *row, std::size_t input_channels, float gain) noexcept
+static std::size_t find_unity_source(const float *row, std::size_t input_channels, float gain) noexcept
 {
     auto found = input_channels;
     for (std::size_t ch = 0; ch < input_channels; ++ch)
@@ -35,9 +32,7 @@ std::size_t find_unity_source(const float *row, std::size_t input_channels, floa
     return found;
 }
 
-} // namespace
-
-void configure_audio_thread(const char *name) noexcept
+void aereborn::configure_audio_thread(const char *name) noexcept
 {
 #if AEREBORN_OS_LINUX || defined(__APPLE__)
     const auto thread = pthread_self();
@@ -79,7 +74,7 @@ void configure_audio_thread(const char *name) noexcept
 #endif
 }
 
-void apply_channel_map(IFBlock input, OFBlock output, View<const float> coefficients, float gain) noexcept
+void aereborn::apply_channel_map(IFBlock input, OFBlock output, View<const float> coefficients, float gain) noexcept
 {
     const auto frames = output.frames();
     const auto input_channels = input.channels();
@@ -141,5 +136,3 @@ bool PortSpec::valid() const noexcept
 {
     return is_bandwidth(bandwidth) && channels > 0 && sample_bytes(format) != 0;
 }
-
-} // namespace aereborn

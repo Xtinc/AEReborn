@@ -2,8 +2,7 @@
 
 #include <utility>
 
-namespace aereborn
-{
+using namespace aereborn;
 
 UsrPlayback::UsrPlayback(PortSpec spec, Callback callback)
     : ActiveBackend(false), spec_(spec), callback_(std::move(callback))
@@ -28,5 +27,3 @@ RetCode UsrPlayback::on_write(IBBlock input) noexcept
     callback_(input);
     return {};
 }
-
-} // namespace aereborn

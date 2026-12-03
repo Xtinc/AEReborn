@@ -17,22 +17,34 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <tuple>
 #include <utility>
 
-namespace aereborn
-{
+using namespace aereborn;
+
 namespace
 {
 
-using namespace net;
 using asio::ip::udp;
+using std::chrono::milliseconds;
 
-asio::ip::address_v4 parse_address(const std::string &ip)
+constexpr auto standby_delay = milliseconds(150);
+constexpr auto idle_timeout = milliseconds(10000);
+constexpr auto rebuffer_delay = milliseconds(40);
+
+asio::ip::address_v4 parse_ipv4(const std::string &ip)
 {
     asio::error_code error;
     const auto address = asio::ip::make_address_v4(ip, error);
-    if (error || ip.find('\0') != std::string::npos || address.is_unspecified() || address.is_multicast() ||
-        address == asio::ip::address_v4::broadcast())
+    if (error || ip.find('\0') != std::string::npos)
+        throw Error(RetCode::EPARAM);
+    return address;
+}
+
+asio::ip::address_v4 parse_unicast_address(const std::string &ip)
+{
+    const auto address = parse_ipv4(ip);
+    if (address.is_unspecified() || address.is_multicast() || address == asio::ip::address_v4::broadcast())
         throw Error(RetCode::EPARAM);
     return address;
 }
@@ -49,6 +61,16 @@ std::size_t frames_for_ms(double ms, BandWidth rate) noexcept
     return static_cast<std::size_t>(std::ceil(ms * static_cast<std::uint32_t>(rate) / 1000.0));
 }
 
+double frames_ms(std::size_t frames, BandWidth rate) noexcept
+{
+    return frames * 1000.0 / static_cast<std::uint32_t>(rate);
+}
+
+Clock::duration from_ms(double ms) noexcept
+{
+    return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(ms));
+}
+
 struct RxStats
 {
     std::uint64_t received = 0;
@@ -61,7 +83,7 @@ struct RxStats
 
 struct SourceSnapshot
 {
-    SourceUUID id;
+    SourceKey key;
     const char *phase;
     bool high;
     bool muted;
@@ -76,12 +98,12 @@ struct SourceSnapshot
     RxStats stats;
 };
 
-class Session
+class SourceSession
 {
   public:
-    Session(SourceUUID id, NetRx &receiver, std::size_t slot, BlockPeriod period, bool muted)
-        : id(id), slot_(receiver.slot(slot)), output_(receiver.spec()), engine_ms_(static_cast<std::uint32_t>(period)),
-          poll_interval_(as_duration(std::max(1.0, std::min(5.0, engine_ms_ / 2.0)))),
+    SourceSession(SourceKey key, NetRx &receiver, std::size_t slot, BlockPeriod period, bool muted)
+        : key(key), slot_(receiver.slot(slot)), output_(receiver.spec()), engine_ms_(static_cast<std::uint32_t>(period)),
+          poll_interval_(from_ms(std::max(1.0, std::min(5.0, engine_ms_ / 2.0)))),
           block_frames_(max_block_frames(output_.bandwidth, period)), refill_frames_(receiver.refill_frames()),
           packet_capacity_(receiver.packet_capacity()), muted_(muted)
     {
@@ -90,7 +112,7 @@ class Session
         converted_.resize(output_.channels, packet_capacity_);
     }
 
-    bool receive(const Packet &packet, TimePoint now);
+    bool receive(const AudioPacket &packet, TimePoint now);
     void pump(TimePoint now) noexcept;
     void set_muted(bool muted) noexcept;
     bool standby() const noexcept { return phase_ == Phase::Standby; }
@@ -108,15 +130,15 @@ class Session
     }
     SourceSnapshot snapshot() const noexcept;
 
-    const SourceUUID id;
+    const SourceKey key;
 
   private:
     enum class Phase { Priming, Playing, Standby };
 
-    void configure_format(const Packet &packet);
+    void configure_format(const AudioPacket &packet);
     void reset_playout(TimePoint now) noexcept;
     void trim(TimePoint now) noexcept;
-    std::size_t write_pcm(const Packet &packet) noexcept;
+    std::size_t write_pcm(const AudioPacket &packet) noexcept;
     void write_fade() noexcept;
     std::size_t resample(IFBlock input) noexcept;
     double jitter_buffer_ms() const noexcept { return frames_ms(jitter_.buffered_frames(), rate_); }
@@ -160,17 +182,17 @@ class Session
     Phase phase_ = Phase::Standby;
 };
 
-void Session::reset_playout(TimePoint now) noexcept
+void SourceSession::reset_playout(TimePoint now) noexcept
 {
     slot_.close();
     resampler_.reset();
     last_sample_.fill(0);
     missing_since_ = {};
     phase_ = Phase::Priming;
-    priming_deadline_ = now + as_duration(std::max(target_ms(), engine_ms_));
+    priming_deadline_ = now + from_ms(std::max(target_ms(), engine_ms_));
 }
 
-void Session::configure_format(const Packet &packet)
+void SourceSession::configure_format(const AudioPacket &packet)
 {
     const auto rate = packet.header.rate;
     const auto channels = packet.header.channels;
@@ -184,7 +206,7 @@ void Session::configure_format(const Packet &packet)
     initial_ = true;
 }
 
-void Session::set_muted(bool muted) noexcept
+void SourceSession::set_muted(bool muted) noexcept
 {
     if (muted_ == muted)
         return;
@@ -203,7 +225,7 @@ void Session::set_muted(bool muted) noexcept
     }
 }
 
-bool Session::receive(const Packet &packet, TimePoint now)
+bool SourceSession::receive(const AudioPacket &packet, TimePoint now)
 {
     const auto sequence = packet.header.sequence;
     const auto silence = now - last_arrival_;
@@ -220,7 +242,7 @@ bool Session::receive(const Packet &packet, TimePoint now)
             return false;
         case JitterBuffer::Admission::OutsideWindow:
             // A forward jump can start a new window once the old playout budget has elapsed.
-            if (silence < as_duration(std::min(max_buffer_ms, JitterBuffer::slots * packet_ms())))
+            if (silence < from_ms(std::min(max_buffer_ms, JitterBuffer::slots * packet_ms())))
             {
                 ++stats_.dropped;
                 return false;
@@ -232,7 +254,7 @@ bool Session::receive(const Packet &packet, TimePoint now)
         }
     }
 
-    const bool reordered = !restart && earlier(sequence, highest_sequence_);
+    const bool reordered = !restart && sequence_before(sequence, highest_sequence_);
     if (packet.header.rate != rate_ || packet.header.channels != channels_)
     {
         // A reordered packet in the previous format must not roll back a live format change.
@@ -267,7 +289,7 @@ bool Session::receive(const Packet &packet, TimePoint now)
     return true;
 }
 
-void Session::trim(TimePoint now) noexcept
+void SourceSession::trim(TimePoint now) noexcept
 {
     if (muted_)
     {
@@ -276,7 +298,7 @@ void Session::trim(TimePoint now) noexcept
         while (jitter_.buffered_frames() > ready)
         {
             jitter_.skip_gap();
-            Packet oldest;
+            AudioPacket oldest;
             jitter_.front(oldest);
             const auto buffered = jitter_.buffered_frames();
             // Packet sizes can change. Preserve enough frames after removing this packet.
@@ -301,7 +323,7 @@ void Session::trim(TimePoint now) noexcept
     jitter_.skip_gap();
 }
 
-std::size_t Session::resample(IFBlock input) noexcept
+std::size_t SourceSession::resample(IFBlock input) noexcept
 {
     const auto output = converted_.block(packet_capacity_);
     const auto count = resampler_.process(input, output, asrc_.scale());
@@ -312,7 +334,7 @@ std::size_t Session::resample(IFBlock input) noexcept
     return count.produced;
 }
 
-std::size_t Session::write_pcm(const Packet &packet) noexcept
+std::size_t SourceSession::write_pcm(const AudioPacket &packet) noexcept
 {
     const auto frames = packet.frames;
     if (high_ != packet.header.high)
@@ -337,7 +359,7 @@ std::size_t Session::write_pcm(const Packet &packet) noexcept
     return resample(samples);
 }
 
-void Session::write_fade() noexcept
+void SourceSession::write_fade() noexcept
 {
     const auto fade = mapped_.block(packet_frames_);
     for (std::size_t ch = 0; ch < output_.channels; ++ch)
@@ -347,7 +369,7 @@ void Session::write_fade() noexcept
     resample(fade);
 }
 
-void Session::pump(TimePoint now) noexcept
+void SourceSession::pump(TimePoint now) noexcept
 {
     if (standby())
         return;
@@ -379,7 +401,7 @@ void Session::pump(TimePoint now) noexcept
     // The slot reserves room for a full packet beyond its refill threshold.
     while (slot_.available() < refill_frames_)
     {
-        Packet packet;
+        AudioPacket packet;
         const auto next = jitter_.front(packet);
         if (next == JitterBuffer::Next::Packet)
         {
@@ -387,7 +409,7 @@ void Session::pump(TimePoint now) noexcept
             const auto produced = write_pcm(packet);
             jitter_.advance();
             const auto fill = frames_ms(slot_.available(), output_.bandwidth);
-            const auto latest = now + as_duration(fill);
+            const auto latest = now + from_ms(fill);
             if (missing_since_ != TimePoint{})
             {
                 missing_since_ = {};
@@ -396,8 +418,8 @@ void Session::pump(TimePoint now) noexcept
             else
             {
                 // The queue reader advances in graph blocks. Bound the deadline by its fill.
-                const auto earliest = now + as_duration(std::max(0.0, fill - engine_ms_));
-                const auto deadline = next_playout_ + as_duration(frames_ms(produced, output_.bandwidth));
+                const auto earliest = now + from_ms(std::max(0.0, fill - engine_ms_));
+                const auto deadline = next_playout_ + from_ms(frames_ms(produced, output_.bandwidth));
                 next_playout_ = std::max(earliest, std::min(latest, deadline));
                 if (slot_.status().online)
                     asrc_.update(frames_for_ms(before, output_.bandwidth),
@@ -426,7 +448,7 @@ void Session::pump(TimePoint now) noexcept
         {
             ++stats_.lost;
             jitter_.advance();
-            next_playout_ += as_duration(packet_ms());
+            next_playout_ += from_ms(packet_ms());
         }
         break;
     }
@@ -434,10 +456,10 @@ void Session::pump(TimePoint now) noexcept
         slot_.open(high_);
 }
 
-SourceSnapshot Session::snapshot() const noexcept
+SourceSnapshot SourceSession::snapshot() const noexcept
 {
     constexpr const char *names[] = {"priming", "playing", "standby"};
-    return {id, names[static_cast<unsigned>(phase_)], high_, muted_, rate_, channels_, target_ms(),
+    return {key, names[static_cast<unsigned>(phase_)], high_, muted_, rate_, channels_, target_ms(),
             jitter_buffer_ms(), playout_buffer_ms(), asrc_.drift_ppm(), timing_.jitter_ms(), timing_.peak_ms(), stats_};
 }
 
@@ -453,15 +475,42 @@ struct Target
 
 Target destination_target(const NetDestination &destination)
 {
-    return {udp::endpoint(parse_address(destination.ip), checked_port(destination.port)), destination.recv_token};
+    return {udp::endpoint(parse_unicast_address(destination.ip), checked_port(destination.port)), destination.recv_token};
 }
 
-bool source_matches(const NetSourceId &selector, const SourceUUID &source) noexcept
+constexpr auto any_source_address = std::uint64_t{1} << 32;
+
+std::uint64_t parse_source_address(const std::string &ip)
 {
-    return selector.send_token == source.send_token &&
-           (selector.session_ip == 0 || selector.session_ip == source.session_ip) &&
-           (selector.gateway_ip == 0 || selector.gateway_ip == source.gateway_ip);
+    return ip.empty() ? any_source_address : parse_ipv4(ip).to_uint();
 }
+
+std::string format_source_address(std::uint64_t address)
+{
+    if (address == any_source_address)
+        return {};
+    return asio::ip::address_v4(static_cast<std::uint32_t>(address)).to_string();
+}
+
+struct MuteRule
+{
+    std::uint64_t session_ip;
+    std::uint64_t gateway_ip;
+    std::uint8_t send_token;
+
+    bool matches(const SourceKey &source) const noexcept
+    {
+        return send_token == source.send_token &&
+               (session_ip == any_source_address || session_ip == source.session_ip) &&
+               (gateway_ip == any_source_address || gateway_ip == source.gateway_ip);
+    }
+
+    bool operator==(const MuteRule &other) const noexcept
+    {
+        return std::tie(session_ip, gateway_ip, send_token) ==
+               std::tie(other.session_ip, other.gateway_ip, other.send_token);
+    }
+};
 
 // A synchronous control command borrows its caller's stack until the socket worker replies.
 // ASIO releases the posted operation before calling its handler.
@@ -502,7 +551,7 @@ template <class T> class CommandAllocator
 
 } // namespace
 
-template <class Fn> void NetService::sync(Fn &&fn, bool reschedule)
+template <class Fn> void NetService::sync(Fn &&fn)
 {
     if (!worker_.joinable())
     {
@@ -515,12 +564,10 @@ template <class Fn> void NetService::sync(Fn &&fn, bool reschedule)
     std::exception_ptr error;
     bool complete = false;
     std::unique_lock<std::mutex> lock(mutex);
-    asio::post(io_, asio::bind_allocator(CommandAllocator<unsigned char>(storage), [&, reschedule] {
+    asio::post(io_, asio::bind_allocator(CommandAllocator<unsigned char>(storage), [&] {
         try
         {
             fn();
-            if (reschedule)
-                schedule();
         }
         catch (...)
         {
@@ -535,29 +582,26 @@ template <class Fn> void NetService::sync(Fn &&fn, bool reschedule)
         std::rethrow_exception(error);
 }
 
-template <class Binding, class Endpoint>
+template <class Endpoint>
 class NetService::EndpointBinding : public NodeBinding
 {
   public:
-    EndpointBinding(NetService &service, Binding *&registration, std::uint8_t token) noexcept
-        : service_(service), token_(token), registration_(registration)
+    EndpointBinding(NetService &service, std::uint8_t token) noexcept
+        : service_(service), token_(token)
     {
     }
 
     void bind(Node &node) final
     {
         service_.sync([&] {
-            if (registration_)
-                throw Error(RetCode::BUSY);
+            register_endpoint();
             endpoint_ = &static_cast<Endpoint &>(node);
-            registration_ = static_cast<Binding *>(this);
         });
     }
-    const Backend *backend() const noexcept final { return nullptr; }
-    void start() final {}
     void stop() noexcept final
     {
-        service_.sync([this] { stop_online(); }, true);
+        // Removing work can only move the next deadline later. The armed timer will reevaluate it.
+        service_.sync([this] { stop_online(); });
     }
     void unbind() noexcept final
     {
@@ -565,9 +609,9 @@ class NetService::EndpointBinding : public NodeBinding
             return;
         service_.sync([this] {
             stop_online();
-            registration_ = nullptr;
+            unregister_endpoint();
             endpoint_ = nullptr;
-        }, true);
+        });
     }
 
     bool online() const noexcept { return online_; }
@@ -581,6 +625,9 @@ class NetService::EndpointBinding : public NodeBinding
     bool online_ = false;
 
   private:
+    virtual void register_endpoint() = 0;
+    virtual void unregister_endpoint() noexcept = 0;
+
     void stop_online() noexcept
     {
         if (online_)
@@ -589,26 +636,25 @@ class NetService::EndpointBinding : public NodeBinding
             online_ = false;
         }
     }
-
-    Binding *&registration_;
 };
 
-class NetService::TxBinding final : public EndpointBinding<TxBinding, NetTx>
+class NetService::TxBinding final : public EndpointBinding<NetTx>
 {
   public:
     TxBinding(NetService &service, std::uint8_t token, PortSpec spec, BlockPeriod period)
-        : EndpointBinding(service, service.senders_[token], token), spec_(spec), period_(packet_period(spec, period))
+        : EndpointBinding(service, token), spec_(spec), period_(packet_period(spec, period))
     {
         samples_.resize(spec.channels, max_block_frames(spec.bandwidth, period_));
     }
 
-    void on_started() noexcept override
+    void start() override
     {
-        service_.sync([&] {
+        service_.sync([this] {
             online_ = true;
             if (!destinations_.empty())
                 enable();
-        }, true);
+            service_.schedule();
+        });
     }
 
     void add(Target target)
@@ -620,7 +666,8 @@ class NetService::TxBinding final : public EndpointBinding<TxBinding, NetTx>
             destinations_.push_back(target);
             if (online_ && first)
                 enable();
-        }, true);
+            service_.schedule();
+        });
     }
     void remove(const NetDestination &destination)
     {
@@ -638,7 +685,8 @@ class NetService::TxBinding final : public EndpointBinding<TxBinding, NetTx>
             }
             if (destinations_.empty())
                 close_endpoint();
-        }, true);
+            service_.schedule();
+        });
     }
     void set_high(bool high) { service_.sync([&] { high_ = high; }); }
 
@@ -647,6 +695,21 @@ class NetService::TxBinding final : public EndpointBinding<TxBinding, NetTx>
     void inspect(DiagWriter &out) const override;
 
   private:
+    void register_endpoint() override
+    {
+        auto &senders = service_.senders_;
+        if (std::any_of(senders.begin(), senders.end(), [this](const TxBinding *sender) {
+                return sender->token_ == token_;
+            }))
+            throw Error(RetCode::BUSY);
+        senders.push_back(this);
+    }
+    void unregister_endpoint() noexcept override
+    {
+        auto &senders = service_.senders_;
+        senders.erase(std::find(senders.begin(), senders.end(), this));
+    }
+
     void enable() noexcept
     {
         endpoint_->open();
@@ -664,7 +727,7 @@ class NetService::TxBinding final : public EndpointBinding<TxBinding, NetTx>
     const PortSpec spec_;
     const BlockPeriod period_;
     Buffer samples_;
-    std::array<std::uint8_t, send_datagram_size> bytes_;
+    std::array<std::uint8_t, max_tx_bytes> bytes_;
     std::vector<Target> destinations_;
     TimePoint next_poll_ = TimePoint::max();
     std::uint64_t packet_index_ = 0;
@@ -675,7 +738,7 @@ class NetService::TxBinding final : public EndpointBinding<TxBinding, NetTx>
 
 void NetService::TxBinding::poll(TimePoint now) noexcept
 {
-    const auto interval = Milliseconds(static_cast<std::uint32_t>(period_));
+    const auto interval = milliseconds(static_cast<std::uint32_t>(period_));
 
     // Bound work in one wakeup so incoming datagrams and other senders get serviced.
     constexpr unsigned max_batch = 32;
@@ -693,10 +756,10 @@ void NetService::TxBinding::poll(TimePoint now) noexcept
         const auto samples = samples_.block(frames);
         const auto read = endpoint_->read(samples);
         samples.subblock(read, frames - read).clear();
-        const auto timestamp = std::chrono::duration_cast<Milliseconds>(Clock::now().time_since_epoch()).count();
+        const auto timestamp = std::chrono::duration_cast<milliseconds>(Clock::now().time_since_epoch()).count();
         encode_header(bytes_.data(), {token_, 0, static_cast<std::uint8_t>(spec_.channels), spec_.bandwidth,
-                                     static_cast<std::uint32_t>(packet_index_), service_.session_ip_,
-                                     static_cast<std::uint64_t>(timestamp), high_});
+                                      static_cast<std::uint32_t>(packet_index_), service_.session_ip_,
+                                      static_cast<std::uint64_t>(timestamp), high_});
         ++packet_index_;
         const auto size = header_size + frames * spec_.channels * sample_bytes(SampleFormat::S16LE);
         encode_pcm(samples, {bytes_.data() + header_size, {spec_.bandwidth, spec_.channels, SampleFormat::S16LE}, frames});
@@ -736,7 +799,7 @@ void NetService::TxBinding::inspect(DiagWriter &out) const
     out.field_uint("send_token", token_);
     out.field_bool("high_priority", high);
     out.field_uint("listen_port", service_.listen_port_);
-    out.field_uint("session_ip", service_.session_ip_);
+    out.field_string("session_ip", format_source_address(service_.session_ip_).c_str());
     out.field_uint("packet_period_ms", static_cast<std::uint32_t>(period_));
     out.field_uint("packets_sent", sent);
     out.field_uint("send_errors", errors);
@@ -754,23 +817,38 @@ void NetService::TxBinding::inspect(DiagWriter &out) const
     out.end_object();
 }
 
-class NetService::RxBinding final : public EndpointBinding<RxBinding, NetRx>
+class NetService::RxBinding final : public EndpointBinding<NetRx>
 {
   public:
     RxBinding(NetService &service, std::uint8_t token, BlockPeriod period)
-        : EndpointBinding(service, service.receivers_[token], token), period_(period)
+        : EndpointBinding(service, token), period_(period)
     {
     }
 
-    void on_started() noexcept override { service_.sync([&] { online_ = true; }); }
+    void start() override { service_.sync([this] { online_ = true; }); }
     bool receive_datagram(View<const std::uint8_t> datagram, std::uint32_t gateway_ip, TimePoint now);
     void poll(TimePoint now) noexcept;
     TimePoint next_service(TimePoint now) const noexcept;
-    void set_muted(NetSourceId source, bool muted);
+    void set_muted(const NetSourceId &source, bool muted);
     void inspect(DiagWriter &out) const override;
 
   private:
-    bool is_muted(const SourceUUID &source) const noexcept;
+    void register_endpoint() override
+    {
+        auto &slot = service_.receivers_by_token_[token_];
+        if (slot)
+            throw Error(RetCode::BUSY);
+        service_.receivers_.push_back(this);
+        slot = this;
+    }
+    void unregister_endpoint() noexcept override
+    {
+        auto &receivers = service_.receivers_;
+        receivers.erase(std::find(receivers.begin(), receivers.end(), this));
+        service_.receivers_by_token_[token_] = nullptr;
+    }
+
+    bool is_muted(const SourceKey &source) const noexcept;
     void close_endpoint() noexcept override
     {
         for (std::size_t i = 0; i < sessions_.size(); ++i)
@@ -782,18 +860,17 @@ class NetService::RxBinding final : public EndpointBinding<RxBinding, NetRx>
     }
 
     const BlockPeriod period_;
-    std::array<std::unique_ptr<Session>, NetRx::slot_count> sessions_;
-    std::vector<NetSourceId> mute_rules_;
+    std::array<std::unique_ptr<SourceSession>, NetRx::slot_count> sessions_;
+    std::vector<MuteRule> mute_rules_;
     std::uint64_t unsupported_ = 0;
     std::uint64_t invalid_ = 0;
     std::uint64_t source_drops_ = 0;
 };
 
-bool NetService::RxBinding::receive_datagram(View<const std::uint8_t> datagram, std::uint32_t gateway_ip,
-                                                  TimePoint now)
+bool NetService::RxBinding::receive_datagram(View<const std::uint8_t> datagram, std::uint32_t gateway_ip, TimePoint now)
 {
-    Packet packet;
-    switch (parse(datagram, packet))
+    AudioPacket packet;
+    switch (parse_packet(datagram, packet))
     {
     case ParseResult::Invalid:
         ++invalid_;
@@ -805,13 +882,13 @@ bool NetService::RxBinding::receive_datagram(View<const std::uint8_t> datagram, 
         break;
     }
 
-    const SourceUUID source{packet.header.session_ip, gateway_ip, packet.header.send_token, token_};
+    const SourceKey source{packet.header.session_ip, gateway_ip, packet.header.send_token, token_};
     auto available = sessions_.size();
     auto standby_slot = sessions_.size();
     for (std::size_t i = 0; i < sessions_.size(); ++i)
     {
         auto &session = sessions_[i];
-        if (session && session->id == source)
+        if (session && session->key == source)
             return session->receive(packet, now);
         if (!session && available == sessions_.size())
             available = i;
@@ -826,7 +903,7 @@ bool NetService::RxBinding::receive_datagram(View<const std::uint8_t> datagram, 
         return false;
     }
 
-    auto session = std::make_unique<Session>(source, *endpoint_, available, period_, is_muted(source));
+    auto session = std::make_unique<SourceSession>(source, *endpoint_, available, period_, is_muted(source));
     session->receive(packet, now);
     sessions_[available] = std::move(session);
     return true;
@@ -852,35 +929,36 @@ TimePoint NetService::RxBinding::next_service(TimePoint now) const noexcept
     return next;
 }
 
-bool NetService::RxBinding::is_muted(const SourceUUID &source) const noexcept
+bool NetService::RxBinding::is_muted(const SourceKey &source) const noexcept
 {
     return std::any_of(mute_rules_.begin(), mute_rules_.end(),
-                       [&](const NetSourceId &rule) { return source_matches(rule, source); });
+                       [&](const MuteRule &rule) { return rule.matches(source); });
 }
 
-void NetService::RxBinding::set_muted(NetSourceId source, bool muted)
+void NetService::RxBinding::set_muted(const NetSourceId &source, bool muted)
 {
+    const MuteRule selector{parse_source_address(source.session_ip), parse_source_address(source.gateway_ip),
+                            source.send_token};
     service_.sync([&] {
-        const auto rule = std::find_if(mute_rules_.begin(), mute_rules_.end(), [&](const NetSourceId &existing) {
-            return std::tie(existing.session_ip, existing.gateway_ip, existing.send_token) ==
-                   std::tie(source.session_ip, source.gateway_ip, source.send_token);
-        });
-        if (muted == (rule != mute_rules_.end()))
-            return;
-        if (muted)
-            mute_rules_.push_back(source);
-        else
-            mute_rules_.erase(rule);
-        for (auto &session : sessions_)
-            if (session)
-                session->set_muted(is_muted(session->id));
-    }, true);
+        const auto rule = std::find(mute_rules_.begin(), mute_rules_.end(), selector);
+        if (muted != (rule != mute_rules_.end()))
+        {
+            if (muted)
+                mute_rules_.push_back(selector);
+            else
+                mute_rules_.erase(rule);
+            for (auto &session : sessions_)
+                if (session)
+                    session->set_muted(is_muted(session->key));
+        }
+        service_.schedule();
+    });
 }
 
 void NetService::RxBinding::inspect(DiagWriter &out) const
 {
     std::array<SourceSnapshot, NetRx::slot_count> sources{};
-    std::vector<NetSourceId> mute_rules;
+    std::vector<MuteRule> mute_rules;
     std::size_t count = 0;
     std::uint64_t unsupported = 0;
     std::uint64_t invalid = 0;
@@ -907,8 +985,8 @@ void NetService::RxBinding::inspect(DiagWriter &out) const
     for (const auto &rule : mute_rules)
     {
         out.begin_object();
-        out.field_uint("session_ip", rule.session_ip);
-        out.field_uint("gateway_ip", rule.gateway_ip);
+        out.field_string("session_ip", format_source_address(rule.session_ip).c_str());
+        out.field_string("gateway_ip", format_source_address(rule.gateway_ip).c_str());
         out.field_uint("send_token", rule.send_token);
         out.end_object();
     }
@@ -918,9 +996,9 @@ void NetService::RxBinding::inspect(DiagWriter &out) const
     {
         const auto &source = sources[i];
         out.begin_object();
-        out.field_uint("session_ip", source.id.session_ip);
-        out.field_uint("gateway_ip", source.id.gateway_ip);
-        out.field_uint("send_token", source.id.send_token);
+        out.field_string("session_ip", format_source_address(source.key.session_ip).c_str());
+        out.field_string("gateway_ip", format_source_address(source.key.gateway_ip).c_str());
+        out.field_uint("send_token", source.key.send_token);
         out.field_string("phase", source.phase);
         out.field_bool("high", source.high);
         out.field_bool("muted", source.muted);
@@ -946,7 +1024,7 @@ void NetService::RxBinding::inspect(DiagWriter &out) const
 }
 
 NetService::NetService(std::uint16_t port, const std::string &session_ip)
-    : listen_port_(checked_port(port)), session_ip_(parse_address(session_ip).to_uint())
+    : listen_port_(checked_port(port)), session_ip_(parse_unicast_address(session_ip).to_uint())
 {
     try
     {
@@ -1022,7 +1100,7 @@ bool NetService::route_datagram(std::size_t size)
 {
     if (size <= recv_token_offset)
         return false;
-    auto *binding = receivers_[rx_buffer_[recv_token_offset]];
+    auto *binding = receivers_by_token_[rx_buffer_[recv_token_offset]];
     if (!binding || !binding->online())
         return false;
 
@@ -1034,11 +1112,9 @@ void NetService::schedule()
     const auto now = Clock::now();
     auto next = TimePoint::max();
     for (const auto *sender : senders_)
-        if (sender)
-            next = std::min(next, sender->next_service());
+        next = std::min(next, sender->next_service());
     for (const auto *receiver : receivers_)
-        if (receiver)
-            next = std::min(next, receiver->next_service(now));
+        next = std::min(next, receiver->next_service(now));
 
     if (next == TimePoint::max())
     {
@@ -1069,17 +1145,15 @@ void NetService::schedule()
 void NetService::poll_endpoints(TimePoint now) noexcept
 {
     for (auto *sender : senders_)
-        if (sender)
-            sender->poll(now);
+        sender->poll(now);
     for (auto *receiver : receivers_)
-        if (receiver)
-            receiver->poll(now);
+        receiver->poll(now);
 }
 
 void NetService::require_configuration(std::uint16_t port, const std::string &session_ip) const
 {
     const auto valid_port = checked_port(port);
-    const auto ip = parse_address(session_ip).to_uint();
+    const auto ip = parse_unicast_address(session_ip).to_uint();
     if (valid_port != listen_port_ || ip != session_ip_)
         throw Error(RetCode::BUSY);
 }
@@ -1115,5 +1189,3 @@ void NetService::set_muted(GraphService &graph, NodeId receiver, const NetSource
 {
     graph.binding<RxBinding>(receiver).set_muted(source, muted);
 }
-
-} // namespace aereborn

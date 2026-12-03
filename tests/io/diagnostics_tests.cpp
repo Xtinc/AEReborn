@@ -65,7 +65,6 @@ class InspectedBinding final : public NodeBinding
 {
   public:
     void bind(Node &) override {}
-    const Backend *backend() const noexcept override { return nullptr; }
     void start() override {}
     void stop() noexcept override {}
     void unbind() noexcept override {}
@@ -219,7 +218,6 @@ void diagnostic_reports()
     engine.set_paused(detached, true);
     engine.commit();
     engine.set_paused(muted_capture, true);
-    expect_error(RetCode::ENODE, [&] { engine.plan_node(detached); });
     const auto nodes = engine.plan_nodes();
     check(nodes.size() == 7 && nodes[0] == capture && nodes[1] == muted_capture && nodes[2] == mixer &&
               nodes[3] == matrix && nodes[4] == convert && nodes[5] == observer && nodes[6] == playback,

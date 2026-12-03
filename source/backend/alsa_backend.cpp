@@ -10,8 +10,8 @@
 #include <memory>
 #include <utility>
 
-namespace aereborn
-{
+using namespace aereborn;
+
 namespace
 {
 
@@ -363,5 +363,3 @@ RetCode AlsaBackend::on_write(IBBlock input) noexcept
         count = std::min(next.value(), input.frames() - written);
     }
 }
-
-} // namespace aereborn

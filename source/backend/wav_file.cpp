@@ -9,24 +9,18 @@
 #include <limits>
 #include <memory>
 
-namespace aereborn
-{
+using namespace aereborn;
+
 namespace
 {
 
 constexpr std::uint16_t pcm_tag = 1;
 constexpr std::uint16_t float_tag = 3;
 
-void append_u16(unsigned char *&out, std::uint16_t value) noexcept
+template <class UInt> void append_le(std::uint8_t *&out, UInt value) noexcept
 {
-    *out++ = static_cast<unsigned char>(value);
-    *out++ = static_cast<unsigned char>(value >> 8);
-}
-
-void append_u32(unsigned char *&out, std::uint32_t value) noexcept
-{
-    append_u16(out, static_cast<std::uint16_t>(value));
-    append_u16(out, static_cast<std::uint16_t>(value >> 16));
+    write_le(out, value);
+    out += sizeof(UInt);
 }
 
 std::uint32_t wav_header_size(SampleFormat format) noexcept
@@ -39,32 +33,32 @@ bool write_header(std::FILE *file, PortSpec spec, std::uint32_t data_size) noexc
     const auto width = static_cast<std::uint16_t>(spec.channels * sample_bytes(spec.format));
     const auto rate = static_cast<std::uint32_t>(spec.bandwidth);
     const auto floating = spec.format == SampleFormat::F32LE;
-    std::array<unsigned char, 58> header;
+    std::array<std::uint8_t, 58> header;
     auto *out = header.data();
     const auto append_tag = [&out](const char *tag) {
         std::memcpy(out, tag, 4);
         out += 4;
     };
     append_tag("RIFF");
-    append_u32(out, wav_header_size(spec.format) - 8 + data_size + (data_size & 1));
+    append_le(out, wav_header_size(spec.format) - 8 + data_size + (data_size & 1));
     append_tag("WAVE");
     append_tag("fmt ");
-    append_u32(out, floating ? 18 : 16);
-    append_u16(out, floating ? float_tag : pcm_tag);
-    append_u16(out, static_cast<std::uint16_t>(spec.channels));
-    append_u32(out, rate);
-    append_u32(out, rate * width);
-    append_u16(out, width);
-    append_u16(out, static_cast<std::uint16_t>(sample_bits(spec.format)));
+    append_le<std::uint32_t>(out, floating ? 18 : 16);
+    append_le(out, floating ? float_tag : pcm_tag);
+    append_le(out, static_cast<std::uint16_t>(spec.channels));
+    append_le(out, rate);
+    append_le(out, rate * width);
+    append_le(out, width);
+    append_le(out, static_cast<std::uint16_t>(sample_bits(spec.format)));
     if (floating)
     {
-        append_u16(out, 0);
+        append_le<std::uint16_t>(out, 0);
         append_tag("fact");
-        append_u32(out, 4);
-        append_u32(out, data_size / width);
+        append_le<std::uint32_t>(out, 4);
+        append_le(out, data_size / width);
     }
     append_tag("data");
-    append_u32(out, data_size);
+    append_le(out, data_size);
     const auto size = static_cast<std::size_t>(out - header.data());
     return std::fwrite(header.data(), 1, size, file) == size && std::ferror(file) == 0;
 }
@@ -110,17 +104,7 @@ struct WaveData
     std::size_t frame_bytes = 0;
 };
 
-std::uint16_t read_u16(const unsigned char *p) noexcept
-{
-    return static_cast<std::uint16_t>(p[0] | (p[1] << 8));
-}
-
-std::uint32_t read_u32(const unsigned char *p) noexcept
-{
-    return read_u16(p) | (static_cast<std::uint32_t>(read_u16(p + 2)) << 16);
-}
-
-bool read_bytes(std::FILE *file, unsigned char *bytes, std::size_t size) noexcept
+bool read_bytes(std::FILE *file, std::uint8_t *bytes, std::size_t size) noexcept
 {
     return std::fread(bytes, 1, size, file) == size;
 }
@@ -144,43 +128,44 @@ SampleFormat wav_format(std::uint16_t tag, std::uint16_t bits) noexcept
 
 bool parse_format(std::FILE *file, std::uint32_t size, WaveData &data)
 {
-    std::array<unsigned char, 40> fmt{};
+    std::array<std::uint8_t, 40> fmt{};
     const auto read_size = std::min<std::uint32_t>(size, fmt.size());
     if (read_size < 16 || !read_bytes(file, fmt.data(), read_size))
         return false;
-    auto tag = read_u16(fmt.data());
+    auto tag = read_le<std::uint16_t>(fmt.data());
     if (tag == 0xfffe) // WAVE_FORMAT_EXTENSIBLE
     {
-        constexpr unsigned char subtype_suffix[] = {0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71};
-        const auto extension_size = read_u16(fmt.data() + 16);
+        constexpr std::uint8_t subtype_suffix[] = {0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71};
+        const auto extension_size = read_le<std::uint16_t>(fmt.data() + 16);
         if (read_size < fmt.size() || extension_size < 22 || extension_size > size - 18 ||
             std::memcmp(fmt.data() + 26, subtype_suffix, sizeof(subtype_suffix)))
             return false;
-        tag = read_u16(fmt.data() + 24);
+        tag = read_le<std::uint16_t>(fmt.data() + 24);
     }
-    const auto bits = read_u16(fmt.data() + 14);
-    data.spec = {static_cast<BandWidth>(read_u32(fmt.data() + 4)), read_u16(fmt.data() + 2), wav_format(tag, bits)};
-    data.frame_bytes = read_u16(fmt.data() + 12);
+    const auto bits = read_le<std::uint16_t>(fmt.data() + 14);
+    data.spec = {static_cast<BandWidth>(read_le<std::uint32_t>(fmt.data() + 4)), read_le<std::uint16_t>(fmt.data() + 2),
+                 wav_format(tag, bits)};
+    data.frame_bytes = read_le<std::uint16_t>(fmt.data() + 12);
     return valid_pcm_spec(data.spec) && data.frame_bytes == data.spec.channels * (bits / 8);
 }
 
 RetCode parse_wav(std::FILE *file, WaveData &data)
 {
-    unsigned char header[12];
+    std::uint8_t header[12];
     if (!read_bytes(file, header, sizeof(header)) || std::memcmp(header, "RIFF", 4) ||
         std::memcmp(header + 8, "WAVE", 4))
         return RetCode::INVFMT;
-    const auto limit = std::int64_t{8} + read_u32(header + 4);
+    const auto limit = std::int64_t{8} + read_le<std::uint32_t>(header + 4);
     if (limit < 12 || !seek_bytes(file, 0, SEEK_END) || tell_bytes(file) < limit)
         return RetCode::IOFAILED;
 
     bool have_format = false;
     for (std::int64_t pos = 12; pos + 8 <= limit; )
     {
-        unsigned char chunk[8];
+        std::uint8_t chunk[8];
         if (!seek_bytes(file, pos, SEEK_SET) || !read_bytes(file, chunk, sizeof(chunk)))
             return RetCode::IOFAILED;
-        const auto size = read_u32(chunk + 4);
+        const auto size = read_le<std::uint32_t>(chunk + 4);
         const auto payload = pos + 8;
         pos = payload + size + (size & 1);
         if (pos > limit)
@@ -206,10 +191,10 @@ RetCode parse_wav(std::FILE *file, WaveData &data)
     return RetCode::INVFMT;
 }
 
-float read_f64(const unsigned char *bytes) noexcept
+float read_f64(const std::uint8_t *bytes) noexcept
 {
     static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559, "WAV requires IEEE binary64");
-    const auto bits = std::uint64_t{read_u32(bytes)} | (std::uint64_t{read_u32(bytes + 4)} << 32);
+    const auto bits = read_le<std::uint64_t>(bytes);
     double sample;
     std::memcpy(&sample, &bits, sizeof(sample));
     if (std::abs(sample) > std::numeric_limits<float>::max())
@@ -217,16 +202,14 @@ float read_f64(const unsigned char *bytes) noexcept
     return static_cast<float>(sample);
 }
 
-void convert_to_f32le(const unsigned char *src, std::size_t sample_bytes, std::size_t samples,
-                      unsigned char *dst) noexcept
+void convert_to_f32le(const std::uint8_t *src, std::size_t sample_bytes, std::size_t samples, std::uint8_t *dst) noexcept
 {
-    for (std::size_t i = 0; i < samples; ++i, src += sample_bytes)
+    for (std::size_t i = 0; i < samples; ++i, src += sample_bytes, dst += sizeof(std::uint32_t))
     {
         const auto sample = sample_bytes == 1 ? (static_cast<int>(*src) - 128) / 128.0f : read_f64(src);
         std::uint32_t bits;
         std::memcpy(&bits, &sample, sizeof(bits));
-        for (unsigned shift = 0; shift < 32; shift += 8)
-            *dst++ = static_cast<unsigned char>(bits >> shift);
+        write_le(dst, bits);
     }
 }
 
@@ -383,7 +366,7 @@ Result<std::size_t> WavFile::read(OBBlock output) noexcept
     else
     {
         // Convert extra on-disk formats in bounded groups of interleaved samples.
-        std::array<unsigned char, 4096> scratch;
+        std::array<std::uint8_t, 4096> scratch;
         const auto sample_width = file_frame_bytes_ / spec_.channels;
         auto samples = frames * spec_.channels;
         while (samples)
@@ -445,5 +428,3 @@ RetCode WavFile::write(IBBlock input) noexcept
     frame_count_ = std::max(frame_count_, position_);
     return {};
 }
-
-} // namespace aereborn

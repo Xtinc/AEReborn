@@ -10,9 +10,8 @@
 #endif
 #include <windows.h>
 #include <initguid.h>
+#include "win_com.h"
 #include <audioclient.h>
-#include <mmdeviceapi.h>
-#include <propidl.h>
 #include <propsys.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <algorithm>
@@ -23,41 +22,14 @@
 #include <memory>
 #include <utility>
 
-namespace aereborn
-{
+using namespace aereborn;
+
 namespace
 {
-
-struct ReleaseInterface
-{
-    void operator()(IUnknown *ptr) const noexcept { ptr->Release(); }
-};
-
-template <class T> using Interface = std::unique_ptr<T, ReleaseInterface>;
-
-struct FreeComBuffer
-{
-    void operator()(void *ptr) const noexcept { CoTaskMemFree(ptr); }
-};
 
 struct CloseEvent
 {
     void operator()(void *event) const noexcept { CloseHandle(event); }
-};
-
-class ComApartment
-{
-  public:
-    explicit ComApartment(DWORD mode) noexcept : result(CoInitializeEx(nullptr, mode)) {}
-    ~ComApartment() { if (SUCCEEDED(result) && active) CoUninitialize(); }
-    HRESULT result;
-    bool active = true;
-};
-
-struct PropertyValue
-{
-    PROPVARIANT value{};
-    ~PropertyValue() { PropVariantClear(&value); }
 };
 
 RetCode record_failure(WasapiBackend::Failure &failure, const char *operation, HRESULT error) noexcept
@@ -91,30 +63,29 @@ Result<std::wstring> device_name(const std::string &name, WasapiBackend::Failure
     return wide;
 }
 
-Result<Interface<IMMDeviceEnumerator>> make_enumerator(WasapiBackend::Failure &failure) noexcept
+Result<ComPtr<IMMDeviceEnumerator>> open_enumerator(WasapiBackend::Failure &failure) noexcept
 {
-    IMMDeviceEnumerator *enumerator_ptr = nullptr;
-    const auto rc = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                     IID_PPV_ARGS(&enumerator_ptr));
+    HRESULT rc;
+    auto enumerator = make_enumerator(&rc);
     if (FAILED(rc))
         return record_failure(failure, "CoCreateInstance(MMDeviceEnumerator)", rc);
-    return Interface<IMMDeviceEnumerator>(enumerator_ptr);
+    return enumerator;
 }
 
-Result<Interface<IMMDevice>> find_friendly_name(IMMDeviceEnumerator &enumerator, const std::wstring &name,
+Result<ComPtr<IMMDevice>> find_friendly_name(IMMDeviceEnumerator &enumerator, const std::wstring &name,
                                                 EDataFlow direction, WasapiBackend::Failure &failure)
 {
     IMMDeviceCollection *devices_ptr = nullptr;
     auto rc = enumerator.EnumAudioEndpoints(direction, DEVICE_STATE_ACTIVE, &devices_ptr);
     if (FAILED(rc))
         return record_failure(failure, "EnumAudioEndpoints", rc);
-    const Interface<IMMDeviceCollection> devices(devices_ptr);
+    const ComPtr<IMMDeviceCollection> devices(devices_ptr);
     UINT count = 0;
     rc = devices->GetCount(&count);
     if (FAILED(rc))
         return record_failure(failure, "IMMDeviceCollection::GetCount", rc);
 
-    Interface<IMMDevice> match;
+    ComPtr<IMMDevice> match;
     bool exact = false;
     bool ambiguous = false;
     for (UINT i = 0; i < count; ++i)
@@ -123,12 +94,12 @@ Result<Interface<IMMDevice>> find_friendly_name(IMMDeviceEnumerator &enumerator,
         rc = devices->Item(i, &device_ptr);
         if (FAILED(rc))
             continue;
-        Interface<IMMDevice> device(device_ptr);
+        ComPtr<IMMDevice> device(device_ptr);
         IPropertyStore *properties_ptr = nullptr;
         rc = device->OpenPropertyStore(STGM_READ, &properties_ptr);
         if (FAILED(rc))
             continue;
-        const Interface<IPropertyStore> properties(properties_ptr);
+        const ComPtr<IPropertyStore> properties(properties_ptr);
         PropertyValue friendly;
         rc = properties->GetValue(PKEY_Device_FriendlyName, &friendly.value);
         if (FAILED(rc) || friendly.value.vt != VT_LPWSTR || !friendly.value.pwszVal)
@@ -157,13 +128,13 @@ Result<Interface<IMMDevice>> find_friendly_name(IMMDeviceEnumerator &enumerator,
     return record_failure(failure, "WASAPI friendly name", HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
 }
 
-Result<Interface<IMMDevice>> resolve_device(const std::string &selection,
+Result<ComPtr<IMMDevice>> resolve_device(const std::string &selection,
                                             EDataFlow direction, WasapiBackend::Failure &failure)
 {
     const auto name = device_name(selection, failure);
     if (!name)
         return name.ret_code();
-    const auto enumerator = make_enumerator(failure);
+    const auto enumerator = open_enumerator(failure);
     if (!enumerator)
         return enumerator.ret_code();
 
@@ -181,14 +152,14 @@ Result<Interface<IMMDevice>> resolve_device(const std::string &selection,
         return record_failure(failure, use_default ? "GetDefaultAudioEndpoint" : "GetDevice", rc);
     }
 
-    Interface<IMMDevice> device(device_ptr);
+    ComPtr<IMMDevice> device(device_ptr);
     if (use_default)
         return device;
     IMMEndpoint *endpoint_ptr = nullptr;
     rc = device->QueryInterface(IID_PPV_ARGS(&endpoint_ptr));
     if (FAILED(rc))
         return record_failure(failure, "QueryInterface(IMMEndpoint)", rc);
-    const Interface<IMMEndpoint> endpoint(endpoint_ptr);
+    const ComPtr<IMMEndpoint> endpoint(endpoint_ptr);
     EDataFlow flow;
     rc = endpoint->GetDataFlow(&flow);
     if (FAILED(rc))
@@ -198,16 +169,16 @@ Result<Interface<IMMDevice>> resolve_device(const std::string &selection,
     return device;
 }
 
-Result<std::unique_ptr<wchar_t, FreeComBuffer>> get_endpoint_id(IMMDevice &device, WasapiBackend::Failure &failure) noexcept
+Result<ComBuffer<wchar_t>> get_endpoint_id(IMMDevice &device, WasapiBackend::Failure &failure) noexcept
 {
     LPWSTR id = nullptr;
     const auto rc = device.GetId(&id);
     if (FAILED(rc))
         return record_failure(failure, "IMMDevice::GetId", rc);
-    return std::unique_ptr<wchar_t, FreeComBuffer>(id);
+    return ComBuffer<wchar_t>(id);
 }
 
-Result<Interface<IAudioClient>> activate(IMMDevice &device, WasapiBackend::Failure &failure) noexcept
+Result<ComPtr<IAudioClient>> activate(IMMDevice &device, WasapiBackend::Failure &failure) noexcept
 {
     DWORD state = 0;
     auto rc = device.GetState(&state);
@@ -220,7 +191,7 @@ Result<Interface<IAudioClient>> activate(IMMDevice &device, WasapiBackend::Failu
     rc = device.Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(&client_ptr));
     if (FAILED(rc))
         return record_failure(failure, "IMMDevice::Activate(IAudioClient)", rc);
-    return Interface<IAudioClient>(client_ptr);
+    return ComPtr<IAudioClient>(client_ptr);
 }
 
 SampleFormat sample_format(const WAVEFORMATEX &format) noexcept
@@ -322,7 +293,7 @@ Result<PortSpec> WasapiBackend::on_open(bool capture, PortSpec requested, std::c
     const auto rc = probe.value()->GetMixFormat(&format_ptr);
     if (FAILED(rc))
         return record_failure(failure_, "IAudioClient::GetMixFormat", rc);
-    const std::unique_ptr<WAVEFORMATEX, FreeComBuffer> format(format_ptr);
+    const ComBuffer<WAVEFORMATEX> format(format_ptr);
     const PortSpec spec{static_cast<BandWidth>(format->nSamplesPerSec), format->nChannels, sample_format(*format)};
     if (!valid_pcm_spec(spec) || requested.channels != spec.channels ||
         format->nBlockAlign != spec.channels * sample_bytes(spec.format) ||
@@ -382,14 +353,14 @@ RetCode WasapiBackend::on_start() noexcept
     ComApartment com(COINIT_MULTITHREADED);
     if (FAILED(com.result))
         return record_failure(failure_, "CoInitializeEx", com.result);
-    const auto enumerator = make_enumerator(failure_);
+    const auto enumerator = open_enumerator(failure_);
     if (!enumerator)
         return enumerator.ret_code();
     IMMDevice *device_ptr = nullptr;
     auto rc = enumerator.value()->GetDevice(device_id_.c_str(), &device_ptr);
     if (FAILED(rc))
         return record_failure(failure_, "GetDevice", rc);
-    const Interface<IMMDevice> device(device_ptr);
+    const ComPtr<IMMDevice> device(device_ptr);
     auto activated = activate(*device, failure_);
     if (!activated)
         return activated.ret_code();
@@ -411,8 +382,8 @@ RetCode WasapiBackend::on_start() noexcept
     rc = source ? client->GetService(IID_PPV_ARGS(&capture)) : client->GetService(IID_PPV_ARGS(&render));
     if (FAILED(rc))
         return record_failure(failure_, "IAudioClient::GetService", rc);
-    Interface<IAudioCaptureClient> capture_service(capture);
-    Interface<IAudioRenderClient> render_service(render);
+    ComPtr<IAudioCaptureClient> capture_service(capture);
+    ComPtr<IAudioRenderClient> render_service(render);
     if (render_service)
     {
         // Prime the endpoint buffer before the audio engine starts consuming it.
@@ -429,7 +400,7 @@ RetCode WasapiBackend::on_start() noexcept
     client_ = client.release();
     capture_ = capture_service.release();
     render_ = render_service.release();
-    com.active = false;
+    com.release();
     return {};
 }
 
@@ -578,5 +549,3 @@ void WasapiBackend::inspect(DiagWriter &out) const
         out.field_uint("hresult", static_cast<std::uint32_t>(failure.hresult));
     }
 }
-
-} // namespace aereborn

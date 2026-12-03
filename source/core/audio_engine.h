@@ -193,11 +193,6 @@ class Engine
     /// @brief Borrow committed connections, with the same lifetime as plan_nodes().
     View<const Connection> plan_connections() const;
 
-    /// @brief Borrow a committed node instance, with the same lifetime as plan_nodes().
-    /// @throws Error RetCode::EPORT for a nonzero port, or RetCode::ENODE for a node outside the plan.
-    /// @note Follow the node's own contract for access during rendering.
-    const Node *plan_node(NodeId node_id) const;
-
   private:
     class Graph;
     class Runner;

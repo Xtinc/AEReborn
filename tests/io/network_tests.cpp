@@ -1,6 +1,7 @@
 #include "audio_plugins.h"
 #include "net/jitter_buffer.h"
 #include "core/sinc_resampler.h"
+#include "plugins/net_node.h"
 #include "tests/support/test_harness.h"
 #include <asio/io_context.hpp>
 #include <asio/ip/udp.hpp>
@@ -14,7 +15,6 @@
 namespace
 {
 using namespace aereborn;
-using namespace aereborn::net;
 using namespace aereborn::test;
 using namespace std::chrono_literals;
 using asio::ip::udp;
@@ -43,29 +43,29 @@ void network_protocol()
     // AudioDriver DataPacket on little-endian hosts, with one stereo PCM frame.
     const std::array<std::uint8_t, 28> legacy{{0xB7, 1, 2, 2, 0x80, 0xBB, 0, 0,
         0x2A, 0, 0, 0, 0x0A, 0x01, 0xA8, 0xC0, 0xE8, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0x7F}};
-    const Header expected{1, 2, 2, BandWidth::Full, 42, 0xC0A8010A, 1000, false};
+    const PacketHeader expected{1, 2, 2, BandWidth::Full, 42, 0xC0A8010A, 1000, false};
     std::array<std::uint8_t, header_size> header{};
     encode_header(header.data(), expected);
     check(std::equal(header.begin(), header.end(), legacy.begin()), "Legacy header bytes match");
-    Packet packet;
-    check(parse({legacy.data(), legacy.size()}, packet) == ParseResult::Pcm, "Decode legacy packet");
+    AudioPacket packet;
+    check(parse_packet({legacy.data(), legacy.size()}, packet) == ParseResult::Pcm, "Decode legacy packet");
     check(packet.header.send_token == 1 && packet.header.recv_token == 2 && !packet.header.high &&
           packet.header.channels == 2 && packet.header.rate == BandWidth::Full && packet.header.sequence == 42 &&
           packet.header.session_ip == 0xC0A8010A && packet.header.timestamp == 1000 && packet.frames == 1 &&
           packet.pcm[3] == 0x7F, "Read each field and the legacy PCM payload");
     auto changed = legacy;
     changed[0] = 0xB3;
-    check(parse({changed.data(), changed.size()}, packet) == ParseResult::Pcm && !packet.header.high, "Legacy low");
+    check(parse_packet({changed.data(), changed.size()}, packet) == ParseResult::Pcm && !packet.header.high, "Legacy low");
     changed[0] = 0xBB;
-    check(parse({changed.data(), changed.size()}, packet) == ParseResult::Pcm && packet.header.high, "Legacy high");
+    check(parse_packet({changed.data(), changed.size()}, packet) == ParseResult::Pcm && packet.header.high, "Legacy high");
     changed[0] = 0xBF;
-    check(parse({changed.data(), changed.size()}, packet) == ParseResult::Pcm && !packet.header.high, "Reserved normal");
+    check(parse_packet({changed.data(), changed.size()}, packet) == ParseResult::Pcm && !packet.header.high, "Reserved normal");
     changed[0] = 0xB9;
-    check(parse({changed.data(), changed.size()}, packet) == ParseResult::UnsupportedCodec, "Drop Opus");
-    check(parse({legacy.data(), legacy.size() - 1}, packet) == ParseResult::Invalid, "Reject incomplete PCM frame");
+    check(parse_packet({changed.data(), changed.size()}, packet) == ParseResult::UnsupportedCodec, "Drop Opus");
+    check(parse_packet({legacy.data(), legacy.size() - 1}, packet) == ParseResult::Invalid, "Reject incomplete PCM frame");
     changed = legacy;
     changed[3] = 8;
-    check(parse({changed.data(), changed.size()}, packet) == ParseResult::Invalid, "Reject over two channels");
+    check(parse_packet({changed.data(), changed.size()}, packet) == ParseResult::Invalid, "Reject over two channels");
 
     const auto select = [](BandWidth rate, BlockPeriod graph = BlockPeriod::INR_40MS) {
         return packet_period({rate, 2, SampleFormat::F32P}, graph);
@@ -77,6 +77,13 @@ void network_protocol()
     const auto fraction = packet_period({BandWidth::CDQuality, 2, SampleFormat::F32P}, BlockPeriod::INR_40MS);
     check(block_frames(BandWidth::CDQuality, fraction, 0) == 221 &&
           block_frames(BandWidth::CDQuality, fraction, 1) == 220, "Preserve fractional frames");
+
+    const PortSpec spec{BandWidth::Full, 2, SampleFormat::F32P};
+    NetTx sender(spec);
+    NetRx receiver(spec);
+    constexpr auto invalid_period = static_cast<BlockPeriod>(3);
+    expect_error(RetCode::EPARAM, [&] { sender.prepare(invalid_period); });
+    expect_error(RetCode::EPARAM, [&] { receiver.prepare(invalid_period); });
 }
 
 void network_jitter()
@@ -106,7 +113,7 @@ void network_jitter()
     buffer.reset(last);
     const std::uint8_t pcm[2]{0, 32};
     const auto push = [&](std::uint32_t seq) {
-        const Packet packet{{3, 4, 1, BandWidth::Full, seq, 0, 0, false}, 1, {pcm, 2}};
+        const AudioPacket packet{{3, 4, 1, BandWidth::Full, seq, 0, 0, false}, 1, {pcm, 2}};
         const auto admission = buffer.classify(seq);
         if (admission == JitterBuffer::Admission::Accept)
             buffer.push(packet);
@@ -117,7 +124,7 @@ void network_jitter()
     check(push(last - 1) == JitterBuffer::Admission::Late, "Discard older than next sequence");
     check(push(last + static_cast<std::uint32_t>(JitterBuffer::slots)) == JitterBuffer::Admission::OutsideWindow,
           "Bound reorder distance");
-    Packet front;
+    AudioPacket front;
     check(buffer.front(front) == JitterBuffer::Next::Missing && buffer.contiguous_frames() == 0,
           "Buffered frames beyond a gap are not contiguous");
     check(push(last) == JitterBuffer::Admission::Accept && buffer.contiguous_frames() == 2, "Accept and reorder");
@@ -234,8 +241,10 @@ void network_loopback()
     receive.connect(first_rx[1], sink1);
     receive.connect(second_rx[0], sink2);
     receive.connect(second_rx[1], sink3);
-    set_muted(receive, first_rx, {0, 0, 9}, true);
-    set_muted(receive, first_rx, {0x7f000001, 0x7f000002, 42}, true);
+    expect_error(RetCode::EPARAM, [&] { set_muted(receive, first_rx, {"not-an-ip", "", 9}, true); });
+    expect_error(RetCode::EPARAM, [&] { set_muted(receive, first_rx, {"", "::1", 9}, true); });
+    set_muted(receive, first_rx, {"", "", 9}, true);
+    set_muted(receive, first_rx, {"127.0.0.1", "127.0.0.2", 10}, true);
     set_high_priority(send, tx, true);
     receive.start();
     send.start();
@@ -259,11 +268,13 @@ void network_loopback()
     const auto json = receive.dump_json();
     check(json.find("\"net_rx\"") != std::string::npos && json.find("\"muted\":true") != std::string::npos,
           "Diagnostic source state is visible");
-    check(json.find("\"mute_rules\":[{\"session_ip\":0,\"gateway_ip\":0,\"send_token\":9},"
-                    "{\"session_ip\":2130706433,\"gateway_ip\":2130706434,\"send_token\":42}]") != std::string::npos &&
+    check(json.find("\"mute_rules\":[{\"session_ip\":\"\",\"gateway_ip\":\"\",\"send_token\":9},"
+                    "{\"session_ip\":\"127.0.0.1\",\"gateway_ip\":\"127.0.0.2\",\"send_token\":10}]") != std::string::npos &&
           json.find("\"loss_pct\"") == std::string::npos, "Report wildcard and exact mute rules without derived loss");
+    check(json.find("\"sources\":[{\"session_ip\":\"127.0.0.1\",\"gateway_ip\":\"127.0.0.1\"") != std::string::npos,
+          "Report source addresses in dotted decimal");
 
-    set_muted(receive, first_rx, {0, 0, 9}, false);
+    set_muted(receive, first_rx, {"", "", 9}, false);
     wait_for([&] {
         feed();
         return saw_signal(receive, sink1, 2, true);
@@ -306,7 +317,7 @@ void network_tx_tail()
     check(push(center, source, audio.data(), block) == block, "Accept one 5 ms graph block");
 
     udp::endpoint peer;
-    std::array<std::uint8_t, send_datagram_size> bytes{};
+    std::array<std::uint8_t, max_tx_bytes> bytes{};
     for (std::uint32_t sequence = 0; sequence < 3; ++sequence)
     {
         std::size_t size = 0;
@@ -317,8 +328,8 @@ void network_tx_tail()
                   "Receive sender datagram");
             return size != 0;
         }, "Wake from idle and flush the last partial packet");
-        Packet packet;
-        check(parse({bytes.data(), size}, packet) == ParseResult::Pcm && packet.frames == 192 &&
+        AudioPacket packet;
+        check(parse_packet({bytes.data(), size}, packet) == ParseResult::Pcm && packet.frames == 192 &&
               packet.header.sequence == sequence && packet.header.recv_token == 21, "96 kHz stereo packet geometry");
         check(peer == sender && packet.header.session_ip == sender.address().to_v4().to_uint(),
               "Send from the configured port and include the configured session address");
@@ -331,7 +342,7 @@ void network_tx_tail()
     const auto snapshot = center.dump_json();
     check(snapshot.find("\"packets_sent\":3") != std::string::npos, "Stop sending after one tail");
     check(snapshot.find("\"net_tx\":{\"send_token\":14,\"high_priority\":false,\"listen_port\":" +
-                         std::to_string(sender.port()) + ",\"session_ip\":2130706433") != std::string::npos,
+                         std::to_string(sender.port()) + ",\"session_ip\":\"127.0.0.1\"") != std::string::npos,
           "A sender-only snapshot identifies its UDP socket and session address");
     const auto tx_fields = snapshot.find("\"net_tx\"");
     const auto queue_start = snapshot.rfind("\"queue\"", tx_fields);
@@ -425,7 +436,7 @@ void network_rx_window_recovery()
         const auto now = Clock::now();
         if (now - last_sent >= 2ms)
         {
-            const auto elapsed = std::chrono::duration_cast<Milliseconds>(now - resumed_at).count();
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - resumed_at).count();
             send(++sequence, 1134 + static_cast<std::uint64_t>(elapsed));
             last_sent = now;
         }
@@ -441,13 +452,13 @@ void network_mute_window()
     const auto destination = configure_loopback(center);
     const auto rx = create_inet(center, 7, BandWidth::Full, 2);
     const auto sink = create_opull(center, {BandWidth::Full, 2, SampleFormat::S16LE});
-    const NetSourceId source{0, 0, 5};
+    const NetSourceId source{"0.0.0.0", "127.0.0.1", 5};
     center.connect(rx[1], sink);
     center.start();
 
     std::array<std::uint8_t, header_size + 960> bytes{};
     const auto send = [&](std::uint32_t seq) {
-        const auto timestamp = std::chrono::duration_cast<Milliseconds>(Clock::now().time_since_epoch()).count();
+        const auto timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
         encode_header(bytes.data(), {5, 7, 2, BandWidth::Full, seq, 0, static_cast<std::uint64_t>(timestamp), true});
         check(socket.send_to(asio::buffer(bytes), destination) == bytes.size(), "Send test PCM");
     };
@@ -456,6 +467,9 @@ void network_mute_window()
     wait_for([&] { return center.dump_json().find("\"phase\":\"playing\"") != std::string::npos; },
              "Start a live high-priority source");
     set_muted(center, rx, source, true);
+    check(center.dump_json().find("\"mute_rules\":[{\"session_ip\":\"0.0.0.0\",\"gateway_ip\":\"127.0.0.1\",\"send_token\":5}]") !=
+              std::string::npos,
+          "A literal zero address is reported as an exact selector");
 
     for (std::size_t i = header_size + 1; i < bytes.size(); i += 2)
         bytes[i] = 32;
@@ -529,7 +543,7 @@ void network_legacy_receive()
     wait_for([&] { return center.dump_json().find("\"dropped_unsupported_codec\":1") != std::string::npos; },
              "Unsupported packets are counted");
 
-    // Same SourceUUID changes to 16 kHz mono. The receiver must replace its DSP and queue geometry.
+    // Same SourceKey changes to 16 kHz mono. The receiver must replace its DSP and queue geometry.
     bytes.resize(header_size + 1280);
     bytes[0] = 0xB7;
     bytes[3] = 1;

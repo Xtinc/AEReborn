@@ -14,7 +14,6 @@
 #include "tests/support/test_backend.h"
 #include <atomic>
 #include <cstdlib>
-#include <future>
 #include <memory>
 #include <new>
 
@@ -92,26 +91,6 @@ template <class Operation> bool allocation_fails(int countdown, Operation operat
     {
         return true;
     }
-}
-
-void command_queue_timer_allocation_rollback()
-{
-    std::promise<void> fired;
-    auto completed = fired.get_future();
-    bool released = false;
-    CommandQueue queue;
-    const auto release = [&]() noexcept {
-        queue.cancel(1);
-        released = true;
-    };
-    auto guard = std::make_shared<ScopeExit<decltype(release)>>(release);
-    CommandQueue::Task task = [guard = std::move(guard)] { (void)guard; };
-    check(allocation_fails(0, [&] { queue.post_after(1h, std::move(task)); }),
-          "Growing the timer list propagates the injected allocation failure");
-    check(released, "The rejected task releases its capture outside the queue lock");
-    check(queue.post_after(0ms, [&] { fired.set_value(); }) == 1,
-          "A failed registration leaves the first ID available");
-    check(completed.wait_for(3s) == std::future_status::ready, "The retried timer runs");
 }
 
 void commit_allocation_rollback()
@@ -211,7 +190,6 @@ void passive_registry_allocation_rollback()
     {
         Binding(bool &bound, bool &unbound) : NodeBinding(true), bound(bound), unbound(unbound) {}
         void bind(Node &) override { bound = true; }
-        const Backend *backend() const noexcept override { return nullptr; }
         void start() override {}
         void stop() noexcept override {}
         void unbind() noexcept override { unbound = true; }
@@ -235,19 +213,19 @@ void passive_registry_allocation_rollback()
             {
                 if (bound)
                 {
-                    check(unbound, "A registry allocation failure unbinds the passive endpoint");
+                    check(unbound, "A transfer registration failure unbinds the passive endpoint");
                     failed_registration = true;
                 }
                 check(graph.dump_json().find("\"type\":\"Sink\"") == std::string::npos,
                       "The failed passive endpoint leaves the draft");
                 continue;
             }
-            const auto retained = graph.find_transfer_binding(sink);
+            const auto retained = graph.find_transfer_binding<Binding>(sink);
             check(failed_registration && retained.get() == expected, "A passive registration can be retried");
             graph.commit();
             check(graph.node<Sink>(sink).preparations == 1, "Committing reuses the preparation done at binding");
             graph.remove(sink);
-            check(unbound && !graph.find_transfer_binding(sink),
+            check(unbound && !graph.find_transfer_binding<Binding>(sink),
                   "Removal unbinds and detaches the endpoint while the caller still holds it");
             return;
         }
@@ -325,7 +303,7 @@ void audio_center_diag_startup_rollback()
 struct WavOutputBinding final : NodeBinding
 {
     WavOutputBinding(const std::string &path, SampleFormat format)
-        : driver(path, format, 0s, WavFile::WriteMode::Exclusive) {}
+        : driver(path, format) {}
 
     void bind(Node &node) override
     {
@@ -400,7 +378,7 @@ void graph_service_allocation_rollback()
             if (!allocation_fails(at, [&] { sink = add_wav_output(graph, path, target); }))
                 break;
             WavFile file;
-            check(file.open_read(path) == RetCode::IOFAILED, "Allocation failure must precede exclusive file creation");
+            check(file.open_read(path) == RetCode::IOFAILED, "Allocation failure must precede file creation");
         }
         check(static_cast<bool>(sink), "The same WAV path remains available for retry");
 
@@ -626,9 +604,12 @@ void render_and_passive_io_without_heap()
 void player_render_without_heap()
 {
     Player player(rate, 1);
+    const auto voices = Player::default_voices;
+    check(player.voice_count() == voices, "The player uses its default voice count");
     player.prepare(period);
     float samples[240], normal[240]{}, high[240]{};
-    std::fill_n(samples, 240, 0.25f);
+    constexpr float level = 0.25f;
+    std::fill_n(samples, 240, level);
     const IFBlock input(samples, 1, 240, 240);
     const OBBlock outputs[]{{reinterpret_cast<std::uint8_t *>(normal), planar, 240},
                             {reinterpret_cast<std::uint8_t *>(high), planar, 240}};
@@ -642,7 +623,9 @@ void player_render_without_heap()
     heap::measuring = true;
     player.process(context);
     heap::measuring = false;
-    check(normal[239] == 0.75f && high[239] == 0.75f, "All six voices contribute to the render block");
+    const auto normal_sum = static_cast<float>((voices + 1) / 2) * level;
+    const auto high_sum = static_cast<float>(voices / 2) * level;
+    check(normal[239] == normal_sum && high[239] == high_sum, "All default voices contribute to the render block");
     heap::measuring = true;
     player.process(context);
     heap::measuring = false;
@@ -709,7 +692,6 @@ int main(int argc, char **argv)
          {"graph_service_binding_rollback", graph_service_binding_rollback},
          {"graph_service_allocation_rollback", graph_service_allocation_rollback},
          {"graph_service_live_commit_failure", graph_service_live_commit_failure},
-         {"command_queue_timer_allocation_rollback", command_queue_timer_allocation_rollback},
          {"command_queue_sync_without_heap", command_queue_sync_without_heap},
          {"audio_center_stop_without_heap", audio_center_stop_without_heap},
          {"audio_center_destroy_without_heap", audio_center_destroy_without_heap},

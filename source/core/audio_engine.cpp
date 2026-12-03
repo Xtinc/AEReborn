@@ -12,10 +12,11 @@
 #include <thread>
 #include <vector>
 
-namespace aereborn
-{
+using namespace aereborn;
+
 namespace
 {
+
 thread_local const Engine *clock_engine = nullptr;
 
 BlockPeriod checked_period(BlockPeriod period)
@@ -520,15 +521,6 @@ class Engine::Runner
         return *current_->owners[index]->node;
     }
 
-    const Node *node(NodeId id) const
-    {
-        if (current_)
-            for (const auto &entry : current_->owners)
-                if (entry->id == id)
-                    return entry->node.get();
-        throw Error(RetCode::ENODE);
-    }
-
     /// @brief Reset nodes held by the current plan after removal or replacement in the draft.
     /// @param draft Graph whose node instances are reset separately.
     /// @pre The clock is stopped.
@@ -923,16 +915,7 @@ View<const Connection> Engine::plan_connections() const
     return runner_->connections();
 }
 
-const Node *Engine::plan_node(NodeId node_id) const
-{
-    require_control_thread();
-    require_base_node_id(node_id);
-    return runner_->node(node_id);
-}
-
 std::uint64_t Engine::tick_position() const noexcept
 {
     return position_.load(std::memory_order_acquire);
 }
-
-} // namespace aereborn

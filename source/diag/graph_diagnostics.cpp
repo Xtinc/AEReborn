@@ -8,10 +8,11 @@
 #include <set>
 #include <sstream>
 
-namespace aereborn
-{
+using namespace aereborn;
+
 namespace
 {
+
 const char *state_name(Engine::State state)
 {
     switch (state)
@@ -203,8 +204,8 @@ void write_json_port(JsonDiagWriter &out, const char *key, NodeId port)
 
 } // namespace
 
-std::string dump_json(const Engine &engine, View<const Backend *const> backends,
-                      DiagScope scope, NodeInspectHook inspect_node, void *context)
+std::string aereborn::dump_json(const Engine &engine, View<const Backend *const> backends,
+                               DiagScope scope, NodeInspectHook inspect_node, void *context)
 {
     const bool draft = scope == DiagScope::Draft;
     const auto plan = engine.plan_nodes();
@@ -283,5 +284,3 @@ std::string dump_json(const Engine &engine, View<const Backend *const> backends,
     out << '\n';
     return out.str();
 }
-
-} // namespace aereborn

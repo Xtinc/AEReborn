@@ -1,8 +1,10 @@
 #include "mixer.h"
-namespace aereborn
-{
+
+using namespace aereborn;
+
 namespace
 {
+
 PortSpec mixer_output(BandWidth rate, std::size_t channels, std::size_t inputs)
 {
     const PortSpec spec(rate, channels, SampleFormat::F32P);
@@ -194,5 +196,3 @@ void Mixer::inspect(DiagWriter &out) const
     }
     out.end_array();
 }
-
-} // namespace aereborn

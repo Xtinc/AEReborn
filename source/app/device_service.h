@@ -36,8 +36,6 @@ class DeviceService
     void ensure_monitor();
     void route_event(const RawDeviceEvent &event) noexcept;
     bool claimed_by_fixed(const std::string &name, bool capture) const;
-    void notify(NodeId node, const std::string &name, bool online, RetCode error) const noexcept;
-
     void schedule() noexcept;
     void service_devices() noexcept;
 

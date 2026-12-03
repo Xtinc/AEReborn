@@ -6,8 +6,7 @@
 #include <array>
 #include <utility>
 
-namespace aereborn
-{
+using namespace aereborn;
 
 static constexpr auto io_timeout = std::chrono::seconds(5);
 
@@ -107,5 +106,3 @@ RetCode DiagClient::dump(std::string &json, std::string &detail)
     json = std::move(body);
     return RetCode::OK;
 }
-
-} // namespace aereborn

@@ -3,8 +3,8 @@
 #include <algorithm>
 #include <cmath>
 
-namespace aereborn
-{
+using namespace aereborn;
+
 namespace
 {
 
@@ -136,5 +136,3 @@ float *ChannelMap::output_row(std::size_t to)
         throw Error(RetCode::EPARAM);
     return coefficients_.data() + to * input_channels_;
 }
-
-} // namespace aereborn

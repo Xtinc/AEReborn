@@ -4,7 +4,6 @@
 #include "error_handling.h"
 #include <chrono>
 #include <condition_variable>
-#include <cstdint>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -18,19 +17,16 @@
 namespace aereborn
 {
 
-/// @brief Single-threaded serialized command queue with steady-clock timers.
-/// @note All submitted commands, timers, and the optional stop hook execute sequentially
+/// @brief Serialized command queue with a single wake handler.
+/// @note All submitted commands, wake callbacks, and the optional stop hook execute sequentially
 ///       on one dedicated worker thread.
-/// @note Unrepresentable timer deadlines are clamped to Clock::time_point::max().
 /// @note Real-time Node::process() paths must not call sync() or post(); use pre-allocated
 ///       handoff primitives instead. ActiveBackend callbacks must not call sync().
 class CommandQueue
 {
   public:
     using Clock = std::chrono::steady_clock;
-    using Duration = std::chrono::milliseconds;
     using Task = std::function<void()>;
-    using TimerId = std::uint64_t;
     using WakeHandler = void (*)(void *);
 
     /// @brief Construct the queue and launch its worker thread.
@@ -44,14 +40,14 @@ class CommandQueue
     CommandQueue(const CommandQueue &) = delete;
     CommandQueue &operator=(const CommandQueue &) = delete;
 
-    /// @brief Stop accepting commands and selecting timers. Finish in-flight work, drain accepted
-    ///        immediate commands, drop pending timers, optionally run on_stop, and join.
-    /// @param on_stop Optional cleanup task run on the worker thread after draining queued
-    ///        commands and destroying dropped timers. The callback must not throw.
+    /// @brief Close submissions, finish in-flight work, drain accepted commands, discard pending
+    ///        wakes, optionally run on_stop, and join.
+    /// @param on_stop Optional cleanup task run on the worker thread after draining queued commands.
+    ///        The callback must not throw.
     /// @pre Must not be called from this queue's worker thread. Serialize calls to stop() and
     ///      destruction on the owning side.
     /// @note Idempotent after the worker has joined; subsequent calls ignore on_stop.
-    /// @note A timer becomes in flight when selected under the queue mutex. Its callback may
+    /// @note A wake becomes in flight when selected under the queue mutex. Its callback may
     ///       begin or finish after shutdown closes submissions.
     void stop(Task on_stop = {}) noexcept;
 
@@ -113,25 +109,6 @@ class CommandQueue
     /// @brief Set the handler's next one-shot deadline from the control thread. Max clears it.
     void wake_at(Clock::time_point deadline) noexcept;
 
-    /// @brief Schedule a one-shot delayed command on the worker thread.
-    /// @param delay Delay before execution (negative values are clamped to zero).
-    /// @param task Callable to execute; must not throw uncaught exceptions.
-    /// @return Nonzero timer ID on success, or 0 if task is empty or the queue is stopping.
-    TimerId post_after(Duration delay, Task task);
-
-    /// @brief Schedule a periodic command on the worker thread.
-    /// @param interval Positive interval between executions (rescheduled after each execution).
-    /// @param task Callable to execute (preserved across firings without copying); must not throw.
-    /// @return Nonzero timer ID on success, or 0 if interval <= 0, task is empty, or stopping.
-    TimerId post_every(Duration interval, Task task);
-
-    /// @brief Cancel a pending timer.
-    /// @param id Timer ID returned by post_after() or post_every() (0 or unknown ID is a no-op).
-    /// @note Safe to call from any thread, including inside the timer's own callback.
-    /// @note A callback already selected by the worker runs to completion. Cancellation prevents
-    ///       future firings. The caller releases any pending callback it removes outside the mutex.
-    void cancel(TimerId id) noexcept;
-
   private:
     template <class R, class = void> struct SyncResult
     {
@@ -176,26 +153,6 @@ class CommandQueue
         ~SyncTask() = default;
     };
 
-    struct Timer
-    {
-        TimerId id = 0;
-        Clock::time_point deadline;
-        Duration interval{0}; // 0 = one-shot
-        Task task;            // Empty while currently executing on the worker thread
-
-        void swap(Timer &other) noexcept
-        {
-            std::swap(id, other.id);
-            std::swap(deadline, other.deadline);
-            std::swap(interval, other.interval);
-            task.swap(other.task);
-        }
-    };
-
-    TimerId add_timer(Duration delay, Duration interval, Task task);
-    std::vector<Timer>::iterator find_timer(TimerId id) noexcept;
-    std::vector<Timer>::iterator earliest_timer() noexcept;
-    void erase_timer(std::vector<Timer>::iterator it) noexcept;
     void submit_sync(SyncTask &task);
     void run_batch(std::vector<Task> &batch, SyncTask *sync) noexcept;
     void run() noexcept;
@@ -206,13 +163,11 @@ class CommandQueue
     std::vector<Task> queue_;
     SyncTask *sync_head_ = nullptr;
     SyncTask *sync_tail_ = nullptr;
-    std::vector<Timer> timers_;
     WakeHandler wake_handler_ = nullptr;
     void *wake_context_ = nullptr;
     Clock::time_point wake_deadline_ = Clock::time_point::max();
     bool wake_pending_ = false;
     Task on_stop_;
-    TimerId next_timer_id_ = 1;
     bool stopping_ = false;
     std::thread worker_;
 };

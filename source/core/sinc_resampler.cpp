@@ -8,28 +8,10 @@
 #include <utility>
 #include <vector>
 
-namespace aereborn
-{
+using namespace aereborn;
+
 namespace
 {
-
-template <std::size_t Bytes> std::uint32_t read_le(const std::uint8_t *input) noexcept
-{
-    std::uint32_t raw = 0;
-    for (std::size_t i = 0; i < Bytes; ++i)
-    {
-        raw |= static_cast<std::uint32_t>(input[i]) << (8 * i);
-    }
-    return raw;
-}
-
-template <std::size_t Bytes> void write_le(std::uint32_t raw, std::uint8_t *output) noexcept
-{
-    for (std::size_t i = 0; i < Bytes; ++i)
-    {
-        output[i] = static_cast<std::uint8_t>(raw >> (8 * i));
-    }
-}
 
 template <unsigned int Bits> float decode_integer(std::uint32_t raw) noexcept
 {
@@ -67,7 +49,7 @@ void decode_f32le(const std::uint8_t *pcm, OFBlock output) noexcept
     {
         for (std::size_t ch = 0; ch < output.channels(); ++ch, pcm += sizeof(float))
         {
-            const auto raw = read_le<sizeof(float)>(pcm);
+            const auto raw = read_le<std::uint32_t>(pcm);
             std::memcpy(output.channel(ch) + frame, &raw, sizeof(raw));
         }
     }
@@ -88,7 +70,7 @@ void encode_f32le(IFBlock input, std::uint8_t *pcm) noexcept
         {
             std::uint32_t raw;
             std::memcpy(&raw, input.channel(ch) + frame, sizeof(raw));
-            write_le<sizeof(raw)>(raw, pcm);
+            write_le(pcm, raw);
         }
     }
 }
@@ -99,7 +81,7 @@ template <SampleFormat Format> void decode_pcm(const std::uint8_t *source, OFBlo
     constexpr auto bits = sample_bits(Format);
     for (std::size_t frame = 0; frame < output.frames(); ++frame)
         for (std::size_t ch = 0; ch < output.channels(); ++ch, source += width)
-            output.channel(ch)[frame] = decode_integer<bits>(read_le<width>(source));
+            output.channel(ch)[frame] = decode_integer<bits>(read_le<std::uint32_t, width>(source));
 }
 
 template <SampleFormat Format> void encode_pcm(IFBlock input, std::uint8_t *destination) noexcept
@@ -108,7 +90,7 @@ template <SampleFormat Format> void encode_pcm(IFBlock input, std::uint8_t *dest
     constexpr auto bits = sample_bits(Format);
     for (std::size_t frame = 0; frame < input.frames(); ++frame)
         for (std::size_t ch = 0; ch < input.channels(); ++ch, destination += width)
-            write_le<width>(encode_integer<bits>(input.channel(ch)[frame]), destination);
+            write_le<std::uint32_t, width>(destination, encode_integer<bits>(input.channel(ch)[frame]));
 }
 
 constexpr std::size_t order = 48;
@@ -305,14 +287,14 @@ std::size_t workspace_bound(BandWidth src_fs, BandWidth dst_fs, std::size_t fram
 }
 } // namespace
 
-void decode_pcm(IBBlock input, OFBlock output) noexcept
+void aereborn::decode_pcm(IBBlock input, OFBlock output) noexcept
 {
     const auto codec = codec_for(input.spec().format).first;
     assert(codec && input.spec().channels == output.channels() && input.frames() == output.frames());
     codec(input.byte_view().data(), output);
 }
 
-void encode_pcm(IFBlock input, OBBlock output) noexcept
+void aereborn::encode_pcm(IFBlock input, OBBlock output) noexcept
 {
     const auto codec = codec_for(output.spec().format).second;
     assert(codec && output.spec().channels == input.channels() && output.frames() == input.frames());
@@ -490,5 +472,3 @@ std::size_t SincResampler::max_input_frames(BandWidth src_fs, BandWidth dst_fs, 
 {
     return workspace_bound(src_fs, dst_fs, frames, offset, true);
 }
-
-} // namespace aereborn

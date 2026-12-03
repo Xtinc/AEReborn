@@ -16,7 +16,7 @@ class CommandQueue;
 
 struct NodeBinding
 {
-    /// @brief Enable caller-thread registration for a binding that serializes its own transfers and lifecycle.
+    /// @brief Enable caller-thread transfers when the binding serializes them with its lifecycle operations.
     explicit NodeBinding(bool caller_driven = false) noexcept : caller_driven_(caller_driven) {}
     virtual ~NodeBinding() = default;
     /// @brief Bind to the prepared graph endpoint on the control thread.
@@ -25,12 +25,12 @@ struct NodeBinding
     virtual void bind(Node &endpoint) = 0;
     /// @brief Borrow the current backend for immediate diagnostics on the control thread.
     /// @return The current backend, or nullptr when no backend is open.
-    virtual const Backend *backend() const noexcept = 0;
+    virtual const Backend *backend() const noexcept { return nullptr; }
     /// @brief Emit binding-specific control-plane diagnostics on the control thread.
     /// @note Balance all nested objects and arrays before returning.
     ///       Place binding fields under a dedicated sub-object to avoid colliding with Node::inspect().
     virtual void inspect(DiagWriter & /*out*/) const {}
-    /// @brief Report whether to expose this binding through the caller-thread registry.
+    /// @brief Report whether the binding belongs in the caller-thread transfer table.
     bool caller_driven() const noexcept { return caller_driven_; }
     virtual void start() = 0;
     /// @brief Publish a start once the entire graph operation has succeeded.
@@ -110,8 +110,16 @@ class GraphService
 
     void set_paused(NodeId node, bool paused);
 
-    /// @brief Retain a registered caller-thread binding across a transfer or concurrent removal.
-    std::shared_ptr<NodeBinding> find_transfer_binding(NodeId node) noexcept;
+    /// @brief Retain a typed binding across a caller-thread transfer or concurrent removal.
+    /// @pre T serializes transfers with its lifecycle operations.
+    template <class T> std::shared_ptr<T> find_transfer_binding(NodeId node) noexcept
+    {
+        const std::lock_guard<std::mutex> lock(transfers_mutex_);
+        const auto entry = transfers_.find(node);
+        if (entry == transfers_.end())
+            return {};
+        return std::dynamic_pointer_cast<T>(entry->second);
+    }
 
     std::string dump_json();
 

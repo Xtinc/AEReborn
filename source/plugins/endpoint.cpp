@@ -2,10 +2,11 @@
 
 #include "core/sinc_resampler.h"
 
-namespace aereborn
-{
+using namespace aereborn;
+
 namespace
 {
+
 PortSpec endpoint_spec(BandWidth rate, std::size_t channels, std::chrono::microseconds io_period)
 {
     const PortSpec spec(rate, channels, SampleFormat::F32P);
@@ -165,5 +166,3 @@ void Playback::inspect(DiagWriter &out) const
 {
     inspect_endpoint_queue(out, *this, "overflow", overflow_frames());
 }
-
-} // namespace aereborn

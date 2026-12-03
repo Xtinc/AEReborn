@@ -2,10 +2,11 @@
 #include "core/audio_primitives.h"
 #include <algorithm>
 #include <cmath>
-namespace aereborn
-{
+using namespace aereborn;
+
 namespace
 {
+
 void accumulate_ramp(float *dst, const float *src, std::size_t frames, float coefficient, float start, float target,
                      double scale) noexcept
 {
@@ -123,5 +124,3 @@ void Matrix::inspect(DiagWriter &out) const
 {
     out.field_double("gain", gain());
 }
-
-} // namespace aereborn

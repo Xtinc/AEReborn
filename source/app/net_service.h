@@ -11,6 +11,7 @@
 #include <limits>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace aereborn
 {
@@ -37,12 +38,11 @@ class NetService
   private:
     class TxBinding;
     class RxBinding;
-    template <class Binding, class Endpoint> class EndpointBinding;
+    template <class Endpoint> class EndpointBinding;
 
-    using TimePoint = std::chrono::steady_clock::time_point;
     static constexpr std::size_t token_count = std::numeric_limits<std::uint8_t>::max() + 1;
 
-    template <class Fn> void sync(Fn &&fn, bool reschedule = false);
+    template <class Fn> void sync(Fn &&fn);
     void start_receive();
     bool route_datagram(std::size_t size);
     void schedule();
@@ -55,9 +55,10 @@ class NetService
     asio::ip::udp::socket socket_{io_};
     asio::steady_timer timer_{io_};
     std::thread worker_;
-    std::array<TxBinding *, token_count> senders_{};
-    std::array<RxBinding *, token_count> receivers_{};
-    std::array<std::uint8_t, net::receive_datagram_size + 1> rx_buffer_;
+    std::vector<TxBinding *> senders_;
+    std::vector<RxBinding *> receivers_;
+    std::array<RxBinding *, token_count> receivers_by_token_{};
+    std::array<std::uint8_t, max_rx_bytes + 1> rx_buffer_;
     asio::ip::udp::endpoint peer_;
     TimePoint timer_at_ = TimePoint::max();
     std::uint64_t receive_errors_ = 0;

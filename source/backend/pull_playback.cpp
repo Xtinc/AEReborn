@@ -2,8 +2,7 @@
 
 #include <algorithm>
 
-namespace aereborn
-{
+using namespace aereborn;
 
 PullSink::PullSink(PortSpec output_spec) : output_spec_(output_spec)
 {
@@ -53,5 +52,3 @@ std::size_t PullSink::transfer_pcm(std::uint8_t *bytes, std::size_t total_frames
     }
     return produced;
 }
-
-} // namespace aereborn

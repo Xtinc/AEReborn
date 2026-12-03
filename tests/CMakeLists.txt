@@ -63,7 +63,7 @@ aereborn_test_group(core audio_engine_tests.cpp aereborn_test_plugins
     graph_constraints composite_node_id port_activity commit_failure_and_retry clock_boundary_barriers
     fractional_frames_and_ring_wrap)
 aereborn_test_group(core command_queue_tests.cpp aereborn_test_plugins
-    command_queue_sync_and_post command_queue_timers command_queue_stop_and_concurrency
+    command_queue_sync_and_post command_queue_wake_between_batches command_queue_stop_and_concurrency
     command_queue_engine_control scope_exit_move)
 aereborn_test_group(dsp plugin_tests.cpp aereborn::aereborn
     pcm_byte_values float_channel_bits matrix_and_mix_contracts matrix_and_mix_activity
@@ -114,7 +114,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Windows" OR
     set_tests_properties(io.usb_hotplug_hardware PROPERTIES LABELS "io;hardware" TIMEOUT 85 SKIP_RETURN_CODE 77)
 endif()
 aereborn_test_group(regression allocation_tests.cpp aereborn::aereborn
-    commit_allocation_rollback backend_allocation_rollback command_queue_timer_allocation_rollback
+    commit_allocation_rollback backend_allocation_rollback
     channel_map_allocation_failure passive_registry_allocation_rollback graph_service_binding_rollback
     graph_service_allocation_rollback graph_service_live_commit_failure
     command_queue_sync_without_heap audio_center_stop_without_heap audio_center_destroy_without_heap

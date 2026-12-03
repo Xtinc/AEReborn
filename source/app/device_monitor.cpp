@@ -6,10 +6,9 @@
 #include <memory>
 #include <utility>
 
-#if AEREBORN_OS_LINUX
+#if AEREBORN_OS_LINUX && defined(AEREBORN_HAS_UDEV)
 #include <unistd.h>
 #include <cerrno>
-#if defined(AEREBORN_HAS_UDEV)
 #include "backend/alsa_backend.h"
 #include <libudev.h>
 #include <poll.h>
@@ -19,7 +18,6 @@
 #include <cstring>
 #include <list>
 #include <map>
-#endif
 #elif AEREBORN_OS_WINDOWS
 #include "backend/wasapi_backend.h"
 #ifndef NOMINMAX
@@ -27,18 +25,16 @@
 #endif
 #include <windows.h>
 #include <initguid.h>
+#include "backend/win_com.h"
 #include <devicetopology.h>
-#include <mmdeviceapi.h>
 #include <functiondiscoverykeys_devpkey.h>
-#include <propidl.h>
 #include <propsys.h>
 #include <atomic>
 #include <cwchar>
 #include <future>
 #endif
 
-namespace aereborn
-{
+using namespace aereborn;
 
 bool DeviceMonitor::start(CommandQueue &commands, EventSink sink)
 {
@@ -70,8 +66,7 @@ DeviceMonitor::~DeviceMonitor()
         AUDIO_INFO_PRINT("device monitor stopped");
 }
 
-#if AEREBORN_OS_LINUX
-#if defined(AEREBORN_HAS_UDEV)
+#if AEREBORN_OS_LINUX && defined(AEREBORN_HAS_UDEV)
 namespace
 {
 
@@ -313,11 +308,6 @@ bool DeviceMonitor::subscribe(EventSink sink)
     });
     return true;
 }
-#else
-std::vector<std::string> DeviceMonitor::enumerate_usb(bool) { return {}; }
-bool DeviceMonitor::subscribe(EventSink) { return false; }
-#endif
-
 void DeviceMonitor::stop_subscription() noexcept
 {
     if (worker_.joinable())
@@ -336,35 +326,6 @@ void DeviceMonitor::stop_subscription() noexcept
 namespace
 {
 
-struct ComApartment
-{
-    explicit ComApartment(DWORD mode) noexcept : result(CoInitializeEx(nullptr, mode)) {}
-    ~ComApartment() { if (SUCCEEDED(result)) CoUninitialize(); }
-    const HRESULT result;
-};
-
-struct ReleaseInterface
-{
-    void operator()(IUnknown *value) const noexcept { value->Release(); }
-};
-
-template <class T> using Interface = std::unique_ptr<T, ReleaseInterface>;
-using ComString = std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)>;
-
-struct PropertyValue
-{
-    PROPVARIANT value{};
-    ~PropertyValue() { PropVariantClear(&value); }
-};
-
-Interface<IMMDeviceEnumerator> make_enumerator()
-{
-    IMMDeviceEnumerator *enumerator = nullptr;
-    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))))
-        return {};
-    return Interface<IMMDeviceEnumerator>(enumerator);
-}
-
 RawDeviceDirection direction_of(EDataFlow flow) noexcept
 {
     if (flow == eCapture)
@@ -380,25 +341,25 @@ bool is_usb_audio(IMMDeviceEnumerator &enumerator, IMMDevice &endpoint)
     if (FAILED(endpoint.Activate(__uuidof(IDeviceTopology), CLSCTX_ALL, nullptr,
                                  reinterpret_cast<void **>(&raw_topology))))
         return false;
-    const Interface<IDeviceTopology> topology(raw_topology);
+    const ComPtr<IDeviceTopology> topology(raw_topology);
     IConnector *raw_connector = nullptr;
     if (FAILED(topology->GetConnector(0, &raw_connector)))
         return false;
-    const Interface<IConnector> connector(raw_connector);
+    const ComPtr<IConnector> connector(raw_connector);
 
     LPWSTR raw_id = nullptr;
     if (FAILED(connector->GetDeviceIdConnectedTo(&raw_id)))
         return false;
-    const ComString adapter_id(raw_id, CoTaskMemFree);
+    const ComBuffer<wchar_t> adapter_id(raw_id);
     IMMDevice *raw_adapter = nullptr;
     if (!adapter_id || FAILED(enumerator.GetDevice(adapter_id.get(), &raw_adapter)))
         return false;
-    const Interface<IMMDevice> adapter(raw_adapter);
+    const ComPtr<IMMDevice> adapter(raw_adapter);
 
     IPropertyStore *store = nullptr;
     if (FAILED(adapter->OpenPropertyStore(STGM_READ, &store)))
         return false;
-    const Interface<IPropertyStore> properties(store);
+    const ComPtr<IPropertyStore> properties(store);
     PropertyValue instance;
     if (FAILED(properties->GetValue(PKEY_Device_InstanceId, &instance.value)) ||
         instance.value.vt != VT_LPWSTR || !instance.value.pwszVal)
@@ -415,7 +376,7 @@ std::string endpoint_id(IMMDevice &device)
     LPWSTR raw = nullptr;
     if (FAILED(device.GetId(&raw)))
         return {};
-    const ComString id(raw, CoTaskMemFree);
+    const ComBuffer<wchar_t> id(raw);
     return WasapiBackend::utf8_id(id.get());
 }
 
@@ -427,42 +388,38 @@ class NotificationClient final : public IMMNotificationClient
         RawDeviceAction action;
         RawDeviceDirection direction;
         std::wstring id;
-        Notification *next = nullptr;
     };
 
-    NotificationClient() : ready_(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {}
+    NotificationClient() noexcept
+        : queue_(CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1)),
+          ready_(CreateEventW(nullptr, FALSE, FALSE, nullptr))
+    {
+    }
 
     ~NotificationClient()
     {
-        discard(pending_.load(std::memory_order_acquire));
+        if (queue_)
+        {
+            while (take_pending())
+            {
+            }
+            CloseHandle(queue_);
+        }
         if (ready_)
             CloseHandle(ready_);
     }
 
+    bool valid() const noexcept { return queue_ && ready_; }
     HANDLE ready_event() const noexcept { return ready_; }
 
-    Notification *take_pending() noexcept
+    std::unique_ptr<Notification> take_pending() noexcept
     {
-        // Reverse the published list to process notifications in arrival order.
-        auto *pending = pending_.exchange(nullptr, std::memory_order_acquire);
-        Notification *ordered = nullptr;
-        while (pending)
-        {
-            auto *next = pending->next;
-            pending->next = ordered;
-            ordered = std::exchange(pending, next);
-        }
-        return ordered;
-    }
-
-    static void discard(Notification *pending) noexcept
-    {
-        while (pending)
-        {
-            auto *next = pending->next;
-            delete pending;
-            pending = next;
-        }
+        DWORD bytes;
+        ULONG_PTR payload;
+        OVERLAPPED *overlapped;
+        if (!GetQueuedCompletionStatus(queue_, &bytes, &payload, &overlapped, 0))
+            return {};
+        return std::unique_ptr<Notification>(reinterpret_cast<Notification *>(payload));
     }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) noexcept override
@@ -522,14 +479,15 @@ class NotificationClient final : public IMMNotificationClient
             return S_OK;
         try
         {
-            // COM callbacks publish IDs without waiting for the worker's device queries.
-            auto *notification = new Notification{action, direction, id};
-            auto *head = pending_.load(std::memory_order_relaxed);
-            do
+            // IMMNotificationClient callbacks must not wait on a synchronization object.
+            auto notification = std::make_unique<Notification>(Notification{action, direction, id});
+            const auto payload = reinterpret_cast<ULONG_PTR>(notification.release());
+            if (!PostQueuedCompletionStatus(queue_, 0, payload, nullptr))
             {
-                notification->next = head;
-            } while (!pending_.compare_exchange_weak(head, notification, std::memory_order_release,
-                                                      std::memory_order_relaxed));
+                const auto error = GetLastError();
+                notification.reset(reinterpret_cast<Notification *>(payload));
+                return HRESULT_FROM_WIN32(error);
+            }
             SetEvent(ready_);
         }
         catch (...)
@@ -539,8 +497,8 @@ class NotificationClient final : public IMMNotificationClient
         return S_OK;
     }
 
+    const HANDLE queue_;
     const HANDLE ready_;
-    std::atomic<Notification *> pending_{nullptr};
     std::atomic<ULONG> refs_{1};
 };
 
@@ -549,7 +507,7 @@ bool classify_added(IMMDeviceEnumerator &enumerator, const wchar_t *id, RawDevic
     IMMDevice *raw = nullptr;
     if (FAILED(enumerator.GetDevice(id, &raw)))
         return false;
-    const Interface<IMMDevice> device(raw);
+    const ComPtr<IMMDevice> device(raw);
     DWORD state = 0;
     if (FAILED(device->GetState(&state)) || state != DEVICE_STATE_ACTIVE)
         return false;
@@ -557,7 +515,7 @@ bool classify_added(IMMDeviceEnumerator &enumerator, const wchar_t *id, RawDevic
     IMMEndpoint *endpoint_ptr = nullptr;
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(&endpoint_ptr))))
         return false;
-    const Interface<IMMEndpoint> endpoint(endpoint_ptr);
+    const ComPtr<IMMEndpoint> endpoint(endpoint_ptr);
     EDataFlow direction;
     if (FAILED(endpoint->GetDataFlow(&direction)))
         return false;
@@ -574,16 +532,10 @@ void listen_for_endpoints(NotificationClient &client, IMMDeviceEnumerator &enume
     const HANDLE events[] = {stop, client.ready_event()};
     while (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1)
     {
-        auto *next = client.take_pending();
-        while (next)
+        while (const auto notification = client.take_pending())
         {
             if (WaitForSingleObject(stop, 0) == WAIT_OBJECT_0)
-            {
-                NotificationClient::discard(next);
                 return;
-            }
-            const std::unique_ptr<NotificationClient::Notification> notification(next);
-            next = notification->next;
             try
             {
                 const auto *id = notification->id.c_str();
@@ -613,7 +565,7 @@ std::vector<std::string> DeviceMonitor::enumerate_usb(bool capture)
     IMMDeviceCollection *raw = nullptr;
     if (!enumerator || FAILED(enumerator->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &raw)))
         return {};
-    const Interface<IMMDeviceCollection> devices(raw);
+    const ComPtr<IMMDeviceCollection> devices(raw);
     UINT count = 0;
     if (FAILED(devices->GetCount(&count)))
         return {};
@@ -624,7 +576,7 @@ std::vector<std::string> DeviceMonitor::enumerate_usb(bool capture)
         IMMDevice *raw_device = nullptr;
         if (FAILED(devices->Item(i, &raw_device)))
             continue;
-        const Interface<IMMDevice> device(raw_device);
+        const ComPtr<IMMDevice> device(raw_device);
         if (!is_usb_audio(*enumerator, *device))
             continue;
         auto id = endpoint_id(*device);
@@ -634,7 +586,7 @@ std::vector<std::string> DeviceMonitor::enumerate_usb(bool capture)
     IMMDevice *raw_default = nullptr;
     if (!ids.empty() && SUCCEEDED(enumerator->GetDefaultAudioEndpoint(flow, eConsole, &raw_default)))
     {
-        const Interface<IMMDevice> device(raw_default);
+        const ComPtr<IMMDevice> device(raw_default);
         const auto preferred = std::find(ids.begin(), ids.end(), endpoint_id(*device));
         if (preferred != ids.end())
             std::rotate(ids.begin(), preferred, preferred + 1);
@@ -655,8 +607,8 @@ void DeviceMonitor::stop_subscription() noexcept
 
 bool DeviceMonitor::subscribe(EventSink sink)
 {
-    Interface<NotificationClient> client(new NotificationClient);
-    if (!client->ready_event())
+    ComPtr<NotificationClient> client(new NotificationClient);
+    if (!client->valid())
         return false;
     std::promise<bool> ready;
     auto result = ready.get_future();
@@ -667,17 +619,14 @@ bool DeviceMonitor::subscribe(EventSink sink)
     worker_ = std::thread([client = std::move(client), sink = std::move(sink), ready = std::move(ready),
                            wake_event = wake_event_]() mutable {
         const ComApartment apartment(COINIT_MULTITHREADED);
-        const auto enumerator = SUCCEEDED(apartment.result) ? make_enumerator() : Interface<IMMDeviceEnumerator>{};
-        if (!enumerator || FAILED(enumerator->RegisterEndpointNotificationCallback(client.get())))
+        const auto enumerator = SUCCEEDED(apartment.result) ? make_enumerator() : ComPtr<IMMDeviceEnumerator>{};
+        const bool subscribed = enumerator && SUCCEEDED(enumerator->RegisterEndpointNotificationCallback(client.get()));
+        ready.set_value(subscribed);
+        if (subscribed)
         {
-            ready.set_value(false);
-            return;
+            listen_for_endpoints(*client, *enumerator, wake_event, sink);
+            enumerator->UnregisterEndpointNotificationCallback(client.get());
         }
-
-        // Keep the client alive until it is unregistered on this COM thread.
-        ready.set_value(true);
-        listen_for_endpoints(*client, *enumerator, wake_event, sink);
-        enumerator->UnregisterEndpointNotificationCallback(client.get());
     });
     if (result.get())
         return true;
@@ -694,5 +643,3 @@ bool DeviceMonitor::subscribe(EventSink) { return false; }
 void DeviceMonitor::stop_subscription() noexcept {}
 
 #endif
-
-} // namespace aereborn

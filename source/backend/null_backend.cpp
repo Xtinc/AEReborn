@@ -2,8 +2,7 @@
 
 #include <cstring>
 
-namespace aereborn
-{
+using namespace aereborn;
 
 NullBackend::NullBackend(SampleFormat format) : ActiveBackend(false), format_(format)
 {
@@ -32,5 +31,3 @@ RetCode NullBackend::on_write(IBBlock) noexcept
 {
     return {};
 }
-
-} // namespace aereborn

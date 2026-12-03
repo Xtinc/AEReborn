@@ -14,7 +14,7 @@ namespace aereborn
 class Player final : public NodeT<0, 2>
 {
   public:
-    static constexpr std::size_t default_voices = 6;
+    static constexpr std::size_t default_voices = 8;
     static constexpr std::size_t max_voices = 64;
 
     /// @brief Create a player with at least one voice and an I/O budget of at least one frame.

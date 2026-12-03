@@ -6,8 +6,7 @@
 #include <sstream>
 #include <utility>
 
-namespace aereborn
-{
+using namespace aereborn;
 
 static std::uint64_t parse_id(const std::string &text)
 {
@@ -24,7 +23,7 @@ static std::uint64_t parse_id(const std::string &text)
     return value;
 }
 
-std::uint16_t parse_port(const std::string &text)
+std::uint16_t aereborn::parse_port(const std::string &text)
 {
     const auto port = parse_id(text);
     return port <= std::numeric_limits<std::uint16_t>::max() ? static_cast<std::uint16_t>(port) : 0;
@@ -218,5 +217,3 @@ bool AeCtl::dispatch(const std::string &line)
         render(command, arg);
     return true;
 }
-
-} // namespace aereborn

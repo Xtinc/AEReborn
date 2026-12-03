@@ -6,14 +6,9 @@
 #include <limits>
 #include <utility>
 
-namespace aereborn
-{
-namespace
-{
+using namespace aereborn;
 
 constexpr auto segment_number_width = std::numeric_limits<std::uint32_t>::digits10 + 1;
-
-} // namespace
 
 WavCapture::WavCapture(std::string path, int repeat)
     : ActiveBackend(false), path_(std::move(path)), repeat_(repeat)
@@ -64,15 +59,8 @@ Result<std::size_t> WavCapture::on_read(OBBlock output) noexcept
     return read;
 }
 
-WavPlayback::WavPlayback(std::string path, SampleFormat format)
-    : WavPlayback(std::move(path), format, std::chrono::seconds::zero())
-{
-}
-
-WavPlayback::WavPlayback(std::string path, SampleFormat format, std::chrono::seconds segment_duration,
-                         WavFile::WriteMode write_mode)
-    : ActiveBackend(false), path_(std::move(path)), format_(format), segment_duration_(segment_duration),
-      write_mode_(write_mode)
+WavPlayback::WavPlayback(std::string path, SampleFormat format, std::chrono::seconds segment_duration)
+    : ActiveBackend(false), path_(std::move(path)), format_(format), segment_duration_(segment_duration)
 {
     if (segment_duration_.count() < 0)
         throw Error(RetCode::EPARAM);
@@ -145,7 +133,7 @@ void WavPlayback::on_stop() noexcept
 RetCode WavPlayback::open_file(PortSpec spec) noexcept
 {
     if (!segment_frames_)
-        return file_.open_write(path_, spec, write_mode_);
+        return file_.open_write(path_, spec, WavFile::WriteMode::Truncate);
     for (;;)
     {
         if (segment_index_ == std::numeric_limits<std::uint32_t>::max())
@@ -195,5 +183,3 @@ RetCode WavPlayback::on_write(IBBlock input) noexcept
     }
     return {};
 }
-
-} // namespace aereborn

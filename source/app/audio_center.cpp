@@ -9,8 +9,7 @@
 #include <functional>
 #include <utility>
 
-namespace aereborn
-{
+using namespace aereborn;
 
 AudioCenter::State::State(BlockPeriod period)
 {
@@ -120,5 +119,3 @@ std::string AudioCenter::dump_json() const
 {
     return state_->commands_.sync([&] { return state_->graph_->dump_json(); });
 }
-
-} // namespace aereborn

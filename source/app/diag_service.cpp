@@ -14,13 +14,10 @@
 #include <string>
 #include <utility>
 
-namespace aereborn
-{
-namespace
-{
+using namespace aereborn;
+
 constexpr std::size_t max_sessions = 8;
 constexpr auto io_timeout = std::chrono::seconds(5);
-} // namespace
 
 struct DiagService::Session : std::enable_shared_from_this<Session>
 {
@@ -216,5 +213,3 @@ void DiagService::close_connections() noexcept
         session->close();
     sessions_.clear();
 }
-
-} // namespace aereborn

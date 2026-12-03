@@ -2,10 +2,11 @@
 #include <cassert>
 #include <utility>
 
-namespace aereborn
-{
+using namespace aereborn;
+
 namespace
 {
+
 std::size_t checked_voices(PortSpec spec, std::size_t voices, std::chrono::microseconds io_period)
 {
     if (!spec.valid() || !voices)
@@ -19,6 +20,8 @@ std::size_t checked_voices(PortSpec spec, std::size_t voices, std::chrono::micro
 }
 
 } // namespace
+
+constexpr std::size_t Player::default_voices;
 
 Player::Player(BandWidth bandwidth, std::size_t channels, std::size_t voices, std::chrono::microseconds io_period)
     : NodeT({}, {PortSpec(bandwidth, channels, SampleFormat::F32P), PortSpec(bandwidth, channels, SampleFormat::F32P)}),
@@ -93,5 +96,3 @@ void Player::inspect(DiagWriter &out) const
     out.end_array();
     out.end_object();
 }
-
-} // namespace aereborn
