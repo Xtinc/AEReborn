@@ -17,6 +17,19 @@ constexpr auto rate = BandWidth::Full;
 constexpr auto period = BlockPeriod::INR_05MS;
 constexpr double two_pi = 6.28318530717958647692;
 
+inline auto constant_samples(float value)
+{
+    return [value](std::uint64_t, std::size_t) { return value; };
+}
+
+inline auto sine_samples(BandWidth bandwidth, double frequency, float amplitude)
+{
+    const auto step = two_pi * frequency / static_cast<std::uint32_t>(bandwidth);
+    return [step, amplitude](std::uint64_t frame, std::size_t) {
+        return amplitude * static_cast<float>(std::sin(step * frame));
+    };
+}
+
 class FloatSource : public NodeT<0, 1>
 {
   public:

@@ -10,7 +10,6 @@ add_library(aereborn STATIC
     plugins/mixer.cpp
     plugins/net_node.cpp
     plugins/player.cpp
-    plugins/tone.cpp
     backend/backend.cpp
     backend/null_backend.cpp
     backend/pull_playback.cpp

@@ -1,8 +1,7 @@
 #include "core/command_queue.h"
 #include "core/audio_engine.h"
 #include "plugins/matrix.h"
-#include "tests/support/test_harness.h"
-#include "tests/support/tone.h"
+#include "tests/support/audio_fixture.h"
 #include <atomic>
 #include <future>
 #include <memory>
@@ -246,10 +245,10 @@ void command_queue_engine_control()
     ConnId output{};
     CommandQueue queue;
     queue.sync([&] {
-        const auto tone = engine.emplace_node<Tone>(rate, 1);
+        const auto source = engine.emplace_node<FloatSource>(rate, 1, constant_samples(0.25f));
         matrix = engine.emplace_node<Matrix>(rate, 1);
         meter = engine.emplace_node<Meter>();
-        engine.connect(tone, matrix);
+        engine.connect(source, matrix);
         output = engine.connect(matrix, meter);
         engine.commit();
         engine.start();

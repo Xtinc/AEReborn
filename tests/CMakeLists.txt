@@ -36,7 +36,7 @@ else()
     target_compile_options(aereborn_public_audio_host PRIVATE -Wall -Wextra -Werror)
     target_compile_options(aereborn_public_audio_center PRIVATE -Wall -Wextra -Werror)
 endif()
-aereborn_test_group(public custom_node_tests.cpp aereborn::aereborn custom_node tone_meter)
+aereborn_test_group(public custom_node_tests.cpp aereborn::aereborn custom_node meter_levels)
 
 set(device_tests device_parameters)
 set(device_test_definitions)
@@ -55,18 +55,18 @@ aereborn_test_group(public wav_player_tests.cpp aereborn::aereborn
     player_validation_and_lifecycle player_instances player_formats_and_repeat player_priority_and_gain
     player_recycles_files)
 
-aereborn_test_group(bus wav_tests.cpp aereborn_test_plugins
+aereborn_test_group(bus wav_tests.cpp aereborn::aereborn
     four_channel_song_archive repeated_tracks_and_segments three_output_specs)
-aereborn_test_group(bus routing_tests.cpp aereborn_test_plugins
+aereborn_test_group(bus routing_tests.cpp aereborn::aereborn
     subgroup_and_monitor parallel_pcm_algorithm live_input_switch)
-aereborn_test_group(bus stream_tests.cpp aereborn_test_plugins
+aereborn_test_group(bus stream_tests.cpp aereborn::aereborn
     slow_callback_parallel_archive irregular_push_and_pull capture_gaps_keep_playback_timeline priority_mixer_silent_packets
     device_loss_and_rebind restart_shared_outputs)
 
-aereborn_test_group(core audio_engine_tests.cpp aereborn_test_plugins
+aereborn_test_group(core audio_engine_tests.cpp aereborn::aereborn
     graph_constraints composite_node_id port_activity commit_failure_and_retry clock_boundary_barriers
     fractional_frames_and_ring_wrap)
-aereborn_test_group(core command_queue_tests.cpp aereborn_test_plugins
+aereborn_test_group(core command_queue_tests.cpp aereborn::aereborn
     command_queue_sync_and_post command_queue_wake_between_batches command_queue_stop_and_concurrency
     command_queue_engine_control scope_exit_move)
 aereborn_test_group(dsp plugin_tests.cpp aereborn::aereborn

@@ -408,7 +408,7 @@ def views():
     assert b'file="' + long_file.encode() + b'"' in wav
 
     plugins = dict(snapshot(), nodes=[
-        node(12, "Tone", [], [spec], summary="440Hz gain=0.30", tone=dict(frequency=440.0, gain=0.300000012)),
+        node(12, "ExampleSource", [], [spec], summary="level=0.30", signal=dict(reference=1.0, level=0.300000012)),
         node(13, "Meter", [spec], [], summary="peak=-12.0dB rms=-15.1dB hold=-6.0dB",
              alerts=["clip=4", "nonfinite=1"], meter=dict(active=True, peak_dbfs=-12.0411998, rms_dbfs=-15.05,
                  hold_dbfs=-6.02, peak=0.25, rms=0.176776692, hold=0.5, clip_samples=4, nonfinite_samples=1)),
@@ -420,14 +420,14 @@ def views():
         node(17, "Meter", [spec], [], in_plan=False, paused=True, alerts=["", None, 5, "clip=2"]),
         node(18, "Matrix", [spec], [spec], in_plan=False, gain=0.300000012)],
         connections=[route(1, [12, 0], [13, 0])], plan_order=[12, 13])
-    status, nodes, tone, meter, custom, legacy_matrix, graph = render(plugins, "st", "ls", "n 12", "n 13", "n 14", "n 18", "g")
+    status, nodes, source, meter, custom, legacy_matrix, graph = render(plugins, "st", "ls", "n 12", "n 13", "n 14", "n 18", "g")
     assert b"[!] #13 Meter  clip=4  nonfinite=1" in status and b"[!] #14 ExampleEQ  first\\x0Aline  second" in status
-    assert b"440Hz gain=0.30" in nodes and b"peak=-12.0dB rms=-15.1dB hold=-6.0dB" in nodes
+    assert b"level=0.30" in nodes and b"peak=-12.0dB rms=-15.1dB hold=-6.0dB" in nodes
     assert re.search(rb"\[clip=4\]\s+\[nonfinite=1\]", nodes), nodes
     assert re.search(rb"\[first\\x0Aline\]\s+\[second\]", nodes), nodes
     assert re.search(rb"^17 +Meter +PAUSED +1->0 +44\.1k/2ch +\[clip=2\]$", nodes, re.M), nodes
     assert b'z_mode="on\\x1B"  b_count=3  a_missing=-' in nodes and b"extra=" not in nodes
-    assert b"440Hz gain=0.30" in tone.splitlines()[0] and b"\nTone\n  frequency=440  gain=0.3\n" in tone
+    assert b"level=0.30" in source.splitlines()[0] and b"\nSignal\n  reference=1  level=0.3\n" in source
     assert b"peak=-12.0dB" in meter.splitlines()[0] and b"\nMeter\n  active=true  peak_dbfs=-12.0412  rms_dbfs=-15.05" in meter
     assert b"rms=0.176777 " in meter
     assert b"gain=0.3" in legacy_matrix.splitlines()[0] and legacy_matrix.count(b"gain=") == 1, legacy_matrix
@@ -441,7 +441,7 @@ def views():
     assert left[:index_end].strip() == b"0" and right[:index_end].strip() == b"10", custom
     assert left[index_end - 1:index_end] == b"0" and right[index_end - 2:index_end] == b"10", custom
     assert left.endswith(b"12.25"), custom
-    assert custom.endswith(b"-\n") and all(b"\n\n" not in card for card in (tone, meter, custom))
+    assert custom.endswith(b"-\n") and all(b"\n\n" not in card for card in (source, meter, custom))
     for id, kind in ((15, b"Playback"), (16, b"Meter")):
         assert re.search(rb"#%d +%s +OFF-PLAN +\(pending commit\)" % (id, kind), graph), graph
     assert re.search(rb"#17 +Meter +PAUSED +\(unconnected\)", graph), graph

@@ -2,8 +2,9 @@
 #include "audio_plugins.h"
 #include "diag/diag_protocol.h"
 #include "plugins/convert.h"
+#include "tests/support/audio_fixture.h"
 #include "tests/support/diag_test_port.h"
-#include "tests/support/test_harness.h"
+#include "tests/support/test_center.h"
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <array>
@@ -235,20 +236,23 @@ void diag_meters()
         explicit PcmSink(PortSpec spec) : NodeT({spec}, {}) {}
         void process(const ProcessContext &) noexcept override {}
     };
-    const auto tone = create_tone(center, BandWidth::Full, 1, 440, 2);
+    const auto input = add_test_node<FloatSource>(center, BandWidth::Full, 1, constant_samples(2.0f));
+    const auto mono = ChannelMap::identity(1);
+    const auto source = create_matrix(center, BandWidth::Full, mono);
     const auto pull_sink = create_opull(center, s16);
     const auto business = create_meter(center, BandWidth::Full, 1);
     const auto player = create_player(center, BandWidth::Full, 1);
-    const auto idle = create_tone(center);
-    const auto paused = create_tone(center);
+    const auto idle = create_matrix(center, BandWidth::Full, mono);
+    const auto paused = create_matrix(center, BandWidth::Full, mono);
     const auto converter = CenterAccess::sync(center, [&] {
         auto &graph = CenterAccess::graph(center);
         const auto id = graph.add_node(std::make_unique<Convert>(f32, s16));
         graph.connect(id, graph.add_node(std::make_unique<PcmSink>(s16)));
         return id;
     });
-    center.connect(tone, pull_sink);
-    center.connect(tone, converter);
+    center.connect(input, source);
+    center.connect(source, pull_sink);
+    center.connect(source, converter);
     center.connect(player, business);
     center.set_paused(paused, true);
     center.start();
@@ -273,7 +277,7 @@ void diag_meters()
         check(reply.find("id=") == 0, "Attach should return a node ID");
         return NodeId::make(std::stoull(reply.substr(3)));
     };
-    const auto attach_command = "meter " + node_text(tone) + " 0";
+    const auto attach_command = "meter " + node_text(source) + " 0";
 
     NodeId meter;
     {
@@ -281,14 +285,14 @@ void diag_meters()
         execute(first, "meter " + node_text(idle) + " 0", "ESTATE");
         execute(first, "meter " + node_text(paused) + " 0", "ESTATE");
         execute(first, "meter " + node_text(converter) + " 0", "INVFMT");
-        execute(first, "meter " + node_text(tone) + " 1", "EPORT");
+        execute(first, "meter " + node_text(source) + " 1", "EPORT");
         execute(first, "meter 281474976710655 0", "ENODE");
         execute(first, "unmeter " + node_text(business), "EPARAM");
-        execute(first, "unmeter " + node_text(tone), "EPARAM");
-        execute(first, "meter-reset " + node_text(tone), "ETYPE");
+        execute(first, "unmeter " + node_text(source), "EPARAM");
+        execute(first, "meter-reset " + node_text(source), "ETYPE");
         execute(first, "meter-reset 281474976710655", "ENODE");
         check_plan(1, false);
-        meter = attach(first, tone);
+        meter = attach(first, source);
         check_plan(2, false);
     }
 
@@ -303,8 +307,8 @@ void diag_meters()
               snapshot.body.find("\"id\":" + node_text(meter) + ",\"type\":\"Meter\",\"in_plan\":true") != std::string::npos,
           "Snapshots expose the attached Meter in the plan");
 
-    set_gain(center, tone, 0);
-    wait_for([&] { return !meter_stats(center, meter).active; }, "Mute the Tone before inspecting reset values");
+    set_gain(center, source, 0);
+    wait_for([&] { return !meter_stats(center, meter).active; }, "Mute the Matrix before inspecting reset values");
     center.set_paused(pull_sink, true);
     execute(client, attach_command, "ESTATE");
     execute(client, "unmeter " + node_text(meter), "ESTATE");
@@ -321,7 +325,7 @@ void diag_meters()
     check_plan(4, false);
     check(CenterAccess::sync(center, [&] {
         auto &graph = CenterAccess::graph(center);
-        return graph.in_plan(tone) && graph.in_plan(pull_sink) && graph.in_plan(business);
+        return graph.in_plan(source) && graph.in_plan(pull_sink) && graph.in_plan(business);
     }), "Removing a diagnostic Meter leaves the original graph running");
 
     const auto vanished = attach(client, player[1]);

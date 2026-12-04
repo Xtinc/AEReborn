@@ -4,7 +4,6 @@
 #include "plugins/meter.h"
 #include "plugins/mixer.h"
 #include "plugins/player.h"
-#include "plugins/tone.h"
 #include <array>
 #include <atomic>
 #include <limits>
@@ -73,16 +72,16 @@ void stateful_nodes_rejoin()
     Engine engine(period);
     ClockedGraph clock(engine);
     const PortSpec mono(rate, 1, SampleFormat::F32P), low(BandWidth::Wide, 1, SampleFormat::F32P);
-    const auto tone = engine.emplace_node<aereborn::Tone>(rate, 1, 997.0f, 2.0f);
+    const auto source = engine.emplace_node<FloatSource>(rate, 1, constant_samples(2.0f));
     const auto meter = engine.emplace_node<Meter>(rate, 1);
     const auto matrix = engine.emplace_node<Matrix>(rate, 1);
     const auto convert = engine.emplace_node<Convert>(mono, low);
     const auto mixed = engine.emplace_node<PacketSink>(mono);
     const auto resampled = engine.emplace_node<PacketSink>(low);
-    connect(engine, tone, meter);
-    connect(engine, tone, matrix);
+    connect(engine, source, meter);
+    connect(engine, source, matrix);
     connect(engine, matrix, mixed);
-    connect(engine, tone, convert);
+    connect(engine, source, convert);
     connect(engine, convert, resampled);
     engine.commit();
     clock.start();
@@ -95,7 +94,7 @@ void stateful_nodes_rejoin()
     check(low_output->active && old_stats.clip_samples > 0 && old_stats.peak_hold > 1,
           "The first block primes the converter and Meter history");
 
-    for (const auto node : {tone, meter, matrix, convert})
+    for (const auto node : {source, meter, matrix, convert})
         engine.set_paused(node, true);
     engine.commit();
     check(probe->stats().clip_samples == old_stats.clip_samples,
@@ -108,9 +107,8 @@ void stateful_nodes_rejoin()
           "A returning converter does not emit historical FIR tail");
     clock.stop();
 
-    engine.node<aereborn::Tone>(tone)->set_gain(0.25f);
     engine.node<Matrix>(matrix)->set_gain(0.5f);
-    for (const auto node : {tone, meter, matrix})
+    for (const auto node : {source, meter, matrix})
         engine.set_paused(node, false);
     engine.commit();
     const auto cleared = probe->stats();
@@ -118,14 +116,8 @@ void stateful_nodes_rejoin()
           "A returning Meter is reset before it is published");
     clock.start();
     clock.advance();
-    const auto second_sample = 0.125f * std::sin(two_pi * 997.0 / 48000.0);
-    check(matrix_output->active && matrix_output->sample(0) == 0 &&
-              std::abs(matrix_output->sample(1) - second_sample) < 1e-6,
-          "Returning Tone and Matrix start from phase zero and the current gain without a ramp");
-    engine.node<aereborn::Tone>(tone)->set_gain(0);
-    clock.advance();
-    check(!matrix_output->active && matrix_output->sample(1) == 0 && !probe->stats().active,
-          "Muted Tone clears the reused output buffer and propagates inactivity");
+    check(matrix_output->active && matrix_output->sample(0) == 1.0f,
+          "A returning Matrix applies the current gain from the first frame");
 }
 
 void player_slots()

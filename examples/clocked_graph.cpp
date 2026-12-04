@@ -2,11 +2,29 @@
 #include "plugins/matrix.h"
 #include "plugins/meter.h"
 #include "plugins/mixer.h"
-#include "plugins/tone.h"
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <stdexcept>
 #include <thread>
+
+namespace
+{
+using namespace aereborn;
+
+class ConstantSource final : public NodeT<0, 1>
+{
+  public:
+    ConstantSource() : NodeT({}, {PortSpec(BandWidth::Full, 1, SampleFormat::F32P)}) {}
+
+    void process(const ProcessContext &context) noexcept override
+    {
+        const auto output = context.outputs[0].f32p_view();
+        if (output.frames())
+            std::fill_n(output.channel(0), output.frames(), 0.25f);
+    }
+};
+} // namespace
 
 int main()
 {
@@ -14,11 +32,11 @@ int main()
     try
     {
         Engine engine(BlockPeriod::INR_05MS);
-        const auto tone = engine.emplace_node<Tone>(BandWidth::Full, 1);
+        const auto source = engine.emplace_node<ConstantSource>();
         const auto mix = engine.emplace_node<Mixer>(BandWidth::Full, 1, 1);
         const auto matrix = engine.emplace_node<Matrix>(BandWidth::Full, 1);
         const auto sink = engine.emplace_node<Meter>(BandWidth::Full, 1);
-        engine.connect(tone, mix);
+        engine.connect(source, mix);
         engine.connect(mix, matrix);
         engine.connect(matrix, sink);
         auto *gain = engine.node<Matrix>(matrix);

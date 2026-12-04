@@ -205,7 +205,7 @@ void exercise_direction_isolation()
 
     std::cout << "Plug in the playback-only USB device." << std::endl;
     const auto speaker = log.expect(output, true, "The playback device did not come online");
-    std::cout << "Plug in the capture-only USB microphone. Check that the test tone continues." << std::endl;
+    std::cout << "Plug in the capture-only USB microphone. Check that the playback signal continues." << std::endl;
     const auto mic = log.expect(input, true, "The microphone did not come online");
     audio.set_paused(output, true);
     audio.commit();

@@ -6,7 +6,6 @@
 #include "backend/wav_backend.h"
 #include "plugins/mixer.h"
 #include "tests/support/test_backend.h"
-#include "tests/support/tone.h"
 
 namespace
 {
@@ -332,12 +331,12 @@ void restart_shared_outputs()
     Engine engine(period);
     ClockedGraph clock(engine);
     const auto input = engine.emplace_node<Capture>(rate, 1, 5ms);
-    const auto tone = engine.emplace_node<Tone>(rate, 1, 1000, 0.125f);
+    const auto reference = engine.emplace_node<FloatSource>(rate, 1, sine_samples(rate, 1000, 0.125f));
     const auto mix = engine.emplace_node<Mixer>(rate, 1, 2);
     const auto pull_node = engine.emplace_node<Playback>(rate, 1, 5ms);
     const auto null_node = engine.emplace_node<Playback>(rate, 1, 5ms);
     connect(engine, input, mix);
-    connect(engine, tone, mix, 1);
+    connect(engine, reference, mix, 1);
     connect(engine, mix, pull_node);
     connect(engine, mix, null_node);
     engine.commit();
@@ -366,7 +365,7 @@ void restart_shared_outputs()
         for (std::size_t frame = 0; frame < frames; ++frame)
         {
             const auto expected = level + 0.125 * std::sin(two_pi * 1000 * frame / 48000);
-            check(std::abs(output.sample(frame) - expected) < 1e-6, "The mix starts with new samples and zero tone phase");
+            check(std::abs(output.sample(frame) - expected) < 1e-6, "The mix follows the fresh samples and restarted clock");
         }
         wait_for([&] { return QueueState::queued(sink) == 0; }, "Null playback consumes the fresh block");
         check(sink.running() && sink.last_error() == RetCode::OK, "Null playback remains ready after consuming");

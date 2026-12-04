@@ -5,7 +5,6 @@
 #include "plugins/convert.h"
 #include "plugins/matrix.h"
 #include "plugins/mixer.h"
-#include "tests/support/tone.h"
 
 namespace
 {
@@ -229,7 +228,7 @@ void three_output_specs()
     const auto path = files.path();
     Engine engine(period);
     ClockedGraph clock(engine);
-    const auto a = engine.emplace_node<Tone>(rate, 2, 1000, 0.25f);
+    const auto a = engine.emplace_node<FloatSource>(rate, 2, sine_samples(rate, 1000, 0.25f));
     const auto b = engine.emplace_node<FloatSource>(rate, 2, [](std::uint64_t, std::size_t ch) {
         return ch == 0 ? 0.125f : -0.125f;
     });
@@ -272,9 +271,9 @@ void three_output_specs()
         check(pull.pull(block.output(0, block.frames)) == block.frames, "The 48 kHz output delivers each block");
         for (std::size_t frame = 0; frame < block.frames; ++frame)
         {
-            const auto tone = 0.25 * std::sin(two_pi * 1000 * (tick * 240 + frame) / 48000);
-            check(std::abs(block.sample(frame, 0) - (tone + 0.125)) < 1e-6 &&
-                      std::abs(block.sample(frame, 1) - (tone - 0.125)) < 1e-6,
+            const auto reference = 0.25 * std::sin(two_pi * 1000 * (tick * 240 + frame) / 48000);
+            check(std::abs(block.sample(frame, 0) - (reference + 0.125)) < 1e-6 &&
+                      std::abs(block.sample(frame, 1) - (reference - 0.125)) < 1e-6,
                   "The native-rate output retains its stereo mix");
         }
     }
@@ -288,16 +287,16 @@ void three_output_specs()
     };
     for (std::size_t frame = 96; frame < recorded.frames; ++frame)
     {
-        const auto tone = 0.25 * std::sin(two_pi * 1000 * (frame / 44100.0 - 0.001));
-        check(std::abs(s16(recorded, 2 * frame) - (tone + 0.125)) < 0.002 &&
-                  std::abs(s16(recorded, 2 * frame + 1) - (tone - 0.125)) < 0.002,
+        const auto reference = 0.25 * std::sin(two_pi * 1000 * (frame / 44100.0 - 0.001));
+        check(std::abs(s16(recorded, 2 * frame) - (reference + 0.125)) < 0.002 &&
+                  std::abs(s16(recorded, 2 * frame + 1) - (reference - 0.125)) < 0.002,
               "The resampled file contains the correct stereo channels");
     }
     check(callback_fits && callback_frames == ticks * 80 + 32, "The 16 kHz callback drains its FIR tail");
     for (std::size_t frame = 40; frame < ticks * 80; ++frame)
     {
-        const auto tone = 0.25 * std::sin(two_pi * 1000 * (frame / 16000.0 - 0.001));
-        check(std::abs(s16(callback_pcm, frame) - (tone + 0.0625)) < 0.002,
+        const auto reference = 0.25 * std::sin(two_pi * 1000 * (frame / 16000.0 - 0.001));
+        check(std::abs(s16(callback_pcm, frame) - (reference + 0.0625)) < 0.002,
               "The 16 kHz callback contains the weighted mono mix");
     }
 }

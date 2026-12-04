@@ -3,7 +3,6 @@
 #include "plugins/convert.h"
 #include "plugins/matrix.h"
 #include "plugins/mixer.h"
-#include "tests/support/tone.h"
 
 namespace
 {
@@ -24,7 +23,7 @@ void subgroup_and_monitor()
         engine.emplace_node<Matrix>(sample_rate, 4, 2, std::initializer_list<float>{1, 0, 0, 0, 0, 1, 0, 0});
     const auto pair_b =
         engine.emplace_node<Matrix>(sample_rate, 4, 2, std::initializer_list<float>{0, 0, 1, 0, 0, 0, 0, 1});
-    const auto tone = engine.emplace_node<Tone>(sample_rate, 2, 997, 0.125f);
+    const auto reference = engine.emplace_node<FloatSource>(sample_rate, 2, sine_samples(sample_rate, 997, 0.125f));
     const auto subgroup = engine.emplace_node<Mixer>(sample_rate, 2, 2);
     const auto fader = engine.emplace_node<Matrix>(sample_rate, 2, 0.5f);
     const auto master = engine.emplace_node<Mixer>(sample_rate, 2, 2);
@@ -34,7 +33,7 @@ void subgroup_and_monitor()
     connect(engine, input, pair_a);
     connect(engine, input, pair_b);
     connect(engine, pair_a, subgroup);
-    connect(engine, tone, subgroup, 1);
+    connect(engine, reference, subgroup, 1);
     connect(engine, subgroup, pre);
     connect(engine, subgroup, fader);
     connect(engine, fader, post);
@@ -101,7 +100,7 @@ void parallel_pcm_algorithm()
     const PortSpec pcm(BandWidth::Wide, 1, SampleFormat::S16LE);
     Engine engine(period);
     ClockedGraph clock(engine);
-    const auto input = engine.emplace_node<Tone>(rate, 1, 875, 0.25f);
+    const auto input = engine.emplace_node<FloatSource>(rate, 1, sine_samples(rate, 875, 0.25f));
     const auto down = engine.emplace_node<Convert>(dry_spec, pcm);
     const auto algorithm = engine.emplace_node<HalfPcm>(pcm);
     const auto up = engine.emplace_node<Convert>(pcm, dry_spec);
@@ -145,7 +144,7 @@ void live_input_switch()
     ClockedGraph clock(engine);
     auto input = engine.emplace_node<Capture>(rate, 1, 5ms);
     auto mapping = engine.emplace_node<Matrix>(rate, 1, 2, std::initializer_list<float>{1, 1});
-    const auto healthy = engine.emplace_node<Tone>(rate, 2, 997, 0.125f);
+    const auto healthy = engine.emplace_node<FloatSource>(rate, 2, sine_samples(rate, 997, 0.125f));
     const auto fader = engine.emplace_node<Matrix>(rate, 2, 0.5f);
     const auto mixer = engine.emplace_node<Mixer>(rate, 2, 2);
     const auto tap = engine.emplace_node<PacketSink>(stereo);

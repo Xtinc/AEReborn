@@ -1,5 +1,4 @@
 #include "tests/support/audio_fixture.h"
-#include "tests/support/tone.h"
 #include "core/frame_ring.h"
 #include "plugins/matrix.h"
 #include "plugins/mixer.h"
@@ -30,13 +29,13 @@ void graph_constraints()
     const auto gate = draft.draft_nodes().front();
     expect_error(RetCode::EPARAM, [] { Engine invalid(static_cast<BlockPeriod>(0)); });
     expect_error(RetCode::ESTATE, [&] { engine.start(); });
-    const auto source = engine.emplace_node<Tone>(rate, 1, 997, 0.25f);
+    const auto source = engine.emplace_node<FloatSource>(rate, 1, constant_samples(0.25f));
     const auto first = engine.emplace_node<Mixer>(rate, 1, 2);
     const auto second = engine.emplace_node<Matrix>(rate, 1);
     const auto stereo = engine.emplace_node<Matrix>(rate, 2);
-    const auto foreign = other.emplace_node<Tone>(rate, 1, 997, 0.25f);
+    const auto foreign = other.emplace_node<FloatSource>(rate, 1, constant_samples(0.25f));
     const auto sink = engine.emplace_node<PacketSink>(mono);
-    const auto tone_name = "Tone#" + std::to_string(source.node());
+    const auto source_name = "Node#" + std::to_string(source.node());
     const auto mixer_name = "Mixer#" + std::to_string(first.node());
     const auto matrix_name = "Matrix#" + std::to_string(second.node());
     const auto stereo_name = "Matrix#" + std::to_string(stereo.node());
@@ -54,16 +53,16 @@ void graph_constraints()
     connect(engine, first, second);
     connect(engine, second, sink);
     expect_error(RetCode::DUPLICATE, [&] { connect(engine, source, first); },
-                 {tone_name + "[0] -> " + mixer_name + "[0]: already connected"});
+                 {source_name + "[0] -> " + mixer_name + "[0]: already connected"});
     expect_error(RetCode::INPUTBUSY, [&] { connect(engine, second, first); },
-                 {matrix_name + "[0] -> " + mixer_name + "[0]", "input already connected to " + tone_name + "[0]"});
+                 {matrix_name + "[0] -> " + mixer_name + "[0]", "input already connected to " + source_name + "[0]"});
     expect_error(RetCode::EPORT, [&] { connect(engine, source, first, 2); },
                  {mixer_name + " input port 2 out of range (count=2)"});
     expect_error(RetCode::INVFMT, [&] { connect(engine, source, stereo); },
-                 {tone_name + "[0](48000Hz/1ch/F32P) -> " + stereo_name + "[0](48000Hz/2ch/F32P)"});
+                 {source_name + "[0](48000Hz/1ch/F32P) -> " + stereo_name + "[0](48000Hz/2ch/F32P)"});
     expect_error(RetCode::ENODE, [&] { connect(engine, foreign, first, 1); });
     expect_error(RetCode::ETYPE, [&] { engine.node<Mixer>(source); },
-                 {"node #" + std::to_string(source.node()) + " (Tone): unexpected node type"});
+                 {"node #" + std::to_string(source.node()) + " (Node): unexpected node type"});
     expect_error(RetCode::INVFMT, [&] { engine.replace_node(first, std::make_unique<Mixer>(rate, 1, 3)); },
                  {"replace " + mixer_name + ": input port count mismatch (2 vs 3)"});
     expect_error(RetCode::INVFMT, [&] {
@@ -124,7 +123,7 @@ class SplitSignal final : public NodeT<2, 2>
 void composite_node_id()
 {
     Engine engine(period);
-    const auto source = engine.emplace_node<Tone>(rate, 1, 997, 0.25f);
+    const auto source = engine.emplace_node<FloatSource>(rate, 1, constant_samples(0.25f));
     const auto split = engine.emplace_node<SplitSignal>();
     const auto mix = engine.emplace_node<Mixer>(rate, 1, 2);
     const auto sink = engine.emplace_node<PacketSink>(mono);
@@ -163,8 +162,8 @@ void port_activity()
 {
     Engine engine(period);
     ClockedGraph clock(engine);
-    const auto tone = engine.emplace_node<Tone>(rate, 1, 1000, 0.125f);
-    const auto silence = engine.emplace_node<FloatSource>(rate, 1, [](std::uint64_t, std::size_t) { return 0.0f; });
+    const auto input = engine.emplace_node<FloatSource>(rate, 1, constant_samples(0.125f));
+    const auto silence = engine.emplace_node<FloatSource>(rate, 1, constant_samples(0.0f));
     const auto split = engine.emplace_node<SplitSignal>();
     const auto mixer = engine.emplace_node<Mixer>(rate, 1, 1);
     const auto mixed = engine.emplace_node<PacketSink>(mono);
@@ -172,7 +171,7 @@ void port_activity()
     const auto copied = engine.emplace_node<PacketSink>(mono);
     const auto fanout = engine.emplace_node<PacketSink>(mono);
     const auto source = engine.emplace_node<PacketSink>(mono);
-    connect(engine, tone, source);
+    connect(engine, input, source);
     connect(engine, split, mixer);
     connect(engine, mixer, mixed);
     connect(engine, split, direct);
@@ -204,7 +203,7 @@ void port_activity()
     clock.start();
     clock.advance();
     check_gap();
-    connect(engine, tone, split, 1);
+    connect(engine, input, split, 1);
     clock.commit();
     clock.advance();
     check_signal();
@@ -216,7 +215,7 @@ void port_activity()
     copy_enabled.store(true, std::memory_order_relaxed);
     clock.advance();
     check_signal();
-    engine.set_paused(tone, true);
+    engine.set_paused(input, true);
     clock.commit();
     clock.advance();
     check_gap();
@@ -226,7 +225,7 @@ void port_activity()
     clock.advance();
     check(copied_result->active && fanout_result->active && copied_result->sample(1) == 0.0f,
           "An active first input propagates even when its samples are all zero");
-    engine.set_paused(tone, false);
+    engine.set_paused(input, false);
     clock.commit();
     clock.advance();
     check_signal();
