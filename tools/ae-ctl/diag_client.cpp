@@ -52,17 +52,33 @@ void DiagClient::disconnect() noexcept
 
 RetCode DiagClient::dump(std::string &json, std::string &detail)
 {
+    return exchange(DiagOpcode::REQ_DUMP, {}, json, detail);
+}
+
+RetCode DiagClient::exec(const std::string &command, std::string &reply, std::string &detail)
+{
+    return exchange(DiagOpcode::REQ_EXEC, command, reply, detail);
+}
+
+RetCode DiagClient::exchange(DiagOpcode opcode, const std::string &request, std::string &reply, std::string &detail)
+{
     if (port_ == 0)
     {
         detail = "not connected. Run connect <port> first.";
         return RetCode::ESTATE;
     }
+    if (request.size() > diag_max_request_bytes)
+    {
+        detail = "diagnostics request exceeds 4096 bytes";
+        return RetCode::TOOLARGE;
+    }
 
     const auto deadline = std::chrono::steady_clock::now() + io_timeout;
     std::array<std::uint8_t, diag_header_size> bytes;
-    encode_diag_header(bytes.data(), DiagOpcode::REQ_DUMP, 0);
+    encode_diag_header(bytes.data(), opcode, static_cast<std::uint32_t>(request.size()));
+    const std::array<asio::const_buffer, 2> buffers{{asio::buffer(bytes), asio::buffer(request)}};
     const auto sent = transfer(deadline, [&](auto complete) {
-        asio::async_write(socket_, asio::buffer(bytes), complete);
+        asio::async_write(socket_, buffers, complete);
     }, detail);
     if (!sent)
         return sent;
@@ -103,6 +119,6 @@ RetCode DiagClient::dump(std::string &json, std::string &detail)
         detail = std::move(body);
         return RetCode::FAILED;
     }
-    json = std::move(body);
+    reply = std::move(body);
     return RetCode::OK;
 }

@@ -70,6 +70,18 @@ PortSpec GraphService::output_spec(NodeId port)
     return engine_.output_spec(port);
 }
 
+bool GraphService::dirty() const
+{
+    assert_on_thread();
+    return engine_.dirty();
+}
+
+bool GraphService::in_plan(NodeId node) const
+{
+    assert_on_thread();
+    return contains_node(engine_.plan_nodes(), node.base());
+}
+
 void GraphService::connect(NodeId from, NodeId to)
 {
     assert(commands_.on_thread());

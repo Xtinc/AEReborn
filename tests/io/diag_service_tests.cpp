@@ -1,6 +1,7 @@
 #include "app/center_access.h"
 #include "audio_plugins.h"
 #include "diag/diag_protocol.h"
+#include "plugins/convert.h"
 #include "tests/support/diag_test_port.h"
 #include "tests/support/test_harness.h"
 #include <asio/io_context.hpp>
@@ -210,11 +211,143 @@ void diag_request_errors()
         check_snapshot(client, *server.center);
     };
     expect(DiagOpcode::REQ_DUMP, "x", "EPARAM REQ_DUMP expects empty payload");
-    expect(DiagOpcode::REQ_EXEC, "stop", "ESTATE control commands not enabled");
+    expect(DiagOpcode::REQ_EXEC, "stop", "EPARAM unknown control command");
     expect(DiagOpcode::REQ_EXEC, std::string(diag_max_request_bytes, 'x'),
-           "ESTATE control commands not enabled");
+           "EPARAM unknown control command");
+    expect(DiagOpcode::REQ_EXEC, "meter 1", "EPARAM invalid control command arguments");
+    expect(DiagOpcode::REQ_EXEC, "meter 1 0 extra", "EPARAM invalid control command arguments");
+    expect(DiagOpcode::REQ_EXEC, "meter 281474976710656 0", "EPARAM invalid node ID");
+    expect(DiagOpcode::REQ_EXEC, "meter 1 -1", "EPARAM invalid output port");
+    expect(DiagOpcode::REQ_EXEC, "unmeter all 0", "EPARAM invalid control command arguments");
     expect(static_cast<DiagOpcode>(0x7F), "unknown", "EPARAM unknown opcode");
     expect(DiagOpcode::RESP_OK, {}, "EPARAM unknown opcode");
+}
+
+void diag_meters()
+{
+    TestCenter server;
+    auto &center = *server.center;
+    const PortSpec f32{BandWidth::Full, 1, SampleFormat::F32P};
+    const PortSpec s16{BandWidth::Full, 1, SampleFormat::S16LE};
+    class PcmSink final : public NodeT<1, 0>
+    {
+      public:
+        explicit PcmSink(PortSpec spec) : NodeT({spec}, {}) {}
+        void process(const ProcessContext &) noexcept override {}
+    };
+    const auto tone = create_tone(center, BandWidth::Full, 1, 440, 2);
+    const auto pull_sink = create_opull(center, s16);
+    const auto business = create_meter(center, BandWidth::Full, 1);
+    const auto player = create_player(center, BandWidth::Full, 1);
+    const auto idle = create_tone(center);
+    const auto paused = create_tone(center);
+    const auto converter = CenterAccess::sync(center, [&] {
+        auto &graph = CenterAccess::graph(center);
+        const auto id = graph.add_node(std::make_unique<Convert>(f32, s16));
+        graph.connect(id, graph.add_node(std::make_unique<PcmSink>(s16)));
+        return id;
+    });
+    center.connect(tone, pull_sink);
+    center.connect(tone, converter);
+    center.connect(player, business);
+    center.set_paused(paused, true);
+    center.start();
+
+    const auto node_text = [](NodeId id) { return std::to_string(id.node()); };
+    const auto check_plan = [&](int generation, bool dirty) {
+        const auto snapshot = center.dump_json();
+        check(snapshot.find("\"plan\":" + std::to_string(generation) + ',') != std::string::npos &&
+                  snapshot.find(dirty ? "\"dirty\":true" : "\"dirty\":false") != std::string::npos,
+              "The requested operation must leave the expected plan and draft state");
+    };
+    const auto execute = [](Client &client, const std::string &command, const char *error = nullptr) {
+        client.request(DiagOpcode::REQ_EXEC, command);
+        const auto result = client.response();
+        check(result.opcode == (error ? DiagOpcode::RESP_ERR : DiagOpcode::RESP_OK) &&
+                  (!error || result.body.find(std::string(error) + ' ') == 0),
+              (command + ": unexpected reply " + result.body).c_str());
+        return result.body;
+    };
+    const auto attach = [&](Client &client, NodeId source) {
+        const auto reply = execute(client, "meter " + node_text(source) + ' ' + std::to_string(source.port()));
+        check(reply.find("id=") == 0, "Attach should return a node ID");
+        return NodeId::make(std::stoull(reply.substr(3)));
+    };
+    const auto attach_command = "meter " + node_text(tone) + " 0";
+
+    NodeId meter;
+    {
+        Client first(server.port);
+        execute(first, "meter " + node_text(idle) + " 0", "ESTATE");
+        execute(first, "meter " + node_text(paused) + " 0", "ESTATE");
+        execute(first, "meter " + node_text(converter) + " 0", "INVFMT");
+        execute(first, "meter " + node_text(tone) + " 1", "EPORT");
+        execute(first, "meter 281474976710655 0", "ENODE");
+        execute(first, "unmeter " + node_text(business), "EPARAM");
+        execute(first, "unmeter " + node_text(tone), "EPARAM");
+        execute(first, "meter-reset " + node_text(tone), "ETYPE");
+        execute(first, "meter-reset 281474976710655", "ENODE");
+        check_plan(1, false);
+        meter = attach(first, tone);
+        check_plan(2, false);
+    }
+
+    Client client(server.port);
+    wait_for([&] {
+        const auto stats = meter_stats(center, meter);
+        return stats.active && stats.peak > 1 && stats.rms > 0 && stats.clip_samples > 0;
+    }, "A diagnostic Meter keeps observing after the attaching client disconnects");
+    client.request();
+    const auto snapshot = client.response();
+    check(snapshot.opcode == DiagOpcode::RESP_OK &&
+              snapshot.body.find("\"id\":" + node_text(meter) + ",\"type\":\"Meter\",\"in_plan\":true") != std::string::npos,
+          "Snapshots expose the attached Meter in the plan");
+
+    set_gain(center, tone, 0);
+    wait_for([&] { return !meter_stats(center, meter).active; }, "Mute the Tone before inspecting reset values");
+    center.set_paused(pull_sink, true);
+    execute(client, attach_command, "ESTATE");
+    execute(client, "unmeter " + node_text(meter), "ESTATE");
+    execute(client, "unmeter all", "ESTATE");
+    check(execute(client, "meter-reset " + node_text(meter)) == "ok", "Reset is allowed with an uncommitted draft");
+    const auto reset = meter_stats(center, meter);
+    check(reset.peak_hold == 0 && reset.clip_samples == 0 && reset.nonfinite_samples == 0,
+          "Reset clears hold and anomaly counts");
+    check_plan(2, true);
+    center.set_paused(pull_sink, false);
+    center.commit();
+    check(execute(client, "unmeter " + node_text(meter)) == "removed=1", "A diagnostic Meter can be removed");
+    expect_error(RetCode::ENODE, [&] { meter_stats(center, meter); });
+    check_plan(4, false);
+    check(CenterAccess::sync(center, [&] {
+        auto &graph = CenterAccess::graph(center);
+        return graph.in_plan(tone) && graph.in_plan(pull_sink) && graph.in_plan(business);
+    }), "Removing a diagnostic Meter leaves the original graph running");
+
+    const auto vanished = attach(client, player[1]);
+    const auto other_vanished = attach(client, player[1]);
+    center.remove(vanished);
+    center.remove(other_vanished);
+    center.commit();
+    check(execute(client, "unmeter " + node_text(vanished)) == "removed=0",
+          "An already removed diagnostic Meter can be forgotten");
+    check(execute(client, "unmeter " + node_text(other_vanished)) == "removed=0",
+          "Each stale probe can be acknowledged by its own removal request");
+    check_plan(7, false);
+
+    const auto first_at_capacity = attach(client, player[1]);
+    for (int i = 1; i < 16; ++i)
+        attach(client, player[1]);
+    execute(client, attach_command, "TOOLARGE");
+    check_plan(23, false);
+    center.remove(first_at_capacity);
+    center.commit();
+    attach(client, player[1]);
+    check_plan(25, false);
+    check(execute(client, "unmeter all") == "removed=16", "Remove all probes in one commit");
+    check(execute(client, "unmeter all") == "removed=0", "Removing an empty set does not commit again");
+    check_plan(26, false);
+    meter_stats(center, business);
 }
 
 void diag_invalid_frames()
@@ -472,6 +605,7 @@ int main(int argc, char **argv)
     return run_tests(argc, argv, {{"diag_protocol", diag_protocol},
                                 {"diag_snapshots", diag_snapshots},
                                 {"diag_request_errors", diag_request_errors},
+                                {"diag_meters", diag_meters},
                                 {"diag_invalid_frames", diag_invalid_frames},
                                 {"diag_frame_timeouts", diag_frame_timeouts},
                                 {"diag_session_limit", diag_session_limit},

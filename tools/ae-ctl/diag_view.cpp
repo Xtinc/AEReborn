@@ -638,12 +638,14 @@ struct Table
 
 } // namespace
 
-enum class NodeView { Generic, Endpoint, Mixer, Player, NetTx, NetRx };
+enum class NodeView { Generic, Endpoint, Matrix, Mixer, Player, NetTx, NetRx };
 
 static NodeView node_view(const Json &type)
 {
     if (type == "Capture" || type == "Playback")
         return NodeView::Endpoint;
+    if (type == "Matrix")
+        return NodeView::Matrix;
     if (type == "Mixer")
         return NodeView::Mixer;
     if (type == "Player")
@@ -669,6 +671,13 @@ static std::string diagnostic_value(const Json &value)
         return "-";
     if (value.is_string())
         return quote_terminal(terminal_text(value.get_ref<const std::string &>()));
+    if (value.is_number_float())
+    {
+        std::ostringstream out;
+        out.imbue(std::locale::classic());
+        out << std::defaultfloat << std::setprecision(6) << value.get<double>();
+        return out.str();
+    }
     return terminal_text(value.dump(-1, ' ', true));
 }
 
@@ -688,9 +697,24 @@ static std::string diagnostic_fields(const Json &object, bool top_level, std::si
 static std::string node_metadata_summary(const Json &node, NodeView view)
 {
     auto summary = text(node, "summary", "");
-    if (summary.empty() && view == NodeView::Generic)
+    if (summary.empty() && (view == NodeView::Generic || view == NodeView::Matrix))
         summary = diagnostic_fields(node, true, 3);
     return summary;
+}
+
+static std::string format_node_alerts(const Json &node, bool bracketed)
+{
+    std::string result;
+    for (const auto &alert : array_field(node, "alerts"))
+    {
+        const auto *message = alert.get_ptr<const Json::string_t *>();
+        if (message && !message->empty())
+        {
+            const auto escaped = terminal_text(*message);
+            append(result, bracketed ? '[' + escaped + ']' : escaped, bracketed ? " " : "  ");
+        }
+    }
+    return result;
 }
 
 static std::string diagnostic_heading(std::string key, bool uppercase = false)
@@ -1181,10 +1205,7 @@ void DiagView::render_status(std::ostream &out) const
         paused_nodes += flag(value, "paused");
         const auto id = std::to_string(entry.first);
         const auto label = text(value, "type");
-        std::string node_alerts;
-        for (const auto &alert : array_field(value, "alerts"))
-            if (alert.is_string())
-                append(node_alerts, terminal_text(alert.get_ref<const std::string &>()), "  ");
+        const auto node_alerts = format_node_alerts(value, false);
         if (!node_alerts.empty())
             alerts.push_back('#' + id + ' ' + label + "  " + node_alerts);
         if (net.add(entry.first, value))
@@ -1288,10 +1309,13 @@ static std::string node_summary(const Json &value, const Json &driver, std::size
 {
     const auto view = node_view(field(value, "type"));
     auto summary = node_metadata_summary(value, view);
+    if (view == NodeView::Generic || view == NodeView::Matrix)
+    {
+        append(summary, format_node_alerts(value, true), "  ");
+        return summary.empty() ? "-" : summary;
+    }
     if (!summary.empty())
         return summary;
-    if (view == NodeView::Generic)
-        return "-";
     if (view == NodeView::Mixer)
         return mixer_summary(value, connected_inputs);
     if (view == NodeView::Player)
@@ -1665,6 +1689,7 @@ static void render_node_runtime(std::ostream &out, const Json &value, NodeView v
     case NodeView::Generic:
         render_generic_node(out, value);
         break;
+    case NodeView::Matrix:
     case NodeView::Mixer:
         break;
     }
@@ -1831,14 +1856,17 @@ void DiagView::render_graph(std::ostream &out) const
         if (flag(value, "in_plan"))
             continue;
         const auto &links = routes(id);
+        const bool has_links = !links.inputs.empty() || !links.outputs.empty();
         std::string reason = "(unconnected)";
-        if (!links.inputs.empty() || !links.outputs.empty())
+        if (flag(value, "paused"))
         {
-            if (flag(value, "paused"))
+            if (has_links)
                 reason = '(' + std::to_string(links.inputs.size()) + "I, " + std::to_string(links.outputs.size()) + "O)";
-            else
-                reason = reachable.count(id) ? "(pending commit)" : "(no active sink)";
         }
+        else if (reachable.count(id))
+            reason = "(pending commit)";
+        else if (has_links)
+            reason = "(no active sink)";
         off_plan_nodes.rows.push_back({'#' + std::to_string(id), text(value, "type"), node_state(value), std::move(reason)});
     }
     off_plan_nodes.render(out, "  ");

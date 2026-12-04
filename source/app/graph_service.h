@@ -98,6 +98,8 @@ class GraphService
         return std::chrono::milliseconds(static_cast<std::uint32_t>(block_period()));
     }
     PortSpec output_spec(NodeId port);
+    bool dirty() const;
+    bool in_plan(NodeId node) const;
 
     void connect(NodeId from, NodeId to);
     void disconnect(NodeId to);

@@ -1,5 +1,6 @@
 #include "ae_ctl.h"
 
+#include "app/diag_command_args.h"
 #include "audio_plugins.h"
 #include "diag_view.h"
 #include <fstream>
@@ -12,16 +13,7 @@ using namespace aereborn;
 static std::uint64_t parse_id(const std::string &text)
 {
     std::uint64_t value = 0;
-    for (const char ch : text)
-    {
-        if (ch < '0' || ch > '9')
-            return 0;
-        const auto digit = static_cast<unsigned>(ch - '0');
-        if (value > (std::numeric_limits<std::uint64_t>::max() - digit) / 10)
-            return 0;
-        value = value * 10 + digit;
-    }
-    return value;
+    return parse_diag_decimal(text, value) ? value : 0;
 }
 
 static std::uint16_t parse_port(const std::string &text)
@@ -66,11 +58,12 @@ int AeCtl::run_shell(std::uint16_t initial_port)
     }
 }
 
-bool AeCtl::fetch(std::string &raw)
+bool AeCtl::request(std::string &reply, const std::string &control)
 {
     const auto port = client_.port();
     std::string detail;
-    if (client_.dump(raw, detail))
+    const auto result = control.empty() ? client_.dump(reply, detail) : client_.exec(control, reply, detail);
+    if (result)
         return true;
     if (port && !client_.port())
         err_ << "Disconnected from 127.0.0.1:" << port << ". ";
@@ -92,7 +85,7 @@ void AeCtl::connect(std::uint16_t port)
 void AeCtl::render(Command command, const std::string &filter, std::uint64_t id)
 {
     std::string raw;
-    if (!fetch(raw))
+    if (!request(raw))
         return;
     try
     {
@@ -121,7 +114,7 @@ void AeCtl::render(Command command, const std::string &filter, std::uint64_t id)
 void AeCtl::dump(const std::string &path)
 {
     std::string raw;
-    if (!fetch(raw))
+    if (!request(raw))
         return;
     if (path.empty())
     {
@@ -151,17 +144,82 @@ int AeCtl::list_devices(std::ostream &out, std::ostream &err)
     }
 }
 
+static bool reply_number(const std::string &reply, const std::string &prefix, std::uint64_t &value)
+{
+    return reply.compare(0, prefix.size(), prefix) == 0 && parse_diag_decimal(reply.substr(prefix.size()), value);
+}
+
+void AeCtl::meter_command(Command command, std::istream &input)
+{
+    std::string arg, extra, reply;
+    input >> arg;
+    if (command == Command::Meter && arg == "reset")
+    {
+        command = Command::MeterReset;
+        input >> arg;
+    }
+    const bool has_extra = static_cast<bool>(input >> extra);
+    if (command == Command::Meter)
+    {
+        const auto colon = arg.find(':');
+        const auto from = parse_diag_node_id(arg.substr(0, colon));
+        std::size_t port = 0;
+        if (has_extra || !from ||
+            (colon != std::string::npos && !parse_diag_output_port(arg.substr(colon + 1), port)))
+        {
+            err_ << "Usage: meter <node_id>[:<output_port>] or meter reset <meter_id>\n";
+            return;
+        }
+        if (request(reply, "meter " + std::to_string(from.node()) + ' ' + std::to_string(port)))
+        {
+            std::uint64_t id = 0;
+            if (reply_number(reply, "id=", id) && NodeId::make(id))
+                out_ << "Meter #" << id << " attached to #" << from.node() << ':' << port << '\n';
+            else
+                err_ << "Invalid meter response\n";
+        }
+        return;
+    }
+
+    const bool detaching = command == Command::Unmeter;
+    const auto id = parse_diag_node_id(arg);
+    if (has_extra || (!id && !(detaching && arg == "all")))
+    {
+        err_ << (detaching ? "Usage: unmeter <meter_id>|all\n" : "Usage: meter reset <meter_id>\n");
+        return;
+    }
+    const auto target = id ? std::to_string(id.node()) : "all";
+    if (!request(reply, (detaching ? "unmeter " : "meter-reset ") + target))
+        return;
+
+    if (detaching)
+    {
+        std::uint64_t removed = 0;
+        if (reply_number(reply, "removed=", removed))
+            out_ << "Removed " << removed << " meter(s)\n";
+        else
+            err_ << "Invalid unmeter response\n";
+    }
+    else if (reply == "ok")
+        out_ << "ok\n";
+    else
+        err_ << "Invalid meter reset response\n";
+}
+
 void AeCtl::help() const
 {
     out_ << "connect (c) <port>     Connect to a local diagnostics port\n"
             "disconnect (dc)        Disconnect\n"
             "status (st)            Show engine health, active voices, and network summary\n"
-            "net (nt)               Show network audio and receive buffers\n"
+            "net (net)              Show network audio and receive buffers\n"
             "nodes (ls) [type]      List nodes, optionally filtered by type\n"
             "node (n) <id>          Inspect one node\n"
             "backends (b)           List bound and detached backends\n"
             "devices (dev)          List local hardware audio devices\n"
             "graph (g)              Show execution order and routes\n"
+            "meter (m) <id>[:port]  Attach a meter to an active F32P output\n"
+            "unmeter (um) <id>|all  Remove diagnostic meters\n"
+            "meter reset (mr) <id>  Clear peak hold and anomaly counters\n"
             "dump [file_path]       Print or save the original JSON\n"
             "help (?)               Show commands\n"
             "quit (q, exit)         Exit\n";
@@ -176,9 +234,12 @@ AeCtl::Command AeCtl::parse_command(const std::string &name)
         {"quit", Command::Quit}, {"q", Command::Quit}, {"exit", Command::Quit},
         {"dump", Command::Dump},
         {"status", Command::Status}, {"st", Command::Status},
-        {"net", Command::Net}, {"nt", Command::Net},
+        {"net", Command::Net}, {"net", Command::Net},
         {"nodes", Command::Nodes}, {"ls", Command::Nodes},
         {"node", Command::Node}, {"n", Command::Node},
+        {"meter", Command::Meter}, {"m", Command::Meter},
+        {"unmeter", Command::Unmeter}, {"um", Command::Unmeter},
+        {"mr", Command::MeterReset},
         {"backends", Command::Backends}, {"b", Command::Backends},
         {"devices", Command::Devices}, {"dev", Command::Devices},
         {"graph", Command::Graph}, {"g", Command::Graph}
@@ -217,6 +278,11 @@ bool AeCtl::dispatch(const std::string &line)
             }
         }
         dump(arg);
+        return true;
+    }
+    if (command == Command::Meter || command == Command::Unmeter || command == Command::MeterReset)
+    {
+        meter_command(command, input);
         return true;
     }
 

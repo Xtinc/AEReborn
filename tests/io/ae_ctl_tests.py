@@ -96,6 +96,16 @@ def live():
         cli.send(f'dump "{saved}"')
         assert b"Wrote" in cli.until(prompt(port))
         assert saved.read_bytes() == original_bytes
+        matrix = next(node["id"] for node in json.loads(original_bytes)["nodes"] if node["type"] == "Matrix")
+        cli.send(f"m {matrix}")
+        report = cli.until(prompt(port))
+        meter = re.search(rb"Meter #(\d+) attached to #" + str(matrix).encode() + rb":0", report)
+        assert meter, report
+        cli.send(f"n {meter[1].decode()}")
+        report = cli.until(prompt(port))
+        assert b"Meter  [RUN]" in report and b"Matrix" in report, report
+        cli.send("um all")
+        assert b"Removed 1 meter(s)" in cli.until(prompt(port))
         first.send("change")
         first.until(b"CHANGED")
         cli.send("ls matrix")
@@ -134,7 +144,10 @@ def frame(payload, opcode=0x81):
     return struct.pack("!2sBBI", b"AE", 1, opcode, len(payload)) + payload
 
 
-def run_peer(responses, commands):
+def run_peer(responses, commands, requests=None):
+    if requests is None:
+        requests = [frame(b"", 0x01)] * len(responses)
+    assert len(requests) == len(responses)
     error = []
     finished = threading.Event()
     with socket.socket() as listener:
@@ -147,8 +160,8 @@ def run_peer(responses, commands):
             try:
                 with listener.accept()[0] as connection:
                     connection.settimeout(10)
-                    for response in responses:
-                        assert recv_exact(connection, 8) == b"AE\x01\x01\0\0\0\0"
+                    for request, response in zip(requests, responses):
+                        assert recv_exact(connection, len(request)) == request
                         if callable(response):
                             response(connection, finished)
                         else:
@@ -245,9 +258,9 @@ def views():
                             max_frames=441, fir=True, file="intro.wav", error="EOS"),
                        dict(node=25, type="PullSink", state="Stopped", device=converted, max_frames=110)]
 
-    status, nodes, mixer, player_view, playback, capture, convert_view, passthrough, backends, graph = render(
-        doc, "st", "ls", "n 3", "n 5", "n 6", "n 2", "n 10", "n 16", "b", "g")
-    for report in (status, nodes, mixer, player_view, playback, capture, convert_view, passthrough, backends, graph):
+    status, nodes, mixer, matrix, player_view, playback, capture, convert_view, passthrough, backends, graph = render(
+        doc, "st", "ls", "n 3", "n 4", "n 5", "n 6", "n 2", "n 10", "n 16", "b", "g")
+    for report in (status, nodes, mixer, matrix, player_view, playback, capture, convert_view, passthrough, backends, graph):
         assert max(map(len, report.splitlines())) <= 105, report
     for marker in (b"10ms  plan=#4  tick=#12840  cost=142us (1.4%)  [MISSED=2]  [DIRTY]",
                    b"Alerts (", b"missed periods=2", b"u:480f", b"o:256f", b"Mic\\x1B\\xE4\\xBD\\xA0",
@@ -280,6 +293,8 @@ def views():
     assert re.search(rb"O\[0\] *-> +#4:0 Matrix", mixer), mixer
     assert re.search(rb"^ +-> +#7:0 Playback +\[off-plan\]", mixer, re.M), mixer
     assert b"F32P" in mixer.splitlines()[0] and b"F32P" not in b"\n".join(mixer.splitlines()[1:])
+    assert b"gain=0.00 [MUTE]" in matrix.splitlines()[0] and matrix.count(b"gain=") == 1, matrix
+    assert b"\nState\n" not in matrix and b"\nRouting\n" in matrix, matrix
 
     assert b"[PAUSE*]  44.1k/2ch F32P" in player_view and b"Voices (2/8 active, cap=1920f)" in player_view
     assert b"[######----]  60% (1152)" in player_view and b"playing !gate" in player_view
@@ -393,29 +408,43 @@ def views():
     assert b'file="' + long_file.encode() + b'"' in wav
 
     plugins = dict(snapshot(), nodes=[
-        node(12, "Tone", [], [spec], summary="440Hz gain=0.25", tone=dict(frequency=440.0, gain=0.25)),
+        node(12, "Tone", [], [spec], summary="440Hz gain=0.30", tone=dict(frequency=440.0, gain=0.300000012)),
         node(13, "Meter", [spec], [], summary="peak=-12.0dB rms=-15.1dB hold=-6.0dB",
-             alerts=["clip=4", "nonfinite=1"], meter=dict(active=True, peak_dbfs=-12.04, rms_dbfs=-15.05,
-                 hold_dbfs=-6.02, peak=0.25, rms=0.1768, hold=0.5, clip_samples=4, nonfinite_samples=1)),
+             alerts=["clip=4", "nonfinite=1"], meter=dict(active=True, peak_dbfs=-12.0411998, rms_dbfs=-15.05,
+                 hold_dbfs=-6.02, peak=0.25, rms=0.176776692, hold=0.5, clip_samples=4, nonfinite_samples=1)),
         node(14, "ExampleEQ", [spec], [spec], levels_live=dict(z_first=1, a_second=None), z_mode="on\x1b",
-             b_count=3, a_missing=None, extra=True, alerts=["first\nline", "second"],
-             channels=[dict(z_index=0, a_label="left", gain=12.25), dict(a_label="right", z_index=10)])],
+             b_count=3, a_missing=None, extra=2.5e-10, alerts=["first\nline", "second"],
+             channels=[dict(z_index=0, a_label="left", gain=12.2500001), dict(a_label="right", z_index=10)]),
+        node(15, "Playback", [spec], [], in_plan=False),
+        node(16, "Meter", [spec], [], in_plan=False),
+        node(17, "Meter", [spec], [], in_plan=False, paused=True, alerts=["", None, 5, "clip=2"]),
+        node(18, "Matrix", [spec], [spec], in_plan=False, gain=0.300000012)],
         connections=[route(1, [12, 0], [13, 0])], plan_order=[12, 13])
-    status, nodes, tone, meter, custom = render(plugins, "st", "ls", "n 12", "n 13", "n 14")
+    status, nodes, tone, meter, custom, legacy_matrix, graph = render(plugins, "st", "ls", "n 12", "n 13", "n 14", "n 18", "g")
     assert b"[!] #13 Meter  clip=4  nonfinite=1" in status and b"[!] #14 ExampleEQ  first\\x0Aline  second" in status
-    assert b"440Hz gain=0.25" in nodes and b"peak=-12.0dB rms=-15.1dB hold=-6.0dB" in nodes
+    assert b"440Hz gain=0.30" in nodes and b"peak=-12.0dB rms=-15.1dB hold=-6.0dB" in nodes
+    assert re.search(rb"\[clip=4\]\s+\[nonfinite=1\]", nodes), nodes
+    assert re.search(rb"\[first\\x0Aline\]\s+\[second\]", nodes), nodes
+    assert re.search(rb"^17 +Meter +PAUSED +1->0 +44\.1k/2ch +\[clip=2\]$", nodes, re.M), nodes
     assert b'z_mode="on\\x1B"  b_count=3  a_missing=-' in nodes and b"extra=" not in nodes
-    assert b"440Hz gain=0.25" in tone.splitlines()[0] and b"\nTone\n  frequency=440.0  gain=0.25\n" in tone
-    assert b"peak=-12.0dB" in meter.splitlines()[0] and b"\nMeter\n  active=true  peak_dbfs=-12.04  rms_dbfs=-15.05" in meter
+    assert b"440Hz gain=0.30" in tone.splitlines()[0] and b"\nTone\n  frequency=440  gain=0.3\n" in tone
+    assert b"peak=-12.0dB" in meter.splitlines()[0] and b"\nMeter\n  active=true  peak_dbfs=-12.0412  rms_dbfs=-15.05" in meter
+    assert b"rms=0.176777 " in meter
+    assert b"gain=0.3" in legacy_matrix.splitlines()[0] and legacy_matrix.count(b"gain=") == 1, legacy_matrix
+    assert b"\nState\n" not in legacy_matrix
     assert b"\nLevels live\n  z_first=1  a_second=-\nState\n" in custom
-    assert b'z_mode="on\\x1B"  b_count=3  a_missing=-  extra=true' in custom
+    assert b'z_mode="on\\x1B"  b_count=3  a_missing=-  extra=2.5e-10' in custom
     columns, left, right = custom.split(b"\nChannels\n")[1].splitlines()
     assert re.fullmatch(rb"  Z INDEX  A LABEL\s+GAIN", columns), columns
     assert left.index(b'"left"') == right.index(b'"right"') == columns.index(b"A LABEL"), custom
     index_end = columns.index(b"Z INDEX") + len(b"Z INDEX")
     assert left[:index_end].strip() == b"0" and right[:index_end].strip() == b"10", custom
     assert left[index_end - 1:index_end] == b"0" and right[index_end - 2:index_end] == b"10", custom
+    assert left.endswith(b"12.25"), custom
     assert custom.endswith(b"-\n") and all(b"\n\n" not in card for card in (tone, meter, custom))
+    for id, kind in ((15, b"Playback"), (16, b"Meter")):
+        assert re.search(rb"#%d +%s +OFF-PLAN +\(pending commit\)" % (id, kind), graph), graph
+    assert re.search(rb"#17 +Meter +PAUSED +\(unconnected\)", graph), graph
 
 
 def protocol():
@@ -438,6 +467,35 @@ def protocol():
         assert b"Disconnected" in err and out.endswith(b"ae> "), (out, err)
         if response is stall_body:
             assert b"timed out" in err, err
+
+
+def meter_commands():
+    exchanges = [
+        (b"m 3", b"meter 3 0", b"id=14"),
+        (b"m 5:1", b"meter 5 1", b"id=15"),
+        (b"mr 14", b"meter-reset 14", b"ok"),
+        (b"meter reset 15", b"meter-reset 15", b"ok"),
+        (b"um 14", b"unmeter 14", b"removed=1"),
+        (b"um all", b"unmeter all", b"removed=1"),
+        (b"unmeter all", b"unmeter all", b"removed=0"),
+    ]
+    raw = frame(json.dumps(snapshot()).encode())
+    requests = [frame(b"", 0x01)] + [frame(request, 0x02) for _, request, _ in exchanges]
+    responses = [raw] + [frame(reply) for _, _, reply in exchanges]
+    requests += [frame(b"meter 3 0", 0x02)]
+    responses += [frame(b"ESTATE draft has uncommitted changes", 0x82)]
+    commands = [command for command, _, _ in exchanges] + [
+        b"meter 3", b"m bad", b"m 5:", b"m 5:65535", b"m 5:1:2", b"m 5 1",
+        b"m 281474976710656", b"mr", b"mr 14:0", b"meter reset 14 extra", b"um bad", b"um all extra",
+        b"help", b"q",
+    ]
+    out, err = run_peer(responses, b"\n".join(commands) + b"\n", requests)
+    assert b"Meter #14 attached to #3:0" in out and b"Meter #15 attached to #5:1" in out, out
+    assert out.count(b"ok\n") == 2 and out.count(b"Removed 1 meter(s)") == 2 and b"Removed 0 meter(s)" in out, out
+    assert b"meter (m)" in out and b"unmeter (um)" in out and b"meter reset (mr)" in out, out
+    assert b"ESTATE draft has uncommitted changes\n" in err and b"Disconnected" not in err, err
+    assert err.count(b"Usage: meter <node_id>") == 6, err
+    assert err.count(b"Usage: meter reset <meter_id>") == 3 and err.count(b"Usage: unmeter") == 2, err
 
 
 def network_views():
@@ -466,7 +524,7 @@ def network_views():
                           sources=[source, standby, direct]))
     second_rx = dict(rx, id=12, net_rx=dict(recv_token=1, listen_port=9000, receive_errors=6, sources=[]))
 
-    view, = render(dict(snapshot(), nodes=[tx]), "nt")
+    view, = render(dict(snapshot(), nodes=[tx]), "net")
     assert b"udp=:9000  session=192.168.1.20" in view and b"rx_err=" not in view
     assert b"Senders (1)" in view and b"Receivers (" not in view and b"192.168.1.11" not in view
     view, = render(dict(snapshot(), nodes=[rx]), "net")
@@ -497,7 +555,7 @@ def network_views():
     assert b"pkts: rx=316  lost=4  ooo=2  late=1  dup=1  drop=2" in rx_node
     assert b"session=192.168.100.124  gw=10.0.0.1" in rx_node
     assert b"\n\n" not in tx_node and b"\n\n" not in rx_node
-    assert b"net (nt)" in help_text
+    assert b"net (net)" in help_text
     assert max(len(line) for report in (view, status, nodes, tx_node, rx_node) for line in report.splitlines()) <= 105
 
     drift_only = dict(source, lost_packets=0, dropped_packets=0, session_ip="10.0.0.1")
@@ -529,7 +587,7 @@ def network_loopback():
         send_diag, receive_diag = re.findall(rb"diag server listening on 127\.0\.0\.1:(\d+)", log)
         tx_id, rx_id = re.search(rb"TX_NODE=(\d+) RX_NODE=(\d+)", log).groups()
         for port, node_id, command, node_marker in ((send_diag, tx_id, b"net", b"Destinations (1)"),
-                                                    (receive_diag, rx_id, b"nt", b"Mute Rules (1)")):
+                                                    (receive_diag, rx_id, b"net", b"Mute Rules (1)")):
             result = subprocess.run([CLI, port.decode()],
                 input=b"status\n" + command + b"\nnodes net\nnode " + node_id + b"\nq\n",
                 capture_output=True, timeout=8)
@@ -580,4 +638,5 @@ def devices():
         assert shell.stderr.count(unavailable) == 2, shell
 
 
-{"live": live, "views": views, "protocol": protocol, "network": network, "devices": devices}[CASE]()
+{"live": live, "views": views, "protocol": protocol, "network": network, "devices": devices,
+ "meter": meter_commands}[CASE]()
