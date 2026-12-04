@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <limits>
 
 namespace
@@ -81,9 +82,55 @@ void custom_node()
     audio.remove(source);
     expect_error(RetCode::ENODE, [&] { with_test_node<TestSource>(audio, source, read_level); });
 }
+
+void tone_meter()
+{
+    AudioCenter audio(BlockPeriod::INR_05MS);
+    const auto tone = create_tone(audio, BandWidth::Full, 2, 1000.0f);
+    const auto meter = create_meter(audio);
+    audio.connect(tone, meter);
+    expect_error(RetCode::EPARAM, [&] { create_tone(audio, BandWidth::Unknown); });
+    expect_error(RetCode::EPARAM, [&] { create_meter(audio, BandWidth::Full, 0); });
+    expect_error(RetCode::EPARAM, [&] { set_frequency(audio, tone, -1); });
+    expect_error(RetCode::EPARAM, [&] { set_gain(audio, tone, std::numeric_limits<float>::infinity()); });
+    expect_error(RetCode::ETYPE, [&] { set_gain(audio, meter, 0); });
+    expect_error(RetCode::EPORT, [&] { meter_stats(audio, meter[1]); });
+    check(!meter_stats(audio, meter).active, "A new Meter has no reading");
+    audio.start();
+    wait_for([&] {
+        const auto reading = meter_stats(audio, meter);
+        return reading.active && std::abs(reading.peak - 0.25f) < 1e-6f &&
+               std::abs(reading.rms - 0.25f / std::sqrt(2.0f)) < 1e-6f;
+    }, "A Meter can drive a Tone branch and observe the expected levels");
+
+    set_frequency(audio, tone, 12000);
+    set_gain(audio, tone, 2.0f);
+    wait_for([&] { return meter_stats(audio, meter).clip_samples > 0; }, "Tone clipping is observed live");
+    const auto active = audio.dump_json();
+    check(active.find("\"summary\":\"12000Hz gain=2.00\"") != std::string::npos &&
+              active.find("\"tone\":{\"frequency\":12000,\"gain\":2}") != std::string::npos &&
+              active.find("\"alerts\":[\"clip=") != std::string::npos,
+          "Tone and Meter report their public settings and diagnostics");
+
+    set_gain(audio, tone, 0.0f);
+    wait_for([&] { return !meter_stats(audio, meter).active; }, "Zero Tone gain makes the Meter inactive");
+    const auto before_reset = meter_stats(audio, meter);
+    check(before_reset.peak == 0 && before_reset.rms == 0 && before_reset.clip_samples > 0,
+          "Inactive Meter preserves previous anomalies");
+    reset_meter(audio, meter);
+    const auto cleared = meter_stats(audio, meter);
+    check(cleared.peak_hold == 0 && cleared.clip_samples == 0 && cleared.nonfinite_samples == 0,
+          "Reset applies synchronously during rendering");
+    const auto quiet = audio.dump_json();
+    check(quiet.find("\"summary\":\"12000Hz gain=0.00 [MUTE]\"") != std::string::npos &&
+              quiet.find("\"summary\":\"inactive\"") != std::string::npos &&
+              quiet.find("\"peak_dbfs\":null,\"rms_dbfs\":null,\"hold_dbfs\":null") != std::string::npos &&
+              quiet.find("\"alerts\"") == std::string::npos,
+          "Silent diagnostics use null dBFS and omit empty alerts");
+}
 } // namespace
 
 int main(int argc, char **argv)
 {
-    return aereborn::test::run_tests(argc, argv, {{"custom_node", custom_node}});
+    return aereborn::test::run_tests(argc, argv, {{"custom_node", custom_node}, {"tone_meter", tone_meter}});
 }

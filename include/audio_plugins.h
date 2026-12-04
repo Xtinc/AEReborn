@@ -4,6 +4,7 @@
 #include "audio_center.h"
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -393,11 +394,41 @@ NodeId create_matrix(AudioCenter &center, BandWidth bandwidth, const ChannelMap 
 /// @note Use create_matrix() to change the channel count.
 NodeId create_convert(AudioCenter &center, BandWidth from, BandWidth to, std::size_t channels = 2);
 
-/// @brief Set a matrix's linear gain target.
+/// @brief Create an F32P sine wave generator with fixed rate and channel count.
+/// @throws Error RetCode::EPARAM for invalid ports or a nonfinite or negative frequency or gain.
+NodeId create_tone(AudioCenter &center, BandWidth bandwidth = BandWidth::Full,
+                   std::size_t channels = 2, float frequency = 440.0f, float gain = 0.25f);
+
+/// @brief Set the frequency of a Tone node in Hz without resetting its phase.
+/// @throws Error RetCode::EPARAM for a nonfinite or negative frequency.
+void set_frequency(AudioCenter &center, NodeId tone, float frequency);
+
+/// @brief Level and anomaly metrics from one Meter reading.
+struct MeterStats
+{
+    bool active = false;
+    float peak = 0.0f;
+    float rms = 0.0f;
+    float peak_hold = 0.0f;
+    std::uint64_t clip_samples = 0;
+    std::uint64_t nonfinite_samples = 0;
+};
+
+/// @brief Create an F32P level and anomaly probe that can be a branch or the only sink.
+NodeId create_meter(AudioCenter &center, BandWidth bandwidth = BandWidth::Full,
+                    std::size_t channels = 2);
+
+/// @brief Read the latest consistent metrics from a Meter node.
+MeterStats meter_stats(AudioCenter &center, NodeId meter);
+
+/// @brief Clear the Meter's peak hold and anomaly counts without stopping the graph.
+void reset_meter(AudioCenter &center, NodeId meter);
+
+/// @brief Set a Matrix or Tone node's linear gain target.
 /// @param center Host that owns the graph.
-/// @param matrix Matrix handle with port index zero.
-/// @param gain Finite linear gain target.
-void set_gain(AudioCenter &center, NodeId matrix, float gain);
+/// @param node Matrix or Tone handle with port index zero.
+/// @param gain Finite linear gain target. Tone also requires a nonnegative gain.
+void set_gain(AudioCenter &center, NodeId node, float gain);
 /// @brief Set a mixer's mute flag for the given input port.
 /// @param center Host that owns the graph.
 /// @param mixer_port Handle selecting the mixer input.

@@ -13,7 +13,7 @@
 namespace aereborn
 {
 
-using Json = nlohmann::json;
+using Json = nlohmann::ordered_json;
 static const Json null_value;
 
 std::string terminal_text(const std::string &text)
@@ -156,19 +156,28 @@ static int queue_percent(const Json &frames, std::uint64_t capacity)
                                     static_cast<double>(capacity)) + 0.5);
 }
 
-enum class QueueLabel { Percent, Frames, FramesAndPercent };
+static std::string fmt_pct(int percent)
+{
+    if (percent < 0)
+        return "   -";
+    const auto digits = std::to_string(percent);
+    return std::string(3 - digits.size(), ' ') + digits + '%';
+}
+
+enum class QueueLabel { Percent, WithFrames, WithCapacity };
 
 static std::string queue_bar(const Json &frames, std::uint64_t capacity, QueueLabel label = QueueLabel::Percent)
 {
     const auto percent = queue_percent(frames, capacity);
     const auto filled = percent < 0 ? 0 : (percent + 5) / 10;
-    auto result = '[' + std::string(filled, '#') + std::string(10 - filled, '-') + "] ";
-    const auto percent_text = percent < 0 ? std::string("-") : std::to_string(percent);
-    if (label == QueueLabel::Percent)
-        return result + (percent < 0 ? "-" : (percent_text.size() == 1 ? " " : "") + percent_text + '%');
-    result += (frames.is_number_unsigned() ? std::to_string(number(frames)) : "-") + '/' + std::to_string(capacity);
-    if (label == QueueLabel::FramesAndPercent)
-        result += percent < 0 ? " (-)" : " (" + percent_text + "%)";
+    auto result = '[' + std::string(filled, '#') + std::string(10 - filled, '-') + "] " + fmt_pct(percent);
+    if (label != QueueLabel::Percent)
+    {
+        result += " (" + (frames.is_number_unsigned() ? std::to_string(number(frames)) : "-");
+        if (label == QueueLabel::WithCapacity)
+            result += '/' + std::to_string(capacity);
+        result += ')';
+    }
     return result;
 }
 
@@ -177,12 +186,12 @@ static std::string queue_bar(const Json &queue, QueueLabel label = QueueLabel::P
     return queue_bar(field(queue, "frames"), number(queue, "capacity"), label);
 }
 
-static std::string queue_xruns(const Json &queue)
+static std::string queue_xruns(std::uint64_t underrun, std::uint64_t overflow)
 {
     std::string result;
-    if (const auto underrun = number(queue, "underrun"))
+    if (underrun)
         result = "u:" + std::to_string(underrun) + 'f';
-    if (const auto overflow = number(queue, "overflow"))
+    if (overflow)
         append(result, "o:" + std::to_string(overflow) + 'f', " ");
     return result.empty() ? "-" : result;
 }
@@ -210,7 +219,7 @@ static std::string mixer_tags(const Json &slot, bool bracketed)
 static std::string mixer_summary(const Json &value, std::size_t connected)
 {
     const auto &slots = array_field(value, "slots");
-    auto result = std::to_string(connected) + '/' + std::to_string(count(field(value, "inputs"))) + " in";
+    auto result = std::to_string(connected) + '/' + std::to_string(count(field(value, "inputs"))) + " I";
     for (const auto &entry : mixer_flags)
     {
         std::string indexes;
@@ -247,6 +256,16 @@ static const char *backend_mode(const Json &backend)
     return flag(backend, "async") ? "async" : "sync";
 }
 
+static std::string backend_features(const Json &driver, bool bracketed)
+{
+    const std::pair<const char *, const char *> features[] = {{"fir", "FIR"}, {"channel_map", "MAP"}};
+    std::string result;
+    for (const auto &feature : features)
+        if (flag(driver, feature.first))
+            result += bracketed ? "  [" + std::string(feature.second) + ']' : ',' + std::string(feature.second);
+    return result;
+}
+
 static bool has_error(const Json &status)
 {
     const auto &code = field(status, "error");
@@ -269,30 +288,41 @@ static std::string backend_error(const Json &driver)
     return result;
 }
 
-static std::string backend_info(const Json &driver)
+static const Json &backend_drift(const Json &driver)
 {
-    if (!flag(driver, "async") || !field(driver, "drift_ppm").is_number())
-        return "-";
-    return decimal(driver, "drift_ppm", 1, true) + "ppm";
+    return flag(driver, "async") ? field(driver, "drift_ppm") : null_value;
 }
 
-static std::string middle_ellipsis(const std::string &value, std::size_t width)
+static std::string fmt_drift(const Json &drift, const char *missing = "-")
 {
+    return drift.is_number() ? fixed(drift.get<double>(), 1, true) + "ppm" : missing;
+}
+
+static bool large_drift(const Json &drift)
+{
+    return drift.is_number() && std::abs(drift.get<double>()) >= 1500.0;
+}
+
+static bool is_wasapi_id(const std::string &value)
+{
+    return value.size() > 18 && value.back() == '}' &&
+           (value.compare(0, 7, "{0.0.0.") == 0 || value.compare(0, 7, "{0.0.1.") == 0);
+}
+
+static std::string fmt_target(const std::string &value)
+{
+    if (is_wasapi_id(value))
+        return value.substr(0, 6) + "..." + value.substr(value.size() - 9);
+    constexpr std::size_t width = 26;
     if (value.size() <= width)
         return value;
-    const auto prefix = (width - 3) / 2;
-    return value.substr(0, prefix) + "..." + value.substr(value.size() - (width - 3 - prefix));
-}
-
-static std::string fmt_device_short(const Json &node, std::size_t max_len)
-{
-    auto device = text(field(node, "device_status"), "device", "");
-    if (!device.empty() && device.size() <= max_len)
-        return device;
-    const auto name = text(node, "name", "");
-    if (device.empty() || (!name.empty() && name != "default" && name.front() != '{'))
-        device = name;
-    return middle_ellipsis(device, max_len);
+    auto left = (width - 3) / 2;
+    while (left && value[left - 1] == '.')
+        --left;
+    auto right = value.size() - (width - 3 - left);
+    while (right < value.size() && value[right] == '.')
+        ++right;
+    return value.substr(0, left) + "..." + value.substr(right);
 }
 
 static std::string quote_terminal(const std::string &value)
@@ -310,12 +340,24 @@ static std::string quote_terminal(const std::string &value)
 static std::string backend_target(const Json &node, const Json &driver)
 {
     const auto file = text(driver, "file", "");
-    return file.empty() ? fmt_device_short(node, 28) : file;
+    if (!file.empty())
+        return fmt_target(file);
+    const auto device = text(field(node, "device_status"), "device", "");
+    const auto name = text(node, "name", "");
+    const bool named = !name.empty() && name != "default" && !is_wasapi_id(name);
+    return fmt_target(device.empty() || named ? name : device);
 }
 
 static std::string error_tag(const Json &status)
 {
     return has_error(status) ? '[' + text(status, "error") + ']' : "";
+}
+
+static void append_endpoint_errors(std::string &result, const Json &device, const Json &driver)
+{
+    append(result, error_tag(device), " ");
+    if (field(driver, "error") != field(device, "error"))
+        append(result, error_tag(driver), " ");
 }
 
 static double loss_pct(std::uint64_t received, std::uint64_t lost)
@@ -403,13 +445,11 @@ static std::string tx_summary(const Json &tx, const char *spacing)
            "sent=" + std::to_string(number(tx, "packets_sent"));
 }
 
-static std::string fmt_source_addr(const Json &source, bool alert = false)
+static std::string fmt_source_addr(const Json &source, const char *spacing)
 {
     const auto session = text(source, "session_ip");
     const auto gateway = text(source, "gateway_ip");
-    if (alert)
-        return '(' + session + (session == gateway ? "" : " / " + gateway) + ')';
-    return session == gateway ? "from=" + session : "session=" + session + " gw=" + gateway;
+    return session == gateway ? "from=" + session : "session=" + session + spacing + "gw=" + gateway;
 }
 
 static std::string network_heading(const NetworkView &net)
@@ -420,16 +460,17 @@ static std::string network_heading(const NetworkView &net)
     return result;
 }
 
-static constexpr std::size_t terminal_width = 100;
+static constexpr std::size_t terminal_width = 105;
 
 // Keep individual fields intact in prose, even when an identifier alone exceeds the line budget.
-static void write_wrapped(std::ostream &out, const std::string &line, std::size_t continuation = 6)
+static void write_wrapped(std::ostream &out, const std::string &line, std::size_t continuation = 6,
+                          std::size_t width = terminal_width)
 {
     std::size_t start = 0;
     std::size_t indent = 0;
-    while (line.size() - start > terminal_width - indent)
+    while (line.size() - start > width - indent)
     {
-        const auto limit = start + terminal_width - indent;
+        const auto limit = start + width - indent;
         const auto first = line.find_first_not_of(' ', start);
         auto end = std::string::npos;
         bool quoted = false;
@@ -467,45 +508,64 @@ namespace
 
 struct Table
 {
-    Table(std::initializer_list<std::string> headings, std::initializer_list<std::size_t> right = {})
-        : rows{headings}, numeric(headings.size(), false)
+    enum class Column { Text, Numeric, Unwrapped };
+
+    Table(std::initializer_list<std::string> headings, std::initializer_list<std::size_t> right = {},
+          std::initializer_list<std::size_t> unwrapped = {})
+        : Table(headings.size(), right, unwrapped)
     {
-        for (const auto index : right)
-            numeric[index] = true;
+        set_header(headings);
     }
 
-    explicit Table(std::size_t columns) : numeric(columns, false), has_header(false) {}
+    explicit Table(std::size_t columns, std::initializer_list<std::size_t> right = {},
+                   std::initializer_list<std::size_t> unwrapped = {})
+        : layout(columns, Column::Text)
+    {
+        for (const auto index : unwrapped)
+            layout[index] = Column::Unwrapped;
+        for (const auto index : right)
+            right_align(index);
+    }
+
+    void set_header(std::vector<std::string> headings)
+    {
+        rows.push_back(std::move(headings));
+        has_header = true;
+    }
+
+    void right_align(std::size_t index) { layout[index] = Column::Numeric; }
 
     std::size_t size() const { return rows.size() - has_header; }
 
     void render(std::ostream &out, const std::string &indent = "", bool limit_width = true,
                 std::initializer_list<std::size_t> wrap_columns = {}) const
     {
-        const auto columns = numeric.size();
+        const auto columns = layout.size();
         std::vector<std::size_t> widths(columns, 0);
         for (const auto &row : rows)
             for (std::size_t i = 0; i < columns; ++i)
                 widths[i] = std::max(widths[i], row[i].size());
 
-        std::size_t total = indent.size() + 2 * (columns - 1);
-        for (const auto width : widths)
-            total += width;
         if (limit_width)
         {
+            std::size_t total = indent.size() + 2 * (columns - 1);
+            for (const auto width : widths)
+                total += width;
             const auto heading_width = [&](std::size_t column) {
                 return has_header ? rows.front()[column].size() : 0;
             };
+            const auto can_wrap = [&](std::size_t column) {
+                return layout[column] == Column::Text;
+            };
             const auto shrink = [&](std::size_t column, std::size_t minimum) {
                 minimum = std::max(minimum, heading_width(column));
-                if (total > terminal_width && widths[column] > minimum && !numeric[column])
+                if (total > terminal_width && widths[column] > minimum && can_wrap(column))
                 {
                     const auto reduction = std::min(total - terminal_width, widths[column] - minimum);
                     widths[column] -= reduction;
                     total -= reduction;
                 }
             };
-            if (compact_column < columns)
-                shrink(compact_column, 12);
             shrink(columns - 1, 12);
             for (const auto column : wrap_columns)
                 shrink(column, has_header ? 11 : 12);
@@ -516,7 +576,7 @@ struct Table
                 for (std::size_t i = 0; i < columns; ++i)
                 {
                     const auto heading = heading_width(i);
-                    if (!numeric[i] && widths[i] > std::max<std::size_t>(12, heading))
+                    if (can_wrap(i) && widths[i] > std::max<std::size_t>(12, heading))
                         flexible.emplace_back(widths[i] - heading, i);
                 }
                 // After a column reaches its minimum, it cannot contribute to the remaining space.
@@ -530,8 +590,6 @@ struct Table
         std::vector<std::size_t> starts(columns);
         for (const auto &row : rows)
         {
-            const auto compact = compact_column < columns ? middle_ellipsis(row[compact_column], widths[compact_column])
-                                                          : std::string{};
             std::fill(starts.begin(), starts.end(), 0);
             bool remaining;
             do
@@ -542,20 +600,24 @@ struct Table
                 {
                     if (i)
                         line += "  ";
-                    const auto &cell = i == compact_column ? compact : row[i];
+                    const auto &cell = row[i];
                     const auto start = starts[i];
                     auto end = cell.size();
                     if (end - start > widths[i])
                     {
                         end = cell.rfind(' ', start + widths[i]);
                         if (end == std::string::npos || end <= start)
-                            end = start + widths[i];
+                        {
+                            const auto comma = cell.rfind(',', start + widths[i] - 1);
+                            end = comma != std::string::npos && comma >= start ? comma + 1 : start + widths[i];
+                        }
                     }
                     const auto pad = widths[i] - (end - start);
-                    if (numeric[i])
+                    const bool numeric = layout[i] == Column::Numeric;
+                    if (numeric)
                         line.append(pad, ' ');
                     line.append(cell, start, end - start);
-                    if (!numeric[i] && i + 1 < columns)
+                    if (!numeric && i + 1 < columns)
                         line.append(pad, ' ');
                     const auto next = cell.find_first_not_of(' ', end);
                     starts[i] = next == std::string::npos ? cell.size() : next;
@@ -568,12 +630,152 @@ struct Table
     }
 
     std::vector<std::vector<std::string>> rows;
-    std::vector<bool> numeric;
-    bool has_header = true;
-    std::size_t compact_column = static_cast<std::size_t>(-1);
+
+  private:
+    std::vector<Column> layout;
+    bool has_header = false;
 };
 
 } // namespace
+
+enum class NodeView { Generic, Endpoint, Mixer, Player, NetTx, NetRx };
+
+static NodeView node_view(const Json &type)
+{
+    if (type == "Capture" || type == "Playback")
+        return NodeView::Endpoint;
+    if (type == "Mixer")
+        return NodeView::Mixer;
+    if (type == "Player")
+        return NodeView::Player;
+    if (type == "NetTx")
+        return NodeView::NetTx;
+    if (type == "NetRx")
+        return NodeView::NetRx;
+    return NodeView::Generic;
+}
+
+static bool reserved_node_key(const std::string &key)
+{
+    for (const auto *reserved : {"id", "type", "in_plan", "paused", "inputs", "outputs", "summary", "alerts"})
+        if (key == reserved)
+            return true;
+    return false;
+}
+
+static std::string diagnostic_value(const Json &value)
+{
+    if (value.is_null())
+        return "-";
+    if (value.is_string())
+        return quote_terminal(terminal_text(value.get_ref<const std::string &>()));
+    return terminal_text(value.dump(-1, ' ', true));
+}
+
+static std::string diagnostic_fields(const Json &object, bool top_level, std::size_t limit)
+{
+    std::string fields;
+    for (auto it = object.begin(); it != object.end() && limit; ++it)
+    {
+        if (top_level && (reserved_node_key(it.key()) || !it->is_primitive()))
+            continue;
+        append(fields, terminal_text(it.key()) + '=' + diagnostic_value(*it), "  ");
+        --limit;
+    }
+    return fields;
+}
+
+static std::string node_metadata_summary(const Json &node, NodeView view)
+{
+    auto summary = text(node, "summary", "");
+    if (summary.empty() && view == NodeView::Generic)
+        summary = diagnostic_fields(node, true, 3);
+    return summary;
+}
+
+static std::string diagnostic_heading(std::string key, bool uppercase = false)
+{
+    for (std::size_t i = 0; i < key.size(); ++i)
+    {
+        auto &ch = key[i];
+        if (ch == '_')
+            ch = ' ';
+        else if ((uppercase || i == 0) && ch >= 'a' && ch <= 'z')
+            ch = static_cast<char>(ch - 'a' + 'A');
+    }
+    return terminal_text(key);
+}
+
+static bool render_object_array(std::ostream &out, const Json &array)
+{
+    if (array.empty() || !array.front().is_object() || array.front().empty())
+        return false;
+
+    std::vector<std::string> keys, headings;
+    for (auto it = array.front().begin(); it != array.front().end(); ++it)
+    {
+        keys.push_back(it.key());
+        headings.push_back(diagnostic_heading(it.key(), true));
+    }
+    Table table(keys.size());
+    table.set_header(std::move(headings));
+    enum class CellKind { Null, Number, Other };
+    std::vector<CellKind> kinds(keys.size(), CellKind::Null);
+    for (const auto &record : array)
+    {
+        if (!record.is_object())
+            return false;
+        std::vector<std::string> row;
+        row.reserve(keys.size());
+        for (std::size_t i = 0; i < keys.size(); ++i)
+        {
+            const auto &cell = field(record, keys[i].c_str());
+            if (cell.is_number())
+            {
+                if (kinds[i] == CellKind::Null)
+                    kinds[i] = CellKind::Number;
+            }
+            else if (!cell.is_null())
+                kinds[i] = CellKind::Other;
+            row.push_back(diagnostic_value(cell));
+        }
+        table.rows.push_back(std::move(row));
+    }
+    for (std::size_t i = 0; i < keys.size(); ++i)
+        if (kinds[i] == CellKind::Number)
+            table.right_align(i);
+    table.render(out, "  ");
+    return true;
+}
+
+static void render_generic_node(std::ostream &out, const Json &node)
+{
+    bool wrote_state = false;
+    for (auto it = node.begin(); it != node.end(); ++it)
+    {
+        if (reserved_node_key(it.key()))
+            continue;
+        if (it->is_primitive())
+        {
+            if (!wrote_state)
+            {
+                out << "State\n";
+                write_wrapped(out, "  " + diagnostic_fields(node, true, node.size()), 2, 88);
+                wrote_state = true;
+            }
+            continue;
+        }
+
+        out << diagnostic_heading(it.key()) << '\n';
+        if (it->is_object())
+        {
+            const auto fields = diagnostic_fields(*it, false, it->size());
+            write_wrapped(out, fields.empty() ? "  -" : "  " + fields, 2, 88);
+        }
+        else if (!render_object_array(out, *it))
+            write_wrapped(out, "  " + diagnostic_value(*it), 2, 88);
+    }
+}
 
 void render_devices(std::ostream &out, const std::vector<DeviceInfo> &devices)
 {
@@ -682,55 +884,61 @@ static std::string node_spec(const Json &value, bool detailed)
     return from + " -> " + to;
 }
 
-static std::string matrix_gain(const Json &value)
-{
-    return "gain=" + decimal(value, "gain", 2) + (field(value, "gain") == 0 ? " [MUTE]" : "");
-}
-
 static std::string compact_queue(const Json &queue)
 {
-    const auto percent = queue_percent(field(queue, "frames"), number(queue, "capacity"));
-    return percent < 0 ? "-" : std::to_string(percent) + '%';
+    return "q:" + fmt_pct(queue_percent(field(queue, "frames"), number(queue, "capacity")));
 }
 
-static std::string short_backend_type(const Json &driver)
+static std::string fmt_backend_family(const std::string &type)
 {
-    auto type = text(driver, "type");
-    for (const auto *suffix : {"Capture", "Playback"})
-    {
-        const std::string ending = suffix;
-        if (type.size() > ending.size() && type.compare(type.size() - ending.size(), ending.size(), ending) == 0)
-            return type.substr(0, type.size() - ending.size());
-    }
+    if (type.compare(0, 6, "Wasapi") == 0)
+        return "WASAPI";
+    if (type.compare(0, 4, "Alsa") == 0)
+        return "ALSA";
+    if (type.compare(0, 3, "Wav") == 0)
+        return "WAV";
+    if (type.compare(0, 3, "Usr") == 0)
+        return "Callback";
+    if (type == "PushSource")
+        return "Push";
+    if (type == "PullSink")
+        return "Pull";
+    if (type.compare(0, 4, "Null") == 0)
+        return "Null";
     return type;
 }
 
-static std::string endpoint_backend(const Json &device, const Json &driver, bool compact)
+static bool hardware_drift_alert(const Json &drift, const std::string &family)
+{
+    return (family == "WASAPI" || family == "ALSA") && large_drift(drift);
+}
+
+static std::string unavailable_device_state(const Json &device)
+{
+    const auto &state = field(device, "state");
+    return state == "waiting" || state == "failed" ? state.get<std::string>() : "";
+}
+
+static std::string endpoint_backend(const Json &driver, const std::string &unavailable, bool inline_state)
 {
     if (driver.is_object())
     {
-        auto type = compact ? short_backend_type(driver) : text(driver, "type");
-        if (compact && field(driver, "state").is_string() && field(driver, "state") != "Running")
+        auto type = fmt_backend_family(text(driver, "type"));
+        if (inline_state && field(driver, "state").is_string() && field(driver, "state") != "Running")
             type += '(' + text(driver, "state") + ')';
         return type;
     }
-    const auto state = text(device, "state", "");
-    if (state != "waiting" && state != "failed")
+    if (unavailable.empty())
         return "-";
-    return compact ? state : '(' + state + ')';
+    return inline_state ? unavailable : '(' + unavailable + ')';
 }
 
-static std::string endpoint_detail(std::string target, const Json &device, const Json &driver)
+static std::string endpoint_info(std::string info, const Json &device, const Json &driver)
 {
-    const auto info = backend_info(driver);
-    if (info != "-")
-        append(target, '(' + info + ')', " ");
-    else if (field(driver, "state").is_string() && field(driver, "state") != "Running")
-        append(target, '[' + text(driver, "state") + ']', " ");
-    append(target, error_tag(device), " ");
-    if (field(driver, "error") != field(device, "error"))
-        append(target, error_tag(driver), " ");
-    return target.empty() ? "-" : target;
+    if (field(driver, "state").is_string() && field(driver, "state") != "Running")
+        append(info, '[' + text(driver, "state") + ']', " ");
+    append_endpoint_errors(info, device, driver);
+    return info.empty() ? "-" : info;
 }
 
 struct PlayerView
@@ -758,7 +966,7 @@ struct PlayerView
 static void append_voice_rows(Table &table, const PlayerView &player, const std::string &node_prefix = "")
 {
     const bool detailed = node_prefix.empty();
-    const auto label = detailed ? QueueLabel::Frames : QueueLabel::Percent;
+    const auto label = detailed ? QueueLabel::WithFrames : QueueLabel::Percent;
     for (std::size_t i = 0; i < player.voices.size(); ++i)
     {
         const auto &voice = player.voices[i];
@@ -768,9 +976,10 @@ static void append_voice_rows(Table &table, const PlayerView &player, const std:
         auto phase = text(voice, "phase");
         if (detailed && phase == "playing" && field(slot, "online") == false)
             phase += " !gate";
+        auto file = text(voice, "file");
         table.rows.push_back({node_prefix + std::to_string(i), std::move(phase),
             flag(voice, "high") ? "HIGH" : "-", decimal(voice, "gain", 2),
-            queue_bar(field(slot, "frames"), player.capacity, label), text(voice, "file")});
+            queue_bar(field(slot, "frames"), player.capacity, label), detailed ? std::move(file) : fmt_target(file)});
     }
 }
 
@@ -795,9 +1004,9 @@ void DiagView::render_summary(std::ostream &out) const
     write_wrapped(out, line);
 }
 
-static std::string source_identity(const Json &source)
+static std::string source_identity(const Json &source, const char *address_spacing = "  ")
 {
-    return token_text(source, "send_token") + "  " + fmt_source_addr(source) + "  " +
+    return token_text(source, "send_token") + "  " + fmt_source_addr(source, address_spacing) + "  " +
         text(source, "phase") + "  " + fmt_spec(source, true) + source_flags(source);
 }
 
@@ -809,8 +1018,8 @@ static std::string source_metrics(const Json &source, bool detailed)
     if (detailed)
         line += " (jb=" + decimal(source, "jitter_buffer_ms", 1) +
                 " po=" + decimal(source, "playout_buffer_ms", 1) + ')';
-    line += "  drift=" + decimal(source, "drift_ppm", 1, true) +
-        "ppm  loss=" + fixed(loss_pct(received, lost), 2) + "%  jit=" +
+    line += "  drift=" + fmt_drift(field(source, "drift_ppm"), "-ppm") +
+        "  loss=" + fixed(loss_pct(received, lost), 2) + "%  jit=" +
         decimal(source, "jitter_avg_ms", 1) + '/' + decimal(source, "jitter_max_ms", 1) + "ms";
     if (!detailed)
         line += "  pkts=" + std::to_string(received) + '/' + std::to_string(lost) +
@@ -837,7 +1046,7 @@ void DiagView::render_net(std::ostream &out) const
     {
         out << "\nSenders (" << net.senders.size() << ")\n";
         Table table({"ID", "STATE", "TOK", "SPEC", "PKT", "DST", "QUEUE", "OVF", "SENT", "ERR", "FLAGS"},
-                    {0, 2, 4, 5, 7, 8, 9});
+                    {0, 2, 4, 5, 7, 8, 9}, {6});
         for (const auto &sender : net.senders)
         {
             const auto &tx = sender.data;
@@ -878,7 +1087,7 @@ void DiagView::render_net(std::ostream &out) const
         out << "\nActive Sources (" << active_sources.size() << ")  [pkts: rx/lost/drop]\n";
         for (const auto &entry : active_sources)
         {
-            write_wrapped(out, "  #" + std::to_string(entry.first) + "  " + source_identity(*entry.second));
+            write_wrapped(out, "  #" + std::to_string(entry.first) + "  " + source_identity(*entry.second, " "));
             write_wrapped(out, "       " + source_metrics(*entry.second, false), 7);
         }
     }
@@ -931,15 +1140,15 @@ static void render_network_status(std::ostream &out, const NetworkView &net, std
                 worst_jitter = std::max(worst_jitter, jitter.get<double>());
             const auto dropped = number(source, "dropped_packets");
             const auto &drift = field(source, "drift_ppm");
-            const bool drifting = drift.is_number() && std::abs(drift.get<double>()) >= 1500.0;
+            const bool drifting = large_drift(drift);
             if (!lost && !dropped && !drifting)
                 continue;
-            auto alert = label + token_text(source, "send_token") + ' ' + fmt_source_addr(source, true);
+            auto alert = label + token_text(source, "send_token") + "  " + fmt_source_addr(source, "  ");
             if (lost || dropped)
                 alert += "  loss=" + fixed(loss, 2) + "% (lost=" + std::to_string(lost) +
                          ", drop=" + std::to_string(dropped) + ')';
             if (drifting)
-                alert += "  drift=" + decimal(source, "drift_ppm", 1, true) + "ppm";
+                alert += "  drift=" + fmt_drift(drift);
             alerts.push_back(std::move(alert));
         }
         auto line = "  RX  #" + id + "  " + token_text(rx, "recv_token") +
@@ -960,8 +1169,9 @@ void DiagView::render_status(std::ostream &out) const
     std::vector<std::string> alerts;
     if (const auto missed = number(engine, "missed_periods"))
         alerts.push_back("engine: missed periods=" + std::to_string(missed));
-    Table endpoints({"ID", "TYPE", "STATE", "QUEUE", "XRUN", "BACKEND", "DETAIL"}, {0});
-    Table players({"NODE", "PHASE", "PRIO", "GAIN", "QUEUE", "FILE"}, {0, 3});
+    Table endpoints({"ID", "TYPE", "STATE", "QUEUE", "XRUN", "BACKEND", "TARGET", "INFO"},
+                    {0}, {3, 5, 6});
+    Table players({"NODE", "PHASE", "PRIO", "GAIN", "QUEUE", "FILE"}, {0, 3}, {4, 5});
     std::size_t planned_nodes = 0, paused_nodes = 0, player_slots = 0;
     bool has_players = false;
     for (const auto &entry : nodes_)
@@ -969,12 +1179,18 @@ void DiagView::render_status(std::ostream &out) const
         const auto &value = *entry.second;
         planned_nodes += flag(value, "in_plan");
         paused_nodes += flag(value, "paused");
-        if (net.add(entry.first, value))
-            continue;
-
         const auto id = std::to_string(entry.first);
         const auto label = text(value, "type");
-        if (label == "Player")
+        std::string node_alerts;
+        for (const auto &alert : array_field(value, "alerts"))
+            if (alert.is_string())
+                append(node_alerts, terminal_text(alert.get_ref<const std::string &>()), "  ");
+        if (!node_alerts.empty())
+            alerts.push_back('#' + id + ' ' + label + "  " + node_alerts);
+        if (net.add(entry.first, value))
+            continue;
+        const auto view = node_view(field(value, "type"));
+        if (view == NodeView::Player)
         {
             has_players = true;
             const PlayerView player(value);
@@ -986,39 +1202,58 @@ void DiagView::render_status(std::ostream &out) const
         const auto &queue = field(value, "queue");
         const auto &device = field(value, "device_status");
         const auto &driver = backend(entry.first);
-        if (label != "Capture" && label != "Playback" && !queue.is_object() &&
+        if (view != NodeView::Endpoint && !queue.is_object() &&
             !device.is_object() && driver.is_null())
             continue;
-        const auto state = text(device, "state");
-        const bool unavailable = state == "waiting" || state == "failed";
-        const auto lost = queue_xruns(queue);
+        const auto unavailable = unavailable_device_state(device);
+        const auto underrun = number(queue, "underrun");
+        const auto overflow = number(queue, "overflow");
         auto target = backend_target(value, driver);
+        auto family = endpoint_backend(driver, unavailable, false);
+        const auto &drift = backend_drift(driver);
+        auto drift_info = fmt_drift(drift, "");
+        const bool drifting = hardware_drift_alert(drift, family);
         const bool device_alert = alert_error(device);
         const bool backend_alert = alert_error(driver);
-        if (unavailable || lost != "-" || device_alert || backend_alert)
+        if (!unavailable.empty() || underrun || overflow || drifting || device_alert || backend_alert)
         {
             auto alert = '#' + id + ' ' + label;
-            if (unavailable)
-                alert += "  " + state;
+            if (!unavailable.empty())
+                alert += "  " + unavailable;
             if (device_alert)
                 alert += " (" + text(device, "error") + ')';
             if (backend_alert && field(driver, "error") != field(device, "error"))
                 alert += "  backend error=" + backend_error(driver);
-            if (const auto underrun = number(queue, "underrun"))
+            if (underrun)
                 alert += "  underrun=" + std::to_string(underrun) + 'f';
-            if (const auto overflow = number(queue, "overflow"))
+            if (overflow)
                 alert += "  overflow=" + std::to_string(overflow) + 'f';
+            if (drifting)
+                alert += "  drift=" + drift_info;
             if (!target.empty())
                 alert += (field(driver, "file").is_string() ? "  file=" : "  dev=") + quote_terminal(target);
             alerts.push_back(std::move(alert));
         }
         endpoints.rows.push_back({id, label, node_state(value),
-            queue.is_object() ? queue_bar(queue) : "-", lost,
-            endpoint_backend(device, driver, false), endpoint_detail(std::move(target), device, driver)});
+            queue.is_object() ? queue_bar(queue) : "-", queue_xruns(underrun, overflow),
+            std::move(family), target.empty() ? "-" : std::move(target),
+            endpoint_info(std::move(drift_info), device, driver)});
     }
     for (const auto *driver : detached_backends_)
-        if (alert_error(*driver))
-            alerts.push_back("detached " + text(*driver, "type") + " backend error " + backend_error(*driver));
+    {
+        const auto type = text(*driver, "type");
+        const auto &drift = backend_drift(*driver);
+        const bool drifting = hardware_drift_alert(drift, fmt_backend_family(type));
+        const bool failed = alert_error(*driver);
+        if (!drifting && !failed)
+            continue;
+        auto alert = "detached " + type;
+        if (failed)
+            alert += " backend error " + backend_error(*driver);
+        if (drifting)
+            alert += "  drift=" + fmt_drift(drift);
+        alerts.push_back(std::move(alert));
+    }
 
     std::ostringstream network_summary;
     render_network_status(network_summary, net, alerts);
@@ -1051,14 +1286,15 @@ void DiagView::render_status(std::ostream &out) const
 
 static std::string node_summary(const Json &value, const Json &driver, std::size_t connected_inputs)
 {
-    const auto &type = field(value, "type");
-    if (type == "Mixer")
-        return mixer_summary(value, connected_inputs);
-    if (type == "Matrix")
-        return matrix_gain(value);
-    if (type == "Convert")
+    const auto view = node_view(field(value, "type"));
+    auto summary = node_metadata_summary(value, view);
+    if (!summary.empty())
+        return summary;
+    if (view == NodeView::Generic)
         return "-";
-    if (type == "Player")
+    if (view == NodeView::Mixer)
+        return mixer_summary(value, connected_inputs);
+    if (view == NodeView::Player)
     {
         const PlayerView player(value);
         std::size_t active = 0;
@@ -1074,7 +1310,7 @@ static std::string node_summary(const Json &value, const Json &driver, std::size
         auto result = std::to_string(active) + '/' + std::to_string(player.total) + " active";
         if (first_file)
         {
-            result += " (" + text(*first_file, "file");
+            result += " (" + fmt_target(text(*first_file, "file"));
             if (active > 1)
                 result += " +" + std::to_string(active - 1);
             result += ')';
@@ -1087,7 +1323,7 @@ static std::string node_summary(const Json &value, const Json &driver, std::size
     const auto &tx = field(value, "net_tx");
     if (tx.is_object())
     {
-        auto result = tx_summary(tx, " ") + " q=" + compact_queue(queue);
+        auto result = compact_queue(queue) + "  " + tx_summary(tx, " ");
         if (const auto errors = number(tx, "send_errors"))
             result += " err=" + std::to_string(errors);
         if (const auto overflow = number(queue, "overflow"))
@@ -1130,23 +1366,16 @@ static std::string node_summary(const Json &value, const Json &driver, std::size
 
     std::string result;
     if (queue.is_object())
-    {
-        result = "q:" + compact_queue(queue);
-        const auto lost = queue_xruns(queue);
-        if (lost != "-")
-            result += ' ' + lost;
-    }
+        result = compact_queue(queue);
     const auto &device = field(value, "device_status");
-    const auto description = endpoint_backend(device, driver, true);
+    const auto description = endpoint_backend(driver, unavailable_device_state(device), true);
     if (description != "-")
-    {
         append(result, description, "  ");
-        append(result, error_tag(device), " ");
-    }
-    const auto target = backend_target(value, driver);
-    append(result, target, "  ");
-    if (field(driver, "error") != field(device, "error"))
-        append(result, error_tag(driver), " ");
+    append(result, backend_target(value, driver), "  ");
+    append_endpoint_errors(result, device, driver);
+    const auto lost = queue_xruns(number(queue, "underrun"), number(queue, "overflow"));
+    if (lost != "-")
+        append(result, lost, " ");
     return result.empty() ? "-" : result;
 }
 
@@ -1170,7 +1399,7 @@ void DiagView::render_nodes(std::ostream &out, const std::string &type_filter) c
         out << "No matching nodes.\n";
 }
 
-static void render_node_header(std::ostream &out, std::uint64_t id, const Json &value)
+static void render_node_header(std::ostream &out, std::uint64_t id, const Json &value, NodeView view)
 {
     const auto type = text(value, "type");
     auto line = "Node #" + std::to_string(id) + "  " + type + "  [" + node_state(value) + ']';
@@ -1179,15 +1408,14 @@ static void render_node_header(std::ostream &out, std::uint64_t id, const Json &
         line += "  " + spec;
     const auto &tx = field(value, "net_tx");
     const auto &rx = field(value, "net_rx");
-    if (type == "Matrix")
-        line += "  " + matrix_gain(value);
-    else if (type == "Player" && field(field(value, "player_status"), "online") == false)
+    if (view == NodeView::Player && field(field(value, "player_status"), "online") == false)
         line += "  [OFFLINE]";
-    else if (tx.is_object())
+    else if (view != NodeView::Generic && tx.is_object())
         line += "  " + token_text(tx, "send_token") + "  " + std::to_string(number(tx, "packet_period_ms")) + "ms" +
                 (flag(tx, "high_priority") ? "  [HIGH]" : "");
-    else if (rx.is_object())
+    else if (view != NodeView::Generic && rx.is_object())
         line += "  " + token_text(rx, "recv_token");
+    append(line, node_metadata_summary(value, view), "  ");
     write_wrapped(out, line, 2);
     out << std::string(72, '-') << '\n';
 }
@@ -1212,7 +1440,7 @@ void DiagView::render_node_routing(std::ostream &out, std::uint64_t id, const Js
     const bool show_spec = type == "Matrix" || type == "Convert";
     out << "Routing";
     if (mixer)
-        out << " (" << links.inputs.size() << '/' << count(field(value, "inputs")) << " inputs connected)";
+        out << " (" << links.inputs.size() << '/' << count(field(value, "inputs")) << " I connected)";
     out << '\n';
     Table table(show_spec ? 5u : 4u);
     const auto add = [&](const std::string &port, const Json &spec, bool input,
@@ -1229,7 +1457,7 @@ void DiagView::render_node_routing(std::ostream &out, std::uint64_t id, const Js
     {
         const auto &ports = array_field(value, input ? "inputs" : "outputs");
         const auto &port_routes = input ? links.inputs : links.outputs;
-        const auto direction = input ? "in[" : "out[";
+        const auto direction = input ? "I[" : "O[";
         for (std::size_t i = 0; i < ports.size(); ++i)
         {
             auto port = direction + std::to_string(i) + ']';
@@ -1281,9 +1509,9 @@ void DiagView::render_node_routing(std::ostream &out, std::uint64_t id, const Js
 static void render_player_node(std::ostream &out, const Json &value)
 {
     const PlayerView player(value);
-    Table table({"SLOT", "PHASE", "PRIO", "GAIN", "QUEUE", "FILE"}, {0, 3});
+    Table table({"SLOT", "PHASE", "PRIO", "GAIN", "QUEUE", "FILE"}, {0, 3}, {4, 5});
     append_voice_rows(table, player);
-    out << "\nVoices (" << table.size() << '/' << player.total << " active, cap=" << player.capacity << "f)\n";
+    out << "Voices (" << table.size() << '/' << player.total << " active, cap=" << player.capacity << "f)\n";
     if (table.size())
         table.render(out, "  ");
     else
@@ -1292,12 +1520,12 @@ static void render_player_node(std::ostream &out, const Json &value)
 
 static void render_tx_node(std::ostream &out, const Json &tx, const Json &queue)
 {
-    out << "\nTx\n";
-    write_wrapped(out, "  " + queue_bar(queue, QueueLabel::FramesAndPercent) +
+    out << "Tx\n";
+    write_wrapped(out, "  " + queue_bar(queue, QueueLabel::WithCapacity) +
         "  ovf=" + std::to_string(number(queue, "overflow")) + "  sent=" + std::to_string(number(tx, "packets_sent")) +
         "  err=" + std::to_string(number(tx, "send_errors")));
     const auto &destinations = array_field(tx, "destinations");
-    out << "\nDestinations (" << destinations.size() << ")\n";
+    out << "Destinations (" << destinations.size() << ")\n";
     if (destinations.empty())
         return;
     Table table({"#", "IP", "PORT", "RECV_TOK"}, {0, 2, 3});
@@ -1314,11 +1542,11 @@ static void render_rx_node(std::ostream &out, const Json &rx)
 {
     const ReceiveDrops drops(rx);
     if (drops.any())
-        out << "\nDrops  codec=" << drops.codec << "  invalid=" << drops.invalid << "  sources=" << drops.sources << '\n';
+        out << "Drops  codec=" << drops.codec << "  invalid=" << drops.invalid << "  sources=" << drops.sources << '\n';
     const auto &rules = array_field(rx, "mute_rules");
     if (!rules.empty())
     {
-        out << "\nMute Rules (" << rules.size() << ")\n";
+        out << "Mute Rules (" << rules.size() << ")\n";
         Table table({"#", "SESSION_IP", "GATEWAY_IP", "SEND_TOK"}, {0, 3});
         for (std::size_t i = 0; i < rules.size(); ++i)
         {
@@ -1331,12 +1559,10 @@ static void render_rx_node(std::ostream &out, const Json &rx)
         table.render(out, "  ");
     }
     const auto &sources = array_field(rx, "sources");
-    out << "\nSources (" << sources.size() << ")\n";
+    out << "Sources (" << sources.size() << ")\n";
     for (std::size_t i = 0; i < sources.size(); ++i)
     {
         const auto &source = sources[i];
-        if (i)
-            out << '\n';
         const auto label = std::to_string(i);
         const auto indent = 5 + label.size();
         const std::string prefix(indent, ' ');
@@ -1357,11 +1583,17 @@ static void render_endpoint_node(std::ostream &out, const Json &value, const Jso
     const auto &device = field(value, "device_status");
     if (queue.is_object())
     {
-        out << "\nQueue\n";
-        auto line = "  " + queue_bar(queue, QueueLabel::FramesAndPercent);
+        out << "Queue\n";
+        auto line = "  " + queue_bar(queue, QueueLabel::WithCapacity);
         for (const auto *key : {"underrun", "overflow"})
-            if (field(queue, key).is_number_unsigned())
-                line += "  " + std::string(key) + '=' + std::to_string(number(queue, key));
+        {
+            const auto &frames = field(queue, key);
+            if (frames.is_number_unsigned())
+            {
+                const auto lost = number(frames);
+                line += "  " + std::string(key) + '=' + std::to_string(lost) + (lost ? "f" : "");
+            }
+        }
         if (field(queue, "bound") == false)
             line += "  [UNBOUND]";
         else if (field(queue, "online") == false)
@@ -1372,7 +1604,7 @@ static void render_endpoint_node(std::ostream &out, const Json &value, const Jso
     }
     if (!driver.is_object() && !device.is_object())
         return;
-    out << "\nBackend\n";
+    out << "Backend\n";
     auto line = driver.is_object() ? "  " + text(driver, "type") + " [" + text(driver, "state") + "]  " + backend_mode(driver)
                                    : "  (no backend) [" + text(device, "state") + ']';
     const auto file = text(driver, "file", "");
@@ -1383,17 +1615,14 @@ static void render_endpoint_node(std::ostream &out, const Json &value, const Jso
     if (!actual.empty())
         line += "  dev=" + quote_terminal(actual);
     if (!configured.empty() && field(value, "name") != field(device, "device"))
-        line += "  (cfg=" + quote_terminal(configured) + ')';
+        line += " (cfg=" + quote_terminal(configured) + ')';
     write_wrapped(out, line, 2);
     if (driver.is_object())
     {
         line = "  " + fmt_spec(field(driver, "device")) + "  max=" + std::to_string(number(driver, "max_frames")) + 'f';
-        if (flag(driver, "fir"))
-            line += "  [FIR]";
-        if (flag(driver, "channel_map"))
-            line += "  [MAP]";
-        const auto drift = backend_info(driver);
-        if (drift != "-")
+        line += backend_features(driver, true);
+        const auto drift = fmt_drift(backend_drift(driver), "");
+        if (!drift.empty())
             line += "  drift=" + drift;
         write_wrapped(out, line, 2);
     }
@@ -1417,17 +1646,28 @@ static void render_endpoint_node(std::ostream &out, const Json &value, const Jso
         write_wrapped(out, "  native: op=" + text(driver, "operation") + " hresult=" + native, 2);
 }
 
-void DiagView::render_node_runtime(std::ostream &out, std::uint64_t id, const Json &value) const
+static void render_node_runtime(std::ostream &out, const Json &value, NodeView view, const Json &driver)
 {
-    const auto &type = field(value, "type");
-    if (type == "Player")
+    switch (view)
+    {
+    case NodeView::Player:
         render_player_node(out, value);
-    else if (type == "NetTx")
+        break;
+    case NodeView::NetTx:
         render_tx_node(out, field(value, "net_tx"), field(value, "queue"));
-    else if (type == "NetRx")
+        break;
+    case NodeView::NetRx:
         render_rx_node(out, field(value, "net_rx"));
-    else if (type != "Matrix" && type != "Convert" && type != "Mixer")
-        render_endpoint_node(out, value, backend(id));
+        break;
+    case NodeView::Endpoint:
+        render_endpoint_node(out, value, driver);
+        break;
+    case NodeView::Generic:
+        render_generic_node(out, value);
+        break;
+    case NodeView::Mixer:
+        break;
+    }
 }
 
 bool DiagView::render_node(std::ostream &out, std::uint64_t id) const
@@ -1435,35 +1675,31 @@ bool DiagView::render_node(std::ostream &out, std::uint64_t id) const
     const auto &value = node(id);
     if (value.is_null())
         return false;
-    render_node_header(out, id, value);
+    const auto view = node_view(field(value, "type"));
+    render_node_header(out, id, value, view);
     render_node_routing(out, id, value);
-    render_node_runtime(out, id, value);
+    render_node_runtime(out, value, view, view == NodeView::Endpoint ? backend(id) : null_value);
     return true;
 }
 
 static std::vector<std::string> backend_columns(const Json &value, const Json &driver)
 {
-    std::string flags = backend_mode(driver);
-    if (flag(driver, "fir"))
-        flags += ",FIR";
-    if (flag(driver, "channel_map"))
-        flags += ",MAP";
     auto target = backend_target(value, driver);
     std::vector<std::string> row{text(driver, "type"), text(driver, "state"), fmt_spec(field(driver, "device")),
-                                 std::to_string(number(driver, "max_frames")), std::move(flags),
+                                 std::to_string(number(driver, "max_frames")), backend_mode(driver) + backend_features(driver, false),
                                  target.empty() ? "-" : std::move(target)};
     if (!value.is_null())
-        row.push_back(backend_info(driver));
+        row.push_back(fmt_drift(backend_drift(driver)));
     row.push_back(backend_error(driver));
     return row;
 }
 
 void DiagView::render_backends(std::ostream &out) const
 {
-    Table attached({"NODE", "TYPE", "STATE", "DEVICE SPEC", "MAXF", "FLAGS", "TARGET", "INFO", "ERROR"}, {0, 4, 7});
-    attached.compact_column = 6;
-    Table offline({"NODE", "TYPE", "STATE", "DEVICE", "ERROR"}, {0});
-    Table detached({"TYPE", "STATE", "DEVICE SPEC", "MAXF", "FLAGS", "TARGET", "ERROR"}, {3});
+    Table attached({"NODE", "TYPE", "STATE", "DEVICE SPEC", "MAXF", "FLAGS", "TARGET", "INFO", "ERROR"},
+                   {0, 4, 7}, {1, 6});
+    Table offline({"NODE", "TYPE", "STATE", "DEVICE", "ERROR"}, {0}, {3});
+    Table detached({"TYPE", "STATE", "DEVICE SPEC", "MAXF", "FLAGS", "TARGET", "ERROR"}, {3}, {0, 4, 5});
     for (const auto &entry : nodes_)
     {
         const auto &value = *entry.second;
@@ -1478,7 +1714,7 @@ void DiagView::render_backends(std::ostream &out) const
         }
         else if (device.is_object())
         {
-            const auto name = fmt_device_short(value, 28);
+            const auto name = backend_target(value, driver);
             offline.rows.push_back({id, text(value, "type"), text(device, "state"), name.empty() ? "-" : name,
                                     has_error(device) ? text(device, "error") : "-"});
         }
@@ -1486,7 +1722,7 @@ void DiagView::render_backends(std::ostream &out) const
     for (const auto *driver : detached_backends_)
         detached.rows.push_back(backend_columns(null_value, *driver));
 
-    attached.render(out, "", true, {3});
+    attached.render(out, "", true, {3, 5});
     if (offline.size())
     {
         out << "\nOffline Devices (" << offline.size() << ")\n";
@@ -1587,7 +1823,7 @@ void DiagView::render_graph(std::ostream &out) const
     }
 
     out << "\nOff-Plan Nodes (" << off_plan << ")\n";
-    Table off_plan_nodes(4);
+    Table off_plan_nodes(4, {0});
     for (const auto &entry : nodes_)
     {
         const auto &value = *entry.second;
@@ -1599,13 +1835,12 @@ void DiagView::render_graph(std::ostream &out) const
         if (!links.inputs.empty() || !links.outputs.empty())
         {
             if (flag(value, "paused"))
-                reason = '(' + std::to_string(links.inputs.size()) + " in, " + std::to_string(links.outputs.size()) + " out)";
+                reason = '(' + std::to_string(links.inputs.size()) + "I, " + std::to_string(links.outputs.size()) + "O)";
             else
                 reason = reachable.count(id) ? "(pending commit)" : "(no active sink)";
         }
         off_plan_nodes.rows.push_back({'#' + std::to_string(id), text(value, "type"), node_state(value), std::move(reason)});
     }
-    off_plan_nodes.numeric[0] = true;
     off_plan_nodes.render(out, "  ");
 }
 

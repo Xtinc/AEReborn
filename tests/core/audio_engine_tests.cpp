@@ -296,10 +296,15 @@ void commit_failure_and_retry()
     engine.set_paused(inserted, false);
     clock.commit();
     clock.advance();
-    check(result->sample(1) == 0.25f && processor->prepares == 2, "Resume reuses the prepared processor");
+    check(result->sample(1) == 0.25f && processor->prepares == 2 && processor->resets == 1,
+          "Resume resets the processor without preparing it again");
+    engine.set_paused(inserted, true);
+    engine.set_paused(inserted, false);
+    clock.commit();
+    check(processor->resets == 1, "A node retained across publication is not reset");
     clock.stop();
     engine.reset();
-    check(engine.tick_position() == 0 && processor->resets == 1, "Reset restarts graph time and node state");
+    check(engine.tick_position() == 0 && processor->resets == 2, "Reset restarts graph time and node state");
     auto replacement = std::make_unique<PreparingGain>();
     replacement->fail = false;
     const auto *new_processor = replacement.get();

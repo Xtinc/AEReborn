@@ -38,7 +38,7 @@ class DiagView
     void render_graph(std::ostream &out) const;
 
   private:
-    using Json = nlohmann::json;
+    using Json = nlohmann::ordered_json;
     using PortRoutes = std::multimap<std::uint64_t, const Json *>;
     struct NodeRoutes
     {
@@ -51,7 +51,6 @@ class DiagView
     const NodeRoutes &routes(std::uint64_t id) const;
     std::string endpoint(const Json &address) const;
     void render_node_routing(std::ostream &out, std::uint64_t id, const Json &value) const;
-    void render_node_runtime(std::ostream &out, std::uint64_t id, const Json &value) const;
 
     const Json doc_;
     std::map<std::uint64_t, const Json *> nodes_;

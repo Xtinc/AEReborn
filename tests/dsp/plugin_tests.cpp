@@ -1,15 +1,132 @@
 #include "tests/support/audio_fixture.h"
 #include "plugins/convert.h"
 #include "plugins/matrix.h"
+#include "plugins/meter.h"
 #include "plugins/mixer.h"
 #include "plugins/player.h"
+#include "plugins/tone.h"
 #include <array>
+#include <atomic>
 #include <limits>
+#include <thread>
 
 namespace
 {
 using namespace aereborn;
 using namespace aereborn::test;
+
+void meter_samples_and_publication()
+{
+    Meter meter(rate, 2);
+    meter.prepare(period);
+    const float samples[]{-1.0f, std::numeric_limits<float>::quiet_NaN(), 0.5f,
+                          std::numeric_limits<float>::infinity(), 0.0f, -2.0f};
+    const IBBlock input(reinterpret_cast<const std::uint8_t *>(samples), {rate, 2, SampleFormat::F32P}, 3);
+    std::uint8_t active = 1;
+    const ProcessContext context{period, 0, {&input, 1}, {}, {&active, 1}};
+    const float rms = std::sqrt(5.25f / 4);
+    meter.process(context);
+    auto reading = meter.stats();
+    check(reading.active && reading.peak == 2.0f && reading.peak_hold == 2.0f && reading.rms == rms &&
+              reading.clip_samples == 2 && reading.nonfinite_samples == 2,
+          "Both channels contribute and nonfinite values are excluded from RMS");
+    active = 0;
+    meter.process(context);
+    reading = meter.stats();
+    check(!reading.active && reading.peak == 0 && reading.rms == 0 && reading.peak_hold == 2.0f &&
+              reading.clip_samples == 2 && reading.nonfinite_samples == 2,
+          "An inactive block clears instantaneous levels and preserves history");
+    meter.reset_hold();
+    reading = meter.stats();
+    check(reading.peak_hold == 0 && reading.clip_samples == 0 && reading.nonfinite_samples == 0,
+          "Resetting the hold clears the published history immediately");
+
+    active = 1;
+    meter.process(context);
+    std::atomic<bool> reading_started{false}, reading_done{false}, consistent{true};
+    std::thread reader([&] {
+        do
+        {
+            const auto stats = meter.stats();
+            if (!stats.active || stats.peak != 2.0f || stats.rms != rms || stats.peak_hold != 2.0f ||
+                stats.clip_samples != stats.nonfinite_samples || stats.clip_samples % 2 != 0)
+                consistent.store(false, std::memory_order_relaxed);
+            reading_started.store(true, std::memory_order_release);
+        } while (!reading_done.load(std::memory_order_relaxed));
+    });
+    while (!reading_started.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    constexpr std::size_t blocks = 10000;
+    for (std::size_t i = 0; i < blocks; ++i)
+        meter.process(context);
+    reading_done.store(true, std::memory_order_relaxed);
+    reader.join();
+    meter.process(context);
+    reading = meter.stats();
+    check(consistent.load(std::memory_order_relaxed) && reading.clip_samples == 2 * (blocks + 2) &&
+              reading.nonfinite_samples == reading.clip_samples,
+          "Concurrent readings are consistent and skipped publications retain counts");
+}
+
+void stateful_nodes_rejoin()
+{
+    Engine engine(period);
+    ClockedGraph clock(engine);
+    const PortSpec mono(rate, 1, SampleFormat::F32P), low(BandWidth::Wide, 1, SampleFormat::F32P);
+    const auto tone = engine.emplace_node<aereborn::Tone>(rate, 1, 997.0f, 2.0f);
+    const auto meter = engine.emplace_node<Meter>(rate, 1);
+    const auto matrix = engine.emplace_node<Matrix>(rate, 1);
+    const auto convert = engine.emplace_node<Convert>(mono, low);
+    const auto mixed = engine.emplace_node<PacketSink>(mono);
+    const auto resampled = engine.emplace_node<PacketSink>(low);
+    connect(engine, tone, meter);
+    connect(engine, tone, matrix);
+    connect(engine, matrix, mixed);
+    connect(engine, tone, convert);
+    connect(engine, convert, resampled);
+    engine.commit();
+    clock.start();
+    clock.advance();
+    clock.stop();
+    const auto *probe = engine.node<Meter>(meter);
+    const auto *low_output = engine.node<PacketSink>(resampled);
+    const auto *matrix_output = engine.node<PacketSink>(mixed);
+    const auto old_stats = probe->stats();
+    check(low_output->active && old_stats.clip_samples > 0 && old_stats.peak_hold > 1,
+          "The first block primes the converter and Meter history");
+
+    for (const auto node : {tone, meter, matrix, convert})
+        engine.set_paused(node, true);
+    engine.commit();
+    check(probe->stats().clip_samples == old_stats.clip_samples,
+          "A departed Meter retains its last reading");
+    engine.set_paused(convert, false);
+    engine.commit();
+    clock.start();
+    clock.advance();
+    check(!low_output->active && low_output->sample(0) == 0,
+          "A returning converter does not emit historical FIR tail");
+    clock.stop();
+
+    engine.node<aereborn::Tone>(tone)->set_gain(0.25f);
+    engine.node<Matrix>(matrix)->set_gain(0.5f);
+    for (const auto node : {tone, meter, matrix})
+        engine.set_paused(node, false);
+    engine.commit();
+    const auto cleared = probe->stats();
+    check(!cleared.active && cleared.peak_hold == 0 && cleared.clip_samples == 0,
+          "A returning Meter is reset before it is published");
+    clock.start();
+    clock.advance();
+    const auto second_sample = 0.125f * std::sin(two_pi * 997.0 / 48000.0);
+    check(matrix_output->active && matrix_output->sample(0) == 0 &&
+              std::abs(matrix_output->sample(1) - second_sample) < 1e-6,
+          "Returning Tone and Matrix start from phase zero and the current gain without a ramp");
+    engine.node<aereborn::Tone>(tone)->set_gain(0);
+    clock.advance();
+    check(!matrix_output->active && matrix_output->sample(1) == 0 && !probe->stats().active,
+          "Muted Tone clears the reused output buffer and propagates inactivity");
+}
 
 void player_slots()
 {
@@ -493,5 +610,7 @@ int main(int argc, char **argv)
                                                 {"mixer_priority_transitions", mixer_priority_transitions},
                                                 {"mixer_priority_single_frame_and_reset", mixer_priority_single_frame_and_reset},
                                                 {"fractional_rate_and_antialias", fractional_rate_and_antialias},
-                                                {"convert_activity_and_tail", convert_activity_and_tail}});
+                                                {"convert_activity_and_tail", convert_activity_and_tail},
+                                                {"meter_samples_and_publication", meter_samples_and_publication},
+                                                {"stateful_nodes_rejoin", stateful_nodes_rejoin}});
 }

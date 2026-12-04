@@ -4,6 +4,7 @@
 #include "audio_types.h"
 #include "audio_block.h"
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <type_traits>
 
@@ -291,6 +292,16 @@ struct ProcessContext
     {
         if (!output_active.empty())
             output_active[index] = active ? 1 : 0;
+    }
+
+    /// @brief Mark an output inactive and zero-fill its buffer.
+    /// @pre index is a valid output port index.
+    void silence_output(std::size_t index) const noexcept
+    {
+        set_output_active(index, false);
+        const auto bytes = outputs[index].byte_view();
+        if (!bytes.empty())
+            std::memset(bytes.data(), 0, bytes.size());
     }
 };
 

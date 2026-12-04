@@ -6,9 +6,11 @@ add_library(aereborn STATIC
     plugins/convert.cpp
     plugins/endpoint.cpp
     plugins/matrix.cpp
+    plugins/meter.cpp
     plugins/mixer.cpp
     plugins/net_node.cpp
     plugins/player.cpp
+    plugins/tone.cpp
     backend/backend.cpp
     backend/null_backend.cpp
     backend/pull_playback.cpp

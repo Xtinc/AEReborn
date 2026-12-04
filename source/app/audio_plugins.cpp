@@ -10,7 +10,9 @@
 #include "backend/wav_backend.h"
 #include "plugins/convert.h"
 #include "plugins/matrix.h"
+#include "plugins/meter.h"
 #include "plugins/mixer.h"
+#include "plugins/tone.h"
 #include <cassert>
 #include <limits>
 #include <mutex>
@@ -269,9 +271,46 @@ NodeId create_convert(AudioCenter &center, BandWidth from, BandWidth to, std::si
     });
 }
 
-void set_gain(AudioCenter &center, NodeId matrix, float gain)
+NodeId create_tone(AudioCenter &center, BandWidth bandwidth, std::size_t channels, float frequency, float gain)
 {
-    CenterAccess::sync(center, [&] { CenterAccess::graph(center).node<Matrix>(matrix).set_gain(gain); });
+    return CenterAccess::sync(center, [&] {
+        return CenterAccess::graph(center).add_node(std::make_unique<Tone>(bandwidth, channels, frequency, gain));
+    });
+}
+
+void set_frequency(AudioCenter &center, NodeId tone, float frequency)
+{
+    CenterAccess::sync(center, [&] { CenterAccess::graph(center).node<Tone>(tone).set_frequency(frequency); });
+}
+
+NodeId create_meter(AudioCenter &center, BandWidth bandwidth, std::size_t channels)
+{
+    return CenterAccess::sync(center, [&] {
+        return CenterAccess::graph(center).add_node(std::make_unique<Meter>(bandwidth, channels));
+    });
+}
+
+MeterStats meter_stats(AudioCenter &center, NodeId meter)
+{
+    return CenterAccess::sync(center, [&] { return CenterAccess::graph(center).node<Meter>(meter).stats(); });
+}
+
+void reset_meter(AudioCenter &center, NodeId meter)
+{
+    CenterAccess::sync(center, [&] { CenterAccess::graph(center).node<Meter>(meter).reset_hold(); });
+}
+
+void set_gain(AudioCenter &center, NodeId id, float gain)
+{
+    CenterAccess::sync(center, [&] {
+        auto &node = CenterAccess::graph(center).node<Node>(id);
+        if (auto *matrix = dynamic_cast<Matrix *>(&node))
+            matrix->set_gain(gain);
+        else if (auto *tone = dynamic_cast<Tone *>(&node))
+            tone->set_gain(gain);
+        else
+            throw_unexpected_node_type(id, node);
+    });
 }
 
 void set_muted(AudioCenter &center, NodeId mixer_port, bool muted)

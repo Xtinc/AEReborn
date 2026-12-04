@@ -36,7 +36,7 @@ else()
     target_compile_options(aereborn_public_audio_host PRIVATE -Wall -Wextra -Werror)
     target_compile_options(aereborn_public_audio_center PRIVATE -Wall -Wextra -Werror)
 endif()
-aereborn_test_group(public custom_node_tests.cpp aereborn::aereborn custom_node)
+aereborn_test_group(public custom_node_tests.cpp aereborn::aereborn custom_node tone_meter)
 
 set(device_tests device_parameters)
 set(device_test_definitions)
@@ -72,7 +72,7 @@ aereborn_test_group(core command_queue_tests.cpp aereborn_test_plugins
 aereborn_test_group(dsp plugin_tests.cpp aereborn::aereborn
     pcm_byte_values float_channel_bits matrix_and_mix_contracts matrix_and_mix_activity
     mixer_priority_limits mixer_priority_transitions mixer_priority_single_frame_and_reset
-    fractional_rate_and_antialias convert_activity_and_tail player_slots)
+    fractional_rate_and_antialias convert_activity_and_tail player_slots meter_samples_and_publication stateful_nodes_rejoin)
 aereborn_test_group(io backend_tests.cpp aereborn::aereborn
     endpoint_ownership_and_restart user_capture_contract user_capture_samples_and_restart
     channel_map_audio device_worker_errors device_worker_ignores_timeouts wav_seek_and_padding sample_clock_drift)

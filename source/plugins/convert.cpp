@@ -43,10 +43,7 @@ void Convert::process(const ProcessContext &context) noexcept
     const bool active = context.has_input(0);
     if (!active && tail_remaining_ == 0)
     {
-        context.set_output_active(0, false);
-        const auto bytes = output.byte_view();
-        if (!bytes.empty())
-            std::memset(bytes.data(), 0, bytes.size());
+        context.silence_output(0);
         return;
     }
     context.set_output_active(0, true);

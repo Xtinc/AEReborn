@@ -2,6 +2,9 @@
 #include "core/audio_primitives.h"
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
+#include <locale>
+#include <sstream>
 using namespace aereborn;
 
 namespace
@@ -87,14 +90,13 @@ void Matrix::process(const ProcessContext &context) noexcept
         return;
     const auto target = target_.load(std::memory_order_acquire);
     const bool steady = gain_ == target;
-    const bool active = context.has_input(0) && !(steady && target == 0.0f);
-    context.set_output_active(0, active);
-    if (!active)
+    if (!context.has_input(0) || (steady && target == 0.0f))
     {
-        output.clear();
+        context.silence_output(0);
         gain_ = target;
         return;
     }
+    context.set_output_active(0, true);
     const auto input = context.inputs[0].f32p_view();
     if (steady)
     {
@@ -122,5 +124,12 @@ void Matrix::process(const ProcessContext &context) noexcept
 }
 void Matrix::inspect(DiagWriter &out) const
 {
-    out.field_double("gain", gain());
+    const auto target = gain();
+    std::ostringstream summary;
+    summary.imbue(std::locale::classic());
+    summary << "gain=" << std::fixed << std::setprecision(2) << target;
+    if (target == 0.0f)
+        summary << " [MUTE]";
+    out.field_double("gain", target);
+    out.field_string("summary", summary.str().c_str());
 }

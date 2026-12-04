@@ -31,7 +31,7 @@ class DiagWriter
     virtual void begin_object(const char *key = nullptr) = 0;
     /// @brief Close the current nested object.
     virtual void end_object() = 0;
-    /// @brief Start a named array of objects.
+    /// @brief Start a named array. Use a null key for each element.
     virtual void begin_array(const char *key) = 0;
     /// @brief Close the current nested array.
     virtual void end_array() = 0;
@@ -52,6 +52,8 @@ class Node
 
     /// @brief Emit node-specific fields on the control thread.
     /// @note May run concurrently with process(). Balance all nested objects and arrays before returning.
+    /// @note Optional top-level summary (string) and alerts (array of strings) are consumed by ae-ctl.
+    ///       Other fields are displayed in emission order. Do not reuse the standard graph fields.
     virtual void inspect(DiagWriter & /*out*/) const {}
 
     /// @brief Describe the input ports.
@@ -80,6 +82,7 @@ class Node
     /// @brief Reset the node's processing state.
     /// @pre Reset must be serialized with processing.
     /// @note The engine may reset a node before its first preparation.
+    ///       A prepared node is also reset before it rejoins the plan after leaving it.
     virtual void reset() noexcept
     {
     }

@@ -3,6 +3,10 @@
 #include "core/graph_node.h"
 namespace aereborn
 {
+namespace test
+{
+
+// A tick-indexed reference signal for routing tests.
 class Tone final : public NodeT<0, 1>
 {
   public:
@@ -16,5 +20,6 @@ class Tone final : public NodeT<0, 1>
     const double frequency_;
     const float amplitude_;
 };
+} // namespace test
 } // namespace aereborn
 #endif

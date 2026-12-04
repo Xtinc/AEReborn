@@ -3,6 +3,8 @@
 #include <cstring>
 namespace aereborn
 {
+namespace test
+{
 Tone::Tone(BandWidth rate, std::size_t channels, double frequency, float amplitude)
     : NodeT({}, {PortSpec(rate, channels, SampleFormat::F32P)}), frequency_(frequency), amplitude_(amplitude)
 {
@@ -26,4 +28,5 @@ void Tone::process(const ProcessContext &context) noexcept
     for (std::size_t ch = 1; ch < output.channels(); ++ch)
         std::memcpy(output.channel(ch), first, frames * sizeof(float));
 }
+} // namespace test
 } // namespace aereborn

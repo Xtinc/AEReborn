@@ -141,6 +141,7 @@ struct NodeEntry
     const View<const PortSpec> inputs;
     const View<const PortSpec> outputs;
     bool prepared;
+    bool reset_on_entry = false; // Control-thread only, set when this instance leaves a published plan.
 };
 
 struct Link
@@ -545,10 +546,22 @@ class Engine::Runner
             plan->node_ids.push_back(entry->id);
         plan->connections = std::move(topology.connections);
         plan->owners = std::move(topology.nodes);
+
+        // Build the plan first so an allocation failure leaves the departed nodes' state intact.
+        // Previously departed instances are quiescent until the new plan is published.
+        for (const auto &entry : plan->owners)
+            if (entry->reset_on_entry)
+                entry->node->reset();
         if (live_clock)
             live_clock->submit_and_wait(submitted_, plan.get());
         else
             rendering_ = plan.get();
+
+        if (current_)
+            for (const auto &entry : current_->owners)
+                entry->reset_on_entry = true;
+        for (const auto &entry : plan->owners)
+            entry->reset_on_entry = false;
         current_ = std::move(plan);
     }
 
