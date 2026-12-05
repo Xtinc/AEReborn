@@ -3,6 +3,7 @@
 
 #include "audio_types.h"
 #include "audio_block.h"
+#include "platform.h"
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -83,10 +84,24 @@ constexpr const char *sample_format_name(SampleFormat format) noexcept
     return "?";
 }
 
+#if AEREBORN_OS_WINDOWS
+#define AUDIO_THREAD_PRIO_CLOCK 15 // THREAD_PRIORITY_TIME_CRITICAL
+#define AUDIO_THREAD_PRIO_RT_IO 15 // THREAD_PRIORITY_TIME_CRITICAL
+#define AUDIO_THREAD_PRIO_BG_IO 1  // THREAD_PRIORITY_ABOVE_NORMAL
+#elif AEREBORN_OS_LINUX
+#define AUDIO_THREAD_PRIO_CLOCK 80
+#define AUDIO_THREAD_PRIO_RT_IO 75
+#define AUDIO_THREAD_PRIO_BG_IO 70
+#else
+#define AUDIO_THREAD_PRIO_CLOCK 0
+#define AUDIO_THREAD_PRIO_RT_IO 0
+#define AUDIO_THREAD_PRIO_BG_IO 0
+#endif
+
 /// @brief Request the platform's audio scheduling settings for the calling worker.
 /// @param name Optional null-terminated UTF-8 thread name, at most 15 bytes on Linux and macOS.
-/// @note A successful Windows timer resolution request is released when the thread exits.
-void configure_audio_thread(const char *name) noexcept;
+/// @param priority Platform scheduling priority.
+void configure_audio_thread(const char *name, int priority) noexcept;
 
 /// @brief Check whether the sample rate is supported.
 constexpr bool is_bandwidth(BandWidth bandwidth) noexcept

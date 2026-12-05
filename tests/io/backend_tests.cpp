@@ -13,6 +13,64 @@ using namespace aereborn::test;
 using namespace std::chrono_literals;
 const PortSpec pcm(rate, 1, SampleFormat::F32LE);
 
+void endpoint_prefill_bounds()
+{
+    const BlockPeriod periods[]{BlockPeriod::INR_02MS, BlockPeriod::INR_05MS, BlockPeriod::INR_10MS,
+                                BlockPeriod::INR_20MS, BlockPeriod::INR_40MS};
+    constexpr auto margin = AEREBORN_OS_WINDOWS ? 6ms : 3ms;
+    const auto platform_frames = static_cast<std::size_t>(io_frame_budget(rate, margin, 0));
+    const PortSpec planar(rate, 1, SampleFormat::F32P);
+    for (const auto graph_period : periods)
+        for (const auto io_period : periods)
+        {
+            const auto duration = std::chrono::milliseconds(static_cast<unsigned>(io_period));
+            const auto block = max_block_frames(rate, graph_period);
+            const auto batch = static_cast<std::size_t>(io_frame_budget(rate, duration, max_clock_drift_ppm));
+            const auto device_batch = max_block_frames(rate, io_period);
+            const auto high = std::max(block, batch);
+            const auto phase_peak = (high + 1) / 2 + std::min(block, batch);
+            const auto target = std::max(high, phase_peak) + platform_frames;
+            Capture capture(rate, 1, duration);
+            Playback playback(rate, 1, duration);
+            capture.prepare(graph_period);
+            playback.prepare(graph_period);
+            check(capture.capacity() == 2 * target && playback.capacity() == 2 * target &&
+                      capture.capacity() / 2 - phase_peak >= platform_frames,
+                  "Both endpoints keep the full platform margin beyond the phase crossing");
+            const auto prefill = std::min(target + batch / 2, playback.capacity() - block);
+
+            std::vector<float> signal(block, 0.5f), captured(block);
+            const IBBlock input(reinterpret_cast<const std::uint8_t *>(signal.data()), planar, block);
+            const OBBlock output(reinterpret_cast<std::uint8_t *>(captured.data()), planar, block);
+            TestBackend source(pcm, device_batch), sink(pcm, device_batch);
+            source.gated = sink.gated = true;
+            source.bind(capture);
+            sink.bind(playback);
+            source.start();
+            sink.start();
+            check(source.wait_for_io() && sink.wait_for_io(), "Both device batches are gated");
+
+            for (std::size_t fill = 0; fill < target; fill += device_batch)
+            {
+                capture.process({graph_period, 0, {}, {&output, 1}});
+                check(!capture.steady() && source.run_batch(), "Capture waits for its full startup watermark");
+            }
+            capture.process({graph_period, 0, {}, {&output, 1}});
+            check(capture.steady() && capture.underrun_frames() == 0, "The first capture block is complete");
+
+            for (std::size_t fill = 0; fill < prefill; fill += block)
+            {
+                check(sink.run_batch() && !playback.steady(), "Playback waits for its full startup watermark");
+                playback.process({graph_period, 0, {&input, 1}, {}});
+            }
+            std::size_t before = 0, after = 0;
+            check(playback.estimate_queued_frames(before) && before < playback.capacity() &&
+                      playback.overflow_frames() == 0 && sink.run_batch() && playback.steady() &&
+                      playback.estimate_queued_frames(after) && before == after + device_batch && after >= platform_frames,
+                  "The first playback batch reads in full after crossing the watermark");
+        }
+}
+
 void user_capture_contract()
 {
     const auto ignore = [](OBBlock) noexcept {};
@@ -331,7 +389,8 @@ class CrossingRate
     float previous_ = 0.5f;
 };
 
-void verify_sample_clock_drift(BlockPeriod graph_period, std::chrono::milliseconds batch_period)
+void verify_sample_clock_drift(BlockPeriod graph_period, std::chrono::milliseconds batch_period,
+                               bool verify_rate = true)
 {
     constexpr auto sample_rate = BandWidth::Narrow;
     const auto block_frames = max_block_frames(sample_rate, graph_period);
@@ -394,10 +453,13 @@ void verify_sample_clock_drift(BlockPeriod graph_period, std::chrono::millisecon
         }
         device_in.stop();
         device_out.stop();
-        check(std::abs(captured.scale() - 1 - ppm * 1e-6) < 0.0002 &&
-                  std::abs(played.scale() - 1 + ppm * 1e-6) < 0.0002 &&
+        check(capture.underrun_frames() == 0 && playback.overflow_frames() == 0 &&
                   device_in.last_error() == RetCode::OK && device_out.last_error() == RetCode::OK,
-              "Both directions follow the device clock across jitter and signed drift");
+              "Both directions sustain the device clock without dropping or inserting frames at the queue");
+        if (verify_rate)
+            check(std::abs(captured.scale() - 1 - ppm * 1e-6) < 0.0002 &&
+                      std::abs(played.scale() - 1 + ppm * 1e-6) < 0.0002,
+                  "Both resamplers converge on the device clock across jitter and signed drift");
     }
 }
 
@@ -407,16 +469,24 @@ void sample_clock_drift()
     verify_sample_clock_drift(BlockPeriod::INR_02MS, 16ms);
     verify_sample_clock_drift(BlockPeriod::INR_10MS, 10ms);
 }
+
+void sample_clock_drift_long_periods()
+{
+    verify_sample_clock_drift(BlockPeriod::INR_20MS, 20ms);
+    verify_sample_clock_drift(BlockPeriod::INR_40MS, 40ms, false);
+}
 } // namespace
 
 int main(int argc, char **argv)
 {
     return aereborn::test::run_tests(argc, argv, {{"endpoint_ownership_and_restart", endpoint_ownership_and_restart},
+                                                {"endpoint_prefill_bounds", endpoint_prefill_bounds},
                                                 {"user_capture_contract", user_capture_contract},
                                                 {"user_capture_samples_and_restart", user_capture_samples_and_restart},
                                                 {"channel_map_audio", channel_map_audio},
                                                 {"device_worker_errors", device_worker_errors},
                                                 {"device_worker_ignores_timeouts", device_worker_ignores_timeouts},
                                                 {"wav_seek_and_padding", wav_seek_and_padding},
-                                                {"sample_clock_drift", sample_clock_drift}});
+                                                {"sample_clock_drift", sample_clock_drift},
+                                                {"sample_clock_drift_long_periods", sample_clock_drift_long_periods}});
 }

@@ -107,7 +107,7 @@ NodeId add_callback_endpoint(GraphService &graph, PortSpec spec, Callback callba
     const auto batch = frames ? frames : max_block_frames(spec.bandwidth, graph.block_period());
     auto binding = std::make_shared<ActiveBinding<Endpoint, Driver>>(spec, callback);
     return graph.add_endpoint(
-        std::make_unique<Endpoint>(spec.bandwidth, spec.channels, graph.block_duration(), batch),
+        std::make_unique<Endpoint>(spec.bandwidth, spec.channels, graph.block_duration(), batch, EndpointClock::Graph),
         std::move(binding));
 }
 
@@ -171,7 +171,7 @@ NodeId create_iwav(AudioCenter &center, const std::string &path, int repeat)
         using Binding = ActiveBinding<Capture, WavCapture>;
         auto binding = std::make_shared<Binding>(path, repeat);
         const auto spec = binding->driver.probe().value_or_throw();
-        auto endpoint = std::make_unique<Capture>(spec.bandwidth, spec.channels, wav_io_period);
+        auto endpoint = std::make_unique<Capture>(spec.bandwidth, spec.channels, wav_io_period, 0, EndpointClock::Graph);
         return CenterAccess::graph(center).add_endpoint(std::move(endpoint), std::move(binding));
     });
 }
@@ -182,7 +182,7 @@ NodeId create_owav(AudioCenter &center, const std::string &path, PortSpec spec, 
         if (path.find('\0') != std::string::npos)
             throw Error(RetCode::EPARAM);
         throw_if_error(WavFile::max_write_frames(spec).ret_code());
-        auto endpoint = std::make_unique<Playback>(spec.bandwidth, spec.channels, wav_io_period);
+        auto endpoint = std::make_unique<Playback>(spec.bandwidth, spec.channels, wav_io_period, 0, EndpointClock::Graph);
         auto binding = std::make_shared<ActiveBinding<Playback, WavPlayback>>(path, spec.format, segment_duration);
         return CenterAccess::graph(center).add_endpoint(std::move(endpoint), std::move(binding));
     });
@@ -219,7 +219,8 @@ NodeId create_ipush(AudioCenter &center, PortSpec spec)
     return CenterAccess::sync(center, [&] {
         auto &graph = CenterAccess::graph(center);
         auto binding = std::make_shared<PushBinding>(spec);
-        auto endpoint = std::make_unique<Capture>(spec.bandwidth, spec.channels, graph.block_duration());
+        auto endpoint = std::make_unique<Capture>(spec.bandwidth, spec.channels, graph.block_duration(), 0,
+                                                  EndpointClock::Graph);
         return graph.add_endpoint(std::move(endpoint), std::move(binding));
     });
 }
@@ -229,7 +230,8 @@ NodeId create_opull(AudioCenter &center, PortSpec spec)
     return CenterAccess::sync(center, [&] {
         auto &graph = CenterAccess::graph(center);
         auto binding = std::make_shared<PullBinding>(spec);
-        auto endpoint = std::make_unique<Playback>(spec.bandwidth, spec.channels, graph.block_duration());
+        auto endpoint = std::make_unique<Playback>(spec.bandwidth, spec.channels, graph.block_duration(), 0,
+                                                   EndpointClock::Graph);
         return graph.add_endpoint(std::move(endpoint), std::move(binding));
     });
 }

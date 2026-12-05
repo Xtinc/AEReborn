@@ -66,7 +66,7 @@ std::uint16_t CenterAccess::configure_net(AudioCenter &center, std::uint16_t por
     if (service)
         service->require_configuration(port, session_ip);
     else
-        service = std::make_unique<NetService>(port, session_ip);
+        service = std::make_unique<NetService>(port, session_ip, center.state_->graph_->block_period());
     return service->listen_port();
 }
 

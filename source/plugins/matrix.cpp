@@ -10,29 +10,34 @@ using namespace aereborn;
 namespace
 {
 
-void accumulate_ramp(float *dst, const float *src, std::size_t frames, float coefficient, float start, float target,
-                     double scale) noexcept
+float interpolate_gain(double start, double target, std::size_t position, std::size_t total, double scale) noexcept
 {
-    const auto last = frames - 1;
-    const auto begin = static_cast<double>(start);
-    const auto end = static_cast<double>(target);
-    for (std::size_t frame = 0; frame < last; ++frame)
+    // Scale after adding the weighted endpoints so exact crossings stay zero with fused multiply-add.
+    return static_cast<float>((start * (total - position) + target * position) * scale);
+}
+
+void accumulate_ramp(float *dst, const float *src, std::size_t frames, float coefficient, float start, float target,
+                     std::size_t position, std::size_t total) noexcept
+{
+    const auto scale = 1.0 / total;
+    const auto ramp = std::min(frames, total - position - 1);
+    for (std::size_t frame = 0; frame < ramp; ++frame)
     {
-        // Scale after adding the weighted endpoints so exact crossings stay zero with fused multiply-add.
-        const auto gain = coefficient * static_cast<float>((begin * (last - frame) + end * (frame + 1)) * scale);
+        const auto gain = coefficient * interpolate_gain(start, target, position + frame + 1, total, scale);
         if (gain != 0.0f)
             dst[frame] += src[frame] * gain;
     }
     const auto end_gain = coefficient * target;
     if (end_gain != 0.0f)
-        dst[last] += src[last] * end_gain;
+        for (auto frame = ramp; frame < frames; ++frame)
+            dst[frame] += src[frame] * end_gain;
 }
 
 } // namespace
 
 Matrix::Matrix(BandWidth rate, std::size_t channels, float gain)
     : NodeT({PortSpec(rate, channels, SampleFormat::F32P)}, {PortSpec(rate, channels, SampleFormat::F32P)}),
-      target_(gain), gain_(gain)
+      target_(gain), ramp_target_(gain)
 {
     if (!inputs()[0].valid() || !std::isfinite(gain))
         throw Error(RetCode::EPARAM, "Invalid matrix specification");
@@ -46,7 +51,7 @@ Matrix::Matrix(BandWidth rate, std::size_t input_channels, std::size_t output_ch
                float gain)
     : NodeT({PortSpec(rate, input_channels, SampleFormat::F32P)},
             {PortSpec(rate, output_channels, SampleFormat::F32P)}),
-      target_(gain), gain_(gain)
+      target_(gain), ramp_target_(gain)
 {
     if (!inputs()[0].valid() || !outputs()[0].valid() || !std::isfinite(gain))
         throw Error(RetCode::EPARAM, "Invalid matrix specification");
@@ -80,7 +85,8 @@ void Matrix::prepare(BlockPeriod)
 }
 void Matrix::reset() noexcept
 {
-    gain_ = target_.load(std::memory_order_acquire);
+    ramp_target_ = target_.load(std::memory_order_acquire);
+    ramp_position_ = ramp_frames_;
 }
 void Matrix::process(const ProcessContext &context) noexcept
 {
@@ -89,11 +95,27 @@ void Matrix::process(const ProcessContext &context) noexcept
     if (frames == 0)
         return;
     const auto target = target_.load(std::memory_order_acquire);
-    const bool steady = gain_ == target;
-    if (!context.has_input(0) || (steady && target == 0.0f))
+    if (!context.has_input(0))
     {
         context.silence_output(0);
-        gain_ = target;
+        ramp_target_ = target;
+        ramp_position_ = ramp_frames_;
+        return;
+    }
+    if (target != ramp_target_)
+    {
+        ramp_start_ = ramp_position_ == ramp_frames_ ? ramp_target_
+            : interpolate_gain(ramp_start_, ramp_target_, ramp_position_, ramp_frames_, 1.0 / ramp_frames_);
+        ramp_target_ = target;
+        ramp_frames_ = frames;
+        if (context.block_period < BlockPeriod::INR_05MS)
+            ramp_frames_ = std::max(frames, max_block_frames(inputs()[0].bandwidth, BlockPeriod::INR_05MS));
+        ramp_position_ = 0;
+    }
+    const bool steady = ramp_position_ == ramp_frames_;
+    if (steady && target == 0.0f)
+    {
+        context.silence_output(0);
         return;
     }
     context.set_output_active(0, true);
@@ -104,7 +126,6 @@ void Matrix::process(const ProcessContext &context) noexcept
         return;
     }
 
-    const auto scale = 1.0 / frames;
     const auto input_channels = input.channels();
     for (std::size_t dst_ch = 0; dst_ch < output.channels(); ++dst_ch)
     {
@@ -117,10 +138,10 @@ void Matrix::process(const ProcessContext &context) noexcept
             if (coefficient == 0.0f)
                 continue;
             const auto *src = input.channel(src_ch);
-            accumulate_ramp(dst, src, frames, coefficient, gain_, target, scale);
+            accumulate_ramp(dst, src, frames, coefficient, ramp_start_, ramp_target_, ramp_position_, ramp_frames_);
         }
     }
-    gain_ = target;
+    ramp_position_ += std::min(frames, ramp_frames_ - ramp_position_);
 }
 void Matrix::inspect(DiagWriter &out) const
 {

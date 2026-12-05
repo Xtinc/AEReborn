@@ -15,26 +15,50 @@ PortSpec endpoint_spec(BandWidth rate, std::size_t channels, std::chrono::micros
     return spec;
 }
 
-void prepare_ring(FrameRing &ring, PortSpec spec, BlockPeriod period, std::chrono::microseconds io_period,
-                  std::size_t io_frames, BlockPeriod &prepared_period, bool in_use)
+template <class Endpoint>
+void prepare_ring(const Endpoint &endpoint, FrameRing &ring, EndpointClock clock, BlockPeriod period,
+                  BlockPeriod &prepared_period, std::size_t *playback_prefill = nullptr)
 {
     if (!is_block_period(period))
         throw Error(RetCode::EPARAM);
     if (period == prepared_period)
         return;
-    if (in_use)
+    if (endpoint.bound())
         throw Error(RetCode::BUSY);
+    const auto spec = endpoint.spec();
     const auto block_frames = max_block_frames(spec.bandwidth, period);
-    const auto batch_frames = io_frames ? io_frames : io_frame_budget(spec.bandwidth, io_period, max_clock_drift_ppm);
-    ring.prepare(spec.channels, endpoint_ring_capacity(block_frames, batch_frames));
+    const auto io_frames = endpoint.io_frames();
+    const auto batch_frames = io_frames ? io_frames
+        : io_frame_budget(spec.bandwidth, endpoint.io_period(), max_clock_drift_ppm);
+    std::size_t capacity;
+    if (clock == EndpointClock::Graph)
+        capacity = endpoint_ring_capacity(block_frames, batch_frames);
+    else
+    {
+        constexpr std::chrono::milliseconds margin{AEREBORN_OS_WINDOWS ? 6 : 3};
+        const auto high = std::max<std::uint64_t>(block_frames, batch_frames);
+        const auto low = std::min<std::uint64_t>(block_frames, batch_frames);
+        // Keep a full block in either direction and reserve jitter room beyond a phase crossing.
+        const auto phase_target = std::max(high, (high - high / 2) + low);
+        const auto margin_frames = io_frame_budget(spec.bandwidth, margin, 0);
+        if (phase_target > std::numeric_limits<std::size_t>::max() / 2 - margin_frames)
+            throw Error(RetCode::TOOLARGE);
+        capacity = 2 * static_cast<std::size_t>(phase_target + margin_frames);
+    }
+    ring.prepare(spec.channels, capacity);
+    if (playback_prefill)
+    {
+        const auto batch = static_cast<std::size_t>(batch_frames);
+        *playback_prefill = std::min(capacity / 2 + batch / 2, capacity - block_frames);
+    }
     prepared_period = period;
 }
 
-bool prefill_ready(const FrameRing &ring, std::atomic<bool> &primed, std::size_t target_frames) noexcept
+bool prefill_ready(const FrameRing &ring, std::atomic<bool> &primed, std::size_t prefill_frames) noexcept
 {
     if (primed.load(std::memory_order_relaxed))
         return true;
-    if (ring.available() < target_frames)
+    if (ring.available() < prefill_frames)
         return false;
     primed.store(true, std::memory_order_release);
     return true;
@@ -60,14 +84,14 @@ void inspect_endpoint_queue(DiagWriter &out, const Endpoint &endpoint, const cha
 } // namespace
 
 Capture::Capture(BandWidth rate, std::size_t channels, std::chrono::microseconds io_period,
-                  std::size_t io_frames)
-    : NodeT({}, {endpoint_spec(rate, channels, io_period)}), io_period_(io_period), io_frames_(io_frames)
+                  std::size_t io_frames, EndpointClock clock)
+    : NodeT({}, {endpoint_spec(rate, channels, io_period)}), io_period_(io_period), io_frames_(io_frames), clock_(clock)
 {
 }
 
 void Capture::prepare(BlockPeriod period)
 {
-    prepare_ring(ring_, spec(), period, io_period_, io_frames_, period_, bound());
+    prepare_ring(*this, ring_, clock_, period, period_);
 }
 
 void Capture::process(const ProcessContext &context) noexcept
@@ -107,14 +131,14 @@ void Capture::close() noexcept
 }
 
 Playback::Playback(BandWidth rate, std::size_t channels, std::chrono::microseconds io_period,
-                    std::size_t io_frames)
-    : NodeT({endpoint_spec(rate, channels, io_period)}, {}), io_period_(io_period), io_frames_(io_frames)
+                    std::size_t io_frames, EndpointClock clock)
+    : NodeT({endpoint_spec(rate, channels, io_period)}, {}), io_period_(io_period), io_frames_(io_frames), clock_(clock)
 {
 }
 
 void Playback::prepare(BlockPeriod period)
 {
-    prepare_ring(ring_, spec(), period, io_period_, io_frames_, period_, bound());
+    prepare_ring(*this, ring_, clock_, period, period_, &prefill_frames_);
 }
 
 void Playback::process(const ProcessContext &context) noexcept
@@ -154,7 +178,7 @@ void Playback::close() noexcept
 
 std::size_t Playback::read(OFBlock output) noexcept
 {
-    return prefill_ready(ring_, primed_, target_frames()) ? ring_.read(output) : 0;
+    return prefill_ready(ring_, primed_, prefill_frames_) ? ring_.read(output) : 0;
 }
 
 void Capture::inspect(DiagWriter &out) const

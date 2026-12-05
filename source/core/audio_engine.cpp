@@ -13,6 +13,17 @@
 #include <thread>
 #include <vector>
 
+#if AEREBORN_OS_LINUX
+#include <sys/mman.h>
+#include <sys/resource.h>
+#elif AEREBORN_OS_WINDOWS
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <timeapi.h>
+#endif
+
 using namespace aereborn;
 
 namespace
@@ -479,7 +490,19 @@ class Engine::Clock
         const auto interval = std::chrono::milliseconds(static_cast<std::uint32_t>(engine.period_));
         const auto first_deadline = std::chrono::steady_clock::now() + interval;
         thread_ = std::thread([this, &engine, interval, deadline = first_deadline]() mutable {
-            configure_audio_thread("ae-clock");
+            configure_audio_thread("ae-clock", AUDIO_THREAD_PRIO_CLOCK);
+#if AEREBORN_OS_WINDOWS
+            struct TimerResolution
+            {
+                const bool requested = timeBeginPeriod(1) == TIMERR_NOERROR;
+                ~TimerResolution()
+                {
+                    if (requested)
+                        timeEndPeriod(1);
+                }
+            };
+            const TimerResolution timer_resolution{};
+#endif
             clock_engine = &engine;
             std::unique_lock<std::mutex> lock(mutex_);
             while (!changed_.wait_until(lock, deadline, [this] { return stopping_; }))
@@ -921,6 +944,16 @@ void Engine::start()
         throw Error(RetCode::BUSY);
     if (state_ == State::Unprepared)
         throw Error(RetCode::ESTATE);
+#if AEREBORN_OS_LINUX
+    static const auto lock_result = [] {
+        rlimit limit{};
+        // A finite lock limit must leave room for subsequent graph and thread allocations.
+        if (getrlimit(RLIMIT_MEMLOCK, &limit) == 0 && limit.rlim_cur == RLIM_INFINITY)
+            return mlockall(MCL_CURRENT | MCL_FUTURE);
+        return mlockall(MCL_CURRENT);
+    }();
+    (void)lock_result;
+#endif
     clock_->start(*this);
     state_ = State::Running;
     AUDIO_INFO_PRINT("engine started period=%ums plan=%llu", static_cast<unsigned>(period_),

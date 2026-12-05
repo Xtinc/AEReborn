@@ -42,6 +42,9 @@ class AlsaBackend final : public ActiveBackend
     /// @brief Expand bare ALSA card names to PCM device zero.
     static std::string normalize_device_name(std::string card);
 
+    /// @brief Identify an online USB card from a normalized PCM selector without opening the stream.
+    static bool is_usb_device(const std::string &pcm_name);
+
     static std::vector<DeviceInfo> enumerate_devices();
 
     struct PcmDirections
@@ -56,6 +59,10 @@ class AlsaBackend final : public ActiveBackend
     static PcmDirections probe_directions(const std::string &pcm_name, PcmDirections requested = {true, true}) noexcept;
 
   private:
+    int io_thread_priority() const noexcept override
+    {
+        return is_usb_ ? AUDIO_THREAD_PRIO_BG_IO : AUDIO_THREAD_PRIO_RT_IO;
+    }
     Result<PortSpec> on_open(bool capture, PortSpec requested, std::chrono::microseconds period) override;
     RetCode on_start() noexcept override;
     void on_stop() noexcept override;
@@ -67,15 +74,16 @@ class AlsaBackend final : public ActiveBackend
     RetCode on_write(IBBlock input) noexcept override;
 
     Result<PortSpec> configure_pcm(_snd_pcm *pcm, PortSpec requested,
-                                   std::chrono::microseconds duration) noexcept;
+                                   std::chrono::microseconds duration, std::size_t &buffer_frames) noexcept;
     Result<PortSpec> configure_format(_snd_pcm *pcm, _snd_pcm_hw_params *hw, PortSpec requested,
-                                      std::chrono::microseconds duration) noexcept;
+                                      std::chrono::microseconds duration, std::size_t &buffer_frames) noexcept;
     RetCode prepare_stream() noexcept;
     RetCode wait_ready() noexcept;
     RetCode recover(int error) noexcept;
 
     std::string device_;
     const bool use_mmap_;
+    bool is_usb_ = false;
     _snd_pcm *pcm_ = nullptr;
     std::vector<pollfd> poll_;
 };

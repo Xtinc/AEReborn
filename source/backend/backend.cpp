@@ -386,7 +386,7 @@ void ActiveBackend::start()
     bool start_done = false;
     worker_ = std::thread([this, &start_result, &start_done]() noexcept {
         if (async_)
-            configure_audio_thread(is_capture() ? "ae-capture" : "ae-playback");
+            configure_audio_thread(is_capture() ? "ae-capture" : "ae-playback", io_thread_priority());
 
         const auto code = on_start();
         if (code)

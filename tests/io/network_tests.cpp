@@ -1,4 +1,5 @@
 #include "audio_plugins.h"
+#include "app/net_service.h"
 #include "net/jitter_buffer.h"
 #include "core/sinc_resampler.h"
 #include "plugins/net_node.h"
@@ -92,19 +93,21 @@ void network_protocol()
 void network_jitter()
 {
     JitterStats timing;
-    close_to(timing.floor_ms(5, 2), 4.5);
-    close_to(timing.floor_ms(40, 10), 26);
-    close_to(timing.target_ms(5, 2), 4.5);
+    constexpr double margin = AEREBORN_OS_WINDOWS ? 2.0 : 1.5;
+    constexpr double floor = 3.5 + margin;
+    close_to(timing.floor_ms(5, 2), floor);
+    close_to(timing.floor_ms(40, 10), 25.0 + margin);
+    close_to(timing.target_ms(5, 2), floor);
     const auto start = NetClock::now();
     timing.observe(start, 100);
     timing.observe(start + 13ms, 105);
     close_to(timing.jitter_ms(), 0.5);
     close_to(timing.peak_ms(), 8.0);
-    close_to(timing.target_ms(5, 2), 12.5);
+    close_to(timing.target_ms(5, 2), floor + 8.0);
     timing.observe(start + 8013ms, 8105);
     close_to(timing.jitter_ms(), 0.46875);
     close_to(timing.peak_ms(), 8.0 * std::exp(-1.0));
-    close_to(timing.target_ms(5, 2), 4.5 + 8.0 * std::exp(-1.0));
+    close_to(timing.target_ms(5, 2), floor + 8.0 * std::exp(-1.0));
     timing.observe(start + 8513ms, 8110);
     close_to(timing.target_ms(5, 2), 120.0);
     timing.break_timing();
@@ -312,6 +315,51 @@ void network_loopback()
     check(receive.dump_json().find("\"sources\":[]") != std::string::npos, "Restart clears old sessions");
 }
 
+void network_tx_periods()
+{
+    check(net_poll_interval(BlockPeriod::INR_02MS) == 1ms && net_poll_interval(BlockPeriod::INR_05MS) == 2ms &&
+              net_poll_interval(BlockPeriod::INR_10MS) == 5ms && net_poll_interval(BlockPeriod::INR_20MS) == 5ms &&
+              net_poll_interval(BlockPeriod::INR_40MS) == 5ms,
+          "The shared send and receive clock clamps the half-period to 1–5 ms");
+    const PortSpec spec{BandWidth::Full, 2, SampleFormat::S16LE};
+    for (const auto period : {BlockPeriod::INR_02MS, BlockPeriod::INR_05MS, BlockPeriod::INR_10MS})
+    {
+        asio::io_context io;
+        udp::socket socket(io, udp::endpoint(udp::v4(), 0));
+        socket.non_blocking(true);
+        AudioCenter center(period);
+        configure_loopback(center);
+        const auto source = create_ipush(center, spec);
+        const auto tx = create_onet(center, 14, spec.bandwidth, spec.channels);
+        center.connect(source, tx);
+        add_net_destination(center, tx, {"127.0.0.1", socket.local_endpoint().port(), 21});
+        center.start();
+
+        const auto block = max_block_frames(spec.bandwidth, period);
+        const auto packet_frames = period == BlockPeriod::INR_02MS ? 96u : 240u;
+        std::vector<std::uint8_t> audio(block * 4, 0x20);
+        check(push(center, source, audio.data(), block) == block, "Accept one graph block for transmission");
+        for (std::uint32_t sequence = 0; sequence < block / packet_frames; ++sequence)
+        {
+            udp::endpoint peer;
+            std::array<std::uint8_t, net_max_tx_bytes> bytes{};
+            std::size_t size = 0;
+            wait_for([&] {
+                asio::error_code error;
+                size = socket.receive_from(asio::buffer(bytes), peer, 0, error);
+                check(!error || error == asio::error::would_block || error == asio::error::try_again,
+                      "Receive the graph block as UDP");
+                return size != 0;
+            }, "Send each packet without accumulating additional graph blocks");
+            AudioPacket packet;
+            check(parse_net_packet({bytes.data(), size}, packet) == ParseResult::Pcm &&
+                      packet.header.sequence == sequence && packet.frames == packet_frames &&
+                      std::equal(packet.pcm.begin(), packet.pcm.end(), audio.begin()),
+                  "2 ms and 5 ms graph blocks send whole, and 10 ms splits into two 5 ms packets");
+        }
+    }
+}
+
 void network_tx_tail()
 {
     asio::io_context io;
@@ -420,29 +468,31 @@ void network_rx_window_recovery()
     };
     const auto resumed = static_cast<std::uint32_t>(JitterBuffer::slots) + 3;
     send(0, 1000);
-    send(1, 1002);
-    const auto last_packet = NetClock::now();
-    send(2, 1004);
     send(resumed, 1134);
     send(resumed, 1134, BandWidth::SemiSuperWide);
+    wait_for([&] {
+        const auto snapshot = center.dump_json();
+        return snapshot.find("\"rx_packets\":1") != std::string::npos &&
+               snapshot.find("\"dropped_packets\":2") != std::string::npos &&
+               snapshot.find("\"rate\":48000") != std::string::npos;
+    }, "Reject in-flight forward jumps even when they carry a different format");
+
+    send(1, 1002);
+    wait_for([&] {
+        const auto snapshot = center.dump_json();
+        return snapshot.find("\"rx_packets\":2") != std::string::npos &&
+               snapshot.find("\"jitter_buffer_ms\":0,") != std::string::npos;
+    }, "Drain the jitter window before testing a forward jump");
+    for (std::size_t i = net_header_size + 1; i < bytes.size(); i += 2)
+        bytes[i] = 32;
+    const auto resumed_at = NetClock::now();
+    send(resumed, 1004);
     wait_for([&] {
         const auto snapshot = center.dump_json();
         return snapshot.find("\"rx_packets\":3") != std::string::npos &&
                snapshot.find("\"dropped_packets\":2") != std::string::npos &&
                snapshot.find("\"rate\":48000") != std::string::npos;
-    }, "Reject in-flight forward jumps even when they carry a different format");
-
-    std::this_thread::sleep_until(last_packet + 130ms);
-    for (std::size_t i = net_header_size + 1; i < bytes.size(); i += 2)
-        bytes[i] = 32;
-    const auto resumed_at = NetClock::now();
-    send(resumed, 1134);
-    wait_for([&] {
-        const auto snapshot = center.dump_json();
-        return snapshot.find("\"rx_packets\":4") != std::string::npos &&
-               snapshot.find("\"dropped_packets\":2") != std::string::npos &&
-               snapshot.find("\"rate\":48000") != std::string::npos;
-    }, "Accept the first packet beyond the window without waiting for standby");
+    }, "Accept a forward jump as soon as the jitter window is empty");
     auto sequence = resumed;
     auto last_sent = resumed_at;
     wait_for([&] {
@@ -452,7 +502,7 @@ void network_rx_window_recovery()
         if (now - last_sent >= 2ms)
         {
             const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - resumed_at).count();
-            send(++sequence, 1134 + static_cast<std::uint64_t>(elapsed));
+            send(++sequence, 1004 + static_cast<std::uint64_t>(elapsed));
             last_sent = now;
         }
         return false;
@@ -589,6 +639,7 @@ int main(int argc, char **argv)
                                   {"network_jitter", network_jitter},
                                   {"network_clock_drift", network_clock_drift},
                                   {"network_loopback", network_loopback},
+                                  {"network_tx_periods", network_tx_periods},
                                   {"network_tx_tail", network_tx_tail},
                                   {"network_rx_deadline", network_rx_deadline},
                                   {"network_rx_window_recovery", network_rx_window_recovery},

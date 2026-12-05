@@ -1,5 +1,4 @@
 #include "audio_primitives.h"
-#include "platform.h"
 
 #include <algorithm>
 #include <cassert>
@@ -13,7 +12,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <timeapi.h>
 #endif
 
 using namespace aereborn;
@@ -32,45 +30,30 @@ static std::size_t find_unity_source(const float *row, std::size_t input_channel
     return found;
 }
 
-void aereborn::configure_audio_thread(const char *name) noexcept
+void aereborn::configure_audio_thread(const char *name, int priority) noexcept
 {
 #if AEREBORN_OS_LINUX || defined(__APPLE__)
     const auto thread = pthread_self();
 #if AEREBORN_OS_LINUX
     if (name && *name)
         pthread_setname_np(thread, name);
-    constexpr auto policy = SCHED_RR;
-    const auto priority = sched_get_priority_max(policy) - 1;
 #else
     if (name && *name)
         pthread_setname_np(name);
-    constexpr auto policy = SCHED_FIFO;
-    const auto priority = sched_get_priority_min(policy);
+    priority = sched_get_priority_min(SCHED_FIFO);
 #endif
-    if (priority >= 0)
+    if (priority > 0)
     {
         sched_param params{};
         params.sched_priority = priority;
-        pthread_setschedparam(thread, policy, &params);
+        pthread_setschedparam(thread, SCHED_FIFO, &params);
     }
 #elif AEREBORN_OS_WINDOWS
     (void)name;
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-
-    constexpr UINT timer_period_ms = 1;
-    struct TimerResolution
-    {
-        const bool requested = timeBeginPeriod(timer_period_ms) == TIMERR_NOERROR;
-
-        ~TimerResolution()
-        {
-            if (requested)
-                timeEndPeriod(timer_period_ms);
-        }
-    };
-    thread_local const TimerResolution timer_resolution{};
+    SetThreadPriority(GetCurrentThread(), priority);
 #else
     (void)name;
+    (void)priority;
 #endif
 }
 

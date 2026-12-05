@@ -45,7 +45,7 @@ class Matrix final : public NodeT<1, 1>
     /// @brief Set the requested linear gain.
     /// @param gain New finite gain target.
     /// @throws Error RetCode::EPARAM if the gain is not finite.
-    /// @note Safe to call concurrently with process(). A nonempty block reaches its sampled target on its final frame.
+    /// @note Safe to call concurrently with process(). With active input, gain changes ramp over at least 5 ms.
     void set_gain(float gain);
 
     /// @brief Read the requested gain.
@@ -54,7 +54,7 @@ class Matrix final : public NodeT<1, 1>
     float gain() const noexcept;
 
     /// @brief Initialize the applied gain to the current target on the control thread.
-    /// @param period Graph block period. Gain ramps use actual block sizes during processing.
+    /// @param period Graph block period.
     void prepare(BlockPeriod period) override;
 
     /// @copydoc Node::process
@@ -68,7 +68,10 @@ class Matrix final : public NodeT<1, 1>
   private:
     std::vector<float> coefficients_;
     std::atomic<float> target_;
-    float gain_;
+    float ramp_target_;
+    float ramp_start_ = 0.0f;
+    std::size_t ramp_frames_ = 0;
+    std::size_t ramp_position_ = 0;
 };
 } // namespace aereborn
 #endif

@@ -211,6 +211,9 @@ class ActiveBackend : public Backend
     explicit ActiveBackend(bool async, bool fail_on_timeout = true) noexcept
         : async_(async), fail_on_timeout_(fail_on_timeout) {}
 
+    /// @brief Return the scheduling priority for the asynchronous I/O worker.
+    virtual int io_thread_priority() const noexcept { return AUDIO_THREAD_PRIO_RT_IO; }
+
     /// @brief Publish an I/O failure for last_error().
     /// @pre Call from the worker or during control-side cleanup after it joins.
     void record_io_error(RetCode error) noexcept;

@@ -6,6 +6,7 @@
 #include <asio/io_context.hpp>
 #include <asio/ip/udp.hpp>
 #include <asio/steady_timer.hpp>
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <limits>
@@ -20,10 +21,16 @@ class GraphService;
 struct NetDestination;
 struct NetSourceId;
 
+constexpr std::chrono::milliseconds net_poll_interval(BlockPeriod period) noexcept
+{
+    const auto half_ms = static_cast<unsigned>(period) / 2;
+    return std::chrono::milliseconds(std::max(1u, std::min(5u, half_ms)));
+}
+
 class NetService
 {
   public:
-    NetService(std::uint16_t port, const std::string &session_ip);
+    NetService(std::uint16_t port, const std::string &session_ip, BlockPeriod period);
     ~NetService() noexcept;
     void require_configuration(std::uint16_t port, const std::string &session_ip) const;
     std::uint16_t listen_port() const noexcept { return listen_port_; }
@@ -51,6 +58,7 @@ class NetService
 
     std::uint16_t listen_port_;
     const std::uint32_t session_ip_;
+    const std::chrono::milliseconds poll_interval_;
     asio::io_context io_{1};
     asio::executor_work_guard<asio::io_context::executor_type> work_{io_.get_executor()};
     asio::ip::udp::socket socket_{io_};

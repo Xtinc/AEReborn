@@ -26,7 +26,8 @@ void JitterStats::observe(NetTimePoint arrival, std::uint64_t send_ms) noexcept
 
 double JitterStats::floor_ms(double packet_ms, double engine_ms) const noexcept
 {
-    return (packet_ms + engine_ms) * 0.5 + 1.0;
+    constexpr double margin_ms = AEREBORN_OS_WINDOWS ? 2.0 : 1.5;
+    return (packet_ms + engine_ms) * 0.5 + margin_ms;
 }
 
 double JitterStats::target_ms(double packet_ms, double engine_ms) const noexcept

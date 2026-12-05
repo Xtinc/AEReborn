@@ -70,16 +70,17 @@ aereborn_test_group(core command_queue_tests.cpp aereborn::aereborn
     command_queue_sync_and_post command_queue_wake_between_batches command_queue_stop_and_concurrency
     command_queue_engine_control scope_exit_move)
 aereborn_test_group(dsp plugin_tests.cpp aereborn::aereborn
-    pcm_byte_values float_channel_bits matrix_and_mix_contracts matrix_and_mix_activity
+    pcm_byte_values float_channel_bits matrix_and_mix_contracts matrix_and_mix_activity matrix_short_period_ramp
     mixer_priority_limits mixer_priority_transitions mixer_priority_single_frame_and_reset
     fractional_rate_and_antialias convert_activity_and_tail player_slots meter_samples_and_publication stateful_nodes_rejoin)
 aereborn_test_group(io backend_tests.cpp aereborn::aereborn
-    endpoint_ownership_and_restart user_capture_contract user_capture_samples_and_restart
-    channel_map_audio device_worker_errors device_worker_ignores_timeouts wav_seek_and_padding sample_clock_drift)
+    endpoint_ownership_and_restart endpoint_prefill_bounds user_capture_contract user_capture_samples_and_restart
+    channel_map_audio device_worker_errors device_worker_ignores_timeouts wav_seek_and_padding
+    sample_clock_drift sample_clock_drift_long_periods)
 aereborn_test_group(io diagnostics_tests.cpp aereborn::aereborn
     diagnostic_reports mixer_priority_diagnostics endpoint_diagnostics)
 aereborn_test_group(io network_tests.cpp "aereborn::aereborn;asio"
-    network_protocol network_jitter network_clock_drift network_loopback network_tx_tail network_rx_deadline
+    network_protocol network_jitter network_clock_drift network_loopback network_tx_periods network_tx_tail network_rx_deadline
     network_rx_window_recovery network_mute_window network_legacy_receive)
 aereborn_test_group(io diag_service_tests.cpp "aereborn::aereborn;asio"
     diag_protocol diag_snapshots diag_request_errors diag_meters diag_invalid_frames diag_frame_timeouts

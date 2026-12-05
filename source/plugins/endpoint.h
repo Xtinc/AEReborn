@@ -13,6 +13,8 @@ namespace aereborn
 
 class Backend;
 
+enum class EndpointClock { Independent, Graph };
+
 /// @brief Graph-side capture node receiving planar F32P frames from its bound backend.
 /// @note The graph is the sole consumer. Serialize prepare() with binding.
 class Capture final : public NodeT<0, 1>
@@ -23,9 +25,10 @@ class Capture final : public NodeT<0, 1>
     /// @param channels Number of output channels.
     /// @param io_period Maximum duration of one external batch, used to size the queue.
     /// @param io_frames Exact I/O frame budget for synchronous callbacks. Zero uses the period.
+    /// @param clock Selects independent-device or graph-clocked queue sizing.
     /// @throws Error RetCode::EPARAM If the port specification is invalid or the I/O period is nonpositive.
     Capture(BandWidth rate, std::size_t channels, std::chrono::microseconds io_period,
-             std::size_t io_frames = 0);
+            std::size_t io_frames = 0, EndpointClock clock = EndpointClock::Independent);
 
     /// @brief Prepare the queue for the graph period on the control side.
     /// @param period Graph block period.
@@ -99,6 +102,7 @@ class Capture final : public NodeT<0, 1>
 
     const std::chrono::microseconds io_period_;
     const std::size_t io_frames_;
+    const EndpointClock clock_;
     BlockPeriod period_{};
     FrameRing ring_;
     std::atomic<bool> backend_bound_{false};
@@ -117,9 +121,10 @@ class Playback final : public NodeT<1, 0>
     /// @param channels Number of input channels.
     /// @param io_period Maximum duration of one external batch, used to size the queue.
     /// @param io_frames Exact I/O frame budget for synchronous callbacks. Zero uses the period.
+    /// @param clock Selects independent-device or graph-clocked queue sizing.
     /// @throws Error RetCode::EPARAM If the port specification is invalid or the I/O period is nonpositive.
     Playback(BandWidth rate, std::size_t channels, std::chrono::microseconds io_period,
-             std::size_t io_frames = 0);
+             std::size_t io_frames = 0, EndpointClock clock = EndpointClock::Independent);
 
     /// @brief Prepare the queue for the graph period on the control side.
     /// @param period Graph block period.
@@ -171,7 +176,7 @@ class Playback final : public NodeT<1, 0>
   private:
     friend class Backend;
 
-    /// @brief Allow graph writes. With prefill enabled, I/O reads wait for half the queue capacity.
+    /// @brief Allow graph writes. With prefill enabled, I/O reads wait for the startup watermark.
     /// @pre The backend is bound and the graph gate is closed.
     /// @note Called by the I/O worker before its first read.
     void open(bool prefill) noexcept;
@@ -189,7 +194,7 @@ class Playback final : public NodeT<1, 0>
     /// @pre A nonempty view matches the node's channel count. Call from the I/O worker.
     std::size_t read(OFBlock output) noexcept;
 
-    /// @brief Return the half-capacity prefill and drift target in frames.
+    /// @brief Return the half-capacity drift target in frames.
     /// @pre Serialize with prepare().
     std::size_t target_frames() const noexcept { return ring_.capacity() / 2; }
 
@@ -199,8 +204,10 @@ class Playback final : public NodeT<1, 0>
 
     const std::chrono::microseconds io_period_;
     const std::size_t io_frames_;
+    const EndpointClock clock_;
     BlockPeriod period_{};
     FrameRing ring_;
+    std::size_t prefill_frames_ = 0;
     std::atomic<bool> backend_bound_{false};
     GraphGate gate_;
     std::atomic<bool> primed_{false};

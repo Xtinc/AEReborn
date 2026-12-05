@@ -177,7 +177,7 @@ void diagnostic_reports()
           "Backend inspection distinguishes a null string from an empty string");
     const PortSpec stereo_pcm(rate, 2, SampleFormat::F32LE);
     const PortSpec converted(BandWidth::Wide, 1, SampleFormat::S16LE);
-    const auto capture = engine.emplace_node<Capture>(rate, 2, 5ms);
+    const auto capture = engine.emplace_node<Capture>(rate, 2, 5ms, 0, EndpointClock::Graph);
     const auto muted_capture = engine.emplace_node<Capture>(rate, 2, 5ms);
     const auto mixer = engine.emplace_node<Mixer>(rate, 2, 2);
     const auto matrix = engine.emplace_node<Matrix>(rate, 2, 1, std::initializer_list<float>{0.5f, 0.5f}, 0.5f);

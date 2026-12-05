@@ -7,6 +7,10 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cerrno>
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -29,12 +33,44 @@ std::unique_ptr<snd_ctl_t, decltype(&snd_ctl_close)> open_control(const std::str
     return {handle, snd_ctl_close};
 }
 
+auto open_pcm_control(const std::string &pcm_name)
+{
+    if (pcm_name.compare(0, 3, "hw:") != 0 && pcm_name.compare(0, 7, "plughw:") != 0)
+        return open_control(pcm_name);
+
+    const auto args = pcm_name.find(':') + 1;
+    const auto named_card = pcm_name.find(",CARD=", args);
+    const auto start = named_card == std::string::npos ? args : named_card + 1;
+    return open_control("hw:" + pcm_name.substr(start, pcm_name.find(',', start) - start));
+}
+
 bool query_pcm(snd_ctl_t *control, snd_pcm_info_t *info, unsigned device, snd_pcm_stream_t stream) noexcept
 {
     snd_pcm_info_set_device(info, device);
     snd_pcm_info_set_subdevice(info, 0);
     snd_pcm_info_set_stream(info, stream);
     return snd_ctl_pcm_info(control, info) == 0;
+}
+
+bool is_usb_card(int card, bool unknown_is_usb = false) noexcept
+{
+    if (card < 0)
+        return unknown_is_usb;
+
+    char path[64];
+    std::snprintf(path, sizeof(path), "/sys/class/sound/card%d/usbid", card);
+    if (::access(path, F_OK) == 0)
+        return true;
+    std::snprintf(path, sizeof(path), "/sys/class/sound/card%d/device", card);
+    char resolved[PATH_MAX];
+    return ::realpath(path, resolved) ? std::strstr(resolved, "/usb") != nullptr : unknown_is_usb;
+}
+
+bool is_usb_pcm(snd_pcm_t *handle) noexcept
+{
+    snd_pcm_info_t *info;
+    snd_pcm_info_alloca(&info);
+    return snd_pcm_info(handle, info) < 0 || is_usb_card(snd_pcm_info_get_card(info), /*unknown_is_usb=*/true);
 }
 
 } // namespace
@@ -51,8 +87,7 @@ std::string AlsaBackend::normalize_device_name(std::string card)
 AlsaBackend::PcmDirections AlsaBackend::probe_directions(const std::string &pcm_name, PcmDirections requested) noexcept
 try
 {
-    const auto control_name = pcm_name.substr(0, pcm_name.rfind(",DEV="));
-    const auto control = open_control(control_name);
+    const auto control = open_pcm_control(pcm_name);
     if (!control)
         return {};
     snd_pcm_info_t *info;
@@ -63,6 +98,16 @@ try
 catch (...)
 {
     return {};
+}
+
+bool AlsaBackend::is_usb_device(const std::string &pcm_name)
+{
+    const auto control = open_pcm_control(pcm_name);
+    if (!control)
+        return false;
+    snd_ctl_card_info_t *info;
+    snd_ctl_card_info_alloca(&info);
+    return snd_ctl_card_info(control.get(), info) == 0 && is_usb_card(snd_ctl_card_info_get_card(info));
 }
 
 std::vector<DeviceInfo> AlsaBackend::enumerate_devices()
@@ -110,7 +155,7 @@ AlsaBackend::AlsaBackend(std::string device, bool use_mmap, bool fail_on_timeout
 }
 
 Result<PortSpec> AlsaBackend::configure_pcm(snd_pcm_t *handle, PortSpec requested,
-                                            std::chrono::microseconds duration) noexcept
+                                            std::chrono::microseconds duration, std::size_t &buffer_frames) noexcept
 {
     const auto access = use_mmap_ ? SND_PCM_ACCESS_MMAP_INTERLEAVED : SND_PCM_ACCESS_RW_INTERLEAVED;
     snd_pcm_hw_params_t *hw;
@@ -132,7 +177,7 @@ Result<PortSpec> AlsaBackend::configure_pcm(snd_pcm_t *handle, PortSpec requeste
         if (snd_pcm_hw_params_set_format(handle, format_params, entry.first) < 0)
             continue;
         const PortSpec candidate(requested.bandwidth, requested.channels, entry.second);
-        const auto spec = configure_format(handle, format_params, candidate, duration);
+        const auto spec = configure_format(handle, format_params, candidate, duration, buffer_frames);
         if (spec.ret_code() != RetCode::INVFMT)
             return spec;
     }
@@ -140,7 +185,7 @@ Result<PortSpec> AlsaBackend::configure_pcm(snd_pcm_t *handle, PortSpec requeste
 }
 
 Result<PortSpec> AlsaBackend::configure_format(snd_pcm_t *handle, snd_pcm_hw_params_t *hw, PortSpec requested,
-                                               std::chrono::microseconds duration) noexcept
+                                               std::chrono::microseconds duration, std::size_t &buffer_frames) noexcept
 {
     auto hz = static_cast<unsigned>(requested.bandwidth);
     if (snd_pcm_hw_params_set_rate_near(handle, hw, &hz, nullptr) < 0 ||
@@ -151,31 +196,51 @@ Result<PortSpec> AlsaBackend::configure_format(snd_pcm_t *handle, snd_pcm_hw_par
     if (!budget)
         return budget.ret_code();
 
-    auto period = static_cast<snd_pcm_uframes_t>(budget.value());
-    int period_dir = -1;
-    if (snd_pcm_hw_params_set_period_size_near(handle, hw, &period, &period_dir) < 0)
+    auto max_period = static_cast<snd_pcm_uframes_t>(budget.value());
+    int max_dir = 0;
+    if (snd_pcm_hw_params_set_period_size_max(handle, hw, &max_period, &max_dir) < 0)
         return RetCode::INVFMT;
 
-    // Keep the period constraints for the buffer-size fallback.
-    snd_pcm_hw_params_t *buffer_params;
-    snd_pcm_hw_params_alloca(&buffer_params);
-    snd_pcm_hw_params_copy(buffer_params, hw);
-    unsigned periods = 2;
-    if (snd_pcm_hw_params_set_periods_near(handle, hw, &periods, nullptr) < 0)
+    snd_pcm_hw_params_t *preferred;
+    snd_pcm_hw_params_alloca(&preferred);
+    snd_pcm_hw_params_copy(preferred, hw);
+    if (snd_pcm_hw_params_set_periods_integer(handle, preferred) >= 0)
+        snd_pcm_hw_params_copy(hw, preferred);
+
+    auto period = static_cast<snd_pcm_uframes_t>(budget.value());
+    int period_dir = -1;
+    if (snd_pcm_hw_params_set_period_size_near(handle, hw, &period, &period_dir) < 0 || !period)
+        return RetCode::INVFMT;
+
+    auto target_periods = snd_pcm_stream(handle) == SND_PCM_STREAM_CAPTURE ? 4u : 2u;
+    if (is_usb_)
     {
-        if (period > std::numeric_limits<snd_pcm_uframes_t>::max() / 2)
-            return RetCode::TOOLARGE;
-        auto buffer_frames = 2 * period;
-        hw = buffer_params;
-        if (snd_pcm_hw_params_set_buffer_size_near(handle, hw, &buffer_frames) < 0)
-            return RetCode::INVFMT;
+        const auto target_buffer = max_block_frames(rate, BlockPeriod::INR_20MS);
+        target_periods = std::max(4u, static_cast<unsigned>((target_buffer + period - 1) / period));
+    }
+    snd_pcm_hw_params_copy(preferred, hw);
+    auto periods = target_periods;
+    if (snd_pcm_hw_params_set_periods_near(handle, preferred, &periods, nullptr) >= 0)
+        hw = preferred;
+    else if (period <= std::numeric_limits<snd_pcm_uframes_t>::max() / target_periods)
+    {
+        snd_pcm_hw_params_copy(preferred, hw);
+        auto buffer = period * target_periods;
+        if (snd_pcm_hw_params_set_buffer_size_near(handle, preferred, &buffer) >= 0)
+            hw = preferred;
     }
     const auto rc = snd_pcm_hw_params(handle, hw);
     if (rc == -EINVAL || rc == -ENOSYS || rc == -EOPNOTSUPP)
         return RetCode::INVFMT;
     if (rc < 0)
         return alsa_error(rc);
-    set_device_max_frames(std::min<std::size_t>(period, budget.value()));
+    snd_pcm_uframes_t buffer = 0;
+    if (snd_pcm_get_params(handle, &buffer, &period) < 0)
+        return RetCode::IOFAILED;
+    if (!period || period > budget.value())
+        return RetCode::INVFMT;
+    buffer_frames = buffer;
+    set_device_max_frames(period);
     return PortSpec{rate, requested.channels, requested.format};
 }
 
@@ -190,7 +255,9 @@ Result<PortSpec> AlsaBackend::on_open(bool capture, PortSpec requested, std::chr
         return alsa_error(rc);
     std::unique_ptr<snd_pcm_t, decltype(&snd_pcm_close)> pcm(handle, snd_pcm_close);
 
-    const auto spec = configure_pcm(handle, requested, duration);
+    is_usb_ = is_usb_pcm(handle);
+    std::size_t buffer_frames = 0;
+    const auto spec = configure_pcm(handle, requested, duration, buffer_frames);
     if (!spec)
         return spec;
 
@@ -202,7 +269,7 @@ Result<PortSpec> AlsaBackend::on_open(bool capture, PortSpec requested, std::chr
     if (!capture)
     {
         snd_pcm_uframes_t boundary = 0;
-        if (snd_pcm_sw_params_set_start_threshold(handle, sw, frames) < 0 ||
+        if (snd_pcm_sw_params_set_start_threshold(handle, sw, buffer_frames) < 0 ||
             snd_pcm_sw_params_set_silence_threshold(handle, sw, 0) < 0 ||
             snd_pcm_sw_params_get_boundary(sw, &boundary) < 0 ||
             snd_pcm_sw_params_set_silence_size(handle, sw, boundary) < 0)
@@ -368,6 +435,13 @@ Result<std::size_t> AlsaBackend::on_wait_writable() noexcept
 {
     for (;;)
     {
+        // Before auto-start, even a final fragment below avail_min must reach the DMA ring.
+        if (snd_pcm_state(pcm_) == SND_PCM_STATE_PREPARED)
+        {
+            const auto frames = snd_pcm_avail_update(pcm_);
+            if (frames > 0)
+                return std::min<std::size_t>(frames, device_max_frames());
+        }
         const auto ready = wait_ready();
         if (!ready)
             return ready;

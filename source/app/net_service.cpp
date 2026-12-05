@@ -96,7 +96,6 @@ class SourceSession
   public:
     SourceSession(SourceKey key, NetRx &receiver, std::size_t slot, BlockPeriod period, bool muted)
         : key(key), slot_(receiver.slot(slot)), output_(receiver.spec()), engine_ms_(static_cast<std::uint32_t>(period)),
-          poll_interval_(from_ms(std::max(1.0, std::min(5.0, engine_ms_ / 2.0)))),
           block_frames_(max_block_frames(output_.bandwidth, period)), refill_frames_(receiver.refill_frames()),
           packet_capacity_(receiver.packet_capacity()), muted_(muted)
     {
@@ -110,7 +109,7 @@ class SourceSession
     void set_muted(bool muted) noexcept;
     bool standby() const noexcept { return phase_ == Phase::Standby; }
     bool expired(NetTimePoint now) const noexcept { return now - last_arrival_ >= idle_timeout; }
-    NetTimePoint next_service(NetTimePoint now) const noexcept
+    NetTimePoint next_service(NetTimePoint now, NetTimePoint next_poll) const noexcept
     {
         if (standby())
             return last_arrival_ + idle_timeout;
@@ -119,7 +118,7 @@ class SourceSession
             return standby_at;
         if (phase_ == Phase::Priming)
             return priming_deadline_ > now ? std::min(standby_at, priming_deadline_) : standby_at;
-        return now + poll_interval_;
+        return next_poll;
     }
     SourceSnapshot snapshot() const noexcept;
 
@@ -148,7 +147,6 @@ class SourceSession
     PlaybackSlot &slot_;
     const PortSpec output_;
     const double engine_ms_;
-    const NetClock::duration poll_interval_;
     const std::size_t block_frames_;
     const std::size_t refill_frames_;
     const std::size_t packet_capacity_;
@@ -234,8 +232,9 @@ bool SourceSession::receive(const AudioPacket &packet, NetTimePoint now)
             ++stats_.duplicates;
             return false;
         case JitterBuffer::Admission::OutsideWindow:
-            // A forward jump can start a new window once the old playout budget has elapsed.
-            if (silence < from_ms(std::min(net_max_buffer_ms, JitterBuffer::slots * packet_ms())))
+            // Retain queued packets until their playout budget expires. An empty window can restart immediately.
+            if (jitter_.buffered_frames() &&
+                silence < from_ms(std::min(net_max_buffer_ms, JitterBuffer::slots * packet_ms())))
             {
                 ++stats_.dropped;
                 return false;
@@ -686,7 +685,7 @@ class NetService::TxBinding final : public EndpointBinding<NetTx>
     void set_high(bool high) { service_.sync([&] { high_ = high; }); }
 
     void poll(NetTimePoint now) noexcept;
-    NetTimePoint next_service() const noexcept { return next_poll_; }
+    bool sending() const noexcept { return next_packet_at_ != NetTimePoint::max(); }
     void inspect(DiagWriter &out) const override;
 
   private:
@@ -708,14 +707,14 @@ class NetService::TxBinding final : public EndpointBinding<NetTx>
     void enable() noexcept
     {
         endpoint_->open();
-        next_poll_ = NetClock::now();
+        next_packet_at_ = NetClock::now();
     }
     void close_endpoint() noexcept override
     {
-        if (next_poll_ != NetTimePoint::max())
+        if (sending())
         {
             endpoint_->close();
-            next_poll_ = NetTimePoint::max();
+            next_packet_at_ = NetTimePoint::max();
         }
     }
 
@@ -724,7 +723,7 @@ class NetService::TxBinding final : public EndpointBinding<NetTx>
     Buffer samples_;
     std::array<std::uint8_t, net_max_tx_bytes> bytes_;
     std::vector<Target> destinations_;
-    NetTimePoint next_poll_ = NetTimePoint::max();
+    NetTimePoint next_packet_at_ = NetTimePoint::max();
     std::uint64_t packet_index_ = 0;
     std::uint64_t packets_sent_ = 0;
     std::uint64_t send_errors_ = 0;
@@ -737,17 +736,17 @@ void NetService::TxBinding::poll(NetTimePoint now) noexcept
 
     // Bound work in one wakeup so incoming datagrams and other senders get serviced.
     constexpr unsigned max_batch = 32;
-    for (unsigned batch = 0; batch < max_batch && next_poll_ <= now; ++batch)
+    for (unsigned batch = 0; batch < max_batch && next_packet_at_ <= now; ++batch)
     {
-        next_poll_ += interval;
         const auto frames = block_frames(spec_.bandwidth, period_, packet_index_);
         const auto available = endpoint_->available();
         if (!available || (available < frames && endpoint_->input_active()))
         {
-            if (next_poll_ <= now)
-                next_poll_ = now + interval;
+            // Retry at the shared poll interval as soon as a graph block supplies enough frames.
+            next_packet_at_ = now;
             return;
         }
+        next_packet_at_ += interval;
         const auto samples = samples_.block(frames);
         const auto read = endpoint_->read(samples);
         samples.subblock(read, frames - read).clear();
@@ -824,7 +823,7 @@ class NetService::RxBinding final : public EndpointBinding<NetRx>
     void start() override { service_.sync([this] { online_ = true; }); }
     bool receive_datagram(View<const std::uint8_t> datagram, std::uint32_t gateway_ip, NetTimePoint now);
     void poll(NetTimePoint now) noexcept;
-    NetTimePoint next_service(NetTimePoint now) const noexcept;
+    NetTimePoint next_service(NetTimePoint now, NetTimePoint next_poll) const noexcept;
     void set_muted(const NetSourceId &source, bool muted);
     void inspect(DiagWriter &out) const override;
 
@@ -916,12 +915,12 @@ void NetService::RxBinding::poll(NetTimePoint now) noexcept
         }
 }
 
-NetTimePoint NetService::RxBinding::next_service(NetTimePoint now) const noexcept
+NetTimePoint NetService::RxBinding::next_service(NetTimePoint now, NetTimePoint next_poll) const noexcept
 {
     auto next = NetTimePoint::max();
     for (const auto &session : sessions_)
         if (session)
-            next = std::min(next, session->next_service(now));
+            next = std::min(next, session->next_service(now, next_poll));
     return next;
 }
 
@@ -1019,8 +1018,9 @@ void NetService::RxBinding::inspect(DiagWriter &out) const
     out.end_object();
 }
 
-NetService::NetService(std::uint16_t port, const std::string &session_ip)
-    : listen_port_(port), session_ip_(parse_unicast_address(session_ip).to_uint())
+NetService::NetService(std::uint16_t port, const std::string &session_ip, BlockPeriod period)
+    : listen_port_(port), session_ip_(parse_unicast_address(session_ip).to_uint()),
+      poll_interval_(net_poll_interval(period))
 {
     try
     {
@@ -1046,6 +1046,7 @@ NetService::NetService(std::uint16_t port, const std::string &session_ip)
 #endif
 
     worker_ = std::thread([this] {
+        configure_audio_thread("ae-netio", AUDIO_THREAD_PRIO_BG_IO);
         while (!io_.stopped())
         {
             try
@@ -1108,11 +1109,12 @@ bool NetService::route_datagram(std::size_t size)
 void NetService::schedule()
 {
     const auto now = NetClock::now();
+    const auto next_poll = now + poll_interval_;
     auto next = NetTimePoint::max();
-    for (const auto *sender : senders_)
-        next = std::min(next, sender->next_service());
+    if (std::any_of(senders_.begin(), senders_.end(), [](const TxBinding *sender) { return sender->sending(); }))
+        next = next_poll;
     for (const auto *receiver : receivers_)
-        next = std::min(next, receiver->next_service(now));
+        next = std::min(next, receiver->next_service(now, next_poll));
 
     if (next == NetTimePoint::max())
     {

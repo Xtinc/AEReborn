@@ -25,7 +25,6 @@ constexpr auto managed_flags = recovery_flags | DevFlags::HOTPLUG;
 constexpr std::chrono::seconds retry_interval{1};
 constexpr std::chrono::minutes reopen_interval{30};
 constexpr auto no_deadline = CommandQueue::Clock::time_point::max();
-constexpr std::chrono::milliseconds min_device_io_period{5};
 
 std::unique_ptr<ActiveBackend> make_driver(const std::string &name, DevFlags flags)
 {
@@ -57,15 +56,6 @@ bool valid_device_map(const ChannelMap &map, std::size_t channels, bool capture)
     return (capture ? outputs : inputs) == channels && map.coefficients().size() == inputs * outputs;
 }
 
-DevConfig normalize_config(DevConfig config)
-{
-#if defined(AEREBORN_HAS_ALSA)
-    if (!has_flag(config.flags, DevFlags::HOTPLUG))
-        config.name = AlsaBackend::normalize_device_name(std::move(config.name));
-#endif
-    return config;
-}
-
 bool matches_name(const std::string &name, const std::string &id) noexcept
 {
 #if defined(AEREBORN_HAS_ALSA)
@@ -93,8 +83,8 @@ struct DeviceService::DeviceBinding final : NodeBinding
     using Clock = CommandQueue::Clock;
     enum class Status { Stopped, Online, Waiting, Failed };
 
-    DeviceBinding(DeviceService &service, const DevConfig &config)
-        : service_(service), config_(normalize_config(config)), device_(config_.name)
+    DeviceBinding(DeviceService &service, DevConfig config)
+        : service_(service), config_(std::move(config)), device_(config_.name)
     {
     }
 
@@ -504,7 +494,19 @@ template <class Endpoint> NodeId DeviceService::create_device(const DevConfig &c
         (!secondary.empty() && hardware_channels(secondary) == primary_channels))
         throw Error(RetCode::EPARAM);
 
-    const auto io_period = std::max(graph_.block_duration(), min_device_io_period);
+    constexpr std::chrono::milliseconds min_device_io_period{10};
+    auto io_period = graph_.block_duration();
+    auto device_config = config;
+    auto use_period_floor = AEREBORN_OS_WINDOWS || hotplug;
+#if defined(AEREBORN_HAS_ALSA)
+    if (!hotplug)
+    {
+        device_config.name = AlsaBackend::normalize_device_name(std::move(device_config.name));
+        use_period_floor = io_period < min_device_io_period && AlsaBackend::is_usb_device(device_config.name);
+    }
+#endif
+    if (use_period_floor)
+        io_period = std::max(io_period, min_device_io_period);
     auto endpoint = std::make_unique<Endpoint>(config.bandwidth, graph_channels, io_period);
     if (hotplug)
     {
@@ -524,7 +526,7 @@ template <class Endpoint> NodeId DeviceService::create_device(const DevConfig &c
     if (hotplug && !monitor_)
         throw Error(RetCode::IOFAILED, "USB hotplug requires a device event subscription");
 
-    auto binding = std::make_shared<DeviceBinding>(*this, config);
+    auto binding = std::make_shared<DeviceBinding>(*this, std::move(device_config));
     const auto id = graph_.add_endpoint(std::move(endpoint), binding);
     binding->set_node_id(id);
     return id;
