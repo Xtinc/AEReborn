@@ -90,7 +90,7 @@ if(TARGET ae-ctl)
     if(Python3_Interpreter_FOUND)
         add_executable(aereborn_ae_ctl_host io/ae_ctl_host.cpp)
         target_link_libraries(aereborn_ae_ctl_host PRIVATE aereborn::aereborn)
-        foreach(case live views protocol network devices meter)
+        foreach(case live views protocol terminal network devices meter)
             add_test(NAME io.ae_ctl_${case} COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/io/ae_ctl_tests.py" ${case}
                 "$<TARGET_FILE:ae-ctl>" "$<TARGET_FILE:aereborn_ae_ctl_host>")

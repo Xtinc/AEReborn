@@ -39,6 +39,8 @@ cmake --build build --config Release --target ae-ctl
 
 每个 `AudioCenter` 会尝试启动本地诊断服务。启动成功后，日志中的 `diag server listening on 127.0.0.1:<port>` 给出端口。运行 `ae-ctl <port>` 直接连接，或者从工具内执行 `connect <port>`。用 `status` 查看引擎状态，`nodes`、`node <id>` 和 `backends` 查看节点及后端，`graph` 查看执行顺序与路由，`dump snapshot.json` 保存原始快照。运行 `help` 可查看全部命令。
 
+默认使用 ASCII 界面。加上 `-r` 或 `--rich` 可启用 ANSI 高亮与 UTF-8 分隔线和进度条，例如 `ae-ctl --rich <port>`。此模式下可用 `clear`（简写 `cls`）清屏。两种模式均保留 `dump` 的原始 JSON 字节。
+
 运行 `ae-ctl dev` 或在交互界面输入 `devices`（简写 `dev`），可直接列出本机的 ALSA 硬件 PCM 或 WASAPI 活动端点，无需连接诊断服务。按 `DIRECTION` 列选中所需设备后，将 `SELECTOR` 列的值填入 `DevConfig::name`。应用也可以直接调用 `enumerate_devices()` 获取这份列表。
 
 Visual Studio 等多配置生成器将程序写入配置子目录，例如 `build/tools/ae-ctl/Release/ae-ctl.exe`。

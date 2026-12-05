@@ -6,7 +6,6 @@
 #include <fstream>
 #include <limits>
 #include <sstream>
-#include <utility>
 
 using namespace aereborn;
 
@@ -22,24 +21,39 @@ static std::uint16_t parse_port(const std::string &text)
     return port <= std::numeric_limits<std::uint16_t>::max() ? static_cast<std::uint16_t>(port) : 0;
 }
 
-AeCtl::AeCtl(std::istream &in, std::ostream &out, std::ostream &err) : in_(in), out_(out), err_(err)
+AeCtl::AeCtl(std::istream &in, std::ostream &out, std::ostream &err, UiMode mode) : in_(in), ui_(out, mode), err_ui_(err, mode)
 {
 }
 
-int AeCtl::run(int argc, const char *const *argv, std::istream &in, std::ostream &out, std::ostream &err)
+int AeCtl::run(int argc, const char *const *argv, std::istream &in, std::ostream &out, std::ostream &err,
+               void (*configure_output)(UiMode))
 {
-    const std::string argument = argc == 2 ? argv[1] : "";
-    if (parse_command(argument) == Command::Devices)
-        return list_devices(out, err);
-
-    const auto initial_port = parse_port(argument);
-    if (argc > 2 || (argc == 2 && initial_port == 0))
+    auto mode = UiMode::Plain;
+    std::string argument;
+    std::size_t positionals = 0;
+    for (int i = 1; i < argc; ++i)
     {
-        err << "Usage: ae-ctl [port] (1-65535)\n"
-               "       ae-ctl devices | dev\n";
+        const std::string option = argv[i];
+        if (option == "-r" || option == "--rich")
+            mode = UiMode::Rich;
+        else
+        {
+            ++positionals;
+            argument = option;
+        }
+    }
+    const bool devices = parse_command(argument) == Command::Devices;
+    const auto initial_port = parse_port(argument);
+    if (positionals > 1 || (positionals && !devices && !initial_port))
+    {
+        err << "Usage: ae-ctl [-r|--rich] [port] (1-65535)\n"
+               "       ae-ctl [-r|--rich] devices | dev\n";
         return 1;
     }
-    return AeCtl(in, out, err).run_shell(initial_port);
+    if (configure_output)
+        configure_output(mode);
+    AeCtl shell(in, out, err, mode);
+    return devices ? shell.list_devices() : shell.run_shell(initial_port);
 }
 
 int AeCtl::run_shell(std::uint16_t initial_port)
@@ -49,13 +63,28 @@ int AeCtl::run_shell(std::uint16_t initial_port)
     std::string line;
     for (;;)
     {
-        out_ << "ae";
-        if (client_.port())
-            out_ << ':' << client_.port();
-        out_ << "> " << std::flush;
+        if (ui_.has_content() || err_ui_.has_content())
+        {
+            ui_.blank();
+            ui_.rule();
+        }
+        const auto port = client_.port();
+        auto prompt = port ? StyledText("ae:" + std::to_string(port) + '>', Style::Accent)
+                           : StyledText("ae>", Style::Dim);
+        prompt += " ";
+        ui_.write_inline(prompt);
+        ui_.flush();
+        ui_.begin_page();
+        err_ui_.begin_page();
         if (!std::getline(in_, line) || !dispatch(line))
             return 0;
     }
+}
+
+void AeCtl::error(const std::string &message)
+{
+    err_ui_.line(StyledText(message, Style::Error));
+    err_ui_.flush();
 }
 
 bool AeCtl::request(std::string &reply, const std::string &control)
@@ -65,9 +94,8 @@ bool AeCtl::request(std::string &reply, const std::string &control)
     const auto result = control.empty() ? client_.dump(reply, detail) : client_.exec(control, reply, detail);
     if (result)
         return true;
-    if (port && !client_.port())
-        err_ << "Disconnected from 127.0.0.1:" << port << ". ";
-    err_ << (detail.empty() ? "diagnostics request failed" : terminal_text(detail)) << '\n';
+    const auto disconnected = port && !client_.port() ? "Disconnected from 127.0.0.1:" + std::to_string(port) + ". " : "";
+    error(disconnected + (detail.empty() ? "diagnostics request failed" : terminal_text(detail)));
     return false;
 }
 
@@ -76,9 +104,10 @@ void AeCtl::connect(std::uint16_t port)
     std::string detail;
     if (!client_.connect(port, detail))
     {
-        err_ << "Connect to 127.0.0.1:" << port << " failed: " << terminal_text(detail) << '\n';
+        error("Connect to 127.0.0.1:" + std::to_string(port) + " failed: " + terminal_text(detail));
         return;
     }
+    ui_.line("Connected 127.0.0.1:" + std::to_string(port));
     render(Command::Summary);
 }
 
@@ -92,22 +121,22 @@ void AeCtl::render(Command command, const std::string &filter, std::uint64_t id)
         const DiagView view(raw);
         switch (command)
         {
-        case Command::Summary:  view.render_summary(out_); break;
-        case Command::Status:   view.render_status(out_); break;
-        case Command::Net:      view.render_net(out_); break;
-        case Command::Nodes:    view.render_nodes(out_, filter); break;
-        case Command::Backends: view.render_backends(out_); break;
-        case Command::Graph:    view.render_graph(out_); break;
+        case Command::Summary:  view.render_summary(ui_); break;
+        case Command::Status:   view.render_status(ui_); break;
+        case Command::Net:      view.render_net(ui_); break;
+        case Command::Nodes:    view.render_nodes(ui_, filter); break;
+        case Command::Backends: view.render_backends(ui_); break;
+        case Command::Graph:    view.render_graph(ui_); break;
         case Command::Node:
-            if (!view.render_node(out_, id))
-                err_ << "No node #" << id << '\n';
+            if (!view.render_node(ui_, id))
+                error("No node #" + std::to_string(id));
             break;
         default: break;
         }
     }
-    catch (const Error &error)
+    catch (const Error &failure)
     {
-        err_ << error.what() << '\n';
+        error(terminal_text(failure.what()));
     }
 }
 
@@ -118,28 +147,28 @@ void AeCtl::dump(const std::string &path)
         return;
     if (path.empty())
     {
-        out_.write(raw.data(), static_cast<std::streamsize>(raw.size()));
+        ui_.raw(raw);
         return;
     }
     std::ofstream file(path, std::ios::binary);
     file.write(raw.data(), static_cast<std::streamsize>(raw.size()));
     file.close();
     if (!file)
-        err_ << "Could not write " << terminal_text(path) << '\n';
+        error("Could not write " + terminal_text(path));
     else
-        out_ << "Wrote " << raw.size() << " bytes to " << terminal_text(path) << '\n';
+        ui_.line("Wrote " + std::to_string(raw.size()) + " bytes to " + terminal_text(path));
 }
 
-int AeCtl::list_devices(std::ostream &out, std::ostream &err)
+int AeCtl::list_devices()
 {
     try
     {
-        render_devices(out, enumerate_devices());
+        render_devices(ui_, enumerate_devices());
         return 0;
     }
-    catch (const Error &error)
+    catch (const Error &failure)
     {
-        err << "Could not list hardware audio devices: " << terminal_text(error.what()) << '\n';
+        error("Could not list hardware audio devices: " + terminal_text(failure.what()));
         return 1;
     }
 }
@@ -167,16 +196,17 @@ void AeCtl::meter_command(Command command, std::istream &input)
         if (has_extra || !from ||
             (colon != std::string::npos && !parse_diag_output_port(arg.substr(colon + 1), port)))
         {
-            err_ << "Usage: meter <node_id>[:<output_port>] or meter reset <meter_id>\n";
+            error("Usage: meter <node_id>[:<output_port>] or meter reset <meter_id>");
             return;
         }
         if (request(reply, "meter " + std::to_string(from.node()) + ' ' + std::to_string(port)))
         {
             std::uint64_t id = 0;
             if (reply_number(reply, "id=", id) && NodeId::make(id))
-                out_ << "Meter #" << id << " attached to #" << from.node() << ':' << port << '\n';
+                ui_.line("Meter #" + std::to_string(id) + " attached to #" + std::to_string(from.node()) + ':' +
+                         std::to_string(port));
             else
-                err_ << "Invalid meter response\n";
+                error("Invalid meter response");
         }
         return;
     }
@@ -185,7 +215,7 @@ void AeCtl::meter_command(Command command, std::istream &input)
     const auto id = parse_diag_node_id(arg);
     if (has_extra || (!id && !(detaching && arg == "all")))
     {
-        err_ << (detaching ? "Usage: unmeter <meter_id>|all\n" : "Usage: meter reset <meter_id>\n");
+        error(detaching ? "Usage: unmeter <meter_id>|all" : "Usage: meter reset <meter_id>");
         return;
     }
     const auto target = id ? std::to_string(id.node()) : "all";
@@ -196,57 +226,66 @@ void AeCtl::meter_command(Command command, std::istream &input)
     {
         std::uint64_t removed = 0;
         if (reply_number(reply, "removed=", removed))
-            out_ << "Removed " << removed << " meter(s)\n";
+            ui_.line("Removed " + std::to_string(removed) + " meter(s)");
         else
-            err_ << "Invalid unmeter response\n";
+            error("Invalid unmeter response");
     }
     else if (reply == "ok")
-        out_ << "ok\n";
+        ui_.line("ok");
     else
-        err_ << "Invalid meter reset response\n";
+        error("Invalid meter reset response");
 }
 
-void AeCtl::help() const
+const AeCtl::CommandSpec AeCtl::commands_[] = {
+    {Command::Connect, {"connect", "c"}, "<port>", "Connect to a local diagnostics port"},
+    {Command::Disconnect, {"disconnect", "dc"}, "", "Disconnect"},
+    {Command::Status, {"status", "st"}, "", "Show engine health, active voices, and network summary"},
+    {Command::Net, {"net"}, "", "Show network audio and receive buffers"},
+    {Command::Nodes, {"nodes", "ls"}, "[type]", "List nodes, optionally filtered by type"},
+    {Command::Node, {"node", "n"}, "<id>", "Inspect one node"},
+    {Command::Backends, {"backends", "b"}, "", "List bound and detached backends"},
+    {Command::Devices, {"devices", "dev"}, "", "List local hardware audio devices"},
+    {Command::Graph, {"graph", "g"}, "", "Show execution order and routes"},
+    {Command::Meter, {"meter", "m"}, "<id>[:port]", "Attach a meter to an active F32P output"},
+    {Command::Unmeter, {"unmeter", "um"}, "<id>|all", "Remove diagnostic meters"},
+    {Command::MeterReset, {"meter reset", "mr"}, "<id>", "Clear peak hold and anomaly counters"},
+    {Command::Dump, {"dump"}, "[file_path]", "Print or save the original JSON"},
+    {Command::Clear, {"clear", "cls"}, "", "Clear the terminal in rich mode"},
+    {Command::Help, {"help", "?"}, "", "Show commands"},
+    {Command::Quit, {"quit", "q", "exit"}, "", "Exit"}
+};
+
+void AeCtl::help()
 {
-    out_ << "connect (c) <port>     Connect to a local diagnostics port\n"
-            "disconnect (dc)        Disconnect\n"
-            "status (st)            Show engine health, active voices, and network summary\n"
-            "net (net)              Show network audio and receive buffers\n"
-            "nodes (ls) [type]      List nodes, optionally filtered by type\n"
-            "node (n) <id>          Inspect one node\n"
-            "backends (b)           List bound and detached backends\n"
-            "devices (dev)          List local hardware audio devices\n"
-            "graph (g)              Show execution order and routes\n"
-            "meter (m) <id>[:port]  Attach a meter to an active F32P output\n"
-            "unmeter (um) <id>|all  Remove diagnostic meters\n"
-            "meter reset (mr) <id>  Clear peak hold and anomaly counters\n"
-            "dump [file_path]       Print or save the original JSON\n"
-            "help (?)               Show commands\n"
-            "quit (q, exit)         Exit\n";
+    Table table(2);
+    for (const auto &entry : commands_)
+    {
+        auto name = entry.names.begin();
+        std::string syntax(*name++);
+        if (name != entry.names.end())
+        {
+            syntax += " (";
+            for (; name != entry.names.end(); ++name)
+            {
+                if (name != entry.names.begin() + 1)
+                    syntax += ", ";
+                syntax += *name;
+            }
+            syntax += ')';
+        }
+        if (*entry.arguments)
+            syntax += ' ' + std::string(entry.arguments);
+        table.rows.push_back({syntax, entry.description});
+    }
+    table.render(ui_, 0, false);
 }
 
 AeCtl::Command AeCtl::parse_command(const std::string &name)
 {
-    static constexpr std::pair<const char *, Command> commands[] = {
-        {"connect", Command::Connect}, {"c", Command::Connect},
-        {"disconnect", Command::Disconnect}, {"dc", Command::Disconnect},
-        {"help", Command::Help}, {"?", Command::Help},
-        {"quit", Command::Quit}, {"q", Command::Quit}, {"exit", Command::Quit},
-        {"dump", Command::Dump},
-        {"status", Command::Status}, {"st", Command::Status},
-        {"net", Command::Net}, {"net", Command::Net},
-        {"nodes", Command::Nodes}, {"ls", Command::Nodes},
-        {"node", Command::Node}, {"n", Command::Node},
-        {"meter", Command::Meter}, {"m", Command::Meter},
-        {"unmeter", Command::Unmeter}, {"um", Command::Unmeter},
-        {"mr", Command::MeterReset},
-        {"backends", Command::Backends}, {"b", Command::Backends},
-        {"devices", Command::Devices}, {"dev", Command::Devices},
-        {"graph", Command::Graph}, {"g", Command::Graph}
-    };
-    for (const auto &entry : commands)
-        if (name == entry.first)
-            return entry.second;
+    for (const auto &entry : commands_)
+        for (const auto *spelling : entry.names)
+            if (name == spelling)
+                return entry.command;
     return Command::Unknown;
 }
 
@@ -260,7 +299,7 @@ bool AeCtl::dispatch(const std::string &line)
     const auto command = parse_command(name);
     if (command == Command::Unknown)
     {
-        err_ << "Unknown command: " << terminal_text(name) << ". Type help for commands.\n";
+        error("Unknown command: " + terminal_text(name) + ". Type help for commands.");
         return true;
     }
     if (command == Command::Dump)
@@ -273,7 +312,7 @@ bool AeCtl::dispatch(const std::string &line)
                 arg = arg.substr(1, arg.size() - 2);
             if (arg.empty())
             {
-                err_ << "Usage: dump [file_path]\n";
+                error("Usage: dump [file_path]");
                 return true;
             }
         }
@@ -293,7 +332,7 @@ bool AeCtl::dispatch(const std::string &line)
         if (port && extra.empty())
             connect(port);
         else
-            err_ << "Usage: connect <port> (1-65535)\n";
+            error("Usage: connect <port> (1-65535)");
         return true;
     }
 
@@ -303,19 +342,24 @@ bool AeCtl::dispatch(const std::string &line)
         if (id && extra.empty())
             render(command, {}, id);
         else
-            err_ << "Usage: node <id> (positive decimal node ID)\n";
+            error("Usage: node <id> (positive decimal node ID)");
         return true;
     }
     if (command == Command::Nodes ? !extra.empty() : !arg.empty())
-        err_ << "Unexpected arguments for " << name << '\n';
+        error("Unexpected arguments for " + name);
     else if (command == Command::Quit)
         return false;
     else if (command == Command::Help)
         help();
     else if (command == Command::Disconnect)
+    {
         client_.disconnect();
+        ui_.line("Disconnected.");
+    }
+    else if (command == Command::Clear)
+        ui_.clear();
     else if (command == Command::Devices)
-        list_devices(out_, err_);
+        list_devices();
     else
         render(command, arg);
     return true;

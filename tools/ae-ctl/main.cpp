@@ -1,11 +1,25 @@
 #include "ae_ctl.h"
-#include "diag_view.h"
 #include <exception>
 #include <iostream>
 #ifdef _WIN32
 #include <cstdio>
 #include <fcntl.h>
 #include <io.h>
+#include <windows.h>
+
+static void configure_output(aereborn::UiMode mode)
+{
+    if (mode != aereborn::UiMode::Rich)
+        return;
+    for (const auto target : {STD_OUTPUT_HANDLE, STD_ERROR_HANDLE})
+    {
+        const auto handle = ::GetStdHandle(target);
+        DWORD flags = 0;
+        if (::GetConsoleMode(handle, &flags))
+            ::SetConsoleMode(handle, flags | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    }
+    ::SetConsoleOutputCP(CP_UTF8);
+}
 #endif
 
 int main(int argc, char **argv)
@@ -20,8 +34,10 @@ int main(int argc, char **argv)
             std::cerr << "ae-ctl: could not configure standard output\n";
             return 1;
         }
-#endif
+        return aereborn::AeCtl::run(argc, argv, std::cin, std::cout, std::cerr, configure_output);
+#else
         return aereborn::AeCtl::run(argc, argv, std::cin, std::cout, std::cerr);
+#endif
     }
     catch (const std::exception &error)
     {

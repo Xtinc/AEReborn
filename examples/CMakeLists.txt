@@ -1,10 +1,2 @@
-add_executable(play_mix play_mix.cpp)
-target_link_libraries(play_mix PRIVATE aereborn::aereborn)
-target_compile_definitions(play_mix PRIVATE AEREBORN_TEST_DATA="${PROJECT_SOURCE_DIR}/tests/data")
-
-add_executable(clocked_graph clocked_graph.cpp)
-target_link_libraries(clocked_graph PRIVATE aereborn::aereborn)
-target_include_directories(clocked_graph PRIVATE "${PROJECT_SOURCE_DIR}/source")
-
-add_executable(wave_test wav_routing.cpp)
-target_link_libraries(wave_test PRIVATE aereborn::aereborn)
+add_executable(local_broadcast local_broadcast.cpp)
+target_link_libraries(local_broadcast PRIVATE aereborn::aereborn)

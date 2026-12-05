@@ -13,6 +13,9 @@ import time
 
 
 CASE, CLI, HOST = sys.argv[1:]
+RULE = b"\n" + b"-" * 72 + b"\n"
+RICH_RULE = b"\n" + b"\x1b[2m" + ("─" * 72).encode() + b"\x1b[0m\n"
+SGR = re.compile(rb"\x1b\[[0-9;]+m")
 
 
 class Process:
@@ -84,7 +87,8 @@ def live():
         port = host_port(first)
         original_bytes = original.read_bytes()
         cli = stack.enter_context(Process(CLI, str(port)))
-        assert b"Engine  [READY]" in cli.until(prompt(port))
+        report = cli.until(prompt(port))
+        assert report.startswith(f"Connected 127.0.0.1:{port}\nEngine  [READY]".encode()), report
         cli.send("ls MATRIX")
         report = cli.until(prompt(port))
         assert b"Matrix" in report and b"Mixer" not in report and b"gain=0.50" in report, report
@@ -125,7 +129,7 @@ def live():
         report = cli.until(prompt(port))
         assert b"Plan Order" in report and b"Off-Plan Nodes" not in report, report
         cli.send("dc")
-        cli.until(b"ae> ")
+        assert cli.until(b"ae> ") == b"Disconnected.\n" + RULE + b"ae> "
         cli.send("q")
         cli.finish()
         second.finish()
@@ -144,7 +148,7 @@ def frame(payload, opcode=0x81):
     return struct.pack("!2sBBI", b"AE", 1, opcode, len(payload)) + payload
 
 
-def run_peer(responses, commands, requests=None):
+def run_peer(responses, commands, requests=None, *, before_port=(), after_port=()):
     if requests is None:
         requests = [frame(b"", 0x01)] * len(responses)
     assert len(requests) == len(responses)
@@ -173,7 +177,8 @@ def run_peer(responses, commands, requests=None):
         thread = threading.Thread(target=peer, daemon=True)
         thread.start()
         try:
-            result = subprocess.run([CLI, str(port)], input=commands, capture_output=True, timeout=12)
+            result = subprocess.run([CLI, *before_port, str(port), *after_port], input=commands,
+                                    capture_output=True, timeout=12)
         finally:
             finished.set()
             thread.join(timeout=11)
@@ -194,7 +199,17 @@ def render(doc, *commands):
     out, err = run_peer([raw] * requests, ("\n".join(commands) + "\nq\n").encode())
     assert not err, err
     out.decode("ascii")
-    return re.split(rb"ae:\d+> ", out)[1:-1]
+    pages = re.split(rb"ae:\d+> ", out)[1:-1]
+    assert all(page.endswith(RULE) for page in pages), pages
+    return [page[:-len(RULE)] for page in pages]
+
+
+def check_sections(report, *headings):
+    sections = report.strip(b"\n").split(b"\n\n")
+    assert len(sections) == len(headings), report
+    for section, heading in zip(sections, headings):
+        title, *body = section.split(b"\n")
+        assert title.startswith(heading) and body and all(line.startswith(b"  ") for line in body), section
 
 
 def views():
@@ -311,10 +326,21 @@ def views():
     assert re.search(rb"I\[0\] +44\.1k/2ch F32P +<-", convert_view), convert_view
     assert re.search(rb"O\[0\] +11\.025k/2ch S16LE +->", convert_view), convert_view
     assert b"[OFF-PLAN]  passthrough" in passthrough
-    assert all(b"\n\n" not in card for card in (mixer, player_view, playback, capture, convert_view, passthrough))
+    for card, headings in ((mixer, (b"Routing",)), (player_view, (b"Routing", b"Voices")),
+                           (playback, (b"Routing", b"Queue", b"Backend")),
+                           (capture, (b"Routing", b"Queue", b"Backend")),
+                           (convert_view, (b"Routing",)), (passthrough, (b"Routing",))):
+        banner, sections = card.split(b"\n\n", 1)
+        assert b"\n" not in banner and banner.startswith(b"Node #"), card
+        check_sections(sections, *headings)
+
+    summary, sections = status.split(b"\n\n", 1)
+    assert len(summary.splitlines()) == 2 and summary.splitlines()[1].startswith(b"Graph"), status
+    check_sections(sections, b"Alerts", b"Endpoints & Devices", b"Players")
 
     assert b"WasapiPlayback" in backends, backends
-    header, *backend_rows = backends.split(b"\n\n", 1)[0].splitlines()
+    check_sections(backends, b"Backends (1)", b"Offline Devices (2)", b"Detached Backends (2)")
+    _, header, *backend_rows = backends.split(b"\n\n", 1)[0].splitlines()
     flags_column, target_column = header.index(b"FLAGS"), header.index(b"TARGET")
     assert b"".join(row[flags_column:target_column].strip() for row in backend_rows) == b"async,FIR,MAP", backends
     error_column = header.index(b"ERROR")
@@ -330,6 +356,7 @@ def views():
     assert re.search(rb"#11 +Capture +OFF-PLAN +\(no active sink\)", graph), graph
     assert re.search(rb"#12 +Capture +OFF-PLAN +\(pending commit\)", graph), graph
     assert re.search(rb"#16 +Convert +OFF-PLAN +\(unconnected\)", graph), graph
+    check_sections(graph, b"Plan Order", b"Connections", b"Off-Plan Nodes")
 
     plan_ids = range(100, 130)
     long_plan = dict(doc, nodes=[node(id, "Playback", [spec], []) for id in plan_ids],
@@ -348,7 +375,7 @@ def views():
     status, graph, backends = render(clean, "status", "graph", "backends")
     assert b"[DIRTY]" in status and b"Alerts" not in status and b"MISSED" not in status
     assert b"Endpoints & Devices\n  (none)\n" in status and b"Off-Plan Nodes" not in graph
-    assert b"Offline Devices" not in backends and b"Detached Backends" not in backends
+    assert backends == b"Backends (0)\n  (none)\n", backends
 
     clean["nodes"] = [node(2, "Player", [], [spec, spec], player=dict(capacity=1920, slots=[idle] * 2),
                            player_status=dict(online=False, voices=[idle_voice] * 2)),
@@ -358,7 +385,8 @@ def views():
     clean["backends"] = [dict(node=1, type="AlsaCapture", state="Running", active=True, device=spec,
                               max_frames=441, error="OK")]
     status, idle_player, capture = render(clean, "st", "n 2", "n 1")
-    assert b"Players  0 active / 2 slots\n" in status and b"\nVoices (0/2 active, cap=1920f)\n  (idle)" in idle_player
+    assert b"\n\nPlayers\n  0 active / 2 slots\n" in status
+    assert b"\n\nVoices (0/2 active, cap=1920f)\n  (idle)" in idle_player
     assert b"[OFFLINE]" in idle_player and b"[----------]   0% (0/1920)  [PREFILL]" in capture
     assert b"ALSA" in status and b"AlsaCapture" in capture
     assert all(marker not in capture for marker in (b"cfg=", b"error=", b"[FIR]", b"[MAP]"))
@@ -432,7 +460,7 @@ def views():
     assert b"rms=0.176777 " in meter
     assert b"gain=0.3" in legacy_matrix.splitlines()[0] and legacy_matrix.count(b"gain=") == 1, legacy_matrix
     assert b"\nState\n" not in legacy_matrix
-    assert b"\nLevels live\n  z_first=1  a_second=-\nState\n" in custom
+    assert b"\n\nLevels live\n  z_first=1  a_second=-\n\nState\n" in custom
     assert b'z_mode="on\\x1B"  b_count=3  a_missing=-  extra=2.5e-10' in custom
     columns, left, right = custom.split(b"\nChannels\n")[1].splitlines()
     assert re.fullmatch(rb"  Z INDEX  A LABEL\s+GAIN", columns), columns
@@ -441,7 +469,10 @@ def views():
     assert left[:index_end].strip() == b"0" and right[:index_end].strip() == b"10", custom
     assert left[index_end - 1:index_end] == b"0" and right[index_end - 2:index_end] == b"10", custom
     assert left.endswith(b"12.25"), custom
-    assert custom.endswith(b"-\n") and all(b"\n\n" not in card for card in (source, meter, custom))
+    assert custom.endswith(b"-\n"), custom
+    for card in (source, meter, custom):
+        banner, sections = card.split(b"\n\n", 1)
+        assert banner.startswith(b"Node #") and sections.startswith(b"Routing\n"), card
     for id, kind in ((15, b"Playback"), (16, b"Meter")):
         assert re.search(rb"#%d +%s +OFF-PLAN +\(pending commit\)" % (id, kind), graph), graph
     assert re.search(rb"#17 +Meter +PAUSED +\(unconnected\)", graph), graph
@@ -467,6 +498,55 @@ def protocol():
         assert b"Disconnected" in err and out.endswith(b"ae> "), (out, err)
         if response is stall_body:
             assert b"timed out" in err, err
+
+
+def terminal_modes():
+    spec = dict(rate=48000, channels=1, format="F32P")
+    tx = dict(id=2, type="NetTx", in_plan=True, inputs=[spec], outputs=[],
+              queue=dict(capacity=960, frames=480, overflow=3),
+              net_tx=dict(send_token=2, listen_port=9000, packet_period_ms=5, packets_sent=123, send_errors=2))
+    second_tx = dict(tx, id=3, queue=dict(capacity=960, frames=0), net_tx=dict(tx["net_tx"], send_errors=0))
+    custom = dict(id=1, type="ExampleSource", in_plan=False, inputs=[], outputs=[spec],
+                  alerts=["long alert " * 12 + "你好\x1b"])
+    doc = dict(snapshot(), nodes=[custom, tx, second_tx])
+
+    with tempfile.TemporaryDirectory() as directory:
+        saved = pathlib.Path(directory) / "original snapshot.json"
+        commands = f'st\nn 2\nls\nb\ng\nnet\n\n\nunknown\ndump\ndump "{saved}"\ncls\ndc\nq\n'.encode()
+        for rich, flags in ((False, {}), (True, {"before_port": ("-r",)}), (True, {"after_port": ("--rich",)})):
+            # Verify a payload with and without its own final newline. Both include literal UTF-8.
+            raw = b" \n" + json.dumps(doc, ensure_ascii=False).encode() + (b"\n" if "after_port" in flags else b"")
+            out, err = run_peer([frame(raw)] * 9, commands, **flags)
+            assert saved.read_bytes() == raw
+            rule = RICH_RULE if rich else RULE
+            connected = rb"\x1b\[1;36mae:\d+>\x1b\[0m " if rich else rb"ae:\d+> "
+            disconnected = b"\x1b[2mae>\x1b[0m " if rich else b"ae> "
+            start, status, card, nodes, backends, graph, net, empty, whitespace, error, dump, saved_page, clear, end = (
+                re.split(connected, out))
+            assert not empty and not whitespace and error == rule, out
+            assert dump == raw + (b"" if raw.endswith(b"\n") else b"\n") + rule, dump
+            assert saved_page.startswith(b"Wrote ") and saved_page.endswith(rule), saved_page
+            assert end == b"Disconnected.\n" + rule + disconnected, end
+            assert clear == (b"\x1b[2J\x1b[H" if rich else b"Clear requires --rich.\n" + rule), clear
+            assert b"Unknown command: unknown" in err, err
+            for page in (start, status, card, nodes, backends, graph, net):
+                assert page.endswith(rule) and page.count(rule) == 1, page
+                for line in page.splitlines():
+                    codes = SGR.findall(line)
+                    assert not codes or codes[-1] == b"\x1b[0m", line
+                    assert len(SGR.sub(b"", line).decode()) <= 105, line
+            clean_net = SGR.sub(b"", net).decode()
+            header, row1, row2 = clean_net.split("Senders (2)\n", 1)[1].splitlines()[:3]
+            assert header.index("QUEUE") == row1.index("█" if rich else "[") == row2.index("░" if rich else "[")
+            assert row1.index("123") == row2.index("123"), clean_net
+            if rich:
+                assert b"\x1b[1;31mUnknown command" in err and b"\x1b[1mRouting" in card
+                assert b"\x1b[36mSTATE\x1b[0m" in net and b"\x1b[2m-\x1b[0m" in net
+                assert b"\x1b[32m" + ("█" * 5).encode() + b"\x1b[0m\x1b[2m" + ("░" * 5).encode() in net
+                assert sum(b"\x1b[1;31m" in line for line in nodes.splitlines()) >= 2, nodes
+            else:
+                out.replace(raw, b"", 1).decode("ascii")
+                assert b"\x1b" not in out.replace(raw, b"", 1) + err, (out, err)
 
 
 def meter_commands():
@@ -554,8 +634,14 @@ def network_views():
     assert b"buf=15.0/22.0ms (jb=15.0 po=0.0)" in rx_node
     assert b"pkts: rx=316  lost=4  ooo=2  late=1  dup=1  drop=2" in rx_node
     assert b"session=192.168.100.124  gw=10.0.0.1" in rx_node
-    assert b"\n\n" not in tx_node and b"\n\n" not in rx_node
-    assert b"net (net)" in help_text
+    _, tx_sections = tx_node.split(b"\n\n", 1)
+    check_sections(tx_sections, b"Routing", b"Tx", b"Destinations")
+    _, rx_sections = rx_node.split(b"\n\n", 1)
+    check_sections(rx_sections, b"Routing", b"Drops", b"Mute Rules", b"Sources (3)", b"  [1]", b"  [2]")
+    assert re.search(rb"\n\nSenders .*\n  ID", view), view
+    assert re.search(rb"\n\nReceivers .*\n  ID", view), view
+    assert re.search(rb"\n\nActive Sources .*\n  #11 .*\n +buf=.*\n\n  #11 ", view), view
+    assert re.search(rb"^net +Show network audio", help_text, re.M), help_text
     assert max(len(line) for report in (view, status, nodes, tx_node, rx_node) for line in report.splitlines()) <= 105
 
     drift_only = dict(source, lost_packets=0, dropped_packets=0, session_ip="10.0.0.1")
@@ -612,12 +698,13 @@ def devices():
     heading = rb"DIRECTION +DEVICE +SELECTOR"
     unavailable = b"Hardware audio enumeration is unavailable in this build"
     statuses = []
-    for command in ("devices", "dev"):
-        result = subprocess.run([CLI, command], capture_output=True, timeout=5)
+    for args in (("devices",), ("dev",), ("--rich", "dev"), ("devices", "-r")):
+        result = subprocess.run([CLI, *args], capture_output=True, timeout=5)
         statuses.append(result.returncode)
         if result.returncode == 0:
-            header, *rows = result.stdout.splitlines()
+            header, *rows = SGR.sub(b"", result.stdout).splitlines()
             assert re.fullmatch(heading, header) and rows and not result.stderr, result
+            assert (b"\x1b[36m" in result.stdout) == (len(args) > 1), result
             if rows != [b"No hardware audio devices found."]:
                 device_column = header.index(b"DEVICE")
                 selector_column = header.index(b"SELECTOR")
@@ -627,7 +714,7 @@ def devices():
         else:
             assert result.returncode == 1 and not result.stdout and unavailable in result.stderr, result
         assert b"ae> " not in result.stdout, result
-    assert statuses[0] == statuses[1], statuses
+    assert len(set(statuses)) == 1, statuses
 
     shell = subprocess.run([CLI], input=b"help\ndev extra\ndevices\ndev\nq\n", capture_output=True, timeout=5)
     assert shell.returncode == 0 and b"devices (dev)" in shell.stdout, shell
@@ -638,5 +725,5 @@ def devices():
         assert shell.stderr.count(unavailable) == 2, shell
 
 
-{"live": live, "views": views, "protocol": protocol, "network": network, "devices": devices,
+{"live": live, "views": views, "protocol": protocol, "terminal": terminal_modes, "network": network, "devices": devices,
  "meter": meter_commands}[CASE]()

@@ -8,6 +8,7 @@
 #include <locale>
 #include <set>
 #include <sstream>
+#include <type_traits>
 #include <utility>
 
 namespace aereborn
@@ -15,24 +16,6 @@ namespace aereborn
 
 using Json = nlohmann::ordered_json;
 static const Json null_value;
-
-std::string terminal_text(const std::string &text)
-{
-    constexpr char hex[] = "0123456789ABCDEF";
-    std::string result;
-    for (const unsigned char ch : text)
-    {
-        if (ch >= 0x20 && ch <= 0x7e)
-            result += static_cast<char>(ch);
-        else
-        {
-            result += "\\x";
-            result += hex[ch >> 4];
-            result += hex[ch & 0xf];
-        }
-    }
-    return result;
-}
 
 static const Json &field(const Json &object, const char *key)
 {
@@ -102,11 +85,44 @@ static std::string lower(std::string value)
     return value;
 }
 
-static const char *node_state(const Json &node)
+static Style state_style(const std::string &state)
 {
-    if (flag(node, "paused"))
-        return flag(node, "in_plan") ? "PAUSE*" : "PAUSED";
-    return flag(node, "in_plan") ? "RUN" : "OFF-PLAN";
+    const auto name = lower(state);
+    if (name == "run" || name == "running" || name == "online" || name == "playing")
+        return Style::Ok;
+    if (name == "ready")
+        return Style::Accent;
+    if (name == "paused" || name == "pause*" || name == "waiting" || name == "priming" || name == "prefill")
+        return Style::Warn;
+    if (name == "failed" || name == "devlost" || name == "fault")
+        return Style::Error;
+    if (name == "off-plan" || name == "offline" || name == "stopped" || name == "idle" || name == "-")
+        return Style::Dim;
+    return Style::Plain;
+}
+
+static StyledText styled_state(const std::string &state)
+{
+    return StyledText(state, state_style(state));
+}
+
+static StyledText styled_badge(const std::string &text, Style style)
+{
+    return StyledText('[' + text + ']', style);
+}
+
+static StyledText styled_node_state(const Json &node, bool bracketed = false)
+{
+    const bool paused = flag(node, "paused");
+    const bool in_plan = flag(node, "in_plan");
+    const auto *label = paused ? (in_plan ? "PAUSE*" : "PAUSED") : (in_plan ? "RUN" : "OFF-PLAN");
+    const auto style = paused ? Style::Warn : in_plan ? Style::Ok : Style::Dim;
+    return bracketed ? styled_badge(label, style) : StyledText(label, style);
+}
+
+static std::string section_count(std::size_t count)
+{
+    return '(' + std::to_string(count) + ')';
 }
 
 static std::string rate_name(std::uint64_t rate)
@@ -133,12 +149,13 @@ static std::string fmt_spec(const Json &port, bool omit_f32p = false)
     return result;
 }
 
-static std::string zero_as_dash(std::uint64_t value)
+static StyledText styled_error_count(const std::string &label, std::uint64_t count, const char *suffix = "")
 {
-    return value ? std::to_string(value) : "-";
+    return StyledText(label + std::to_string(count) + suffix, count ? Style::Error : Style::Plain);
 }
 
-static void append(std::string &result, const std::string &value, const char *separator)
+template <typename Text>
+static void append(Text &result, const std::common_type_t<Text> &value, const char *separator)
 {
     if (!value.empty())
     {
@@ -166,34 +183,39 @@ static std::string fmt_pct(int percent)
 
 enum class QueueLabel { Percent, WithFrames, WithCapacity };
 
-static std::string queue_bar(const Json &frames, std::uint64_t capacity, QueueLabel label = QueueLabel::Percent)
+static StyledText styled_queue_bar(const Glyphs &glyphs, const Json &frames, std::uint64_t capacity,
+                                   QueueLabel label = QueueLabel::Percent)
 {
     const auto percent = queue_percent(frames, capacity);
     const auto filled = percent < 0 ? 0 : (percent + 5) / 10;
-    auto result = '[' + std::string(filled, '#') + std::string(10 - filled, '-') + "] " + fmt_pct(percent);
+    const bool boundary = percent >= 0 && (percent <= 10 || percent >= 90);
+    auto result = StyledText(glyphs.bar_open);
+    result.repeat(glyphs.bar_fill, filled, Style::Ok).repeat(glyphs.bar_empty, 10 - filled, Style::Dim);
+    result += std::string(glyphs.bar_close) + ' ';
+    result += StyledText(fmt_pct(percent), boundary ? Style::Warn : percent < 0 ? Style::Dim : Style::Plain);
     if (label != QueueLabel::Percent)
     {
         result += " (" + (frames.is_number_unsigned() ? std::to_string(number(frames)) : "-");
         if (label == QueueLabel::WithCapacity)
             result += '/' + std::to_string(capacity);
-        result += ')';
+        result += ")";
     }
     return result;
 }
 
-static std::string queue_bar(const Json &queue, QueueLabel label = QueueLabel::Percent)
+static StyledText styled_queue_bar(const Glyphs &glyphs, const Json &queue, QueueLabel label = QueueLabel::Percent)
 {
-    return queue_bar(field(queue, "frames"), number(queue, "capacity"), label);
+    return styled_queue_bar(glyphs, field(queue, "frames"), number(queue, "capacity"), label);
 }
 
-static std::string queue_xruns(std::uint64_t underrun, std::uint64_t overflow)
+static StyledText styled_xruns(std::uint64_t underrun, std::uint64_t overflow)
 {
     std::string result;
     if (underrun)
         result = "u:" + std::to_string(underrun) + 'f';
     if (overflow)
         append(result, "o:" + std::to_string(overflow) + 'f', " ");
-    return result.empty() ? "-" : result;
+    return result.empty() ? StyledText("-", Style::Dim) : StyledText(std::move(result), Style::Error);
 }
 
 struct MixerFlag
@@ -207,12 +229,13 @@ static constexpr MixerFlag mixer_flags[] = {
     {"high", "HIGH", "high"}, {"muted", "MUTE", "mute"}, {"suppressed", "SUPP", "supp"}
 };
 
-static std::string mixer_tags(const Json &slot, bool bracketed)
+static StyledText mixer_tags(const Json &slot, bool bracketed)
 {
-    std::string result;
+    StyledText result;
     for (const auto &entry : mixer_flags)
         if (flag(slot, entry.key))
-            append(result, bracketed ? '[' + std::string(entry.tag) + ']' : entry.tag, bracketed ? " " : ", ");
+            append(result, bracketed ? styled_badge(entry.tag, Style::Warn) : StyledText(entry.tag, Style::Warn),
+                   bracketed ? " " : ", ");
     return result;
 }
 
@@ -288,6 +311,11 @@ static std::string backend_error(const Json &driver)
     return result;
 }
 
+static StyledText styled_error(const Json &status)
+{
+    return StyledText(backend_error(status), has_error(status) ? Style::Error : Style::Dim);
+}
+
 static const Json &backend_drift(const Json &driver)
 {
     return flag(driver, "async") ? field(driver, "drift_ppm") : null_value;
@@ -348,12 +376,12 @@ static std::string backend_target(const Json &node, const Json &driver)
     return fmt_target(device.empty() || named ? name : device);
 }
 
-static std::string error_tag(const Json &status)
+static StyledText error_tag(const Json &status)
 {
-    return has_error(status) ? '[' + text(status, "error") + ']' : "";
+    return has_error(status) ? styled_badge(text(status, "error"), Style::Error) : StyledText();
 }
 
-static void append_endpoint_errors(std::string &result, const Json &device, const Json &driver)
+static void append_endpoint_errors(StyledText &result, const Json &device, const Json &driver)
 {
     append(result, error_tag(device), " ");
     if (field(driver, "error") != field(device, "error"))
@@ -452,191 +480,13 @@ static std::string fmt_source_addr(const Json &source, const char *spacing)
     return session == gateway ? "from=" + session : "session=" + session + spacing + "gw=" + gateway;
 }
 
-static std::string network_heading(const NetworkView &net)
+static std::string network_details(const NetworkView &net)
 {
-    auto result = "Network  " + net.udp();
+    auto result = net.udp();
     if (!net.session_ip.empty())
         result += "  session=" + net.session_ip;
     return result;
 }
-
-static constexpr std::size_t terminal_width = 105;
-
-// Keep individual fields intact in prose, even when an identifier alone exceeds the line budget.
-static void write_wrapped(std::ostream &out, const std::string &line, std::size_t continuation = 6,
-                          std::size_t width = terminal_width)
-{
-    std::size_t start = 0;
-    std::size_t indent = 0;
-    while (line.size() - start > width - indent)
-    {
-        const auto limit = start + width - indent;
-        const auto first = line.find_first_not_of(' ', start);
-        auto end = std::string::npos;
-        bool quoted = false;
-        for (auto i = first; i < line.size(); ++i)
-        {
-            if (quoted && line[i] == '\\' && i + 1 < line.size())
-                ++i;
-            else if (line[i] == '"')
-                quoted = !quoted;
-            else if (!quoted && line[i] == ' ')
-            {
-                if (i > limit)
-                {
-                    if (end == std::string::npos)
-                        end = i;
-                    break;
-                }
-                end = i;
-            }
-        }
-        if (end == std::string::npos)
-            break;
-        const auto last = line.find_last_not_of(' ', end);
-        out << std::string(indent, ' ') << line.substr(start, last + 1 - start) << '\n';
-        start = line.find_first_not_of(' ', end);
-        if (start == std::string::npos)
-            return;
-        indent = continuation;
-    }
-    out << std::string(indent, ' ') << line.substr(start) << '\n';
-}
-
-namespace
-{
-
-struct Table
-{
-    enum class Column { Text, Numeric, Unwrapped };
-
-    Table(std::initializer_list<std::string> headings, std::initializer_list<std::size_t> right = {},
-          std::initializer_list<std::size_t> unwrapped = {})
-        : Table(headings.size(), right, unwrapped)
-    {
-        set_header(headings);
-    }
-
-    explicit Table(std::size_t columns, std::initializer_list<std::size_t> right = {},
-                   std::initializer_list<std::size_t> unwrapped = {})
-        : layout(columns, Column::Text)
-    {
-        for (const auto index : unwrapped)
-            layout[index] = Column::Unwrapped;
-        for (const auto index : right)
-            right_align(index);
-    }
-
-    void set_header(std::vector<std::string> headings)
-    {
-        rows.push_back(std::move(headings));
-        has_header = true;
-    }
-
-    void right_align(std::size_t index) { layout[index] = Column::Numeric; }
-
-    std::size_t size() const { return rows.size() - has_header; }
-
-    void render(std::ostream &out, const std::string &indent = "", bool limit_width = true,
-                std::initializer_list<std::size_t> wrap_columns = {}) const
-    {
-        const auto columns = layout.size();
-        std::vector<std::size_t> widths(columns, 0);
-        for (const auto &row : rows)
-            for (std::size_t i = 0; i < columns; ++i)
-                widths[i] = std::max(widths[i], row[i].size());
-
-        if (limit_width)
-        {
-            std::size_t total = indent.size() + 2 * (columns - 1);
-            for (const auto width : widths)
-                total += width;
-            const auto heading_width = [&](std::size_t column) {
-                return has_header ? rows.front()[column].size() : 0;
-            };
-            const auto can_wrap = [&](std::size_t column) {
-                return layout[column] == Column::Text;
-            };
-            const auto shrink = [&](std::size_t column, std::size_t minimum) {
-                minimum = std::max(minimum, heading_width(column));
-                if (total > terminal_width && widths[column] > minimum && can_wrap(column))
-                {
-                    const auto reduction = std::min(total - terminal_width, widths[column] - minimum);
-                    widths[column] -= reduction;
-                    total -= reduction;
-                }
-            };
-            shrink(columns - 1, 12);
-            for (const auto column : wrap_columns)
-                shrink(column, has_header ? 11 : 12);
-
-            if (total > terminal_width)
-            {
-                std::vector<std::pair<std::size_t, std::size_t>> flexible;
-                for (std::size_t i = 0; i < columns; ++i)
-                {
-                    const auto heading = heading_width(i);
-                    if (can_wrap(i) && widths[i] > std::max<std::size_t>(12, heading))
-                        flexible.emplace_back(widths[i] - heading, i);
-                }
-                // After a column reaches its minimum, it cannot contribute to the remaining space.
-                std::stable_sort(flexible.begin(), flexible.end(),
-                    [](const auto &first, const auto &second) { return first.first > second.first; });
-                for (const auto &entry : flexible)
-                    shrink(entry.second, 12);
-            }
-        }
-
-        std::vector<std::size_t> starts(columns);
-        for (const auto &row : rows)
-        {
-            std::fill(starts.begin(), starts.end(), 0);
-            bool remaining;
-            do
-            {
-                auto line = indent;
-                remaining = false;
-                for (std::size_t i = 0; i < columns; ++i)
-                {
-                    if (i)
-                        line += "  ";
-                    const auto &cell = row[i];
-                    const auto start = starts[i];
-                    auto end = cell.size();
-                    if (end - start > widths[i])
-                    {
-                        end = cell.rfind(' ', start + widths[i]);
-                        if (end == std::string::npos || end <= start)
-                        {
-                            const auto comma = cell.rfind(',', start + widths[i] - 1);
-                            end = comma != std::string::npos && comma >= start ? comma + 1 : start + widths[i];
-                        }
-                    }
-                    const auto pad = widths[i] - (end - start);
-                    const bool numeric = layout[i] == Column::Numeric;
-                    if (numeric)
-                        line.append(pad, ' ');
-                    line.append(cell, start, end - start);
-                    if (!numeric && i + 1 < columns)
-                        line.append(pad, ' ');
-                    const auto next = cell.find_first_not_of(' ', end);
-                    starts[i] = next == std::string::npos ? cell.size() : next;
-                    remaining |= starts[i] < cell.size();
-                }
-                const auto end = line.find_last_not_of(' ');
-                out << line.substr(0, end == std::string::npos ? 0 : end + 1) << '\n';
-            } while (remaining);
-        }
-    }
-
-    std::vector<std::vector<std::string>> rows;
-
-  private:
-    std::vector<Column> layout;
-    bool has_header = false;
-};
-
-} // namespace
 
 enum class NodeView { Generic, Endpoint, Matrix, Mixer, Player, NetTx, NetRx };
 
@@ -730,12 +580,13 @@ static std::string diagnostic_heading(std::string key, bool uppercase = false)
     return terminal_text(key);
 }
 
-static bool render_object_array(std::ostream &out, const Json &array)
+static bool render_object_array(UiWriter &ui, const Json &array)
 {
     if (array.empty() || !array.front().is_object() || array.front().empty())
         return false;
 
-    std::vector<std::string> keys, headings;
+    std::vector<std::string> keys;
+    std::vector<StyledText> headings;
     for (auto it = array.front().begin(); it != array.front().end(); ++it)
     {
         keys.push_back(it.key());
@@ -749,7 +600,7 @@ static bool render_object_array(std::ostream &out, const Json &array)
     {
         if (!record.is_object())
             return false;
-        std::vector<std::string> row;
+        std::vector<StyledText> row;
         row.reserve(keys.size());
         for (std::size_t i = 0; i < keys.size(); ++i)
         {
@@ -768,11 +619,11 @@ static bool render_object_array(std::ostream &out, const Json &array)
     for (std::size_t i = 0; i < keys.size(); ++i)
         if (kinds[i] == CellKind::Number)
             table.right_align(i);
-    table.render(out, "  ");
+    table.render(ui, 2);
     return true;
 }
 
-static void render_generic_node(std::ostream &out, const Json &node)
+static void render_generic_node(UiWriter &ui, const Json &node)
 {
     bool wrote_state = false;
     for (auto it = node.begin(); it != node.end(); ++it)
@@ -783,25 +634,25 @@ static void render_generic_node(std::ostream &out, const Json &node)
         {
             if (!wrote_state)
             {
-                out << "State\n";
-                write_wrapped(out, "  " + diagnostic_fields(node, true, node.size()), 2, 88);
+                ui.section("State");
+                ui.wrapped("  " + diagnostic_fields(node, true, node.size()), 2, 88);
                 wrote_state = true;
             }
             continue;
         }
 
-        out << diagnostic_heading(it.key()) << '\n';
+        ui.section(diagnostic_heading(it.key()));
         if (it->is_object())
         {
             const auto fields = diagnostic_fields(*it, false, it->size());
-            write_wrapped(out, fields.empty() ? "  -" : "  " + fields, 2, 88);
+            ui.wrapped(fields.empty() ? "  -" : "  " + fields, 2, 88);
         }
-        else if (!render_object_array(out, *it))
-            write_wrapped(out, "  " + diagnostic_value(*it), 2, 88);
+        else if (!render_object_array(ui, *it))
+            ui.wrapped("  " + diagnostic_value(*it), 2, 88);
     }
 }
 
-void render_devices(std::ostream &out, const std::vector<DeviceInfo> &devices)
+void render_devices(UiWriter &ui, const std::vector<DeviceInfo> &devices)
 {
     Table table({"DIRECTION", "DEVICE", "SELECTOR"});
     for (const auto &device : devices)
@@ -811,9 +662,9 @@ void render_devices(std::ostream &out, const std::vector<DeviceInfo> &devices)
         table.rows.push_back({direction, device.description.empty() ? "-" : terminal_text(device.description),
                               terminal_text(device.name)});
     }
-    table.render(out, "", false);
+    table.render(ui, 0, false);
     if (devices.empty())
-        out << "No hardware audio devices found.\n";
+        ui.line("No hardware audio devices found.");
 }
 
 static bool route_address(const Json &address)
@@ -957,10 +808,13 @@ static std::string endpoint_backend(const Json &driver, const std::string &unava
     return inline_state ? unavailable : '(' + unavailable + ')';
 }
 
-static std::string endpoint_info(std::string info, const Json &device, const Json &driver)
+static StyledText endpoint_info(StyledText info, const Json &device, const Json &driver)
 {
     if (field(driver, "state").is_string() && field(driver, "state") != "Running")
-        append(info, '[' + text(driver, "state") + ']', " ");
+    {
+        const auto state = text(driver, "state");
+        append(info, styled_badge(state, state_style(state)), " ");
+    }
     append_endpoint_errors(info, device, driver);
     return info.empty() ? "-" : info;
 }
@@ -987,7 +841,8 @@ struct PlayerView
     }
 };
 
-static void append_voice_rows(Table &table, const PlayerView &player, const std::string &node_prefix = "")
+static void append_voice_rows(Table &table, const PlayerView &player, const Glyphs &glyphs,
+                              const std::string &node_prefix = "")
 {
     const bool detailed = node_prefix.empty();
     const auto label = detailed ? QueueLabel::WithFrames : QueueLabel::Percent;
@@ -997,78 +852,84 @@ static void append_voice_rows(Table &table, const PlayerView &player, const std:
         if (!active_voice(voice))
             continue;
         const auto &slot = item(player.slots, i);
-        auto phase = text(voice, "phase");
-        if (detailed && phase == "playing" && field(slot, "online") == false)
-            phase += " !gate";
+        auto phase = styled_state(text(voice, "phase"));
+        if (detailed && field(voice, "phase") == "playing" && field(slot, "online") == false)
+            phase += StyledText(" !gate", Style::Warn);
         auto file = text(voice, "file");
         table.rows.push_back({node_prefix + std::to_string(i), std::move(phase),
-            flag(voice, "high") ? "HIGH" : "-", decimal(voice, "gain", 2),
-            queue_bar(field(slot, "frames"), player.capacity, label), detailed ? std::move(file) : fmt_target(file)});
+            flag(voice, "high") ? StyledText("HIGH", Style::Warn) : StyledText("-"), decimal(voice, "gain", 2),
+            styled_queue_bar(glyphs, field(slot, "frames"), player.capacity, label),
+            detailed ? std::move(file) : fmt_target(file)});
     }
 }
 
-void DiagView::render_summary(std::ostream &out) const
+static StyledText styled_engine_state(std::string state)
 {
-    const auto &engine = doc_["engine"];
-    auto state = text(engine, "state");
     for (auto &ch : state)
         if (ch >= 'a' && ch <= 'z')
             ch = static_cast<char>(ch - ('a' - 'A'));
+    return styled_badge(state, state_style(state));
+}
+
+void DiagView::render_summary(UiWriter &ui) const
+{
+    const auto &engine = doc_["engine"];
     const auto period = number(engine, "period_ms");
     const auto cost = number(engine, "tick_us");
-    auto line = "Engine  [" + state + "]  " + std::to_string(period) + "ms  plan=#" +
+    auto line = "Engine  " + styled_engine_state(text(engine, "state")) + "  " + std::to_string(period) + "ms  plan=#" +
         std::to_string(number(engine, "plan")) + "  tick=#" + std::to_string(number(engine, "tick")) +
         "  cost=" + std::to_string(cost) + "us";
     if (period)
         line += " (" + fixed(static_cast<double>(cost) / (10.0 * period), 1) + "%)";
     if (const auto missed = number(engine, "missed_periods"))
-        line += "  [MISSED=" + std::to_string(missed) + ']';
+        line += "  " + styled_badge("MISSED=" + std::to_string(missed), Style::Error);
     if (flag(engine, "dirty"))
-        line += "  [DIRTY]";
-    write_wrapped(out, line);
+        line += "  " + styled_badge("DIRTY", Style::Warn);
+    ui.wrapped(line);
 }
 
-static std::string source_identity(const Json &source, const char *address_spacing = "  ")
+static StyledText source_identity(const Json &source, const char *address_spacing = "  ")
 {
     return token_text(source, "send_token") + "  " + fmt_source_addr(source, address_spacing) + "  " +
-        text(source, "phase") + "  " + fmt_spec(source, true) + source_flags(source);
+        styled_state(text(source, "phase")) + "  " + fmt_spec(source, true) +
+        StyledText(source_flags(source), Style::Warn);
 }
 
-static std::string source_metrics(const Json &source, bool detailed)
+static StyledText source_metrics(const Json &source, bool detailed)
 {
     const auto received = number(source, "rx_packets");
     const auto lost = number(source, "lost_packets");
-    auto line = "buf=" + decimal(source, "buffered_ms", 1) + '/' + decimal(source, "target_ms", 1) + "ms";
+    auto line = StyledText("buf=" + decimal(source, "buffered_ms", 1) + '/' + decimal(source, "target_ms", 1) + "ms");
     if (detailed)
         line += " (jb=" + decimal(source, "jitter_buffer_ms", 1) +
                 " po=" + decimal(source, "playout_buffer_ms", 1) + ')';
-    line += "  drift=" + fmt_drift(field(source, "drift_ppm"), "-ppm") +
-        "  loss=" + fixed(loss_pct(received, lost), 2) + "%  jit=" +
-        decimal(source, "jitter_avg_ms", 1) + '/' + decimal(source, "jitter_max_ms", 1) + "ms";
+    line += "  drift=" + fmt_drift(field(source, "drift_ppm"), "-ppm") + "  ";
+    line += StyledText("loss=" + fixed(loss_pct(received, lost), 2) + '%', lost ? Style::Error : Style::Plain);
+    line += "  jit=" + decimal(source, "jitter_avg_ms", 1) + '/' + decimal(source, "jitter_max_ms", 1) + "ms";
     if (!detailed)
         line += "  pkts=" + std::to_string(received) + '/' + std::to_string(lost) +
                 '/' + std::to_string(number(source, "dropped_packets"));
     return line;
 }
 
-void DiagView::render_net(std::ostream &out) const
+void DiagView::render_net(UiWriter &ui) const
 {
     NetworkView net;
     for (const auto &entry : nodes_)
         net.add(entry.first, *entry.second);
     if (net.empty())
     {
-        out << "Network not configured (no NetTx/NetRx nodes).\n";
+        ui.line("Network not configured (no NetTx/NetRx nodes).");
         return;
     }
-    out << network_heading(net);
+    auto heading = StyledText("Network  " + network_details(net));
     if (net.receive_errors)
-        out << "  rx_err=" << net.receive_errors << " [!]";
-    out << '\n';
+        heading += StyledText("  rx_err=" + std::to_string(net.receive_errors) + " [!]", Style::Error);
+    ui.wrapped(heading);
 
     if (!net.senders.empty())
     {
-        out << "\nSenders (" << net.senders.size() << ")\n";
+        ui.section("Senders", section_count(net.senders.size()));
         Table table({"ID", "STATE", "TOK", "SPEC", "PKT", "DST", "QUEUE", "OVF", "SENT", "ERR", "FLAGS"},
                     {0, 2, 4, 5, 7, 8, 9}, {6});
         for (const auto &sender : net.senders)
@@ -1076,52 +937,56 @@ void DiagView::render_net(std::ostream &out) const
             const auto &tx = sender.data;
             const auto &queue = field(sender.node, "queue");
             const auto overflow = number(queue, "overflow");
-            table.rows.push_back({std::to_string(sender.id), node_state(sender.node),
+            const auto errors = number(tx, "send_errors");
+            table.rows.push_back({std::to_string(sender.id), styled_node_state(sender.node),
                 std::to_string(number(tx, "send_token")), node_spec(sender.node, false),
                 std::to_string(number(tx, "packet_period_ms")) + "ms", std::to_string(count(field(tx, "destinations"))),
-                queue_bar(queue), overflow ? std::to_string(overflow) + 'f' : "-",
-                std::to_string(number(tx, "packets_sent")), zero_as_dash(number(tx, "send_errors")),
-                flag(tx, "high_priority") ? "HIGH" : "-"});
+                styled_queue_bar(ui.glyphs(), queue),
+                overflow ? styled_error_count("", overflow, "f") : StyledText("-"),
+                std::to_string(number(tx, "packets_sent")), errors ? styled_error_count("", errors) : StyledText("-"),
+                flag(tx, "high_priority") ? StyledText("HIGH", Style::Warn) : StyledText("-")});
         }
-        table.render(out, "  ");
+        table.render(ui, 2);
     }
 
     std::vector<std::pair<std::uint64_t, const Json *>> active_sources;
     if (!net.receivers.empty())
     {
-        out << "\nReceivers (" << net.receivers.size() << ")\n";
+        ui.section("Receivers", section_count(net.receivers.size()));
         Table table({"ID", "STATE", "TOK", "SPEC", "SRC", "MUTES", "DROP(codec/inv/src)"}, {0, 2, 4, 5, 6});
         for (const auto &receiver : net.receivers)
         {
             const auto &rx = receiver.data;
             const auto &sources = array_field(rx, "sources");
             const ReceiveDrops drops(rx);
-            table.rows.push_back({std::to_string(receiver.id), node_state(receiver.node),
+            table.rows.push_back({std::to_string(receiver.id), styled_node_state(receiver.node),
                 std::to_string(number(rx, "recv_token")), node_spec(receiver.node, false), std::to_string(sources.size()),
-                std::to_string(count(field(rx, "mute_rules"))), drops.any() ? drops.counts() : "-"});
+                std::to_string(count(field(rx, "mute_rules"))),
+                drops.any() ? StyledText(drops.counts(), Style::Error) : StyledText("-")});
             for (const auto &source : sources)
                 if (active_phase(field(source, "phase")))
                     active_sources.emplace_back(receiver.id, &source);
         }
-        table.render(out, "  ");
+        table.render(ui, 2);
     }
 
     if (!active_sources.empty())
     {
-        out << "\nActive Sources (" << active_sources.size() << ")  [pkts: rx/lost/drop]\n";
+        ui.section("Active Sources", section_count(active_sources.size()) + "  [pkts: rx/lost/drop]");
         for (const auto &entry : active_sources)
         {
-            write_wrapped(out, "  #" + std::to_string(entry.first) + "  " + source_identity(*entry.second, " "));
-            write_wrapped(out, "       " + source_metrics(*entry.second, false), 7);
+            if (&entry != &active_sources.front())
+                ui.blank();
+            ui.wrapped("  #" + std::to_string(entry.first) + "  " + source_identity(*entry.second, " "));
+            const auto indent = 5 + std::to_string(entry.first).size();
+            ui.wrapped(std::string(indent, ' ') + source_metrics(*entry.second, false), indent);
         }
     }
 }
 
-static void render_network_status(std::ostream &out, const NetworkView &net, std::vector<std::string> &alerts)
+static std::vector<StyledText> network_status(const NetworkView &net, std::vector<std::string> &alerts)
 {
-    if (net.empty())
-        return;
-    out << '\n' << network_heading(net) << '\n';
+    std::vector<StyledText> lines;
     for (const auto &sender : net.senders)
     {
         const auto &tx = sender.data;
@@ -1137,10 +1002,10 @@ static void render_network_status(std::ostream &out, const NetworkView &net, std
                 alert += "  overflow=" + std::to_string(overflow) + 'f';
             alerts.push_back(std::move(alert));
         }
-        auto line = "  TX  #" + id + "  " + tx_summary(tx, "  ");
+        auto line = StyledText("  TX  #" + id + "  " + tx_summary(tx, "  "));
         if (errors)
-            line += "  err=" + std::to_string(errors);
-        write_wrapped(out, line);
+            line += styled_error_count("  err=", errors);
+        lines.push_back(std::move(line));
     }
     if (net.receive_errors)
         alerts.push_back("Network  socket_rx_errors=" + std::to_string(net.receive_errors));
@@ -1175,19 +1040,20 @@ static void render_network_status(std::ostream &out, const NetworkView &net, std
                 alert += "  drift=" + fmt_drift(drift);
             alerts.push_back(std::move(alert));
         }
-        auto line = "  RX  #" + id + "  " + token_text(rx, "recv_token") +
-            "  src=" + std::to_string(sources.size());
+        auto line = StyledText("  RX  #" + id + "  " + token_text(rx, "recv_token") +
+            "  src=" + std::to_string(sources.size()));
         if (worst_loss > 0)
-            line += "  loss=" + fixed(worst_loss, 2) + '%';
+            line += StyledText("  loss=" + fixed(worst_loss, 2) + '%', Style::Error);
         if (!sources.empty())
             line += "  jit_max=" + fixed(worst_jitter, 1) + "ms";
-        write_wrapped(out, line);
+        lines.push_back(std::move(line));
     }
+    return lines;
 }
 
-void DiagView::render_status(std::ostream &out) const
+void DiagView::render_status(UiWriter &ui) const
 {
-    render_summary(out);
+    render_summary(ui);
     const auto &engine = doc_["engine"];
     NetworkView net;
     std::vector<std::string> alerts;
@@ -1216,7 +1082,7 @@ void DiagView::render_status(std::ostream &out) const
             has_players = true;
             const PlayerView player(value);
             player_slots += player.total;
-            append_voice_rows(players, player, '#' + id + ':');
+            append_voice_rows(players, player, ui.glyphs(), '#' + id + ':');
             continue;
         }
 
@@ -1255,9 +1121,9 @@ void DiagView::render_status(std::ostream &out) const
                 alert += (field(driver, "file").is_string() ? "  file=" : "  dev=") + quote_terminal(target);
             alerts.push_back(std::move(alert));
         }
-        endpoints.rows.push_back({id, label, node_state(value),
-            queue.is_object() ? queue_bar(queue) : "-", queue_xruns(underrun, overflow),
-            std::move(family), target.empty() ? "-" : std::move(target),
+        endpoints.rows.push_back({id, label, styled_node_state(value),
+            queue.is_object() ? styled_queue_bar(ui.glyphs(), queue) : StyledText("-"), styled_xruns(underrun, overflow),
+            StyledText(std::move(family), state_style(unavailable)), target.empty() ? "-" : std::move(target),
             endpoint_info(std::move(drift_info), device, driver)});
     }
     for (const auto *driver : detached_backends_)
@@ -1276,42 +1142,45 @@ void DiagView::render_status(std::ostream &out) const
         alerts.push_back(std::move(alert));
     }
 
-    std::ostringstream network_summary;
-    render_network_status(network_summary, net, alerts);
-    write_wrapped(out, "Graph   " + std::to_string(nodes_.size()) + " nodes (" + std::to_string(planned_nodes) +
+    const auto network_summary = network_status(net, alerts);
+    ui.wrapped("Graph   " + std::to_string(nodes_.size()) + " nodes (" + std::to_string(planned_nodes) +
         " in plan, " + std::to_string(paused_nodes) + " paused)  " + std::to_string(doc_["connections"].size()) + " conns (" +
         std::to_string(planned_connections_) + " in plan)  " + std::to_string(doc_["backends"].size()) + " backends");
     if (!alerts.empty())
     {
-        out << "\nAlerts (" << alerts.size() << ")\n";
+        ui.section("Alerts", section_count(alerts.size()));
         for (const auto &alert : alerts)
-            write_wrapped(out, "  [!] " + alert);
+            ui.wrapped("  " + styled_badge("!", Style::Error) + " " + alert);
     }
-    const auto endpoint_count = endpoints.size();
-    if (endpoint_count)
-    {
-        out << "\nEndpoints & Devices (" << endpoint_count << ")\n";
-        endpoints.render(out, "  ");
-    }
+    ui.section("Endpoints & Devices", endpoints.size() ? section_count(endpoints.size()) : "");
+    if (endpoints.size())
+        endpoints.render(ui, 2);
     else
-        out << "\nEndpoints & Devices\n  (none)\n";
-    if (players.size())
+        ui.line(StyledText("  (none)", Style::Dim));
+    if (has_players)
     {
-        out << "\nPlayers (" << players.size() << " active / " << player_slots << " slots)\n";
-        players.render(out, "  ");
+        ui.section("Players", players.size() ? '(' + std::to_string(players.size()) + " active / " +
+            std::to_string(player_slots) + " slots)" : "");
+        if (players.size())
+            players.render(ui, 2);
+        else
+            ui.line(StyledText("  0 active / " + std::to_string(player_slots) + " slots", Style::Dim));
     }
-    else if (has_players)
-        out << "\nPlayers  0 active / " << player_slots << " slots\n";
-    out << network_summary.str();
+    if (!network_summary.empty())
+    {
+        ui.section("Network", " " + network_details(net));
+        for (const auto &line : network_summary)
+            ui.wrapped(line);
+    }
 }
 
-static std::string node_summary(const Json &value, const Json &driver, std::size_t connected_inputs)
+static StyledText node_summary(const Json &value, const Json &driver, std::size_t connected_inputs)
 {
     const auto view = node_view(field(value, "type"));
-    auto summary = node_metadata_summary(value, view);
+    auto summary = StyledText(node_metadata_summary(value, view));
     if (view == NodeView::Generic || view == NodeView::Matrix)
     {
-        append(summary, format_node_alerts(value, true), "  ");
+        append(summary, StyledText(format_node_alerts(value, true), Style::Error), "  ");
         return summary.empty() ? "-" : summary;
     }
     if (!summary.empty())
@@ -1331,27 +1200,28 @@ static std::string node_summary(const Json &value, const Json &driver, std::size
             if (!first_file && field(voice, "file").is_string())
                 first_file = &voice;
         }
-        auto result = std::to_string(active) + '/' + std::to_string(player.total) + " active";
+        auto label = std::to_string(active) + '/' + std::to_string(player.total) + " active";
         if (first_file)
         {
-            result += " (" + fmt_target(text(*first_file, "file"));
+            label += " (" + fmt_target(text(*first_file, "file"));
             if (active > 1)
-                result += " +" + std::to_string(active - 1);
-            result += ')';
+                label += " +" + std::to_string(active - 1);
+            label += ')';
         }
+        auto result = StyledText(std::move(label));
         if (player.offline)
-            result += " [OFFLINE]";
+            result += " " + styled_badge("OFFLINE", Style::Dim);
         return result;
     }
     const auto &queue = field(value, "queue");
     const auto &tx = field(value, "net_tx");
     if (tx.is_object())
     {
-        auto result = compact_queue(queue) + "  " + tx_summary(tx, " ");
+        auto result = StyledText(compact_queue(queue) + "  " + tx_summary(tx, " "));
         if (const auto errors = number(tx, "send_errors"))
-            result += " err=" + std::to_string(errors);
+            result += styled_error_count(" err=", errors);
         if (const auto overflow = number(queue, "overflow"))
-            result += " o:" + std::to_string(overflow) + 'f';
+            append(result, styled_xruns(0, overflow), " ");
         return result;
     }
     const auto &rx = field(value, "net_rx");
@@ -1373,22 +1243,22 @@ static std::string node_summary(const Json &value, const Json &driver, std::size
             else
                 ++priming;
         }
-        auto result = token_text(rx, "recv_token") + "  src=" + std::to_string(sources.size());
-        std::string phases;
+        auto result = StyledText(token_text(rx, "recv_token") + "  src=" + std::to_string(sources.size()));
+        StyledText phases;
         if (playing)
-            append(phases, std::to_string(playing) + " playing", ", ");
+            append(phases, StyledText(std::to_string(playing) + " playing", Style::Ok), ", ");
         if (priming)
-            append(phases, std::to_string(priming) + " priming", ", ");
+            append(phases, StyledText(std::to_string(priming) + " priming", Style::Warn), ", ");
         if (muted)
-            append(phases, std::to_string(muted) + " muted", ", ");
+            append(phases, StyledText(std::to_string(muted) + " muted", Style::Warn), ", ");
         if (!phases.empty())
-            result += " (" + phases + ')';
+            result += " (" + phases + ")";
         if (worst_loss > 0)
-            result += " loss=" + fixed(worst_loss, 2) + '%';
+            result += StyledText(" loss=" + fixed(worst_loss, 2) + '%', Style::Error);
         return result;
     }
 
-    std::string result;
+    StyledText result;
     if (queue.is_object())
         result = compact_queue(queue);
     const auto &device = field(value, "device_status");
@@ -1397,13 +1267,13 @@ static std::string node_summary(const Json &value, const Json &driver, std::size
         append(result, description, "  ");
     append(result, backend_target(value, driver), "  ");
     append_endpoint_errors(result, device, driver);
-    const auto lost = queue_xruns(number(queue, "underrun"), number(queue, "overflow"));
-    if (lost != "-")
-        append(result, lost, " ");
+    const auto underrun = number(queue, "underrun"), overflow = number(queue, "overflow");
+    if (underrun || overflow)
+        append(result, styled_xruns(underrun, overflow), " ");
     return result.empty() ? "-" : result;
 }
 
-void DiagView::render_nodes(std::ostream &out, const std::string &type_filter) const
+void DiagView::render_nodes(UiWriter &ui, const std::string &type_filter) const
 {
     Table table({"ID", "TYPE", "STATE", "IO", "SPEC", "SUMMARY"}, {0});
     const auto filter = lower(type_filter);
@@ -1415,33 +1285,36 @@ void DiagView::render_nodes(std::ostream &out, const std::string &type_filter) c
             continue;
         const auto io = std::to_string(count(field(value, "inputs"))) + "->" +
                         std::to_string(count(field(value, "outputs")));
-        table.rows.push_back({std::to_string(entry.first), type, node_state(value), io, node_spec(value, false),
+        table.rows.push_back({std::to_string(entry.first), type, styled_node_state(value), io, node_spec(value, false),
                               node_summary(value, backend(entry.first), routes(entry.first).inputs.size())});
     }
-    table.render(out);
+    table.render(ui);
     if (table.size() == 0)
-        out << "No matching nodes.\n";
+        ui.line("No matching nodes.");
 }
 
-static void render_node_header(std::ostream &out, std::uint64_t id, const Json &value, NodeView view)
+static void render_node_header(UiWriter &ui, std::uint64_t id, const Json &value, NodeView view)
 {
     const auto type = text(value, "type");
-    auto line = "Node #" + std::to_string(id) + "  " + type + "  [" + node_state(value) + ']';
+    auto line = StyledText("Node #" + std::to_string(id) + "  " + type, Style::Bold) + "  " +
+        styled_node_state(value, true);
     const auto spec = node_spec(value, true);
     if (spec != "-")
         line += "  " + spec;
     const auto &tx = field(value, "net_tx");
     const auto &rx = field(value, "net_rx");
     if (view == NodeView::Player && field(field(value, "player_status"), "online") == false)
-        line += "  [OFFLINE]";
+        line += "  " + styled_badge("OFFLINE", Style::Dim);
     else if (view != NodeView::Generic && tx.is_object())
-        line += "  " + token_text(tx, "send_token") + "  " + std::to_string(number(tx, "packet_period_ms")) + "ms" +
-                (flag(tx, "high_priority") ? "  [HIGH]" : "");
+    {
+        line += "  " + token_text(tx, "send_token") + "  " + std::to_string(number(tx, "packet_period_ms")) + "ms";
+        if (flag(tx, "high_priority"))
+            line += "  " + styled_badge("HIGH", Style::Warn);
+    }
     else if (view != NodeView::Generic && rx.is_object())
         line += "  " + token_text(rx, "recv_token");
     append(line, node_metadata_summary(value, view), "  ");
-    write_wrapped(out, line, 2);
-    out << std::string(72, '-') << '\n';
+    ui.wrapped(line, 2);
 }
 
 std::string DiagView::endpoint(const Json &address) const
@@ -1455,21 +1328,19 @@ static bool priority_outputs(const std::string &type)
     return type == "Player" || type == "NetRx";
 }
 
-void DiagView::render_node_routing(std::ostream &out, std::uint64_t id, const Json &value) const
+void DiagView::render_node_routing(UiWriter &ui, std::uint64_t id, const Json &value) const
 {
     const auto &links = routes(id);
     const auto type = text(value, "type");
     const auto &slots = field(value, "slots");
     const bool mixer = type == "Mixer";
     const bool show_spec = type == "Matrix" || type == "Convert";
-    out << "Routing";
-    if (mixer)
-        out << " (" << links.inputs.size() << '/' << count(field(value, "inputs")) << " I connected)";
-    out << '\n';
+    ui.section("Routing", mixer ? '(' + std::to_string(links.inputs.size()) + '/' +
+        std::to_string(count(field(value, "inputs"))) + " I connected)" : "");
     Table table(show_spec ? 5u : 4u);
     const auto add = [&](const std::string &port, const Json &spec, bool input,
-                         const std::string &peers, const std::string &tags) {
-        std::vector<std::string> row{port};
+                         const StyledText &peers, const StyledText &tags) {
+        std::vector<StyledText> row{port};
         if (show_spec)
             row.push_back(fmt_spec(spec));
         row.emplace_back(input ? "<-" : "->");
@@ -1486,7 +1357,7 @@ void DiagView::render_node_routing(std::ostream &out, std::uint64_t id, const Js
         {
             auto port = direction + std::to_string(i) + ']';
             const auto peers = port_routes.equal_range(i);
-            std::string tags;
+            StyledText tags;
             if (mixer && input)
                 tags = mixer_tags(item(slots, i), true);
             if (!input && priority_outputs(type))
@@ -1501,11 +1372,12 @@ void DiagView::render_node_routing(std::ostream &out, std::uint64_t id, const Js
                 if (end > i + 1)
                 {
                     port = direction + std::to_string(i) + ".." + std::to_string(end - 1) + ']';
-                    add(port, null_value, input, '(' + std::to_string(end - i) + " unconnected)", "");
+                    add(port, null_value, input,
+                        StyledText('(' + std::to_string(end - i) + " unconnected)", Style::Dim), "");
                     i = end - 1;
                 }
                 else
-                    add(port, ports[i], input, "(unconnected)", tags);
+                    add(port, ports[i], input, StyledText("(unconnected)", Style::Dim), tags);
                 continue;
             }
 
@@ -1519,39 +1391,45 @@ void DiagView::render_node_routing(std::ostream &out, std::uint64_t id, const Js
                 add(port, ports[i], input, planned, tags);
             if (!draft.empty())
             {
-                append(tags, "[off-plan]", "  ");
+                append(tags, styled_badge("off-plan", Style::Dim), "  ");
                 add(planned.empty() ? port : "", ports[i], input, draft, tags);
             }
         }
     }
     if (table.rows.empty())
-        out << "  (unconnected)\n";
+        ui.line(StyledText("  (unconnected)", Style::Dim));
     else
-        table.render(out, "  ", true, {show_spec ? 3u : 2u});
+        table.render(ui, 2, true, {show_spec ? 3u : 2u});
 }
 
-static void render_player_node(std::ostream &out, const Json &value)
+static void render_player_node(UiWriter &ui, const Json &value)
 {
     const PlayerView player(value);
     Table table({"SLOT", "PHASE", "PRIO", "GAIN", "QUEUE", "FILE"}, {0, 3}, {4, 5});
-    append_voice_rows(table, player);
-    out << "Voices (" << table.size() << '/' << player.total << " active, cap=" << player.capacity << "f)\n";
+    append_voice_rows(table, player, ui.glyphs());
+    ui.section("Voices", '(' + std::to_string(table.size()) + '/' + std::to_string(player.total) +
+        " active, cap=" + std::to_string(player.capacity) + "f)");
     if (table.size())
-        table.render(out, "  ");
+        table.render(ui, 2);
     else
-        out << "  (idle)\n";
+        ui.line(StyledText("  (idle)", Style::Dim));
 }
 
-static void render_tx_node(std::ostream &out, const Json &tx, const Json &queue)
+static void render_tx_node(UiWriter &ui, const Json &tx, const Json &queue)
 {
-    out << "Tx\n";
-    write_wrapped(out, "  " + queue_bar(queue, QueueLabel::WithCapacity) +
-        "  ovf=" + std::to_string(number(queue, "overflow")) + "  sent=" + std::to_string(number(tx, "packets_sent")) +
-        "  err=" + std::to_string(number(tx, "send_errors")));
+    ui.section("Tx");
+    const auto overflow = number(queue, "overflow"), errors = number(tx, "send_errors");
+    ui.wrapped("  " + styled_queue_bar(ui.glyphs(), queue, QueueLabel::WithCapacity) + "  " +
+        styled_error_count("ovf=", overflow) +
+        "  sent=" + std::to_string(number(tx, "packets_sent")) + "  " +
+        styled_error_count("err=", errors));
     const auto &destinations = array_field(tx, "destinations");
-    out << "Destinations (" << destinations.size() << ")\n";
+    ui.section("Destinations", section_count(destinations.size()));
     if (destinations.empty())
+    {
+        ui.line(StyledText("  (none)", Style::Dim));
         return;
+    }
     Table table({"#", "IP", "PORT", "RECV_TOK"}, {0, 2, 3});
     for (std::size_t i = 0; i < destinations.size(); ++i)
     {
@@ -1559,18 +1437,22 @@ static void render_tx_node(std::ostream &out, const Json &tx, const Json &queue)
         table.rows.push_back({std::to_string(i), text(destination, "ip"),
             std::to_string(number(destination, "port")), std::to_string(number(destination, "recv_token"))});
     }
-    table.render(out, "  ");
+    table.render(ui, 2);
 }
 
-static void render_rx_node(std::ostream &out, const Json &rx)
+static void render_rx_node(UiWriter &ui, const Json &rx)
 {
     const ReceiveDrops drops(rx);
     if (drops.any())
-        out << "Drops  codec=" << drops.codec << "  invalid=" << drops.invalid << "  sources=" << drops.sources << '\n';
+    {
+        ui.section("Drops");
+        ui.line("  " + styled_error_count("codec=", drops.codec) +
+            "  " + styled_error_count("invalid=", drops.invalid) + "  " + styled_error_count("sources=", drops.sources));
+    }
     const auto &rules = array_field(rx, "mute_rules");
     if (!rules.empty())
     {
-        out << "Mute Rules (" << rules.size() << ")\n";
+        ui.section("Mute Rules", section_count(rules.size()));
         Table table({"#", "SESSION_IP", "GATEWAY_IP", "SEND_TOK"}, {0, 3});
         for (std::size_t i = 0; i < rules.size(); ++i)
         {
@@ -1580,19 +1462,23 @@ static void render_rx_node(std::ostream &out, const Json &rx)
             table.rows.push_back({std::to_string(i), session.empty() ? "*" : session,
                 gateway.empty() ? "*" : gateway, std::to_string(number(rule, "send_token"))});
         }
-        table.render(out, "  ");
+        table.render(ui, 2);
     }
     const auto &sources = array_field(rx, "sources");
-    out << "Sources (" << sources.size() << ")\n";
+    ui.section("Sources", section_count(sources.size()));
+    if (sources.empty())
+        ui.line(StyledText("  (none)", Style::Dim));
     for (std::size_t i = 0; i < sources.size(); ++i)
     {
+        if (i)
+            ui.blank();
         const auto &source = sources[i];
         const auto label = std::to_string(i);
         const auto indent = 5 + label.size();
         const std::string prefix(indent, ' ');
-        write_wrapped(out, "  [" + label + "] " + source_identity(source), indent);
-        write_wrapped(out, prefix + source_metrics(source, true), indent);
-        write_wrapped(out, prefix + "pkts: rx=" + std::to_string(number(source, "rx_packets")) +
+        ui.wrapped("  [" + label + "] " + source_identity(source), indent);
+        ui.wrapped(prefix + source_metrics(source, true), indent);
+        ui.wrapped(prefix + "pkts: rx=" + std::to_string(number(source, "rx_packets")) +
             "  lost=" + std::to_string(number(source, "lost_packets")) +
             "  ooo=" + std::to_string(number(source, "ooo_packets")) +
             "  late=" + std::to_string(number(source, "late_packets")) +
@@ -1601,36 +1487,39 @@ static void render_rx_node(std::ostream &out, const Json &rx)
     }
 }
 
-static void render_endpoint_node(std::ostream &out, const Json &value, const Json &driver)
+static void render_endpoint_node(UiWriter &ui, const Json &value, const Json &driver)
 {
     const auto &queue = field(value, "queue");
     const auto &device = field(value, "device_status");
     if (queue.is_object())
     {
-        out << "Queue\n";
-        auto line = "  " + queue_bar(queue, QueueLabel::WithCapacity);
+        ui.section("Queue");
+        auto line = "  " + styled_queue_bar(ui.glyphs(), queue, QueueLabel::WithCapacity);
         for (const auto *key : {"underrun", "overflow"})
         {
             const auto &frames = field(queue, key);
             if (frames.is_number_unsigned())
             {
                 const auto lost = number(frames);
-                line += "  " + std::string(key) + '=' + std::to_string(lost) + (lost ? "f" : "");
+                line += "  " + styled_error_count(std::string(key) + '=', lost, lost ? "f" : "");
             }
         }
         if (field(queue, "bound") == false)
-            line += "  [UNBOUND]";
+            line += "  " + styled_badge("UNBOUND", Style::Dim);
         else if (field(queue, "online") == false)
-            line += "  [OFFLINE]";
+            line += "  " + styled_badge("OFFLINE", Style::Dim);
         else if (field(queue, "steady") == false)
-            line += "  [PREFILL]";
-        write_wrapped(out, line);
+            line += "  " + styled_badge("PREFILL", Style::Warn);
+        ui.wrapped(line);
     }
     if (!driver.is_object() && !device.is_object())
         return;
-    out << "Backend\n";
-    auto line = driver.is_object() ? "  " + text(driver, "type") + " [" + text(driver, "state") + "]  " + backend_mode(driver)
-                                   : "  (no backend) [" + text(device, "state") + ']';
+    ui.section("Backend");
+    const auto state = text(driver.is_object() ? driver : device, "state");
+    auto line = "  " + (driver.is_object() ? StyledText(text(driver, "type")) : StyledText("(no backend)", Style::Dim)) +
+        " " + styled_badge(state, state_style(state));
+    if (driver.is_object())
+        line += "  " + std::string(backend_mode(driver));
     const auto file = text(driver, "file", "");
     const auto actual = text(device, "device", "");
     const auto configured = text(value, "name", "");
@@ -1640,7 +1529,7 @@ static void render_endpoint_node(std::ostream &out, const Json &value, const Jso
         line += "  dev=" + quote_terminal(actual);
     if (!configured.empty() && field(value, "name") != field(device, "device"))
         line += " (cfg=" + quote_terminal(configured) + ')';
-    write_wrapped(out, line, 2);
+    ui.wrapped(line, 2);
     if (driver.is_object())
     {
         line = "  " + fmt_spec(field(driver, "device")) + "  max=" + std::to_string(number(driver, "max_frames")) + 'f';
@@ -1648,46 +1537,46 @@ static void render_endpoint_node(std::ostream &out, const Json &value, const Jso
         const auto drift = fmt_drift(backend_drift(driver), "");
         if (!drift.empty())
             line += "  drift=" + drift;
-        write_wrapped(out, line, 2);
+        ui.wrapped(line, 2);
     }
     const bool device_failed = has_error(device);
     const bool backend_failed = has_error(driver);
     if (device_failed || backend_failed)
     {
-        line = "  error=" + text(device_failed ? device : driver, "error");
+        line = "  " + StyledText("error=" + text(device_failed ? device : driver, "error"), Style::Error);
         if (backend_failed)
         {
             if (device_failed && field(device, "error") != field(driver, "error"))
-                line += "  backend_error=" + text(driver, "error");
+                line += "  " + StyledText("backend_error=" + text(driver, "error"), Style::Error);
             const auto message = text(driver, "error_message", "");
             if (!message.empty())
                 line += " (" + quote_terminal(message) + ')';
         }
-        write_wrapped(out, line, 2);
+        ui.wrapped(line, 2);
     }
     const auto native = hresult(driver);
     if (!native.empty())
-        write_wrapped(out, "  native: op=" + text(driver, "operation") + " hresult=" + native, 2);
+        ui.wrapped("  native: op=" + text(driver, "operation") + " hresult=" + native, 2);
 }
 
-static void render_node_runtime(std::ostream &out, const Json &value, NodeView view, const Json &driver)
+static void render_node_runtime(UiWriter &ui, const Json &value, NodeView view, const Json &driver)
 {
     switch (view)
     {
     case NodeView::Player:
-        render_player_node(out, value);
+        render_player_node(ui, value);
         break;
     case NodeView::NetTx:
-        render_tx_node(out, field(value, "net_tx"), field(value, "queue"));
+        render_tx_node(ui, field(value, "net_tx"), field(value, "queue"));
         break;
     case NodeView::NetRx:
-        render_rx_node(out, field(value, "net_rx"));
+        render_rx_node(ui, field(value, "net_rx"));
         break;
     case NodeView::Endpoint:
-        render_endpoint_node(out, value, driver);
+        render_endpoint_node(ui, value, driver);
         break;
     case NodeView::Generic:
-        render_generic_node(out, value);
+        render_generic_node(ui, value);
         break;
     case NodeView::Matrix:
     case NodeView::Mixer:
@@ -1695,31 +1584,31 @@ static void render_node_runtime(std::ostream &out, const Json &value, NodeView v
     }
 }
 
-bool DiagView::render_node(std::ostream &out, std::uint64_t id) const
+bool DiagView::render_node(UiWriter &ui, std::uint64_t id) const
 {
     const auto &value = node(id);
     if (value.is_null())
         return false;
     const auto view = node_view(field(value, "type"));
-    render_node_header(out, id, value, view);
-    render_node_routing(out, id, value);
-    render_node_runtime(out, value, view, view == NodeView::Endpoint ? backend(id) : null_value);
+    render_node_header(ui, id, value, view);
+    render_node_routing(ui, id, value);
+    render_node_runtime(ui, value, view, view == NodeView::Endpoint ? backend(id) : null_value);
     return true;
 }
 
-static std::vector<std::string> backend_columns(const Json &value, const Json &driver)
+static std::vector<StyledText> backend_columns(const Json &value, const Json &driver)
 {
     auto target = backend_target(value, driver);
-    std::vector<std::string> row{text(driver, "type"), text(driver, "state"), fmt_spec(field(driver, "device")),
+    std::vector<StyledText> row{text(driver, "type"), styled_state(text(driver, "state")), fmt_spec(field(driver, "device")),
                                  std::to_string(number(driver, "max_frames")), backend_mode(driver) + backend_features(driver, false),
                                  target.empty() ? "-" : std::move(target)};
     if (!value.is_null())
         row.push_back(fmt_drift(backend_drift(driver)));
-    row.push_back(backend_error(driver));
+    row.push_back(styled_error(driver));
     return row;
 }
 
-void DiagView::render_backends(std::ostream &out) const
+void DiagView::render_backends(UiWriter &ui) const
 {
     Table attached({"NODE", "TYPE", "STATE", "DEVICE SPEC", "MAXF", "FLAGS", "TARGET", "INFO", "ERROR"},
                    {0, 4, 7}, {1, 6});
@@ -1740,32 +1629,37 @@ void DiagView::render_backends(std::ostream &out) const
         else if (device.is_object())
         {
             const auto name = backend_target(value, driver);
-            offline.rows.push_back({id, text(value, "type"), text(device, "state"), name.empty() ? "-" : name,
-                                    has_error(device) ? text(device, "error") : "-"});
+            offline.rows.push_back({id, text(value, "type"), styled_state(text(device, "state")),
+                                    name.empty() ? "-" : name, styled_error(device)});
         }
     }
     for (const auto *driver : detached_backends_)
         detached.rows.push_back(backend_columns(null_value, *driver));
 
-    attached.render(out, "", true, {3, 5});
+    ui.section("Backends", section_count(attached.size()));
+    if (attached.size())
+        attached.render(ui, 2, true, {3, 5});
+    else
+        ui.line(StyledText("  (none)", Style::Dim));
     if (offline.size())
     {
-        out << "\nOffline Devices (" << offline.size() << ")\n";
-        offline.render(out, "  ");
+        ui.section("Offline Devices", section_count(offline.size()));
+        offline.render(ui, 2);
     }
     if (detached.size())
     {
-        out << "\nDetached Backends (" << detached.size() << ")\n";
-        detached.render(out, "  ");
+        ui.section("Detached Backends", section_count(detached.size()));
+        detached.render(ui, 2);
     }
 }
 
-void DiagView::render_graph(std::ostream &out) const
+void DiagView::render_graph(UiWriter &ui) const
 {
     const auto &engine = doc_["engine"];
     const auto &plan = doc_["plan_order"];
     const auto &connections = doc_["connections"];
-    out << "Plan Order (plan=#" << number(engine, "plan") << ", " << plan.size() << " nodes)\n";
+    ui.section("Plan Order", "(plan=#" + std::to_string(number(engine, "plan")) + ", " +
+        std::to_string(plan.size()) + " nodes)");
     std::string line = "  ";
     if (plan.empty())
         line += "(empty)";
@@ -1784,15 +1678,15 @@ void DiagView::render_graph(std::ostream &out) const
                 line += " -> ";
             else
             {
-                out << line << '\n';
+                ui.line(line);
                 line = "  -> ";
             }
         }
         line += step;
     }
-    out << line << '\n';
+    ui.line(line);
     if (!pending_removed.empty())
-        write_wrapped(out, "  Pending remove (in plan until commit): " + pending_removed, 2);
+        ui.wrapped("  Pending remove (in plan until commit): " + pending_removed, 2);
 
     Table table({"CONN", "FROM", "TO", "SPEC", "PLAN", "NOTE"}, {0});
     for (const auto &route : connections)
@@ -1807,19 +1701,20 @@ void DiagView::render_graph(std::ostream &out) const
         const auto &slot = field(target, "type") == "Mixer" ? item(field(target, "slots"), number(to[1])) : null_value;
         auto note = mixer_tags(slot, false);
         if (!flag(slot, "high") && number(from[1]) == 1 && priority_outputs(text(source, "type")))
-            note = note.empty() ? "HIGH" : "HIGH, " + note;
+            note = note.empty() ? StyledText("HIGH", Style::Warn) : StyledText("HIGH", Style::Warn) + ", " + note;
         if (flag(source, "paused"))
-            append(note, "from " + std::string(node_state(source)), ", ");
+            append(note, "from " + styled_node_state(source), ", ");
         if (flag(target, "paused"))
-            append(note, "to " + std::string(node_state(target)), ", ");
+            append(note, "to " + styled_node_state(target), ", ");
         if (field(field(source, "queue"), "online") == false)
-            append(note, "src OFFLINE", ", ");
+            append(note, StyledText("src OFFLINE", Style::Dim), ", ");
         const bool in_plan = flag(route, "in_plan");
         table.rows.push_back({std::to_string(number(route, "id")), endpoint(from), endpoint(to), std::move(port),
                               in_plan ? "yes" : "no", note.empty() ? "-" : note});
     }
-    out << "\nConnections (" << connections.size() << " total, " << planned_connections_ << " in plan)\n";
-    table.render(out, "  ");
+    ui.section("Connections", '(' + std::to_string(connections.size()) + " total, " +
+        std::to_string(planned_connections_) + " in plan)");
+    table.render(ui, 2);
     const auto off_plan = std::count_if(nodes_.begin(), nodes_.end(),
         [](const auto &entry) { return !flag(*entry.second, "in_plan"); });
     if (off_plan == 0)
@@ -1847,7 +1742,7 @@ void DiagView::render_graph(std::ostream &out) const
         }
     }
 
-    out << "\nOff-Plan Nodes (" << off_plan << ")\n";
+    ui.section("Off-Plan Nodes", section_count(off_plan));
     Table off_plan_nodes(4, {0});
     for (const auto &entry : nodes_)
     {
@@ -1867,9 +1762,10 @@ void DiagView::render_graph(std::ostream &out) const
             reason = "(pending commit)";
         else if (has_links)
             reason = "(no active sink)";
-        off_plan_nodes.rows.push_back({'#' + std::to_string(id), text(value, "type"), node_state(value), std::move(reason)});
+        off_plan_nodes.rows.push_back({'#' + std::to_string(id), text(value, "type"), styled_node_state(value),
+                                      StyledText(std::move(reason), Style::Dim)});
     }
-    off_plan_nodes.render(out, "  ");
+    off_plan_nodes.render(ui, 2);
 }
 
 } // namespace aereborn
