@@ -4,6 +4,8 @@
 #include "audio_types.h"
 #include "audio_block.h"
 #include "platform.h"
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -13,6 +15,58 @@ namespace aereborn
 {
 
 constexpr std::uint64_t micros_per_second = 1000000;
+
+namespace detail
+{
+inline std::uint64_t frames_from_micros(BandWidth bandwidth, std::chrono::microseconds duration,
+                                       std::uint64_t clock_second, bool round_up) noexcept
+{
+    const auto rate = static_cast<std::uint32_t>(bandwidth);
+    const auto micros = static_cast<std::uint64_t>(duration.count());
+    const auto remainder = (micros % clock_second) * rate;
+    return (micros / clock_second) * rate + remainder / clock_second + (round_up && remainder % clock_second != 0);
+}
+} // namespace detail
+
+/// @brief Round a nonnegative duration down to whole sample frames.
+inline std::uint64_t frames_floor(BandWidth bandwidth, std::chrono::microseconds duration) noexcept
+{
+    return detail::frames_from_micros(bandwidth, duration, micros_per_second, false);
+}
+
+/// @brief Round a nonnegative duration up to whole sample frames.
+/// @pre The clock second is in (0, micros_per_second] and the frame count fits in uint64_t.
+inline std::uint64_t frames_ceil(BandWidth bandwidth, std::chrono::microseconds duration,
+                                 std::uint64_t clock_second = micros_per_second) noexcept
+{
+    return detail::frames_from_micros(bandwidth, duration, clock_second, true);
+}
+
+using FractionalMilliseconds = std::chrono::duration<double, std::milli>;
+
+/// @brief Round a fractional duration up to a whole frame without truncating jitter estimates to microseconds.
+inline std::size_t frames_ceil_from_ms(BandWidth bandwidth, double ms) noexcept
+{
+    return static_cast<std::size_t>(std::ceil(ms * static_cast<std::uint32_t>(bandwidth) / 1000.0));
+}
+
+/// @brief Convert sample frames to a fractional duration in milliseconds.
+inline FractionalMilliseconds frame_duration(BandWidth bandwidth, std::size_t frames) noexcept
+{
+    return FractionalMilliseconds(frames * 1000.0 / static_cast<std::uint32_t>(bandwidth));
+}
+
+/// @brief Return the shortest integral microsecond duration covering a batch at a valid sample rate.
+inline std::chrono::microseconds frame_duration_ceil(BandWidth bandwidth, std::uint64_t frames)
+{
+    const auto rate = static_cast<std::uint32_t>(bandwidth);
+    const auto fractional = (frames % rate) * micros_per_second;
+    const auto micros = fractional / rate + (fractional % rate != 0);
+    const auto limit = static_cast<std::uint64_t>(std::chrono::microseconds::max().count());
+    if (frames / rate > (limit - micros) / micros_per_second)
+        throw Error(RetCode::TOOLARGE);
+    return std::chrono::microseconds((frames / rate) * micros_per_second + micros);
+}
 
 /// @brief Read an unsigned integer from little-endian bytes, with optional zero extension.
 template <class UInt, std::size_t Bytes = sizeof(UInt)> UInt read_le(const std::uint8_t *src) noexcept
@@ -133,8 +187,8 @@ constexpr bool is_block_period(BlockPeriod period) noexcept
 /// @brief Return the maximum frame count in one graph block for buffer sizing.
 inline std::size_t max_block_frames(BandWidth bandwidth, BlockPeriod period) noexcept
 {
-    const auto units = std::uint64_t{static_cast<std::uint32_t>(bandwidth)} * static_cast<std::uint32_t>(period);
-    return static_cast<std::size_t>((units + 999) / 1000);
+    const auto duration = std::chrono::milliseconds(static_cast<std::uint32_t>(period));
+    return static_cast<std::size_t>(frames_ceil(bandwidth, duration));
 }
 
 /// @brief Return the actual frame count for a zero-based tick.

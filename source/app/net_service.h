@@ -54,7 +54,6 @@ class NetService
     void start_receive();
     bool route_datagram(std::size_t size);
     void schedule();
-    void poll_endpoints(NetTimePoint now) noexcept;
 
     std::uint16_t listen_port_;
     const std::uint32_t session_ip_;

@@ -106,8 +106,9 @@ NodeId add_callback_endpoint(GraphService &graph, PortSpec spec, Callback callba
 {
     const auto batch = frames ? frames : max_block_frames(spec.bandwidth, graph.block_period());
     auto binding = std::make_shared<ActiveBinding<Endpoint, Driver>>(spec, callback);
+    const auto period = frame_duration_ceil(spec.bandwidth, batch);
     return graph.add_endpoint(
-        std::make_unique<Endpoint>(spec.bandwidth, spec.channels, graph.block_duration(), batch, EndpointClock::Graph),
+        std::make_unique<Endpoint>(spec.bandwidth, spec.channels, period, batch, EndpointClock::Graph),
         std::move(binding));
 }
 

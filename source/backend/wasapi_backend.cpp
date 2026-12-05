@@ -21,6 +21,7 @@
 #include <cwchar>
 #include <limits>
 #include <memory>
+#include <new>
 #include <utility>
 
 using namespace aereborn;
@@ -324,18 +325,6 @@ Result<PortSpec> WasapiBackend::on_open(bool capture, PortSpec requested, std::c
     if (!budget)
         return budget.ret_code();
 
-    const auto initialized = initialize(*probe.value(), *format, failure_);
-    if (!initialized)
-        return initialized.ret_code();
-    const auto capacity = initialized.value();
-    std::vector<std::uint8_t> packet;
-    if (capture)
-    {
-        if (capacity > packet.max_size() / format->nBlockAlign)
-            return RetCode::TOOLARGE;
-        packet.resize(static_cast<std::size_t>(capacity) * format->nBlockAlign);
-    }
-
     std::unique_ptr<void, CloseEvent> ready(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     if (!ready)
         return record_failure(failure_, "CreateEventW(ready)", HRESULT_FROM_WIN32(GetLastError()));
@@ -347,10 +336,9 @@ Result<PortSpec> WasapiBackend::on_open(bool capture, PortSpec requested, std::c
     format_.fill(0);
     std::memcpy(format_.data(), format.get(), sizeof(*format) + format->cbSize);
     device_id_.assign(id.value().get());
-    packet_ = std::move(packet);
     ready_ = ready.release();
     cancelled_ = cancelled.release();
-    set_device_max_frames(std::min<std::size_t>(budget.value(), capacity));
+    set_device_max_frames(budget.value());
     return spec;
 }
 
@@ -392,8 +380,23 @@ RetCode WasapiBackend::on_start() noexcept
     if (!initialized)
         return initialized.ret_code();
     const auto capacity = initialized.value();
-    if (source && capacity > packet_.size() / format.Format.nBlockAlign)
-        return RetCode::TOOLARGE;
+    if (!capacity)
+        return RetCode::IOFAILED;
+    if (source)
+    {
+        const auto width = format.Format.nBlockAlign;
+        if (capacity > packet_.max_size() / width)
+            return RetCode::TOOLARGE;
+        // Allocate for the initialized stream before it starts delivering packets.
+        try
+        {
+            packet_.resize(static_cast<std::size_t>(capacity) * width);
+        }
+        catch (const std::bad_alloc &)
+        {
+            return RetCode::TOOLARGE;
+        }
+    }
     rc = client->SetEventHandle(ready_);
     if (FAILED(rc))
         return record_failure(failure_, "IAudioClient::SetEventHandle", rc);

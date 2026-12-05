@@ -72,8 +72,7 @@ struct PlayerService::Voice
 void PlayerService::Voice::prepare_stream(PortSpec source)
 {
     const auto dest = player.spec();
-    const auto rate = static_cast<std::uint32_t>(source.bandwidth);
-    chunk_input = static_cast<std::size_t>(read_batch_period.count()) * rate / 1000;
+    chunk_input = static_cast<std::size_t>(frames_floor(source.bandwidth, read_batch_period));
     chunk_output = SincResampler::max_output_frames(source.bandwidth, dest.bandwidth, chunk_input);
     resampler.prepare(source.channels, source.bandwidth, dest.bandwidth);
     if (resampler.needs_fir())
@@ -264,7 +263,7 @@ struct PlayerService::PlayerBinding final : NodeBinding
     {
         if (!online)
             return nullptr;
-        const auto rate = static_cast<std::uint32_t>(player->spec().bandwidth);
+        const auto rate = player->spec().bandwidth;
         const auto start_voice = next_voice;
         do
         {
@@ -277,8 +276,8 @@ struct PlayerService::PlayerBinding final : NodeBinding
             const auto threshold = voice.phase == Voice::Phase::Draining ? 0 : voice.refill_threshold;
             if (queued <= threshold)
                 return &voice;
-            const auto millis = std::uint64_t{queued - threshold} * 1000 / rate;
-            wait = std::min(wait, std::chrono::milliseconds(millis));
+            const auto duration = frame_duration(rate, queued - threshold);
+            wait = std::min(wait, std::chrono::duration_cast<std::chrono::milliseconds>(duration));
         } while (next_voice != start_voice);
         return nullptr;
     }

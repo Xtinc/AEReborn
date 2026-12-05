@@ -52,10 +52,10 @@ bool query_pcm(snd_ctl_t *control, snd_pcm_info_t *info, unsigned device, snd_pc
     return snd_ctl_pcm_info(control, info) == 0;
 }
 
-bool is_usb_card(int card, bool unknown_is_usb = false) noexcept
+bool is_usb_or_unknown_card(int card) noexcept
 {
     if (card < 0)
-        return unknown_is_usb;
+        return true;
 
     char path[64];
     std::snprintf(path, sizeof(path), "/sys/class/sound/card%d/usbid", card);
@@ -63,14 +63,7 @@ bool is_usb_card(int card, bool unknown_is_usb = false) noexcept
         return true;
     std::snprintf(path, sizeof(path), "/sys/class/sound/card%d/device", card);
     char resolved[PATH_MAX];
-    return ::realpath(path, resolved) ? std::strstr(resolved, "/usb") != nullptr : unknown_is_usb;
-}
-
-bool is_usb_pcm(snd_pcm_t *handle) noexcept
-{
-    snd_pcm_info_t *info;
-    snd_pcm_info_alloca(&info);
-    return snd_pcm_info(handle, info) < 0 || is_usb_card(snd_pcm_info_get_card(info), /*unknown_is_usb=*/true);
+    return !::realpath(path, resolved) || std::strstr(resolved, "/usb") != nullptr;
 }
 
 } // namespace
@@ -100,14 +93,14 @@ catch (...)
     return {};
 }
 
-bool AlsaBackend::is_usb_device(const std::string &pcm_name)
+bool AlsaBackend::needs_usb_period_floor(const std::string &pcm_name)
 {
     const auto control = open_pcm_control(pcm_name);
     if (!control)
-        return false;
+        return true;
     snd_ctl_card_info_t *info;
     snd_ctl_card_info_alloca(&info);
-    return snd_ctl_card_info(control.get(), info) == 0 && is_usb_card(snd_ctl_card_info_get_card(info));
+    return snd_ctl_card_info(control.get(), info) < 0 || is_usb_or_unknown_card(snd_ctl_card_info_get_card(info));
 }
 
 std::vector<DeviceInfo> AlsaBackend::enumerate_devices()
@@ -255,7 +248,9 @@ Result<PortSpec> AlsaBackend::on_open(bool capture, PortSpec requested, std::chr
         return alsa_error(rc);
     std::unique_ptr<snd_pcm_t, decltype(&snd_pcm_close)> pcm(handle, snd_pcm_close);
 
-    is_usb_ = is_usb_pcm(handle);
+    snd_pcm_info_t *info;
+    snd_pcm_info_alloca(&info);
+    is_usb_ = snd_pcm_info(handle, info) < 0 || is_usb_or_unknown_card(snd_pcm_info_get_card(info));
     std::size_t buffer_frames = 0;
     const auto spec = configure_pcm(handle, requested, duration, buffer_frames);
     if (!spec)

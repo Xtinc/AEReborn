@@ -42,8 +42,8 @@ class AlsaBackend final : public ActiveBackend
     /// @brief Expand bare ALSA card names to PCM device zero.
     static std::string normalize_device_name(std::string card);
 
-    /// @brief Identify an online USB card from a normalized PCM selector without opening the stream.
-    static bool is_usb_device(const std::string &pcm_name);
+    /// @brief Use the conservative I/O period for USB cards or when the bus cannot be identified.
+    static bool needs_usb_period_floor(const std::string &pcm_name);
 
     static std::vector<DeviceInfo> enumerate_devices();
 

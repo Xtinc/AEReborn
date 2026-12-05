@@ -315,6 +315,62 @@ void network_loopback()
     check(receive.dump_json().find("\"sources\":[]") != std::string::npos, "Restart clears old sessions");
 }
 
+void network_shared_rx_scratch()
+{
+    asio::io_context io;
+    udp::socket socket(io, udp::endpoint(udp::v4(), 0));
+    AudioCenter center;
+    const auto destination = configure_loopback(center);
+    const auto rate = BandWidth::Full;
+    const PortSpec spec{rate, 2, SampleFormat::S16LE};
+    const auto receiver = create_inet(center, 17, rate, 2);
+    const auto normal = create_opull(center, spec);
+    const auto high = create_opull(center, spec);
+    center.connect(receiver[0], normal);
+    center.connect(receiver[1], high);
+    center.start();
+
+    const auto packet_frames = max_block_frames(rate, BlockPeriod::INR_40MS);
+    std::vector<std::uint8_t> mono_packet(net_header_size + packet_frames * 2);
+    std::vector<std::uint8_t> stereo_packet(net_header_size + packet_frames * 4);
+    for (std::size_t frame = 0; frame < packet_frames; ++frame)
+    {
+        write_le(mono_packet.data() + net_header_size + frame * 2, std::uint16_t{512});
+        write_le(stereo_packet.data() + net_header_size + frame * 4, std::uint16_t{1024});
+        write_le(stereo_packet.data() + net_header_size + frame * 4 + 2, std::uint16_t{2048});
+    }
+    const auto saw_pair = [&](NodeId sink, int left, int right) {
+        std::array<std::uint8_t, 4096> samples{};
+        const auto frames = pull(center, sink, samples.data(), samples.size() / 4);
+        for (std::size_t frame = 0; frame < frames; ++frame)
+            if (std::abs(read_le<std::uint16_t>(samples.data() + frame * 4) - left) < 64 &&
+                std::abs(read_le<std::uint16_t>(samples.data() + frame * 4 + 2) - right) < 64)
+                return true;
+        return false;
+    };
+    std::uint32_t sequence = 0;
+    auto last = NetTimePoint{};
+    wait_for([&] {
+        const auto now = NetClock::now();
+        if (now - last >= 40ms)
+        {
+            last = now;
+            for (std::uint8_t token = 0; token < NetRx::slot_count; ++token)
+            {
+                const bool priority = token % 2 != 0;
+                const auto channels = static_cast<std::uint8_t>(priority ? 2 : 1);
+                auto &packet = priority ? stereo_packet : mono_packet;
+                encode_net_header(packet.data(), {token, 17, channels, rate, sequence, 0, sequence * 40u, priority});
+                check(socket.send_to(asio::buffer(packet), destination) == packet.size(), "Send concurrent PCM sources");
+            }
+            ++sequence;
+        }
+        const auto normal_ok = saw_pair(normal, 2048, 2048);
+        const auto high_ok = saw_pair(high, 4096, 8192);
+        return normal_ok && high_ok;
+    }, "Eight interleaved mono and stereo sources retain their samples and priority routes");
+}
+
 void network_tx_periods()
 {
     check(net_poll_interval(BlockPeriod::INR_02MS) == 1ms && net_poll_interval(BlockPeriod::INR_05MS) == 2ms &&
@@ -639,6 +695,7 @@ int main(int argc, char **argv)
                                   {"network_jitter", network_jitter},
                                   {"network_clock_drift", network_clock_drift},
                                   {"network_loopback", network_loopback},
+                                  {"network_shared_rx_scratch", network_shared_rx_scratch},
                                   {"network_tx_periods", network_tx_periods},
                                   {"network_tx_tail", network_tx_tail},
                                   {"network_rx_deadline", network_rx_deadline},

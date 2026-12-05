@@ -80,7 +80,8 @@ aereborn_test_group(io backend_tests.cpp aereborn::aereborn
 aereborn_test_group(io diagnostics_tests.cpp aereborn::aereborn
     diagnostic_reports mixer_priority_diagnostics endpoint_diagnostics)
 aereborn_test_group(io network_tests.cpp "aereborn::aereborn;asio"
-    network_protocol network_jitter network_clock_drift network_loopback network_tx_periods network_tx_tail network_rx_deadline
+    network_protocol network_jitter network_clock_drift network_loopback network_shared_rx_scratch
+    network_tx_periods network_tx_tail network_rx_deadline
     network_rx_window_recovery network_mute_window network_legacy_receive)
 aereborn_test_group(io diag_service_tests.cpp "aereborn::aereborn;asio"
     diag_protocol diag_snapshots diag_request_errors diag_meters diag_invalid_frames diag_frame_timeouts

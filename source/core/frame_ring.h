@@ -30,9 +30,7 @@ inline std::uint64_t io_frame_budget(BandWidth bandwidth, std::chrono::microseco
         throw Error(RetCode::TOOLARGE);
 
     assert(drift_ppm < micros_per_second);
-    const auto effective_second = micros_per_second - drift_ppm;
-    const auto units = us * rate;
-    return units / effective_second + (units % effective_second != 0);
+    return frames_ceil(bandwidth, io_period, micros_per_second - drift_ppm);
 }
 
 /// @brief SPSC storage for planar float frames.

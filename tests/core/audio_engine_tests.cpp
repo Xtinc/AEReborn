@@ -388,6 +388,13 @@ void fractional_frames_and_ring_wrap()
     const PortSpec spec(BandWidth::CDQuality, 2, SampleFormat::F32P);
     check(spec.valid() && !PortSpec{}.valid(), "Only the configured port has a valid format");
     check(max_block_frames(spec.bandwidth, period) == 221, "Capacity covers the largest fractional block");
+    check(frames_floor(spec.bandwidth, 5ms) == 220 && frames_ceil(spec.bandwidth, 5000us) == 221 &&
+              frames_floor(BandWidth::HalfCD, 2ms) == 44 && frames_ceil(BandWidth::HalfCD, 2000us) == 45,
+          "Time conversions honor the requested rounding at fractional sample rates");
+    const auto callback_duration = frame_duration_ceil(spec.bandwidth, 221);
+    check(callback_duration == 5012us && frames_floor(spec.bandwidth, callback_duration) == 221 &&
+              frames_floor(spec.bandwidth, callback_duration - 1us) == 220,
+          "A callback duration rounds up to the first microsecond covering its full frame count");
     std::size_t total = 0;
     for (std::uint64_t tick = 0; tick < 200; ++tick)
     {

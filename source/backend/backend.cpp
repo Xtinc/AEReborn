@@ -248,9 +248,9 @@ OBBlock Backend::encode_from_playback(IFBlock input, OBBlock output, double scal
 
 Result<std::size_t> Backend::frames_in_period(BandWidth rate, std::chrono::microseconds period) noexcept
 {
-    const auto hz = static_cast<std::uint32_t>(rate);
-    const auto micros = static_cast<std::uint64_t>(period.count());
-    const auto frames = (micros / micros_per_second) * hz + (micros % micros_per_second) * hz / micros_per_second;
+    if (period.count() <= 0)
+        return RetCode::EPARAM;
+    const auto frames = frames_floor(rate, period);
     if (frames > std::numeric_limits<std::size_t>::max())
         return RetCode::TOOLARGE;
     if (!frames)

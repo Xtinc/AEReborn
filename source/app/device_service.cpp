@@ -42,11 +42,6 @@ std::unique_ptr<ActiveBackend> make_driver(const std::string &name, DevFlags fla
 #endif
 }
 
-bool device_unavailable(RetCode code) noexcept
-{
-    return code == RetCode::DEVLOST || code == RetCode::IOFAILED;
-}
-
 bool valid_device_map(const ChannelMap &map, std::size_t channels, bool capture) noexcept
 {
     if (map.empty())
@@ -63,6 +58,46 @@ bool matches_name(const std::string &name, const std::string &id) noexcept
         return name.compare(7, std::string::npos, id, 3, std::string::npos) == 0;
 #endif
     return name == id;
+}
+
+bool matches_fixed_device(const std::string &name, const std::string &id, bool capture)
+{
+    if (matches_name(name, id))
+        return true;
+#if AEREBORN_OS_WINDOWS
+    return WasapiBackend::resolve_device_id(name, capture) == id;
+#else
+    (void)capture;
+    return false;
+#endif
+}
+
+void resolve_live_device_name(const ActiveBackend &driver, std::string &name)
+{
+#if AEREBORN_OS_WINDOWS
+    auto id = static_cast<const WasapiBackend &>(driver).endpoint_id();
+    if (!id.empty())
+        name = std::move(id);
+#else
+    (void)driver;
+    (void)name;
+#endif
+}
+
+std::chrono::milliseconds device_io_period(DevConfig &config, std::chrono::milliseconds period, bool hotplug)
+{
+    constexpr std::chrono::milliseconds floor{10};
+#if defined(AEREBORN_HAS_ALSA)
+    if (!hotplug)
+    {
+        config.name = AlsaBackend::normalize_device_name(std::move(config.name));
+        if (period < floor && (config.name == "default" || AlsaBackend::needs_usb_period_floor(config.name)))
+            return floor;
+    }
+#else
+    (void)config;
+#endif
+    return AEREBORN_OS_WINDOWS || hotplug ? std::max(period, floor) : period;
 }
 
 } // namespace
@@ -201,15 +236,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
     {
         if (holds(id))
             return true;
-        if (uses_default())
-            return false;
-        if (matches_name(config_.name, id))
-            return true;
-#if AEREBORN_OS_WINDOWS
-        return WasapiBackend::resolve_device_id(config_.name, is_capture()) == id;
-#else
-        return false;
-#endif
+        return !uses_default() && matches_fixed_device(config_.name, id, is_capture());
     }
 
     bool fixed_arrival(const RawDeviceEvent &event, bool check_claim)
@@ -226,13 +253,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
         if ((!reconnect && !check_claim) || !selects(event.device_id))
             return false;
         if (reconnect)
-        {
-#if AEREBORN_OS_WINDOWS
-            retry(event.device_id);
-#else
-            retry(config_.name);
-#endif
-        }
+            retry(AEREBORN_OS_WINDOWS ? event.device_id : config_.name);
         // The fixed endpoint keeps its claim even when reopening fails.
         return true;
     }
@@ -339,14 +360,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
             bind(config_.secondary_map);
         }
-#if AEREBORN_OS_WINDOWS
-        if (const auto *wasapi = dynamic_cast<const WasapiBackend *>(driver.get()))
-        {
-            auto id = wasapi->endpoint_id();
-            if (!id.empty())
-                name = std::move(id);
-        }
-#endif
+        resolve_live_device_name(*driver, name);
         if (start)
             driver->start();
         if (hotplug() && target_device_ != name)
@@ -400,8 +414,9 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     Status failure_status(RetCode error) const noexcept
     {
-        return hotplug() || (recovers() && (device_unavailable(error) || (strict() && error == RetCode::TIMEOUT)))
-                   ? Status::Waiting : Status::Failed;
+        const auto unavailable = error == RetCode::DEVLOST || error == RetCode::IOFAILED;
+        const auto recoverable = unavailable || (strict() && error == RetCode::TIMEOUT);
+        return hotplug() || (recovers() && recoverable) ? Status::Waiting : Status::Failed;
     }
 
     void set_offline(RetCode error, Status status) noexcept
@@ -494,19 +509,8 @@ template <class Endpoint> NodeId DeviceService::create_device(const DevConfig &c
         (!secondary.empty() && hardware_channels(secondary) == primary_channels))
         throw Error(RetCode::EPARAM);
 
-    constexpr std::chrono::milliseconds min_device_io_period{10};
-    auto io_period = graph_.block_duration();
     auto device_config = config;
-    auto use_period_floor = AEREBORN_OS_WINDOWS || hotplug;
-#if defined(AEREBORN_HAS_ALSA)
-    if (!hotplug)
-    {
-        device_config.name = AlsaBackend::normalize_device_name(std::move(device_config.name));
-        use_period_floor = io_period < min_device_io_period && AlsaBackend::is_usb_device(device_config.name);
-    }
-#endif
-    if (use_period_floor)
-        io_period = std::max(io_period, min_device_io_period);
+    const auto io_period = device_io_period(device_config, graph_.block_duration(), hotplug);
     auto endpoint = std::make_unique<Endpoint>(config.bandwidth, graph_channels, io_period);
     if (hotplug)
     {
