@@ -157,6 +157,9 @@ constexpr const char *sample_format_name(SampleFormat format) noexcept
 /// @param priority Platform scheduling priority.
 void configure_audio_thread(const char *name, int priority) noexcept;
 
+/// @brief Configure the calling clock thread, including its timer resolution on Windows.
+void configure_audio_clock_thread() noexcept;
+
 /// @brief Check whether the sample rate is supported.
 constexpr bool is_bandwidth(BandWidth bandwidth) noexcept
 {

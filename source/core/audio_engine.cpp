@@ -16,12 +16,6 @@
 #if AEREBORN_OS_LINUX
 #include <sys/mman.h>
 #include <sys/resource.h>
-#elif AEREBORN_OS_WINDOWS
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <timeapi.h>
 #endif
 
 using namespace aereborn;
@@ -490,19 +484,7 @@ class Engine::Clock
         const auto interval = std::chrono::milliseconds(static_cast<std::uint32_t>(engine.period_));
         const auto first_deadline = std::chrono::steady_clock::now() + interval;
         thread_ = std::thread([this, &engine, interval, deadline = first_deadline]() mutable {
-            configure_audio_thread("ae-clock", AUDIO_THREAD_PRIO_CLOCK);
-#if AEREBORN_OS_WINDOWS
-            struct TimerResolution
-            {
-                const bool requested = timeBeginPeriod(1) == TIMERR_NOERROR;
-                ~TimerResolution()
-                {
-                    if (requested)
-                        timeEndPeriod(1);
-                }
-            };
-            const TimerResolution timer_resolution{};
-#endif
+            configure_audio_clock_thread();
             clock_engine = &engine;
             std::unique_lock<std::mutex> lock(mutex_);
             while (!changed_.wait_until(lock, deadline, [this] { return stopping_; }))

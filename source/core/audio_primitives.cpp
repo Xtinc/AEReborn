@@ -11,7 +11,11 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
+#include <timeapi.h>
 #endif
 
 using namespace aereborn;
@@ -54,6 +58,23 @@ void aereborn::configure_audio_thread(const char *name, int priority) noexcept
 #else
     (void)name;
     (void)priority;
+#endif
+}
+
+void aereborn::configure_audio_clock_thread() noexcept
+{
+    configure_audio_thread("ae-clock", AUDIO_THREAD_PRIO_CLOCK);
+#if AEREBORN_OS_WINDOWS
+    struct TimerResolution
+    {
+        const bool requested = timeBeginPeriod(1) == TIMERR_NOERROR;
+        ~TimerResolution()
+        {
+            if (requested)
+                timeEndPeriod(1);
+        }
+    };
+    thread_local const TimerResolution timer_resolution{};
 #endif
 }
 
