@@ -26,6 +26,12 @@ inline void check(bool condition, const char *message)
     }
 }
 
+inline void check_status(RetCode status, RetCode expected = RetCode::OK)
+{
+    if (status != expected)
+        throw std::runtime_error(std::string("Expected ") + expected.what() + ", got " + status.what());
+}
+
 template <class Fn> void expect_error(RetCode::Code expected, Fn &&fn,
                                      std::initializer_list<std::string> details = {})
 {

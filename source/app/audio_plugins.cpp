@@ -10,7 +10,6 @@
 #include "backend/wav_backend.h"
 #include "plugins/convert.h"
 #include "plugins/matrix.h"
-#include "plugins/meter.h"
 #include "plugins/mixer.h"
 #include <cassert>
 #include <limits>
@@ -119,6 +118,21 @@ PortSpec net_spec(BandWidth bandwidth, std::size_t channels)
     return {bandwidth, channels, SampleFormat::F32P};
 }
 
+template <class Fn> RetCode sync_status(AudioCenter &center, Fn &&fn)
+{
+    return CenterAccess::sync(center, [&]() -> RetCode {
+        try
+        {
+            fn(CenterAccess::graph(center));
+            return RetCode::OK;
+        }
+        catch (const Error &error)
+        {
+            return error.code();
+        }
+    });
+}
+
 } // namespace
 
 namespace aereborn
@@ -150,17 +164,17 @@ NodeId create_player(AudioCenter &center, BandWidth bandwidth, std::size_t chann
     });
 }
 
-void play(AudioCenter &center, NodeId player, const std::string &path, int repeat, bool high_priority, float gain)
+RetCode play(AudioCenter &center, NodeId player, const std::string &path, int repeat, bool high_priority, float gain)
 {
-    CenterAccess::sync(center, [&] {
-        CenterAccess::player(center).play(CenterAccess::graph(center), player, path, repeat, high_priority, gain);
+    return sync_status(center, [&](GraphService &graph) {
+        CenterAccess::player(center).play(graph, player, path, repeat, high_priority, gain);
     });
 }
 
-void stop_play(AudioCenter &center, NodeId player, const std::string &path)
+RetCode stop_play(AudioCenter &center, NodeId player, const std::string &path)
 {
-    CenterAccess::sync(center, [&] {
-        CenterAccess::player(center).stop_play(CenterAccess::graph(center), player, path);
+    return sync_status(center, [&](GraphService &graph) {
+        CenterAccess::player(center).stop_play(graph, player, path);
     });
 }
 
@@ -273,39 +287,21 @@ NodeId create_convert(AudioCenter &center, BandWidth from, BandWidth to, std::si
     });
 }
 
-NodeId create_meter(AudioCenter &center, BandWidth bandwidth, std::size_t channels)
+RetCode set_gain(AudioCenter &center, NodeId matrix, float gain)
 {
-    return CenterAccess::sync(center, [&] {
-        return CenterAccess::graph(center).add_node(std::make_unique<Meter>(bandwidth, channels));
+    return sync_status(center, [&](GraphService &graph) { graph.node<Matrix>(matrix).set_gain(gain); });
+}
+
+RetCode set_muted(AudioCenter &center, NodeId mixer_port, bool muted)
+{
+    return sync_status(center, [&](GraphService &graph) {
+        graph.node<Mixer>(mixer_port.base()).set_muted(mixer_port.port(), muted);
     });
 }
 
-MeterStats meter_stats(AudioCenter &center, NodeId meter)
+RetCode set_high_priority(AudioCenter &center, NodeId node_or_port, bool high)
 {
-    return CenterAccess::sync(center, [&] { return CenterAccess::graph(center).node<Meter>(meter).stats(); });
-}
-
-void reset_meter(AudioCenter &center, NodeId meter)
-{
-    CenterAccess::sync(center, [&] { CenterAccess::graph(center).node<Meter>(meter).reset_hold(); });
-}
-
-void set_gain(AudioCenter &center, NodeId matrix, float gain)
-{
-    CenterAccess::sync(center, [&] { CenterAccess::graph(center).node<Matrix>(matrix).set_gain(gain); });
-}
-
-void set_muted(AudioCenter &center, NodeId mixer_port, bool muted)
-{
-    CenterAccess::sync(center, [&] {
-        CenterAccess::graph(center).node<Mixer>(mixer_port.base()).set_muted(mixer_port.port(), muted);
-    });
-}
-
-void set_high_priority(AudioCenter &center, NodeId node_or_port, bool high)
-{
-    CenterAccess::sync(center, [&] {
-        auto &graph = CenterAccess::graph(center);
+    return sync_status(center, [&](GraphService &graph) {
         auto &node = graph.node<Node>(node_or_port.base());
         if (auto *mixer = dynamic_cast<Mixer *>(&node))
             mixer->set_high_priority(node_or_port.port(), high);
@@ -335,24 +331,24 @@ NodeId create_inet(AudioCenter &center, std::uint8_t recv_token, BandWidth bandw
     });
 }
 
-void add_net_destination(AudioCenter &center, NodeId sender, const NetDestination &dest)
+RetCode add_net_destination(AudioCenter &center, NodeId sender, const NetDestination &dest)
 {
-    CenterAccess::sync(center, [&] {
-        NetService::add_destination(CenterAccess::graph(center), sender, dest);
+    return sync_status(center, [&](GraphService &graph) {
+        NetService::add_destination(graph, sender, dest);
     });
 }
 
-void remove_net_destination(AudioCenter &center, NodeId sender, const NetDestination &dest)
+RetCode remove_net_destination(AudioCenter &center, NodeId sender, const NetDestination &dest)
 {
-    CenterAccess::sync(center, [&] {
-        NetService::remove_destination(CenterAccess::graph(center), sender, dest);
+    return sync_status(center, [&](GraphService &graph) {
+        NetService::remove_destination(graph, sender, dest);
     });
 }
 
-void set_muted(AudioCenter &center, NodeId receiver, const NetSourceId &source, bool muted)
+RetCode set_muted(AudioCenter &center, NodeId receiver, const NetSourceId &source, bool muted)
 {
-    CenterAccess::sync(center, [&] {
-        NetService::set_muted(CenterAccess::graph(center), receiver, source, muted);
+    return sync_status(center, [&](GraphService &graph) {
+        NetService::set_muted(graph, receiver, source, muted);
     });
 }
 

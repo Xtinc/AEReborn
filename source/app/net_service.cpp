@@ -956,8 +956,8 @@ void NetService::RxBinding::set_muted(const NetSourceId &source, bool muted)
             for (auto &session : sessions_)
                 if (session)
                     session->set_muted(is_muted(session->key));
+            service_.schedule();
         }
-        service_.schedule();
     });
 }
 

@@ -44,11 +44,13 @@ NodeId create_onet(AudioCenter &center, std::uint8_t send_token,
                    BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2);
 
 /// @brief Add a UDP destination identified by its IPv4 address, port, and receive token.
-void add_net_destination(AudioCenter &center, NodeId sender, const NetDestination &dest);
+/// @return OK on success, or the validation or operation error.
+RetCode add_net_destination(AudioCenter &center, NodeId sender, const NetDestination &dest);
 
 /// @brief Remove the given destination. Pass an empty IP, zero port and zero receive token to remove all.
-/// @throws Error RetCode::EPARAM if the IP is empty and the port or receive token is nonzero.
-void remove_net_destination(AudioCenter &center, NodeId sender, const NetDestination &dest = {});
+/// @return OK on success, or EPARAM if the IP is empty and the port or receive token is nonzero.
+///         Other validation or operation errors are also returned.
+RetCode remove_net_destination(AudioCenter &center, NodeId sender, const NetDestination &dest = {});
 
 /// @brief Create a PCM receiver with mono or stereo F32P outputs for normal (0) and high (1) priority.
 /// @note For ducking, connect output 1 to a mixer input marked high priority.
@@ -58,8 +60,9 @@ NodeId create_inet(AudioCenter &center, std::uint8_t recv_token,
                    BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2);
 
 /// @brief Add or remove a remote source mute rule. Any matching rule keeps a source muted.
-/// @throws Error RetCode::EPARAM if either nonempty address is not a valid IPv4 address.
-void set_muted(AudioCenter &center, NodeId receiver, const NetSourceId &source, bool muted);
+/// @return OK on success, or EPARAM if either nonempty address is not a valid IPv4 address.
+///         Other validation or operation errors are also returned.
+RetCode set_muted(AudioCenter &center, NodeId receiver, const NetSourceId &source, bool muted);
 
 /// @brief Hardware endpoint options. RECOVERSOFT, RECOVERHARD, and HOTPLUG are mutually exclusive.
 enum class DevFlags : std::uint32_t
@@ -355,18 +358,19 @@ NodeId create_player(AudioCenter &center, BandWidth bandwidth = BandWidth::Full,
 /// @param repeat Zero plays once, positive values add passes, and negative values loop indefinitely.
 /// @param high_priority True routes to port 1, false to port 0. Configure downstream Mixer priority separately.
 /// @param gain Finite nonnegative linear gain for this voice.
-/// @throws Error RetCode::ESTATE if the player is outside the running plan.
-/// @throws Error RetCode::IOFAILED or RetCode::INVFMT for an unreadable or incompatible WAV.
-/// @throws Error RetCode::BUSY when the path is already playing on this player or all voices are occupied.
-/// @throws Error RetCode::EPARAM for invalid gain, an empty path or a path containing NUL.
-void play(AudioCenter &center, NodeId player, const std::string &path,
-          int repeat = 0, bool high_priority = false, float gain = 1.0f);
+/// @return OK when accepted, ESTATE outside the running plan, IOFAILED or INVFMT for an unreadable or
+///         incompatible WAV, BUSY for an active path or full player, or a validation error.
+/// @note Empty paths, paths containing NUL, and invalid gains return EPARAM. Later read failures are logged.
+///       Allocation and thread creation exceptions propagate.
+RetCode play(AudioCenter &center, NodeId player, const std::string &path,
+             int repeat = 0, bool high_priority = false, float gain = 1.0f);
 
 /// @brief Stop a file or all voices on the selected player.
 /// @param center Host that owns the graph.
 /// @param player Player node handle.
 /// @param path Path originally passed to play(), or empty to stop all voices. An idle path has no effect.
-void stop_play(AudioCenter &center, NodeId player, const std::string &path = {});
+/// @return OK on success, including an idle path, or the handle or control error.
+RetCode stop_play(AudioCenter &center, NodeId player, const std::string &path = {});
 
 /// @brief Create an F32P mixer with 1 to 64 inputs.
 /// @param center Host that owns the graph.
@@ -394,42 +398,24 @@ NodeId create_matrix(AudioCenter &center, BandWidth bandwidth, const ChannelMap 
 /// @note Use create_matrix() to change the channel count.
 NodeId create_convert(AudioCenter &center, BandWidth from, BandWidth to, std::size_t channels = 2);
 
-/// @brief Level and anomaly metrics from one Meter reading.
-struct MeterStats
-{
-    bool active = false;
-    float peak = 0.0f;
-    float rms = 0.0f;
-    float peak_hold = 0.0f;
-    std::uint64_t clip_samples = 0;
-    std::uint64_t nonfinite_samples = 0;
-};
-
-/// @brief Create an F32P level and anomaly probe that can be a branch or the only sink.
-NodeId create_meter(AudioCenter &center, BandWidth bandwidth = BandWidth::Full,
-                    std::size_t channels = 2);
-
-/// @brief Read the latest consistent metrics from a Meter node.
-MeterStats meter_stats(AudioCenter &center, NodeId meter);
-
-/// @brief Clear the Meter's peak hold and anomaly counts without stopping the graph.
-void reset_meter(AudioCenter &center, NodeId meter);
-
 /// @brief Set a Matrix node's linear gain target.
 /// @param center Host that owns the graph.
 /// @param matrix Matrix handle with port index zero.
 /// @param gain Finite linear gain target.
-void set_gain(AudioCenter &center, NodeId matrix, float gain);
+/// @return OK on success, or the validation or control error.
+RetCode set_gain(AudioCenter &center, NodeId matrix, float gain);
 /// @brief Set a mixer's mute flag for the given input port.
 /// @param center Host that owns the graph.
 /// @param mixer_port Handle selecting the mixer input.
 /// @param muted True to mute the input.
-void set_muted(AudioCenter &center, NodeId mixer_port, bool muted);
+/// @return OK on success, or the validation or control error.
+RetCode set_muted(AudioCenter &center, NodeId mixer_port, bool muted);
 /// @brief Set high priority on a mixer input or a network sender.
 /// @param center Host that owns the graph.
 /// @param node_or_port Mixer input or network sender with port index zero.
 /// @param high True to give the input or outgoing audio high priority.
-void set_high_priority(AudioCenter &center, NodeId node_or_port, bool high);
+/// @return OK on success, or the validation or control error.
+RetCode set_high_priority(AudioCenter &center, NodeId node_or_port, bool high);
 
 } // namespace aereborn
 

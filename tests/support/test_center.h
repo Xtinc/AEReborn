@@ -3,11 +3,17 @@
 
 #include "app/center_access.h"
 #include <memory>
+#include <string>
 #include <type_traits>
 #include <utility>
 
 namespace aereborn
 {
+
+inline std::string center_snapshot(AudioCenter &center)
+{
+    return CenterAccess::sync(center, [&] { return CenterAccess::graph(center).dump_json(); });
+}
 
 /// @brief Construct and register a test node on AudioCenter's control thread.
 template <class T, class... Args>

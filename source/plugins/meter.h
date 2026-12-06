@@ -1,12 +1,22 @@
 #ifndef AEREBORN_PLUGIN_METER_H
 #define AEREBORN_PLUGIN_METER_H
 
-#include "audio_plugins.h"
 #include "core/graph_node.h"
 #include <mutex>
 
 namespace aereborn
 {
+
+/// @brief Level and anomaly metrics from one Meter reading.
+struct MeterStats
+{
+    bool active = false;
+    float peak = 0.0f;
+    float rms = 0.0f;
+    float peak_hold = 0.0f;
+    std::uint64_t clip_samples = 0;
+    std::uint64_t nonfinite_samples = 0;
+};
 
 class Meter final : public NodeT<1, 0>
 {

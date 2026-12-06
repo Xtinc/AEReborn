@@ -1,4 +1,5 @@
 #include "app/graph_service.h"
+#include "tests/support/test_center.h"
 #include "audio_plugins.h"
 #include "backend/null_backend.h"
 #include "backend/pull_playback.h"
@@ -290,9 +291,9 @@ void audio_center_diag_startup_rollback()
         if (audio && port == 0)
         {
             const auto matrix = create_matrix(*audio, rate, ChannelMap::identity(1));
-            set_gain(*audio, matrix, 0.5f);
+            check_status(set_gain(*audio, matrix, 0.5f));
             audio->commit();
-            check(audio->dump_json().find("\"gain\":0.5") != std::string::npos,
+            check(center_snapshot(*audio).find("\"gain\":0.5") != std::string::npos,
                   "The audio graph remains usable when diagnostics allocation fails");
             return;
         }

@@ -1,4 +1,5 @@
 #include "audio_plugins.h"
+#include "tests/support/test_center.h"
 #include "core/platform.h"
 #include "tests/support/test_common.h"
 #if AEREBORN_OS_WINDOWS
@@ -116,7 +117,7 @@ void exercise_hotplug(bool capture)
         AudioCenter audio;
         log.subscribe(audio);
         const auto slot = start_slot(audio, config, capture, phase);
-        check(audio.dump_json().find("\"device_status\":{\"state\":\"waiting\"") != std::string::npos,
+        check(center_snapshot(audio).find("\"device_status\":{\"state\":\"waiting\"") != std::string::npos,
               "An empty slot starts offline");
         std::cout << "Plug in a compatible USB audio device now." << std::endl;
         id = log.expect(slot, true, "USB arrival did not come online");
@@ -140,7 +141,7 @@ void exercise_hotplug(bool capture)
 
     AudioCenter audio;
     start_slot(audio, config, capture, phase);
-    check(audio.dump_json().find("\"device_status\":{\"state\":\"waiting\",\"error\":\"OK\"") != std::string::npos,
+    check(center_snapshot(audio).find("\"device_status\":{\"state\":\"waiting\",\"error\":\"OK\"") != std::string::npos,
           "A slot waits without error when no USB device is present");
 }
 
@@ -149,16 +150,16 @@ void exercise_incompatible_arrival()
     double phase = 0;
     AudioCenter audio;
     start_slot(audio, hardware_config(), false, phase);
-    check(audio.dump_json().find("\"device_status\":{\"state\":\"waiting\",\"error\":\"OK\"") != std::string::npos,
+    check(center_snapshot(audio).find("\"device_status\":{\"state\":\"waiting\",\"error\":\"OK\"") != std::string::npos,
           "Start with all USB playback devices unplugged");
     std::cout << "Plug in a playback device with an incompatible channel count." << std::endl;
     constexpr auto incompatible = "\"device_status\":{\"state\":\"waiting\",\"error\":\"INVFMT\"";
     wait_for([&] {
-        return audio.dump_json().find(incompatible) != std::string::npos;
+        return center_snapshot(audio).find(incompatible) != std::string::npos;
     }, "The new playback device did not report a channel mismatch", 15s);
     audio.stop();
     audio.start();
-    check(audio.dump_json().find(incompatible) != std::string::npos,
+    check(center_snapshot(audio).find(incompatible) != std::string::npos,
           "A startup scan also rejects the incompatible device");
 }
 
@@ -182,7 +183,7 @@ void exercise_cold_map()
     const auto slot = start_slot(audio, stereo, true, phase);
     const auto fixed_name = log.expect(fixed, true, "The fixed capture endpoint did not start");
     const auto usb = log.expect(slot, true, "Cold start did not discover the mono USB microphone");
-    check(usb != fixed_name && audio.dump_json().find("\"channel_map\":true") != std::string::npos,
+    check(usb != fixed_name && center_snapshot(audio).find("\"channel_map\":true") != std::string::npos,
           "The USB slot avoids the fixed endpoint and uses the mono capture map");
     std::cout << "Unplug the USB microphone now." << std::endl;
     check(log.expect(slot, false, "Removal of the USB microphone was not reported") == usb,
@@ -273,7 +274,7 @@ void exercise_default_isolation()
     wait_for([&] { return WasapiBackend::resolve_device_id("default", false) == usb; },
              "Windows selects the USB endpoint as its default", 5s);
     const auto fixed_online = "\"device_status\":{\"state\":\"online\",\"error\":\"OK\",\"device\":\"" + previous + '"';
-    check(audio.dump_json().find(fixed_online) != std::string::npos, "The fixed endpoint stays on the original device");
+    check(center_snapshot(audio).find(fixed_online) != std::string::npos, "The fixed endpoint stays on the original device");
 }
 #endif
 

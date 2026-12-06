@@ -1,4 +1,5 @@
 #include "audio_plugins.h"
+#include "../support/test_center.h"
 #include "../support/test_common.h"
 #include <array>
 #include <atomic>
@@ -24,8 +25,8 @@ int network_host(std::uint16_t send_port, std::uint16_t receive_port)
     const auto output = create_opull(receiver, pcm);
     sender.connect(input, tx);
     receiver.connect(rx, output);
-    add_net_destination(sender, tx, {"127.0.0.1", receive_port, 7});
-    set_muted(receiver, rx, {"", "127.0.0.1", 42}, true);
+    test::check_status(add_net_destination(sender, tx, {"127.0.0.1", receive_port, 7}));
+    test::check_status(set_muted(receiver, rx, {"", "127.0.0.1", 42}, true));
     receiver.start();
     sender.start();
 
@@ -41,7 +42,7 @@ int network_host(std::uint16_t send_port, std::uint16_t receive_port)
     };
     test::wait_for([&] {
         feed();
-        return receiver.dump_json().find("\"phase\":\"playing\"") != std::string::npos;
+        return center_snapshot(receiver).find("\"phase\":\"playing\"") != std::string::npos;
     }, "Start network playout before opening ae-ctl");
 
     std::atomic<bool> running{true};
@@ -77,7 +78,7 @@ int main(int argc, char **argv)
     center.commit();
 
     std::ofstream snapshot(argv[1], std::ios::binary);
-    snapshot << center.dump_json();
+    snapshot << center_snapshot(center);
     snapshot.close();
     if (!snapshot)
         return 1;
@@ -86,7 +87,7 @@ int main(int argc, char **argv)
     std::string command;
     while (std::getline(std::cin, command) && command == "change")
     {
-        set_gain(center, matrix, 0.25f);
+        test::check_status(set_gain(center, matrix, 0.25f));
         std::cout << "CHANGED" << std::endl;
     }
 }

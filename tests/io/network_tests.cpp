@@ -1,4 +1,5 @@
 #include "audio_plugins.h"
+#include "tests/support/test_center.h"
 #include "app/net_service.h"
 #include "net/jitter_buffer.h"
 #include "core/sinc_resampler.h"
@@ -229,17 +230,17 @@ void network_loopback()
     expect_error(RetCode::BUSY, [&] { create_inet(receive, 9); });
     expect_error(RetCode::EPARAM, [&] { create_onet(send, 8, BandWidth::Full, 3); });
     const auto matrix = create_matrix(send, BandWidth::Full, ChannelMap::identity(1));
-    expect_error(RetCode::EPORT, [&] { set_high_priority(send, tx[1], true); });
-    expect_error(RetCode::EPORT, [&] { set_high_priority(send, matrix[1], true); });
-    expect_error(RetCode::ETYPE, [&] { set_high_priority(send, matrix, true); });
-    expect_error(RetCode::EPARAM, [&] { add_net_destination(send, tx, {"239.1.2.3", port, 9}); });
-    expect_error(RetCode::EPARAM, [&] { add_net_destination(send, tx, {"127.0.0.1", 0, 9}); });
+    check_status(set_high_priority(send, tx[1], true), RetCode::EPORT);
+    check_status(set_high_priority(send, matrix[1], true), RetCode::EPORT);
+    check_status(set_high_priority(send, matrix, true), RetCode::ETYPE);
+    check_status(add_net_destination(send, tx, {"239.1.2.3", port, 9}), RetCode::EPARAM);
+    check_status(add_net_destination(send, tx, {"127.0.0.1", 0, 9}), RetCode::EPARAM);
     const NetDestination first{"127.0.0.1", port, 9};
     const NetDestination second{"127.0.0.1", port, 10};
-    add_net_destination(send, tx, first);
-    expect_error(RetCode::DUPLICATE, [&] { add_net_destination(send, tx, first); });
-    add_net_destination(send, tx, second);
-    add_net_destination(send, second_tx, first);
+    check_status(add_net_destination(send, tx, first));
+    check_status(add_net_destination(send, tx, first), RetCode::DUPLICATE);
+    check_status(add_net_destination(send, tx, second));
+    check_status(add_net_destination(send, second_tx, first));
 
     const auto sink0 = create_opull(receive, stereo);
     const auto sink1 = create_opull(receive, stereo);
@@ -251,14 +252,14 @@ void network_loopback()
     receive.connect(first_rx[1], sink1);
     receive.connect(second_rx[0], sink2);
     receive.connect(second_rx[1], sink3);
-    expect_error(RetCode::EPARAM, [&] { set_muted(receive, first_rx, {"not-an-ip", "", 9}, true); });
-    expect_error(RetCode::EPARAM, [&] { set_muted(receive, first_rx, {"", "::1", 9}, true); });
-    set_muted(receive, first_rx, {"", "", 9}, true);
-    set_muted(receive, first_rx, {"127.0.0.1", "127.0.0.2", 10}, true);
-    set_high_priority(send, tx, true);
+    check_status(set_muted(receive, first_rx, {"not-an-ip", "", 9}, true), RetCode::EPARAM);
+    check_status(set_muted(receive, first_rx, {"", "::1", 9}, true), RetCode::EPARAM);
+    check_status(set_muted(receive, first_rx, {"", "", 9}, true));
+    check_status(set_muted(receive, first_rx, {"127.0.0.1", "127.0.0.2", 10}, true));
+    check_status(set_high_priority(send, tx, true));
     receive.start();
     send.start();
-    const auto send_json = send.dump_json();
+    const auto send_json = center_snapshot(send);
     check(send_json.find("\"packets_sent\":0") != std::string::npos, "Silent at startup");
     check(send_json.find("\"listen_port\":" + std::to_string(send_port) + ',') != std::string::npos,
           "Diagnostics report the assigned port");
@@ -278,7 +279,7 @@ void network_loopback()
         return normal && fanout;
     }, "Two tokens, fan-out, high and normal ports, and 48 kHz mono to 16 kHz stereo");
     check(!muted_signal, "A source can be muted before it first appears");
-    const auto json = receive.dump_json();
+    const auto json = center_snapshot(receive);
     check(json.find("\"net_rx\"") != std::string::npos && json.find("\"muted\":true") != std::string::npos,
           "Diagnostic source state is visible");
     check(json.find("\"mute_rules\":[{\"session_ip\":\"\",\"gateway_ip\":\"\",\"send_token\":9},"
@@ -287,24 +288,24 @@ void network_loopback()
     check(json.find("\"sources\":[{\"session_ip\":\"127.0.0.1\",\"gateway_ip\":\"127.0.0.1\"") != std::string::npos,
           "Report source addresses in dotted decimal");
 
-    set_muted(receive, first_rx, {"", "", 9}, false);
+    check_status(set_muted(receive, first_rx, {"", "", 9}, false));
     wait_for([&] {
         feed();
         return saw_signal(receive, sink1, 2, true);
     }, "Clear pre-mute while streaming");
-    set_high_priority(send, tx, false);
+    check_status(set_high_priority(send, tx, false));
     wait_for([&] {
         feed();
         return saw_signal(receive, sink2, 2, true);
     }, "Apply priority change without committing");
     const NetDestination incomplete[]{{"", port, 9}, {"", port, 0}, {"", 0, 9}};
     for (const auto &destination : incomplete)
-        expect_error(RetCode::EPARAM, [&] { remove_net_destination(send, tx, destination); });
-    expect_error(RetCode::DUPLICATE, [&] { add_net_destination(send, tx, first); });
-    remove_net_destination(send, tx, second);
-    expect_error(RetCode::ECONN, [&] { remove_net_destination(send, tx, second); });
-    remove_net_destination(send, tx);
-    expect_error(RetCode::ECONN, [&] { remove_net_destination(send, tx, first); });
+        check_status(remove_net_destination(send, tx, destination), RetCode::EPARAM);
+    check_status(add_net_destination(send, tx, first), RetCode::DUPLICATE);
+    check_status(remove_net_destination(send, tx, second));
+    check_status(remove_net_destination(send, tx, second), RetCode::ECONN);
+    check_status(remove_net_destination(send, tx));
+    check_status(remove_net_destination(send, tx, first), RetCode::ECONN);
     send.remove(tx); // Old running plan still holds the node until its next publication.
     check(static_cast<bool>(create_onet(send, 9, BandWidth::Full, 1)), "Reuse the send token after live remove");
     receive.remove(second_rx);
@@ -312,7 +313,7 @@ void network_loopback()
     send.stop();
     receive.stop();
     receive.start();
-    check(receive.dump_json().find("\"sources\":[]") != std::string::npos, "Restart clears old sessions");
+    check(center_snapshot(receive).find("\"sources\":[]") != std::string::npos, "Restart clears old sessions");
 }
 
 void network_shared_rx_scratch()
@@ -388,7 +389,7 @@ void network_tx_periods()
         const auto source = create_ipush(center, spec);
         const auto tx = create_onet(center, 14, spec.bandwidth, spec.channels);
         center.connect(source, tx);
-        add_net_destination(center, tx, {"127.0.0.1", socket.local_endpoint().port(), 21});
+        check_status(add_net_destination(center, tx, {"127.0.0.1", socket.local_endpoint().port(), 21}));
         center.start();
 
         const auto block = max_block_frames(spec.bandwidth, period);
@@ -427,7 +428,7 @@ void network_tx_tail()
     const auto source = create_ipush(center, spec);
     const auto tx = create_onet(center, 14, spec.bandwidth, spec.channels);
     center.connect(source, tx);
-    add_net_destination(center, tx, {"127.0.0.1", socket.local_endpoint().port(), 21});
+    check_status(add_net_destination(center, tx, {"127.0.0.1", socket.local_endpoint().port(), 21}));
     center.start();
     const std::size_t block = 480;
     std::array<std::uint8_t, block * 4> audio{};
@@ -458,7 +459,7 @@ void network_tx_tail()
                   "Send tail samples followed by silence");
     }
     std::this_thread::sleep_for(15ms);
-    const auto snapshot = center.dump_json();
+    const auto snapshot = center_snapshot(center);
     check(snapshot.find("\"packets_sent\":3") != std::string::npos, "Stop sending after one tail");
     check(snapshot.find("\"net_tx\":{\"send_token\":14,\"high_priority\":false,\"listen_port\":" +
                          std::to_string(sender.port()) + ",\"session_ip\":\"127.0.0.1\"") != std::string::npos,
@@ -495,14 +496,14 @@ void network_rx_deadline()
     send(401, 1020);
     send(404, 1080);
     wait_for([&] {
-        const auto snapshot = center.dump_json();
+        const auto snapshot = center_snapshot(center);
         return snapshot.find("\"ooo_packets\":1") != std::string::npos &&
                snapshot.find("\"lost_packets\":1") != std::string::npos;
     }, "Reorder one packet and conceal one confirmed gap");
     send(403, 1060);
     send(0, 1100);
     send(1, 1120);
-    wait_for([&] { return center.dump_json().find("\"late_packets\":3") != std::string::npos; },
+    wait_for([&] { return center_snapshot(center).find("\"late_packets\":3") != std::string::npos; },
              "Reject packets older than the committed cursor, including a low-sequence pair");
 }
 
@@ -527,7 +528,7 @@ void network_rx_window_recovery()
     send(resumed, 1134);
     send(resumed, 1134, BandWidth::SemiSuperWide);
     wait_for([&] {
-        const auto snapshot = center.dump_json();
+        const auto snapshot = center_snapshot(center);
         return snapshot.find("\"rx_packets\":1") != std::string::npos &&
                snapshot.find("\"dropped_packets\":2") != std::string::npos &&
                snapshot.find("\"rate\":48000") != std::string::npos;
@@ -535,7 +536,7 @@ void network_rx_window_recovery()
 
     send(1, 1002);
     wait_for([&] {
-        const auto snapshot = center.dump_json();
+        const auto snapshot = center_snapshot(center);
         return snapshot.find("\"rx_packets\":2") != std::string::npos &&
                snapshot.find("\"jitter_buffer_ms\":0,") != std::string::npos;
     }, "Drain the jitter window before testing a forward jump");
@@ -544,7 +545,7 @@ void network_rx_window_recovery()
     const auto resumed_at = NetClock::now();
     send(resumed, 1004);
     wait_for([&] {
-        const auto snapshot = center.dump_json();
+        const auto snapshot = center_snapshot(center);
         return snapshot.find("\"rx_packets\":3") != std::string::npos &&
                snapshot.find("\"dropped_packets\":2") != std::string::npos &&
                snapshot.find("\"rate\":48000") != std::string::npos;
@@ -586,38 +587,39 @@ void network_mute_window()
     };
     send(0);
     send(1);
-    wait_for([&] { return center.dump_json().find("\"phase\":\"playing\"") != std::string::npos; },
+    wait_for([&] { return center_snapshot(center).find("\"phase\":\"playing\"") != std::string::npos; },
              "Start a live high-priority source");
-    set_muted(center, rx, source, true);
-    check(center.dump_json().find("\"mute_rules\":[{\"session_ip\":\"0.0.0.0\",\"gateway_ip\":\"127.0.0.1\",\"send_token\":5}]") !=
+    check_status(set_muted(center, rx, source, true));
+    check(center_snapshot(center).find("\"mute_rules\":[{\"session_ip\":\"0.0.0.0\",\"gateway_ip\":\"127.0.0.1\",\"send_token\":5}]") !=
               std::string::npos,
           "A literal zero address is reported as an exact selector");
 
     for (std::size_t i = net_header_size + 1; i < bytes.size(); i += 2)
         bytes[i] = 32;
     send(2);
-    wait_for([&] { return center.dump_json().find("\"rx_packets\":3") != std::string::npos; },
+    wait_for([&] { return center_snapshot(center).find("\"rx_packets\":3") != std::string::npos; },
              "Receive one packet while muted");
-    check(center.dump_json().find("\"buffered_ms\":5,\"jitter_buffer_ms\":5,\"playout_buffer_ms\":0") != std::string::npos,
-          "The muted packet resides in the jitter buffer before it is played");
-    set_muted(center, rx, source, false);
-    check(center.dump_json().find("\"phase\":\"priming\"") != std::string::npos,
+    check_status(set_muted(center, rx, source, true));
+    check(center_snapshot(center).find("\"buffered_ms\":5,\"jitter_buffer_ms\":5,\"playout_buffer_ms\":0") != std::string::npos,
+          "Repeating the mute rule preserves the buffered packet");
+    check_status(set_muted(center, rx, source, false));
+    check(center_snapshot(center).find("\"phase\":\"priming\"") != std::string::npos,
           "One 5 ms packet is insufficient to unmute a 10 ms graph");
-    set_muted(center, rx, source, true);
+    check_status(set_muted(center, rx, source, true));
 
     for (std::uint32_t seq = 3; seq < 14; ++seq)
         send(seq);
     std::string snapshot;
     wait_for([&] {
-        snapshot = center.dump_json();
+        snapshot = center_snapshot(center);
         return snapshot.find("\"rx_packets\":14") != std::string::npos;
     }, "Receive the full burst while muted");
     check(snapshot.find("\"dropped_packets\":0") != std::string::npos &&
           snapshot.find("\"lost_packets\":0") != std::string::npos, "Window trimming is not packet loss");
     check(!saw_signal(center, sink, 2), "The muted high-priority source stays silent");
 
-    set_muted(center, rx, source, false);
-    check(center.dump_json().find("\"phase\":\"playing\"") != std::string::npos,
+    check_status(set_muted(center, rx, source, false));
+    check(center_snapshot(center).find("\"phase\":\"playing\"") != std::string::npos,
           "Unmute resumes the buffered source inside the control command");
     constexpr std::size_t block_frames = 480;
     std::array<std::uint8_t, block_frames * 4> block{};
@@ -662,7 +664,7 @@ void network_legacy_receive()
     wait_for([&] { return saw_signal(center, sink, 1); }, "Legacy 40 ms stereo packet mixes down to mono");
     bytes[0] = 0xB1;
     send(101, 1040);
-    wait_for([&] { return center.dump_json().find("\"dropped_unsupported_codec\":1") != std::string::npos; },
+    wait_for([&] { return center_snapshot(center).find("\"dropped_unsupported_codec\":1") != std::string::npos; },
              "Unsupported packets are counted");
 
     // Same SourceKey changes to 16 kHz mono. The receiver must replace its DSP and queue geometry.
@@ -673,17 +675,17 @@ void network_legacy_receive()
     bytes[5] = 0x3E;
     send(101, 1040);
     wait_for([&] {
-        return center.dump_json().find("\"rate\":16000,\"channels\":1") != std::string::npos;
+        return center_snapshot(center).find("\"rate\":16000,\"channels\":1") != std::string::npos;
     }, "Detect format change on the same remote sender");
     wait_for([&] { return saw_signal(center, sink, 1); }, "Legacy 16 kHz mono format plays at 48 kHz");
 
-    wait_for([&] { return center.dump_json().find("\"phase\":\"standby\"") != std::string::npos; },
+    wait_for([&] { return center_snapshot(center).find("\"phase\":\"standby\"") != std::string::npos; },
              "Pause after the legacy sender stops");
-    check(center.dump_json().find("\"lost_packets\":0") != std::string::npos,
+    check(center_snapshot(center).find("\"lost_packets\":0") != std::string::npos,
           "Intentional silence does not consume sequence numbers");
     send(0, 2000);
     wait_for([&] {
-        return center.dump_json().find("\"phase\":\"playing\"") != std::string::npos &&
+        return center_snapshot(center).find("\"phase\":\"playing\"") != std::string::npos &&
                saw_signal(center, sink, 1);
     }, "Legacy sender restarts with sequence zero");
 }

@@ -1,4 +1,5 @@
 #include "audio_plugins.h"
+#include "plugins/meter.h"
 #include "tests/support/test_center.h"
 #include "tests/support/test_common.h"
 #include <algorithm>
@@ -72,7 +73,7 @@ void custom_node()
     with_test_node<TestSource>(audio, source, [](TestSource &node) { node.set_level(2); });
     check(with_test_node<TestSource>(audio, source, read_level) == 2, "Read the updated test node parameter");
     wait_sample(0x20);
-    const auto snapshot = audio.dump_json();
+    const auto snapshot = center_snapshot(audio);
     check(snapshot.find("\"type\":\"TestSource\",\"in_plan\":true") != std::string::npos &&
           snapshot.find("\"source\":{\"level\":2,\"label\":\"test \\\"source\\\"\\u000a\",\"peak\":null}") != std::string::npos,
           "The running node contributes its own escaped diagnostics");
@@ -87,37 +88,40 @@ void meter_levels()
     AudioCenter audio(BlockPeriod::INR_05MS);
     const auto source = add_test_node<TestSource>(audio, 1);
     const auto matrix = create_matrix(audio, BandWidth::Full, ChannelMap::identity(1));
-    const auto meter = create_meter(audio, BandWidth::Full, 1);
+    const auto meter = add_test_node<Meter>(audio, BandWidth::Full, 1);
+    const auto read_meter = [&](NodeId id) {
+        return with_test_node<Meter>(audio, id, [](const Meter &probe) { return probe.stats(); });
+    };
     audio.connect(source, matrix);
     audio.connect(matrix, meter);
-    expect_error(RetCode::EPARAM, [&] { create_meter(audio, BandWidth::Full, 0); });
-    expect_error(RetCode::EPARAM, [&] { set_gain(audio, matrix, std::numeric_limits<float>::infinity()); });
-    expect_error(RetCode::ETYPE, [&] { set_gain(audio, meter, 0); });
-    expect_error(RetCode::EPORT, [&] { meter_stats(audio, meter[1]); });
-    check(!meter_stats(audio, meter).active, "A new Meter has no reading");
+    expect_error(RetCode::EPARAM, [&] { add_test_node<Meter>(audio, BandWidth::Full, 0); });
+    check_status(set_gain(audio, matrix, std::numeric_limits<float>::infinity()), RetCode::EPARAM);
+    check_status(set_gain(audio, meter, 0), RetCode::ETYPE);
+    expect_error(RetCode::EPORT, [&] { read_meter(meter[1]); });
+    check(!read_meter(meter).active, "A new Meter has no reading");
     audio.start();
     wait_for([&] {
-        const auto reading = meter_stats(audio, meter);
+        const auto reading = read_meter(meter);
         return reading.active && reading.peak == 0.25f && reading.rms == 0.25f;
     }, "A Meter can drive the test branch and measure its constant input");
 
-    set_gain(audio, matrix, 8.0f);
-    wait_for([&] { return meter_stats(audio, meter).clip_samples > 0; }, "The Meter observes clipping during playback");
-    const auto active = audio.dump_json();
+    check_status(set_gain(audio, matrix, 8.0f));
+    wait_for([&] { return read_meter(meter).clip_samples > 0; }, "The Meter observes clipping during playback");
+    const auto active = center_snapshot(audio);
     check(active.find("\"meter\":{\"active\":true") != std::string::npos &&
               active.find("\"alerts\":[\"clip=") != std::string::npos,
           "The Meter reports active metrics and clipping diagnostics");
 
-    set_gain(audio, matrix, 0.0f);
-    wait_for([&] { return !meter_stats(audio, meter).active; }, "Zero Matrix gain makes the Meter inactive");
-    const auto before_reset = meter_stats(audio, meter);
+    check_status(set_gain(audio, matrix, 0.0f));
+    wait_for([&] { return !read_meter(meter).active; }, "Zero Matrix gain makes the Meter inactive");
+    const auto before_reset = read_meter(meter);
     check(before_reset.peak == 0 && before_reset.rms == 0 && before_reset.clip_samples > 0,
           "Inactive Meter preserves previous anomalies");
-    reset_meter(audio, meter);
-    const auto cleared = meter_stats(audio, meter);
+    with_test_node<Meter>(audio, meter, [](Meter &probe) { probe.reset_hold(); });
+    const auto cleared = read_meter(meter);
     check(cleared.peak_hold == 0 && cleared.clip_samples == 0 && cleared.nonfinite_samples == 0,
           "Reset applies synchronously during rendering");
-    const auto quiet = audio.dump_json();
+    const auto quiet = center_snapshot(audio);
     check(quiet.find("\"summary\":\"inactive\"") != std::string::npos &&
               quiet.find("\"peak_dbfs\":null,\"rms_dbfs\":null,\"hold_dbfs\":null") != std::string::npos &&
               quiet.find("\"alerts\"") == std::string::npos,

@@ -115,8 +115,3 @@ void AudioCenter::set_paused(NodeId node, bool paused)
 {
     state_->commands_.sync([&] { state_->graph_->set_paused(node, paused); });
 }
-
-std::string AudioCenter::dump_json() const
-{
-    return state_->commands_.sync([&] { return state_->graph_->dump_json(); });
-}

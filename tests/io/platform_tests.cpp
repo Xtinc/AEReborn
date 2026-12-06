@@ -1,4 +1,5 @@
 #include "tests/support/io_fixture.h"
+#include "tests/support/test_center.h"
 #include "audio_plugins.h"
 #include "backend/alsa_backend.h"
 #include "backend/null_backend.h"
@@ -31,9 +32,9 @@ using namespace std::chrono_literals;
 constexpr std::size_t frames = 240;
 const PortSpec pcm(rate, 1, SampleFormat::F32LE);
 
-std::string stopped_device_error(const AudioCenter &audio, NodeId id)
+std::string stopped_device_error(AudioCenter &audio, NodeId id)
 {
-    const auto error = device_status_error(audio.dump_json(), id, "stopped");
+    const auto error = device_status_error(center_snapshot(audio), id, "stopped");
     check(!error.empty(), "The device reports a stopped state and error");
     return error;
 }
@@ -55,7 +56,7 @@ void exercise_device(bool capture, DevConfig config, DevFlags flags = DevFlags::
     }
     audio.start();
     wait_for([&] {
-        const auto json = audio.dump_json();
+        const auto json = center_snapshot(audio);
         return json.find("\"device_status\":{\"state\":\"online\"") != std::string::npos &&
                json.find("\"steady\":true") != std::string::npos && json.find("\"drift_ppm\":") != std::string::npos;
     }, "The public endpoint exchanges frames and reports drift");
@@ -305,7 +306,7 @@ void wasapi_device(bool input, const std::wstring &id)
     if (named)
     {
         check(WasapiBackend::resolve_device_id(config.name, input) == endpoint_id &&
-                  audio.dump_json().find("\"device\":\"" + endpoint_id + '"') != std::string::npos,
+                  center_snapshot(audio).find("\"device\":\"" + endpoint_id + '"') != std::string::npos,
               "The name lookup and the bound endpoint report the same ID");
         audio.remove(named);
     }

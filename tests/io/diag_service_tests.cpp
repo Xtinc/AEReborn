@@ -2,6 +2,7 @@
 #include "audio_plugins.h"
 #include "diag/diag_protocol.h"
 #include "plugins/convert.h"
+#include "plugins/meter.h"
 #include "tests/support/audio_fixture.h"
 #include "tests/support/diag_test_port.h"
 #include "tests/support/test_center.h"
@@ -135,11 +136,11 @@ struct TestCenter
     const std::uint16_t port = capture_diag_port([this] { center = std::make_unique<AudioCenter>(); });
 };
 
-void check_snapshot(Client &client, const AudioCenter &center)
+void check_snapshot(Client &client, AudioCenter &center)
 {
     client.request();
     const auto result = client.response();
-    check(result.opcode == DiagOpcode::RESP_OK && result.body == center.dump_json(),
+    check(result.opcode == DiagOpcode::RESP_OK && result.body == center_snapshot(center),
           "Network snapshot must equal the stable public snapshot");
 }
 
@@ -182,7 +183,7 @@ void diag_snapshots()
     check_snapshot(client, center);
     for (unsigned i = 0; i < 12; ++i)
     {
-        set_gain(center, matrix, static_cast<float>(i) / 4);
+        check_status(set_gain(center, matrix, static_cast<float>(i) / 4));
         center.set_paused(matrix, i % 2 == 0);
         center.commit();
         check_snapshot(client, center);
@@ -191,7 +192,7 @@ void diag_snapshots()
     const std::array<std::uint8_t, 16> requests{{'A', 'E', 1, 1, 0, 0, 0, 0,
                                                'A', 'E', 1, 1, 0, 0, 0, 0}};
     client.send(requests.data(), requests.size());
-    const auto expected = center.dump_json();
+    const auto expected = center_snapshot(center);
     for (int i = 0; i < 2; ++i)
     {
         const auto result = client.response();
@@ -240,7 +241,7 @@ void diag_meters()
     const auto mono = ChannelMap::identity(1);
     const auto source = create_matrix(center, BandWidth::Full, mono);
     const auto pull_sink = create_opull(center, s16);
-    const auto business = create_meter(center, BandWidth::Full, 1);
+    const auto business = add_test_node<Meter>(center, BandWidth::Full, 1);
     const auto player = create_player(center, BandWidth::Full, 1);
     const auto idle = create_matrix(center, BandWidth::Full, mono);
     const auto paused = create_matrix(center, BandWidth::Full, mono);
@@ -258,8 +259,11 @@ void diag_meters()
     center.start();
 
     const auto node_text = [](NodeId id) { return std::to_string(id.node()); };
+    const auto read_meter = [&](NodeId id) {
+        return with_test_node<Meter>(center, id, [](const Meter &probe) { return probe.stats(); });
+    };
     const auto check_plan = [&](int generation, bool dirty) {
-        const auto snapshot = center.dump_json();
+        const auto snapshot = center_snapshot(center);
         check(snapshot.find("\"plan\":" + std::to_string(generation) + ',') != std::string::npos &&
                   snapshot.find(dirty ? "\"dirty\":true" : "\"dirty\":false") != std::string::npos,
               "The requested operation must leave the expected plan and draft state");
@@ -298,7 +302,7 @@ void diag_meters()
 
     Client client(server.port);
     wait_for([&] {
-        const auto stats = meter_stats(center, meter);
+        const auto stats = read_meter(meter);
         return stats.active && stats.peak > 1 && stats.rms > 0 && stats.clip_samples > 0;
     }, "A diagnostic Meter keeps observing after the attaching client disconnects");
     client.request();
@@ -307,21 +311,21 @@ void diag_meters()
               snapshot.body.find("\"id\":" + node_text(meter) + ",\"type\":\"Meter\",\"in_plan\":true") != std::string::npos,
           "Snapshots expose the attached Meter in the plan");
 
-    set_gain(center, source, 0);
-    wait_for([&] { return !meter_stats(center, meter).active; }, "Mute the Matrix before inspecting reset values");
+    check_status(set_gain(center, source, 0));
+    wait_for([&] { return !read_meter(meter).active; }, "Mute the Matrix before inspecting reset values");
     center.set_paused(pull_sink, true);
     execute(client, attach_command, "ESTATE");
     execute(client, "unmeter " + node_text(meter), "ESTATE");
     execute(client, "unmeter all", "ESTATE");
     check(execute(client, "meter-reset " + node_text(meter)) == "ok", "Reset is allowed with an uncommitted draft");
-    const auto reset = meter_stats(center, meter);
+    const auto reset = read_meter(meter);
     check(reset.peak_hold == 0 && reset.clip_samples == 0 && reset.nonfinite_samples == 0,
           "Reset clears hold and anomaly counts");
     check_plan(2, true);
     center.set_paused(pull_sink, false);
     center.commit();
     check(execute(client, "unmeter " + node_text(meter)) == "removed=1", "A diagnostic Meter can be removed");
-    expect_error(RetCode::ENODE, [&] { meter_stats(center, meter); });
+    expect_error(RetCode::ENODE, [&] { read_meter(meter); });
     check_plan(4, false);
     check(CenterAccess::sync(center, [&] {
         auto &graph = CenterAccess::graph(center);
@@ -351,7 +355,7 @@ void diag_meters()
     check(execute(client, "unmeter all") == "removed=16", "Remove all probes in one commit");
     check(execute(client, "unmeter all") == "removed=0", "Removing an empty set does not commit again");
     check_plan(26, false);
-    meter_stats(center, business);
+    read_meter(business);
 }
 
 void diag_invalid_frames()

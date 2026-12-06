@@ -1,4 +1,5 @@
 #include "audio_plugins.h"
+#include "tests/support/test_center.h"
 #include "core/sinc_resampler.h"
 #include "tests/support/io_fixture.h"
 #include <array>
@@ -135,8 +136,8 @@ void player_validation_and_lifecycle()
     }
     const auto path = "./" + mono.front();
     AudioCenter audio;
-    expect_error(RetCode::ENODE, [&] { play(audio, {}, path); });
-    expect_error(RetCode::ENODE, [&] { stop_play(audio, {}); });
+    check_status(play(audio, {}, path), RetCode::ENODE);
+    check_status(stop_play(audio, {}), RetCode::ENODE);
     expect_error(RetCode::EPARAM, [&] { create_player(audio, BandWidth::Unknown); });
     expect_error(RetCode::EPARAM, [&] { create_player(audio, BandWidth::Full, 0); });
 
@@ -145,39 +146,40 @@ void player_validation_and_lifecycle()
     for (std::size_t i = 1; i < voice_count; ++i)
         idle_voices += std::string(",") + idle_voice;
     idle_voices += "]}";
-    check(audio.dump_json().find("\"player_status\":{\"online\":false,\"voices\":[" + idle_voices)
+    check(center_snapshot(audio).find("\"player_status\":{\"online\":false,\"voices\":[" + idle_voices)
               != std::string::npos,
           "A new player reports every configured voice as idle");
     PullAudio capture(audio, 480);
     audio.connect(player, capture.sink());
     check(audio.output_spec(player[0]) == PortSpec(BandWidth::Full, 1, SampleFormat::F32P) &&
               audio.output_spec(player[0]) == audio.output_spec(player[1]), "Both outputs have the requested F32P spec");
-    expect_error(RetCode::ESTATE, [&] { play(audio, player, path); });
+    check_status(play(audio, player, path), RetCode::ESTATE);
     audio.start();
-    expect_error(RetCode::EPARAM, [&] { play(audio, player, ""); });
-    expect_error(RetCode::EPARAM, [&] { play(audio, player, std::string("a\0b", 3)); });
-    expect_error(RetCode::EPARAM, [&] { play(audio, player, path, 0, false, std::numeric_limits<float>::infinity()); });
-    expect_error(RetCode::EPARAM, [&] { play(audio, player, path, 0, false, std::numeric_limits<float>::quiet_NaN()); });
-    expect_error(RetCode::EPARAM, [&] { play(audio, player, path, 0, false, -0.25f); });
-    expect_error(RetCode::INVFMT, [&] { play(audio, player, stereo); });
-    expect_error(RetCode::IOFAILED, [&] { play(audio, player, path + ".missing"); });
+    check_status(play(audio, player, ""), RetCode::EPARAM);
+    check_status(play(audio, player, std::string("a\0b", 3)), RetCode::EPARAM);
+    check_status(play(audio, player, path, 0, false, std::numeric_limits<float>::infinity()), RetCode::EPARAM);
+    check_status(play(audio, player, path, 0, false, std::numeric_limits<float>::quiet_NaN()), RetCode::EPARAM);
+    check_status(play(audio, player, path, 0, false, -0.25f), RetCode::EPARAM);
+    check_status(play(audio, player, stereo), RetCode::INVFMT);
 
-    const auto generation = engine_counter(audio.dump_json(), "plan");
+    const auto generation = engine_counter(center_snapshot(audio), "plan");
     audio.disconnect(capture.sink());
-    play(audio, player, path, -1);
+    check_status(play(audio, player, path, -1));
     capture.collect([](float sample) { return sample == 0.125f; }, 2 * 480);
-    expect_error(RetCode::BUSY, [&] { play(audio, player, path); });
-    play(audio, player, mono[1], -1, true, 0.25f); // Port 1 is unconnected on this player.
+    check_status(play(audio, player, path + ".missing"), RetCode::IOFAILED);
+    capture.collect([](float sample) { return sample == 0.125f; }, 2 * 480);
+    check_status(play(audio, player, path), RetCode::BUSY);
+    check_status(play(audio, player, mono[1], -1, true, 0.25f)); // Port 1 is unconnected on this player.
     for (std::size_t i = 2; i < mono.size() - 1; ++i)
-        play(audio, player, mono[i], -1, true); // Port 1 is unconnected on this player.
-    expect_error(RetCode::BUSY, [&] { play(audio, player, mono.back()); });
+        check_status(play(audio, player, mono[i], -1, true)); // Port 1 is unconnected on this player.
+    check_status(play(audio, player, mono.back()), RetCode::BUSY);
     wait_for([&] {
-        const auto json = audio.dump_json();
+        const auto json = center_snapshot(audio);
         return json.find("\"type\":\"Player\"") != std::string::npos &&
                json.find("\"player\":{\"capacity\":1920,\"slots\":[") != std::string::npos &&
                json.find("{\"online\":true,\"high\":true,\"frames\":") != std::string::npos;
     }, "Diagnostics show normal and high player slots and their queue sizes");
-    const auto snapshot = audio.dump_json();
+    const auto snapshot = center_snapshot(audio);
     check(snapshot.find("\"dirty\":true") != std::string::npos && engine_counter(snapshot, "plan") == generation,
           "Playing preserves the current plan and the pending disconnect");
     const auto backends = snapshot.substr(snapshot.find("\"backends\":"));
@@ -188,73 +190,69 @@ void player_validation_and_lifecycle()
     const auto normal = "{\"phase\":\"playing\",\"file\":\"" + mono.front() + "\",\"high\":false,\"gain\":";
     const auto priority = "{\"phase\":\"playing\",\"file\":\"" + mono[1] + "\",\"high\":true,\"gain\":0.25}";
     wait_for([&] {
-        return audio.dump_json().find("\"player_status\":{\"online\":true,\"voices\":[" +
+        return center_snapshot(audio).find("\"player_status\":{\"online\":true,\"voices\":[" +
                                      normal + "1}," + priority) != std::string::npos;
     }, "The first two voices report file names, priority and gain in slot order");
-    stop_play(audio, player, path);
-    check(audio.dump_json().find(std::string("\"voices\":[") + idle_voice + ',' + priority) != std::string::npos,
+    check_status(stop_play(audio, player, path));
+    check(center_snapshot(audio).find(std::string("\"voices\":[") + idle_voice + ',' + priority) != std::string::npos,
           "Stopping an individual voice clears its diagnostics in place");
-    stop_play(audio, player, path);
-    stop_play(audio, player);
-    play(audio, player, mono[1], -1, true);
-    play(audio, player, path, -1);
-    stop_play(audio, player, path);
-    play(audio, player, path, -1, true);
-    stop_play(audio, player);
-    stop_play(audio, player);
-    const auto stopped = audio.dump_json();
+    check_status(stop_play(audio, player, path));
+    check_status(stop_play(audio, player));
+    check_status(play(audio, player, mono[1], -1, true));
+    check_status(play(audio, player, path, -1));
+    check_status(stop_play(audio, player, path));
+    check_status(play(audio, player, path, -1, true));
+    check_status(stop_play(audio, player));
+    check_status(stop_play(audio, player));
+    const auto stopped = center_snapshot(audio);
     check(stopped.find("\"player_status\":{\"online\":true,\"voices\":[" + idle_voices)
               != std::string::npos && engine_counter(stopped, "plan") == generation,
           "Stopping all voices clears their diagnostics and preserves the plan");
 
     audio.commit();
-    expect_error(RetCode::ESTATE, [&] { play(audio, player, path); });
+    check_status(play(audio, player, path), RetCode::ESTATE);
     audio.connect(player, capture.sink());
     audio.commit();
-    play(audio, player, path, -1);
+    check_status(play(audio, player, path, -1));
     audio.set_paused(player, true);
     audio.commit();
-    check(audio.dump_json().find("\"player_status\":{\"online\":false,\"voices\":[" + idle_voices)
+    check(center_snapshot(audio).find("\"player_status\":{\"online\":false,\"voices\":[" + idle_voices)
               != std::string::npos,
           "Committing a pause takes the binding offline and clears its voices");
-    expect_error(RetCode::ESTATE, [&] { play(audio, player, path); });
+    check_status(play(audio, player, path), RetCode::ESTATE);
     audio.set_paused(player, false);
     audio.commit();
-    play(audio, player, path, -1);
+    check_status(play(audio, player, path, -1));
     audio.stop();
-    expect_error(RetCode::ESTATE, [&] { play(audio, player, path); });
+    check_status(play(audio, player, path), RetCode::ESTATE);
     audio.start();
 
     std::promise<void> playing;
     auto started = playing.get_future();
     auto caller = std::async(std::launch::async, [&] {
-        play(audio, player, path, -1);
+        check_status(play(audio, player, path, -1));
         playing.set_value();
         for (int pass = 0; pass < 20; ++pass)
         {
-            try
-            {
-                stop_play(audio, player, path);
-                play(audio, player, path, -1);
-            }
-            catch (const Error &error)
-            {
-                check(error.code() == RetCode::ENODE, "Concurrent removal makes the player unavailable");
+            auto status = stop_play(audio, player, path);
+            if (status)
+                status = play(audio, player, path, -1);
+            if (status == RetCode::ENODE)
                 return;
-            }
+            check_status(status);
         }
     });
     check(started.wait_for(3s) == std::future_status::ready, "The concurrent caller starts playback before removal");
     audio.remove(player);
     caller.get();
-    expect_error(RetCode::ENODE, [&] { play(audio, player, path); });
-    expect_error(RetCode::ENODE, [&] { stop_play(audio, player); });
+    check_status(play(audio, player, path), RetCode::ENODE);
+    check_status(stop_play(audio, player), RetCode::ENODE);
     const auto replacement = create_player(audio, BandWidth::Full, 1);
     check(replacement != player, "The replacement has a new graph handle");
     audio.connect(replacement[1], capture.sink());
-    expect_error(RetCode::ESTATE, [&] { play(audio, replacement, path); });
+    check_status(play(audio, replacement, path), RetCode::ESTATE);
     audio.commit();
-    play(audio, replacement, path, -1, true, 0.5f);
+    check_status(play(audio, replacement, path, -1, true, 0.5f));
     capture.collect([](float sample) { return sample == 0.0625f; }, 2 * 480);
     // The replacement's voice is active when the center leaves scope.
 }
@@ -293,20 +291,20 @@ void player_instances()
     audio.connect(stereo[1], stereo_out.sink());
     audio.start();
 
-    expect_error(RetCode::EPORT, [&] { play(audio, stereo[1], path); });
-    expect_error(RetCode::ETYPE, [&] { stop_play(audio, mono_out.sink()); });
-    play(audio, stereo, native, 0, true);
+    check_status(play(audio, stereo[1], path), RetCode::EPORT);
+    check_status(stop_play(audio, mono_out.sink()), RetCode::ETYPE);
+    check_status(play(audio, stereo, native, 0, true));
     stereo_out.expect_clip(std::vector<float>(160, 0.25f));
-    play(audio, stereo, path, 0, true);
+    check_status(play(audio, stereo, path, 0, true));
     stereo_out.expect_clip(resampled_level(BandWidth::Full, frames, BandWidth::Wide));
-    play(audio, stereo, multichannel, 0, true);
+    check_status(play(audio, stereo, multichannel, 0, true));
     stereo_out.expect_clip(resampled_level(BandWidth::Full, frames, BandWidth::Wide));
-    play(audio, mono, path, -1, false, 0.5f);
-    play(audio, stereo, path, -1, true);
+    check_status(play(audio, mono, path, -1, false, 0.5f));
+    check_status(play(audio, stereo, path, -1, true));
     mono_out.collect([](float sample) { return sample == 0.125f; }, frames);
     stereo_out.collect([](float sample) { return std::abs(sample - 0.25f) < 1e-6f; }, 320);
 
-    stop_play(audio, mono);
+    check_status(stop_play(audio, mono));
     mono_out.drain();
     const auto silence = mono_out.collect([](float sample) { return sample == 0.0f; }, frames);
     check(std::all_of(silence.begin(), silence.end(), [](float sample) { return sample == 0.0f; }),
@@ -337,27 +335,27 @@ void player_formats_and_repeat()
         const auto &format = formats[i];
         write_fixture(path, 48000, format.bits, format.tag, format.word, frames);
         const int repeat = i % 2 ? 2 : 0;
-        play(audio, player, path, repeat);
+        check_status(play(audio, player, path, repeat));
         capture.expect_clip(std::vector<float>(frames * (repeat + 1), 0.25f));
     }
 
     const auto empty = files.path("-empty.wav");
     write_fixture(empty, 48000, 16, 1, 0, 0);
-    play(audio, player, empty, -1);
-    play(audio, player, empty, -1);
+    check_status(play(audio, player, empty, -1));
+    check_status(play(audio, player, empty, -1));
     const auto narrow = files.path("-16k.wav");
     const auto cd = files.path("-44k.wav");
     write_fixture(narrow, 16000, 16, 1, 0x2000, frames);
     write_fixture(cd, 44100, 24, 1, 0x200000, frames);
-    play(audio, player, narrow, 2);
+    check_status(play(audio, player, narrow, 2));
     capture.expect_clip(resampled_level(BandWidth::Wide, 3 * frames));
-    play(audio, player, cd, 2);
+    check_status(play(audio, player, cd, 2));
     capture.expect_clip(resampled_level(BandWidth::CDQuality, 3 * frames));
-    play(audio, player, narrow, -1);
+    check_status(play(audio, player, narrow, -1));
     const auto loop = capture.collect([](float sample) { return sample > 0.2f; }, 2400);
     check(std::all_of(loop.begin(), loop.end(), [](float sample) { return sample > 0.2f; }),
           "Infinite repetition keeps a continuous signal past the end of the first pass");
-    stop_play(audio, player);
+    check_status(stop_play(audio, player));
     audio.stop();
 
     // A long render block requires several small slices before playback opens the slot.
@@ -366,12 +364,12 @@ void player_formats_and_repeat()
         AudioCenter timed(tick);
         const auto source = create_player(timed, BandWidth::Full, 1);
         if (tick == BlockPeriod::INR_02MS)
-            check(timed.dump_json().find("\"player\":{\"capacity\":1152,") != std::string::npos,
+            check(center_snapshot(timed).find("\"player\":{\"capacity\":1152,") != std::string::npos,
                   "The 2 ms graph can buffer the player's 10 ms disk batches");
         PullAudio samples(timed, 48 * static_cast<std::size_t>(tick));
         timed.connect(source, samples.sink());
         timed.start();
-        play(timed, source, cd, 5);
+        check_status(play(timed, source, cd, 5));
         samples.expect_clip(resampled_level(BandWidth::CDQuality, 6 * frames));
     }
 
@@ -382,7 +380,7 @@ void player_formats_and_repeat()
     PullAudio samples(downsample, 40, 1, BandWidth::Narrow);
     downsample.connect(source, samples.sink());
     downsample.start();
-    play(downsample, source, wide, 2);
+    check_status(play(downsample, source, wide, 2));
     samples.expect_clip(resampled_level(BandWidth::Full, 3 * frames, BandWidth::Narrow));
 }
 
@@ -404,30 +402,30 @@ void player_priority_and_gain()
     audio.connect(player[0], mix[0]);
     audio.connect(player[1], mix[1]);
     audio.connect(mix, capture.sink());
-    set_high_priority(audio, mix[1], true);
+    check_status(set_high_priority(audio, mix[1], true));
     audio.start();
-    play(audio, player, bgm, -1, false, 1.0f);
-    play(audio, player, message, -1);
+    check_status(play(audio, player, bgm, -1, false, 1.0f));
+    check_status(play(audio, player, message, -1));
     capture.collect([](float sample) { return sample == 0.375f; }, block);
 
-    play(audio, player, mic, -1, true);
+    check_status(play(audio, player, mic, -1, true));
     const auto mic_fade = capture.collect([](float sample) { return sample > 0.5f; }, 2 * block);
     for (std::size_t i = 0; i < block; ++i)
         check(std::abs(mic_fade[i] - (0.5f + 0.375f * (block - 1 - i) / block)) < 1e-6f &&
                   mic_fade[block + i] == 0.5f, "Mic fades both normal voices out over one block");
 
-    play(audio, player, alarm, 0, true);
+    check_status(play(audio, player, alarm, 0, true));
     const auto both_high = capture.collect([](float sample) { return sample == 0.5625f; }, 3 * block);
     for (std::size_t i = 0; i < 2 * block; ++i)
         check(both_high[i] == 0.5625f, "Both high-priority voices sum while normal voices remain suppressed");
     check(both_high[2 * block] == 0.5f, "Mic keeps the normal voices suppressed after the alarm ends");
-    stop_play(audio, player, mic);
+    check_status(stop_play(audio, player, mic));
     const auto mic_release = capture.collect([](float sample) { return sample < 0.5f; }, 2 * block);
     for (std::size_t i = 0; i < block; ++i)
         check(std::abs(mic_release[i] - 0.375f * (i + 1) / block) < 1e-6f &&
                   mic_release[block + i] == 0.375f, "Stopping the last high-priority input restores normal gain");
 
-    play(audio, player, alarm, 0, true);
+    check_status(play(audio, player, alarm, 0, true));
     const auto alarm_fade = capture.collect([](float sample) { return sample > 0.375f; }, 4 * block);
     for (std::size_t i = 0; i < block; ++i)
         check(std::abs(alarm_fade[i] - (0.0625f + 0.375f * (block - 1 - i) / block)) < 1e-6f &&
@@ -435,12 +433,12 @@ void player_priority_and_gain()
                   std::abs(alarm_fade[2 * block + i] - 0.375f * (i + 1) / block) < 1e-6f &&
                   alarm_fade[3 * block + i] == 0.375f, "Alarm alone suppresses and then restores the normal voices");
 
-    stop_play(audio, player, message);
+    check_status(stop_play(audio, player, message));
     capture.collect([](float sample) { return sample == 0.25f; }, block);
-    play(audio, player, message, -1, false, 0.5f);
+    check_status(play(audio, player, message, -1, false, 0.5f));
     capture.collect([](float sample) { return sample == 0.3125f; }, block);
-    stop_play(audio, player, message);
-    play(audio, player, message, -1, false, 0.0f);
+    check_status(stop_play(audio, player, message));
+    check_status(play(audio, player, message, -1, false, 0.0f));
     capture.collect([](float sample) { return sample == 0.25f; }, block);
 }
 
@@ -473,11 +471,11 @@ void player_recycles_files()
     PullAudio capture(audio, 96);
     audio.connect(player, capture.sink());
     audio.start();
-    play(audio, player, path, -1);
+    check_status(play(audio, player, path, -1));
 #if defined(__linux__)
     check(file_is_open(path), "A looping voice retains its file");
 #endif
-    stop_play(audio, player);
+    check_status(stop_play(audio, player));
 #if defined(__linux__)
     check(!file_is_open(path), "Explicit stop releases the reader immediately");
 #endif
@@ -488,14 +486,14 @@ void player_recycles_files()
     const auto renamed = files.path("-renamed.wav");
     for (int pass = 0; pass < 32; ++pass)
     {
-        play(audio, player, path);
+        check_status(play(audio, player, path));
         capture.expect_clip(expected);
 #if defined(__linux__)
         check(!file_is_open(path), "EOF returns the descriptor without waiting for another control call");
 #endif
         if (pass == 0)
             wait_for([&] {
-                const auto json = audio.dump_json();
+                const auto json = center_snapshot(audio);
                 return json.find(std::string("\"player_status\":{\"online\":true,\"voices\":[") +
                                  idle_voice + ",") != std::string::npos;
             }, "Natural completion closes the slot before any replay or stop");

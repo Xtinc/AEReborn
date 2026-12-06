@@ -1,5 +1,6 @@
 #include "audio_plugins.h"
 #include <chrono>
+#include <cstdio>
 #include <iostream>
 #include <thread>
 
@@ -9,6 +10,12 @@ static void on_device_status(NodeId node, const char *device, bool online, RetCo
 {
     std::printf("[dev] node=%llu dev=\"%s\" %s (%s)\n", static_cast<unsigned long long>(node.node()), device,
                 online ? "ONLINE" : "OFFLINE", error.what());
+}
+
+static void report_error(const char *operation, RetCode status)
+{
+    if (!status)
+        std::cerr << operation << ": " << status.what() << '\n';
 }
 
 int main(int, char **)
@@ -53,10 +60,10 @@ int main(int, char **)
         center.connect(headset_in, mixer[3]);
         center.connect(player[1], mixer[4]);
 
-        set_high_priority(center, mixer[2], false);
-        set_high_priority(center, mixer[3], false);
-        set_high_priority(center, mixer[4], true);
-        set_muted(center, mixer[2], true);
+        report_error("set desk mic priority", set_high_priority(center, mixer[2], false));
+        report_error("set headset priority", set_high_priority(center, mixer[3], false));
+        report_error("set announcement priority", set_high_priority(center, mixer[4], true));
+        report_error("mute desk mic", set_muted(center, mixer[2], true));
 
         center.connect(mixer, master_gain);
         center.connect(master_gain, hall_amp);
@@ -64,23 +71,21 @@ int main(int, char **)
 
         center.start();
 
-        play(center, player, "prompt.wav");
+        report_error("play prompt.wav", play(center, player, "prompt.wav"));
         std::this_thread::sleep_for(std::chrono::seconds(5));
 
-        play(center, player, "alarm_mid.wav", 2, true, 1.0f);
-        set_gain(center, master_gain, 0.1f);
+        report_error("play alarm_mid.wav", play(center, player, "alarm_mid.wav", 2, true, 1.0f));
+        report_error("set master gain", set_gain(center, master_gain, 0.1f));
         std::this_thread::sleep_for(std::chrono::seconds(3));
 
-        stop_play(center, player);
-        set_muted(center, mixer[2], false);
+        report_error("stop playback", stop_play(center, player));
+        report_error("unmute desk mic", set_muted(center, mixer[2], false));
         std::this_thread::sleep_for(std::chrono::seconds(5));
-        set_muted(center, mixer[2], true);
+        report_error("mute desk mic", set_muted(center, mixer[2], true));
 
         std::this_thread::sleep_for(std::chrono::seconds(180));
         center.set_paused(recorder, true);
         center.commit();
-        std::string snapshot = center.dump_json();
-        std::printf("snapshot bytes=%zu\n", snapshot.size());
 
         center.stop();
         set_device_callback(center, nullptr);

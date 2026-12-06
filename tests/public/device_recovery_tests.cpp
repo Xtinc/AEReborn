@@ -1,4 +1,5 @@
 #include "audio_plugins.h"
+#include "tests/support/test_center.h"
 #include "core/platform.h"
 #include "tests/support/io_fixture.h"
 #include "tests/support/test_common.h"
@@ -128,9 +129,9 @@ pcm.default {
     bool had_previous_path_ = false;
 };
 
-bool device_has_state(const AudioCenter &audio, NodeId device, const char *state, const char *error = "OK")
+bool device_has_state(AudioCenter &audio, NodeId device, const char *state, const char *error = "OK")
 {
-    return device_status_error(audio.dump_json(), device, state) == error;
+    return device_status_error(center_snapshot(audio), device, state) == error;
 }
 
 void alsa_device_channel_defaults()
@@ -166,7 +167,7 @@ void alsa_device_channel_maps()
     auto playback = create_odev(audio, output);
     audio.connect(capture, playback);
     const auto check_maps = [&](bool mapped) {
-        const auto json = audio.dump_json();
+        const auto json = center_snapshot(audio);
         const std::string field = mapped ? "\"channel_map\":true" : "\"channel_map\":false";
         const auto first = json.find(field);
         check(first != std::string::npos && json.find(field, first + field.size()) != std::string::npos,
@@ -229,7 +230,7 @@ void device_default_offline()
     const auto mix = create_mixer(audio, BandWidth::Full, 1, 2);
     const auto sink = create_opull(audio, spec);
     audio.connect(status.capture, mix[0]);
-    set_high_priority(audio, mix[0], true);
+    check_status(set_high_priority(audio, mix[0], true));
     audio.connect(source, mix[1]);
     audio.connect(mix, sink);
     audio.connect(mix, status.playback);
@@ -295,7 +296,7 @@ void device_offline_recovery()
               device_has_state(audio, output, "waiting", "DEVLOST"),
           "Both offline placeholders report the bind failure");
     check(status.missing == 2, "Both recovery modes report their initial failure");
-    check(audio.dump_json().find("\"device\":\"default\"") != std::string::npos,
+    check(center_snapshot(audio).find("\"device\":\"default\"") != std::string::npos,
           "An empty fixed name reports default in diagnostics while waiting");
 
     std::array<float, 240> samples;
@@ -331,7 +332,7 @@ void device_callback_registration()
         set_device_callback(audio, count_status, &first);
         audio.start();
         check(first == 1 && device_has_state(audio, output, "online") &&
-                  audio.dump_json().find("\"device\":\"named:playback\"") != std::string::npos,
+                  center_snapshot(audio).find("\"device\":\"named:playback\"") != std::string::npos,
               "Publish the successful start and include the device name in diagnostics");
         audio.set_paused(output, true);
         audio.commit();
@@ -409,7 +410,7 @@ void device_manual_restart()
     pcm.set_available(false);
     audio.set_paused(output, false);
     audio.commit();
-    const auto snapshot = audio.dump_json();
+    const auto snapshot = center_snapshot(audio);
     check(failed_commits == 1 && device_status_error(snapshot, output, "failed") == "DEVLOST" &&
               snapshot.find("\"state\":\"Running\"") != std::string::npos,
           "An online commit reports the device failure once and keeps the graph running");

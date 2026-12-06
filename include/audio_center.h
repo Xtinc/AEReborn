@@ -3,7 +3,6 @@
 
 #include "audio_types.h"
 #include <memory>
-#include <string>
 
 namespace aereborn
 {
@@ -11,7 +10,8 @@ namespace aereborn
 /// @brief Own an audio graph, its control thread, and its runtime lifecycle.
 /// @note Control calls serialize on a control thread and may block. They report validation
 ///       and operation failures through Error. Allocation and thread creation exceptions propagate.
-/// @note Plugin and endpoint functions are declared in audio_plugins.h.
+/// @note Plugin and endpoint functions are declared in audio_plugins.h. Functions returning RetCode
+///       report validation and operation failures as statuses.
 class AudioCenter
 {
   public:
@@ -61,8 +61,6 @@ class AudioCenter
     /// @param node Handle with port index zero.
     /// @param paused True to pause, false to resume.
     void set_paused(NodeId node, bool paused);
-    /// @brief Describe the configured graph as JSON with live backend metrics and committed execution order.
-    std::string dump_json() const;
 
   private:
     friend struct CenterAccess;

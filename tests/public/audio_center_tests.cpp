@@ -9,6 +9,7 @@
 #endif
 
 #include "test_common.h"
+#include "test_center.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -109,15 +110,15 @@ std::size_t find_steady_level(const Bytes &data, std::size_t start, std::uint16_
     throw std::runtime_error("Expected two blocks at level " + std::to_string(level));
 }
 
-std::uint64_t tick(const AudioCenter &audio)
+std::uint64_t tick(AudioCenter &audio)
 {
-    const auto snapshot = audio.dump_json();
+    const auto snapshot = center_snapshot(audio);
     const auto start = snapshot.find("\"tick\":");
     check(start != std::string::npos, "Expect the current render tick in diagnostics");
     return std::stoull(snapshot.substr(start + 7));
 }
 
-void advance(const AudioCenter &audio, std::uint64_t blocks)
+void advance(AudioCenter &audio, std::uint64_t blocks)
 {
     const auto target = tick(audio) + blocks;
     wait_for([&] { return tick(audio) >= target; }, "Wait for the expected render ticks", 4s);
@@ -254,7 +255,7 @@ void callback_parameters()
     for (Factory create : {create_icallback, create_ocallback})
     {
         audio.commit();
-        const auto before = audio.dump_json();
+        const auto before = center_snapshot(audio);
         for (const auto spec : {PortSpec{}, stereo_planar, PortSpec{BandWidth::Full, 0, SampleFormat::S16LE},
                                 PortSpec{BandWidth::Full, 2, static_cast<SampleFormat>(100)}})
         {
@@ -265,7 +266,7 @@ void callback_parameters()
         expect_error(RetCode::TOOLARGE, [&] {
             create(audio, stereo_pcm, ignore, nullptr, std::numeric_limits<std::size_t>::max());
         });
-        check(audio.dump_json() == before, "Rejected callback parameters leave the graph unchanged");
+        check(center_snapshot(audio) == before, "Rejected callback parameters leave the graph unchanged");
         for (const auto format : {SampleFormat::S16LE, SampleFormat::S24_3LE, SampleFormat::S24LE,
                                  SampleFormat::S32LE, SampleFormat::F32LE})
         {
@@ -315,12 +316,12 @@ void callback_mix_and_diagnostics()
     audio.connect(mix, swap);
     audio.connect(swap, callback);
     audio.connect(swap, wav_sink);
-    const auto stopped = audio.dump_json();
+    const auto stopped = center_snapshot(audio);
     for (const auto id : {user, callback})
         check(stopped.find(backend_state(id, "Stopped")) != std::string::npos, "New callbacks are stopped");
     audio.start();
     const auto first_steady_frame = sink.wait_for_levels(0, 4096, 12288);
-    const auto snapshot = audio.dump_json();
+    const auto snapshot = center_snapshot(audio);
     for (const auto &prefix : {std::string("{\"type\":\"UsrCapture\",") + backend_state(user, "Running"),
                                std::string("{\"type\":\"UsrPlayback\",") + backend_state(callback, "Running")})
     {
@@ -393,7 +394,7 @@ void callback_live_control()
     check(high && normal && mix && callback, "Create the priority graph");
     audio.connect(normal, mix[1]);
     audio.connect(mix, callback);
-    set_high_priority(audio, mix[0], true);
+    check_status(set_high_priority(audio, mix[0], true));
     audio.start();
     sink.wait_for_levels(0, 8192, 8192);
     check(source.calls == 0, "An unconnected callback source has no worker in the plan");
@@ -448,9 +449,9 @@ void callback_isolation_and_drain()
     wait_for([&] { return slow.entered.load(); }, "The slow output callback is blocked in its first batch");
     const auto before = tick(audio);
     fast.wait_for_levels(fast.delivered, 4096, -4096);
-    wait_for([&] { return queue_counter(endpoint_entry(audio.dump_json(), slow_sink), "overflow") > 0; },
+    wait_for([&] { return queue_counter(endpoint_entry(center_snapshot(audio), slow_sink), "overflow") > 0; },
              "Only the blocked branch fills its playback queue");
-    const auto snapshot = audio.dump_json();
+    const auto snapshot = center_snapshot(audio);
     const auto slow_entry = endpoint_entry(snapshot, slow_sink);
     const auto queued = queue_counter(slow_entry, "frames");
     check(tick(audio) > before && slow.sink.delivered == 0 && queued == queue_counter(slow_entry, "capacity") &&
@@ -523,12 +524,12 @@ void push_pull_parameters()
     verify(source, sink, pcm, std::numeric_limits<std::size_t>::max() / sizeof(pcm) + 1);
     verify(source, sink, nullptr, 0);
     advance(audio, 2);
-    check(queue_counter(endpoint_entry(audio.dump_json(), sink), "frames") > 0, "Playback queues frames before pause");
+    check(queue_counter(endpoint_entry(center_snapshot(audio), sink), "frames") > 0, "Playback queues frames before pause");
     audio.set_paused(source, true);
     audio.set_paused(sink, true);
     audio.commit();
     verify(source, sink, pcm, 1);
-    check(queue_counter(endpoint_entry(audio.dump_json(), sink), "frames") == 0, "Pause discards the playback queue");
+    check(queue_counter(endpoint_entry(center_snapshot(audio), sink), "frames") == 0, "Pause discards the playback queue");
     audio.remove(source);
     audio.remove(sink);
     verify(source, sink, pcm, 1);
@@ -575,7 +576,7 @@ void push_pull_pcm()
         sent += immediately_accepted;
         bool full = immediately_accepted == 0;
         advance(audio, 2);
-        const auto snapshot = audio.dump_json();
+        const auto snapshot = center_snapshot(audio);
         for (const auto &prefix : {std::string("{\"type\":\"PushSource\",") + backend_state(source, "Running"),
                                    std::string("{\"type\":\"PullSink\",") + backend_state(sink, "Running")})
         {
@@ -694,7 +695,7 @@ void push_pull_priority()
     audio.connect(voice, mix[0]);
     audio.connect(background, mix[1]);
     audio.connect(mix, sink);
-    set_high_priority(audio, mix[0], true);
+    check_status(set_high_priority(audio, mix[0], true));
     audio.start();
     advance(audio, 4);
     Bytes out(8 * 480 * 4);
@@ -774,7 +775,7 @@ void push_pull_concurrency()
     wait_for([&] { return sent.frames > 0 && received.frames > 0; }, "Both workers transfer frames");
     for (int iteration = 0; iteration < 8; ++iteration)
     {
-        set_gain(audio, matrix, iteration % 2 ? 0.5f : 1.0f);
+        check_status(set_gain(audio, matrix, iteration % 2 ? 0.5f : 1.0f));
         const auto unrelated = create_mixer(audio, BandWidth::Full, 1, 1);
         check(static_cast<bool>(unrelated), "An unrelated node can be created during transfers");
         audio.remove(unrelated);
@@ -942,7 +943,7 @@ void wav_routing_and_conversion()
     const PortSpec cd_mono_graph{BandWidth::CDQuality, 1, SampleFormat::F32P};
     AudioCenter audio;
     const auto nul_suffix = std::string("\0ignored", 8);
-    const auto before_rejected_wav = audio.dump_json();
+    const auto before_rejected_wav = center_snapshot(audio);
     expect_error(RetCode::EPARAM, [&] { create_iwav(audio, input + nul_suffix); });
     expect_error(RetCode::EPARAM, [&] { create_owav(audio, stereo + nul_suffix); });
     expect_error(RetCode::EPARAM, [&] { create_owav(audio, stereo + nul_suffix, cd_mono, 1s); });
@@ -950,7 +951,7 @@ void wav_routing_and_conversion()
         create_owav(audio, stereo, {BandWidth::Full, 1, static_cast<SampleFormat>(999)});
     });
     expect_error(RetCode::INVFMT, [&] { create_owav(audio, stereo, stereo_graph); });
-    check(audio.dump_json() == before_rejected_wav && !std::ifstream(stereo, std::ios::binary),
+    check(center_snapshot(audio) == before_rejected_wav && !std::ifstream(stereo, std::ios::binary),
           "Rejecting WAV paths and specifications leaves the graph and filesystem untouched");
     const auto source = create_iwav(audio, input);
     const auto mixer = create_mixer(audio, BandWidth::Full, 2, 2);
@@ -965,10 +966,10 @@ void wav_routing_and_conversion()
     const auto downmix = create_matrix(audio, BandWidth::Full, ChannelMap::to_mono(2));
     const auto downsample = create_convert(audio, BandWidth::Full, BandWidth::CDQuality, 1);
     check(downmix && downsample, "Create explicit channel and rate converters");
-    const auto before_rejected_links = audio.dump_json();
+    const auto before_rejected_links = center_snapshot(audio);
     expect_error(RetCode::INVFMT, [&] { audio.connect(matrix, downsample); });
     expect_error(RetCode::INVFMT, [&] { audio.connect(downmix, out_mono); });
-    check(audio.dump_json() == before_rejected_links, "Incompatible connections leave the configured graph intact");
+    check(center_snapshot(audio) == before_rejected_links, "Incompatible connections leave the configured graph intact");
     audio.connect(source, mixer[1]);
     audio.connect(mixer, matrix);
     audio.connect(matrix, out_stereo);
@@ -978,14 +979,14 @@ void wav_routing_and_conversion()
     audio.start();
     expect_error(RetCode::BUSY, [&] { audio.start(); });
 
-    const auto snapshot = audio.dump_json();
+    const auto snapshot = center_snapshot(audio);
     check(runs_before(snapshot, downmix, downsample), "Downmix precedes resampling");
     check(snapshot.find("\"file\":\"dukou_excerpt.wav\"") != std::string::npos &&
               snapshot.find("\"file\":\"" + stereo.substr(stereo.find_last_of("/\\") + 1) + "\"") != std::string::npos &&
               snapshot.find("\"type\":\"Convert\"") != std::string::npos &&
               snapshot.find("\"to\":[" + std::to_string(mixer.node()) + ",1],\"in_plan\":true") != std::string::npos,
           "JSON exposes explicit converters, exact destination ports and WAV file names");
-    wait_for([&] { return audio.dump_json().find("\"error\":\"EOS\"") != std::string::npos; },
+    wait_for([&] { return center_snapshot(audio).find("\"error\":\"EOS\"") != std::string::npos; },
              "The finite input reaches EOS", 4s);
     const auto added_source = create_iwav(audio, input, -1);
     const auto added_sink = create_owav(audio, added);
@@ -996,13 +997,13 @@ void wav_routing_and_conversion()
     const auto stereo_link = "\"from\":[" + std::to_string(matrix.node()) + ",0],\"to\":[" +
                              std::to_string(out_stereo.node()) + ",0],\"in_plan\":";
     const auto added_node = "\"id\":" + std::to_string(added_source.node()) + ",\"type\":\"Capture\",\"in_plan\":";
-    const auto drafted = audio.dump_json();
+    const auto drafted = center_snapshot(audio);
     check(drafted.find(stereo_node + "true,\"paused\":true") != std::string::npos &&
               drafted.find(stereo_link + "true") != std::string::npos &&
               drafted.find(added_node + "false,\"paused\":false") != std::string::npos,
           "JSON shows pending pause and the newly configured branch alongside the committed plan");
     audio.commit();
-    const auto published = audio.dump_json();
+    const auto published = center_snapshot(audio);
     check(published.find(stereo_node + "false,\"paused\":true") != std::string::npos &&
               published.find(stereo_link + "false") != std::string::npos &&
               published.find(added_node + "true,\"paused\":false") != std::string::npos,
@@ -1011,7 +1012,7 @@ void wav_routing_and_conversion()
               published.find(backend_state(added_source, "Running")) != std::string::npos,
           "The new branch starts while the original capture stays at EOS");
     advance(audio, 8);
-    check(audio.dump_json().find("\"error\":\"EOS\"") != std::string::npos,
+    check(center_snapshot(audio).find("\"error\":\"EOS\"") != std::string::npos,
           "The original capture keeps its EOS status while the new branch runs");
     audio.stop();
     audio.stop();
@@ -1035,14 +1036,14 @@ void wav_routing_and_conversion()
     audio.connect(upsample, upmix);
     audio.connect(upmix, stereo_sink);
     audio.commit();
-    const auto stopped = audio.dump_json();
+    const auto stopped = center_snapshot(audio);
     check(stopped.find("\"engine\":{\"state\":\"Ready\"") != std::string::npos &&
               stopped.find(backend_state(mono_source, "Stopped")) != std::string::npos &&
               stopped.find(backend_state(stereo_sink, "Stopped")) != std::string::npos &&
               stopped.find("\"state\":\"Running\"") == std::string::npos,
           "A stopped engine can publish a new plan without starting its backends");
     audio.start();
-    check(runs_before(audio.dump_json(), upsample, upmix), "Mono resampling precedes channel duplication");
+    check(runs_before(center_snapshot(audio), upsample, upmix), "Mono resampling precedes channel duplication");
     advance(audio, 6);
     audio.remove(stereo_sink);
     const auto upmixed_pcm = read_s16(upmixed, 48000, 2);
@@ -1088,28 +1089,28 @@ void live_control_and_cleanup()
     expect_error(RetCode::EPORT, [&] { audio.output_spec(mix[1]); },
                  {"Mixer#" + mix_id + " output port 1 out of range (count=1)"});
     expect_error(RetCode::EPORT, [&] { audio.remove(mix[1]); }, {"node #" + mix_id + " requires port 0, got port 1"});
-    expect_error(RetCode::ETYPE, [&] { set_gain(audio, mix, 0.5f); }, {"node #" + mix_id + " (Mixer)"});
-    expect_error(RetCode::ETYPE, [&] { stop_play(audio, mix); }, {"node #" + mix_id + " (Mixer): unexpected node type"});
-    expect_error(RetCode::EPORT, [&] { set_muted(audio, mix[2], true); });
+    check_status(set_gain(audio, mix, 0.5f), RetCode::ETYPE);
+    check_status(stop_play(audio, mix), RetCode::ETYPE);
+    check_status(set_muted(audio, mix[2], true), RetCode::EPORT);
     audio.start();
     advance(audio, 8);
-    set_high_priority(audio, mix[1], true);
+    check_status(set_high_priority(audio, mix[1], true));
     advance(audio, 8);
-    set_gain(audio, gain, 0.5f);
+    check_status(set_gain(audio, gain, 0.5f));
     advance(audio, 8);
-    set_muted(audio, mix, true);
-    set_muted(audio, mix[1], true);
+    check_status(set_muted(audio, mix, true));
+    check_status(set_muted(audio, mix[1], true));
     advance(audio, 8);
-    set_muted(audio, mix[1], false);
+    check_status(set_muted(audio, mix[1], false));
     advance(audio, 8);
-    check(audio.dump_json().find("\"high\":true,\"muted\":false") != std::string::npos,
+    check(center_snapshot(audio).find("\"high\":true,\"muted\":false") != std::string::npos,
           "Report the live priority setting");
     audio.disconnect(sink);
     audio.commit();
     advance(audio, 8);
     audio.set_paused(sink, true);
     audio.commit();
-    check(audio.dump_json().find("\"id\":" + std::to_string(sink.node()) +
+    check(center_snapshot(audio).find("\"id\":" + std::to_string(sink.node()) +
                                  ",\"type\":\"Playback\",\"in_plan\":false,\"paused\":true") != std::string::npos,
           "Pausing the recorder removes it from the running plan");
     advance(audio, 5);
@@ -1126,12 +1127,12 @@ void live_control_and_cleanup()
 
     audio.set_paused(monitor_sink, true);
     audio.commit();
-    const auto paused = audio.dump_json();
+    const auto paused = center_snapshot(audio);
     check(paused.find(backend_state(monitor_sink, "Stopped")) != std::string::npos,
           "A paused recorder's backend stops");
     audio.set_paused(monitor_sink, false);
     audio.commit();
-    const auto resumed = audio.dump_json();
+    const auto resumed = center_snapshot(audio);
     check(resumed.find(backend_state(source, "Running")) != std::string::npos &&
               resumed.find(backend_state(monitor_sink, "Running")) != std::string::npos,
           "Both endpoints restart when the recorder rejoins the plan");
@@ -1161,21 +1162,21 @@ void concurrency_and_teardown()
         audio.connect(matrix, mixer);
         audio.connect(mixer, sink);
         audio.start();
-        expect_error(RetCode::ENODE, [&] { set_gain(audio, {}, 1.0f); });
+        check_status(set_gain(audio, {}, 1.0f), RetCode::ENODE);
         auto control = std::async(std::launch::async, [&] {
             for (int i = 0; i < 10; ++i)
             {
-                set_gain(audio, matrix, 0.5f);
-                set_muted(audio, mixer[1], i % 2 != 0);
+                check_status(set_gain(audio, matrix, 0.5f));
+                check_status(set_muted(audio, mixer[1], i % 2 != 0));
             }
         });
         auto diagnostics = std::async(std::launch::async, [&] {
             for (int i = 0; i < 10; ++i)
             {
-                check(!audio.dump_json().empty(), "Concurrent diagnostics are available");
+                check(!center_snapshot(audio).empty(), "Concurrent diagnostics are available");
                 audio.commit();
             }
-            expect_error(RetCode::ETYPE, [&] { set_gain(audio, mixer, 0.5f); });
+            check_status(set_gain(audio, mixer, 0.5f), RetCode::ETYPE);
         });
         control.get();
         diagnostics.get();

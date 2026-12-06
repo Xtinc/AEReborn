@@ -20,7 +20,8 @@ set_tests_properties(public.audio_host PROPERTIES LABELS public TIMEOUT 20)
 
 add_executable(aereborn_public_audio_center public/audio_center_tests.cpp)
 target_link_libraries(aereborn_public_audio_center PRIVATE aereborn::aereborn)
-target_include_directories(aereborn_public_audio_center PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/support")
+target_include_directories(aereborn_public_audio_center PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/support"
+    "${PROJECT_SOURCE_DIR}/source")
 target_compile_definitions(aereborn_public_audio_center PRIVATE AEREBORN_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/data")
 foreach(case channel_map wav_routing_and_conversion live_control_and_cleanup concurrency_and_teardown
     callback_parameters callback_mix_and_diagnostics callback_explicit_conversion callback_live_control
@@ -91,6 +92,7 @@ if(TARGET ae-ctl)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         add_executable(aereborn_ae_ctl_host io/ae_ctl_host.cpp)
+        target_include_directories(aereborn_ae_ctl_host PRIVATE "${PROJECT_SOURCE_DIR}/source")
         target_link_libraries(aereborn_ae_ctl_host PRIVATE aereborn::aereborn)
         foreach(case live views protocol terminal network devices meter)
             add_test(NAME io.ae_ctl_${case} COMMAND "${Python3_EXECUTABLE}"

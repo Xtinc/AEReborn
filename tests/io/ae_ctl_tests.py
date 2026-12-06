@@ -573,7 +573,7 @@ def meter_commands():
     assert b"Meter #14 attached to #3:0" in out and b"Meter #15 attached to #5:1" in out, out
     assert out.count(b"ok\n") == 2 and out.count(b"Removed 1 meter(s)") == 2 and b"Removed 0 meter(s)" in out, out
     assert b"meter (m)" in out and b"unmeter (um)" in out and b"meter reset (mr)" in out, out
-    assert b"ESTATE draft has uncommitted changes\n" in err and b"Disconnected" not in err, err
+    assert b"ESTATE draft has uncommitted changes" in err.splitlines() and b"Disconnected" not in err, err
     assert err.count(b"Usage: meter <node_id>") == 6, err
     assert err.count(b"Usage: meter reset <meter_id>") == 3 and err.count(b"Usage: unmeter") == 2, err
 
