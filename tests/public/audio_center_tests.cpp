@@ -261,7 +261,8 @@ void callback_parameters()
         {
             expect_error(RetCode::EPARAM, [&] { create(audio, spec, ignore, nullptr, 0); });
         }
-        expect_error(RetCode::EPARAM, [&] { create(audio, stereo_pcm, nullptr, nullptr, 0); });
+        expect_error(RetCode::EPARAM, [&] { create(audio, stereo_pcm, nullptr, nullptr, 0); },
+                     {create == create_icallback ? "create_icallback" : "create_ocallback", "callback must not be null"});
 
         expect_error(RetCode::TOOLARGE, [&] {
             create(audio, stereo_pcm, ignore, nullptr, std::numeric_limits<std::size_t>::max());
@@ -1141,7 +1142,11 @@ void live_control_and_cleanup()
     audio.commit();
     audio.remove(monitor_sink);
     find_steady_level(read_s16(monitor, 48000, 2), 0, 8192);
-    expect_error(RetCode::IOFAILED, [&] { create_iwav(audio, output + ".missing"); });
+    const auto missing = output + ".missing";
+    expect_error(RetCode::IOFAILED, [&] { create_iwav(audio, missing); }, {"create_iwav", missing});
+    const auto unavailable_output = missing + "/output.wav";
+    expect_error(RetCode::IOFAILED, [&] { create_owav(audio, unavailable_output); },
+                 {"create_owav", unavailable_output});
 }
 
 void concurrency_and_teardown()

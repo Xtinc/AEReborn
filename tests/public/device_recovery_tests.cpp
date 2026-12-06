@@ -37,26 +37,30 @@ void device_parameters()
     expect_error(RetCode::EPARAM, [&] { create_idev(audio, invalid); });
     invalid = config;
     invalid.primary_map = ChannelMap::identity(2);
-    expect_error(RetCode::EPARAM, [&] { create_idev(audio, invalid); });
+    expect_error(RetCode::EPARAM, [&] { create_idev(audio, invalid); }, {"DevConfig.primary_map"});
     invalid = config;
     invalid.secondary_map = ChannelMap::to_mono(2);
-    expect_error(RetCode::EPARAM, [&] { create_odev(audio, invalid); });
+    expect_error(RetCode::EPARAM, [&] { create_odev(audio, invalid); }, {"DevConfig.secondary_map"});
     invalid.secondary_map = ChannelMap::identity(1);
     invalid.primary_map = std::move(invalid.secondary_map);
     expect_error(RetCode::EPARAM, [&] { create_odev(audio, invalid); });
-    expect_error(RetCode::EPARAM, [&] { create_odev(audio, with_flags(config, static_cast<DevFlags>(16))); });
-    expect_error(RetCode::EPARAM, [&] { create_idev(audio, with_flags(config, DevFlags::RECOVERSOFT | DevFlags::RECOVERHARD)); });
+    expect_error(RetCode::EPARAM, [&] { create_odev(audio, with_flags(config, static_cast<DevFlags>(16))); },
+                 {"DevConfig.flags", "unknown bits"});
+    expect_error(RetCode::EPARAM, [&] { create_idev(audio, with_flags(config, DevFlags::RECOVERSOFT | DevFlags::RECOVERHARD)); },
+                 {"mutually exclusive"});
     for (const auto recovery : {DevFlags::RECOVERSOFT, DevFlags::RECOVERHARD})
         expect_error(RetCode::EPARAM, [&] { create_idev(audio, with_flags(config, recovery | DevFlags::HOTPLUG)); });
     auto named = config;
     for (const auto *name : {"default", "hw:CARD=AERebornNoCard,DEV=0"})
     {
         named.name = name;
-        expect_error(RetCode::EPARAM, [&] { create_idev(audio, with_flags(named, DevFlags::HOTPLUG)); });
-        expect_error(RetCode::EPARAM, [&] { create_odev(audio, with_flags(named, DevFlags::HOTPLUG)); });
+        expect_error(RetCode::EPARAM, [&] { create_idev(audio, with_flags(named, DevFlags::HOTPLUG)); },
+                     {"DevConfig.name", "HOTPLUG"});
+        expect_error(RetCode::EPARAM, [&] { create_odev(audio, with_flags(named, DevFlags::HOTPLUG)); },
+                     {"DevConfig.name", "HOTPLUG"});
     }
     named.name = std::string("default\0suffix", 14);
-    expect_error(RetCode::EPARAM, [&] { create_idev(audio, named); });
+    expect_error(RetCode::EPARAM, [&] { create_idev(audio, named); }, {"DevConfig.name contains NUL"});
 #if !defined(AEREBORN_HAS_ALSA) && !AEREBORN_OS_WINDOWS
     expect_error(RetCode::IOFAILED, [&] { create_idev(audio, config); });
     expect_error(RetCode::IOFAILED, [&] { create_odev(audio, with_flags(config, DevFlags::RECOVERHARD)); });

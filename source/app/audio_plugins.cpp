@@ -182,10 +182,16 @@ NodeId create_iwav(AudioCenter &center, const std::string &path, int repeat)
 {
     return CenterAccess::sync(center, [&] {
         if (path.find('\0') != std::string::npos)
-            throw Error(RetCode::EPARAM);
+            throw Error(RetCode::EPARAM, "create_iwav: path contains NUL");
         using Binding = ActiveBinding<Capture, WavCapture>;
         auto binding = std::make_shared<Binding>(path, repeat);
-        const auto spec = binding->driver.probe().value_or_throw();
+        const auto input = binding->driver.probe();
+        if (!input)
+        {
+            const auto status = input.ret_code();
+            throw Error(status, "create_iwav \"" + path + "\": " + status.what());
+        }
+        const auto spec = input.value();
         auto endpoint = std::make_unique<Capture>(spec.bandwidth, spec.channels, wav_io_period, 0, EndpointClock::Graph);
         return CenterAccess::graph(center).add_endpoint(std::move(endpoint), std::move(binding));
     });
@@ -195,11 +201,18 @@ NodeId create_owav(AudioCenter &center, const std::string &path, PortSpec spec, 
 {
     return CenterAccess::sync(center, [&] {
         if (path.find('\0') != std::string::npos)
-            throw Error(RetCode::EPARAM);
-        throw_if_error(WavFile::max_write_frames(spec).ret_code());
-        auto endpoint = std::make_unique<Playback>(spec.bandwidth, spec.channels, wav_io_period, 0, EndpointClock::Graph);
-        auto binding = std::make_shared<ActiveBinding<Playback, WavPlayback>>(path, spec.format, segment_duration);
-        return CenterAccess::graph(center).add_endpoint(std::move(endpoint), std::move(binding));
+            throw Error(RetCode::EPARAM, "create_owav: path contains NUL");
+        try
+        {
+            throw_if_error(WavFile::max_write_frames(spec).ret_code());
+            auto endpoint = std::make_unique<Playback>(spec.bandwidth, spec.channels, wav_io_period, 0, EndpointClock::Graph);
+            auto binding = std::make_shared<ActiveBinding<Playback, WavPlayback>>(path, spec.format, segment_duration);
+            return CenterAccess::graph(center).add_endpoint(std::move(endpoint), std::move(binding));
+        }
+        catch (const Error &error)
+        {
+            throw Error(error.code(), "create_owav \"" + path + "\": " + error.what());
+        }
     });
 }
 
@@ -208,7 +221,7 @@ NodeId create_icallback(AudioCenter &center, PortSpec spec, AudioCallback callba
 {
     return CenterAccess::sync(center, [&] {
         if (!callback)
-            throw Error(RetCode::EPARAM);
+            throw Error(RetCode::EPARAM, "create_icallback: callback must not be null");
         const auto transfer = [callback, user_data](OBBlock block) noexcept {
             callback(nullptr, block.byte_view().data(), block.frames(), block.spec(), user_data);
         };
@@ -221,7 +234,7 @@ NodeId create_ocallback(AudioCenter &center, PortSpec spec, AudioCallback callba
 {
     return CenterAccess::sync(center, [&] {
         if (!callback)
-            throw Error(RetCode::EPARAM);
+            throw Error(RetCode::EPARAM, "create_ocallback: callback must not be null");
         const auto transfer = [callback, user_data](IBBlock block) noexcept {
             callback(block.byte_view().data(), nullptr, block.frames(), block.spec(), user_data);
         };

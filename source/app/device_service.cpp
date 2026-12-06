@@ -489,10 +489,17 @@ template <class Endpoint> NodeId DeviceService::create_device(const DevConfig &c
     constexpr auto known_flags = managed_flags | DevFlags::MEMCPY;
     const auto mode = flags & managed_flags;
     const auto hotplug = mode == DevFlags::HOTPLUG;
-    if ((hotplug ? !config.name.empty() : config.name.find('\0') != std::string::npos) ||
-        (flags & known_flags) != flags ||
-        (mode != DevFlags::NONE && mode != DevFlags::RECOVERSOFT && mode != DevFlags::RECOVERHARD && !hotplug))
-        throw Error(RetCode::EPARAM);
+    if (hotplug)
+    {
+        if (!config.name.empty())
+            throw Error(RetCode::EPARAM, "DevConfig.name must be empty when HOTPLUG is set");
+    }
+    else if (config.name.find('\0') != std::string::npos)
+        throw Error(RetCode::EPARAM, "DevConfig.name contains NUL");
+    if ((flags & known_flags) != flags)
+        throw Error(RetCode::EPARAM, "DevConfig.flags contains unknown bits");
+    if (mode != DevFlags::NONE && mode != DevFlags::RECOVERSOFT && mode != DevFlags::RECOVERHARD && !hotplug)
+        throw Error(RetCode::EPARAM, "RECOVERSOFT, RECOVERHARD, and HOTPLUG are mutually exclusive");
 
     constexpr auto capture = std::is_same<Endpoint, Capture>::value;
     const auto &primary = config.primary_map;
@@ -504,10 +511,12 @@ template <class Endpoint> NodeId DeviceService::create_device(const DevConfig &c
         return capture ? map.input_channels() : map.output_channels();
     };
     const auto primary_channels = primary.empty() ? graph_channels : hardware_channels(primary);
-    if (!valid_device_map(primary, graph_channels, capture) ||
-        !valid_device_map(secondary, graph_channels, capture) ||
-        (!secondary.empty() && hardware_channels(secondary) == primary_channels))
-        throw Error(RetCode::EPARAM);
+    if (!valid_device_map(primary, graph_channels, capture))
+        throw Error(RetCode::EPARAM, "DevConfig.primary_map has invalid dimensions for the graph channel count");
+    if (!valid_device_map(secondary, graph_channels, capture))
+        throw Error(RetCode::EPARAM, "DevConfig.secondary_map has invalid dimensions for the graph channel count");
+    if (!secondary.empty() && hardware_channels(secondary) == primary_channels)
+        throw Error(RetCode::EPARAM, "DevConfig.secondary_map must request a different hardware channel count");
 
     auto device_config = config;
     const auto io_period = device_io_period(device_config, graph_.block_duration(), hotplug);
@@ -519,11 +528,12 @@ template <class Endpoint> NodeId DeviceService::create_device(const DevConfig &c
             occupied = occupied || (device.hotplug() && device.is_capture() == capture);
         });
         if (occupied)
-            throw Error(RetCode::BUSY);
+            throw Error(RetCode::BUSY, capture ? "A HOTPLUG capture endpoint already exists"
+                                              : "A HOTPLUG playback endpoint already exists");
     }
 
 #if !defined(AEREBORN_HAS_ALSA) && !AEREBORN_OS_WINDOWS
-    throw Error(RetCode::IOFAILED);
+    throw Error(RetCode::IOFAILED, "Hardware audio is unavailable in this build");
 #else
     if (mode != DevFlags::NONE)
         ensure_monitor();

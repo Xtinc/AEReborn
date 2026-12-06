@@ -44,7 +44,7 @@ int main(int, char **)
         hall_amp_cfg.flags = DevFlags::HOTPLUG;
         NodeId hall_amp = create_odev(center, hall_amp_cfg);
 
-        NodeId bgm_feed = create_iwav(center, "story_long_s16le_16000.wav", -1);
+        NodeId bgm_feed = create_iwav(center, "dukou.wav", -1);
         NodeId src_conv = create_convert(center, center.output_spec(bgm_feed).bandwidth, BandWidth::Full, 2);
         center.connect(bgm_feed, src_conv);
 

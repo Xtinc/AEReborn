@@ -63,9 +63,9 @@ WavPlayback::WavPlayback(std::string path, SampleFormat format, std::chrono::sec
     : ActiveBackend(false), path_(std::move(path)), format_(format), segment_duration_(segment_duration)
 {
     if (segment_duration_.count() < 0)
-        throw Error(RetCode::EPARAM);
+        throw Error(RetCode::EPARAM, "WAV segment duration must be nonnegative");
     if (!WavFile::supports_write_format(format_))
-        throw Error(RetCode::INVFMT);
+        throw Error(RetCode::INVFMT, "Unsupported WAV output sample format");
 }
 
 void WavPlayback::inspect(DiagWriter &out) const
