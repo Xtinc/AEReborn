@@ -8,6 +8,7 @@
 #include <asio/steady_timer.hpp>
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <chrono>
 #include <limits>
 #include <string>
@@ -24,7 +25,7 @@ struct NetSourceId;
 constexpr std::chrono::milliseconds net_poll_interval(BlockPeriod period) noexcept
 {
     const auto half_ms = static_cast<unsigned>(period) / 2;
-    return std::chrono::milliseconds(std::max(1u, std::min(5u, half_ms)));
+    return std::chrono::milliseconds(std::max(1u, std::min(10u, half_ms)));
 }
 
 class NetService
@@ -44,28 +45,42 @@ class NetService
     static void set_muted(GraphService &graph, NodeId receiver, const NetSourceId &source, bool muted);
 
   private:
+    class NetBinding;
     class TxBinding;
     class RxBinding;
     template <class Endpoint> class EndpointBinding;
 
     static constexpr std::size_t token_count = std::numeric_limits<std::uint8_t>::max() + 1;
+    static constexpr std::size_t tx_max_frames =
+        (net_max_tx_bytes - net_header_size) / sample_bytes(SampleFormat::S16LE);
+
+    OFBlock tx_sample_block(std::size_t channels, std::size_t frames) noexcept
+    {
+        return {tx_samples_.data(), channels, frames, tx_max_frames};
+    }
 
     template <class Fn> void sync(Fn &&fn);
     void start_receive();
     bool route_datagram(std::size_t size);
-    void schedule();
+    void arm_timer(NetTimePoint next);
+    void rearm_timer();
+    void cancel_timer() noexcept;
+    void cancel_if_idle() noexcept;
 
     std::uint16_t listen_port_;
     const std::uint32_t session_ip_;
+    const BlockPeriod period_;
     const std::chrono::milliseconds poll_interval_;
     asio::io_context io_{1};
     asio::executor_work_guard<asio::io_context::executor_type> work_{io_.get_executor()};
     asio::ip::udp::socket socket_{io_};
     asio::steady_timer timer_{io_};
     std::thread worker_;
-    std::vector<TxBinding *> senders_;
-    std::vector<RxBinding *> receivers_;
+    std::vector<NetBinding *> bindings_;
+    std::bitset<token_count> send_tokens_;
     std::array<RxBinding *, token_count> receivers_by_token_{};
+    std::array<float, net_max_channels * tx_max_frames> tx_samples_;
+    std::array<std::uint8_t, net_max_tx_bytes> tx_buffer_;
     std::array<std::uint8_t, net_max_rx_bytes + 1> rx_buffer_;
     asio::ip::udp::endpoint peer_;
     NetTimePoint timer_at_ = NetTimePoint::max();

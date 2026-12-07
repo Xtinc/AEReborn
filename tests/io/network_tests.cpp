@@ -3,7 +3,9 @@
 #include "app/net_service.h"
 #include "net/jitter_buffer.h"
 #include "core/sinc_resampler.h"
+#include "plugins/mixer.h"
 #include "plugins/net_node.h"
+#include "tests/support/audio_fixture.h"
 #include "tests/support/test_harness.h"
 #include <asio/io_context.hpp>
 #include <asio/ip/udp.hpp>
@@ -36,7 +38,8 @@ udp::endpoint configure_loopback(AudioCenter &center)
 
 void close_to(double actual, double expected)
 {
-    check(std::abs(actual - expected) < 1e-8, "Unexpected formula result");
+    if (std::abs(actual - expected) >= 1e-8)
+        throw std::runtime_error("Expected " + std::to_string(expected) + ", got " + std::to_string(actual));
 }
 
 void network_protocol()
@@ -68,6 +71,14 @@ void network_protocol()
     check(parse_net_packet({changed.data(), changed.size()}, packet) == ParseResult::UnsupportedCodec, "Drop Opus");
     check(parse_net_packet({legacy.data(), legacy.size() - 1}, packet) == ParseResult::Invalid,
           "Reject incomplete PCM frame");
+    check(parse_net_packet({header.data(), header.size()}, packet) == ParseResult::Eos &&
+          packet.header.sequence == expected.sequence && !packet.frames && packet.pcm.empty(),
+          "A valid header without PCM is EOS");
+    check(parse_net_packet({header.data(), header.size() - 1}, packet) == ParseResult::Invalid,
+          "A truncated EOS header is invalid");
+    header[0] = 0xB9;
+    check(parse_net_packet({header.data(), header.size()}, packet) == ParseResult::UnsupportedCodec,
+          "An unsupported codec marker does not announce PCM EOS");
     changed = legacy;
     changed[3] = 8;
     check(parse_net_packet({changed.data(), changed.size()}, packet) == ParseResult::Invalid, "Reject over two channels");
@@ -94,28 +105,64 @@ void network_protocol()
 void network_jitter()
 {
     JitterStats timing;
-    constexpr double margin = AEREBORN_OS_WINDOWS ? 2.0 : 1.5;
-    constexpr double floor = 3.5 + margin;
+    constexpr double floor = 5.5;
     close_to(timing.floor_ms(5, 2), floor);
-    close_to(timing.floor_ms(40, 10), 25.0 + margin);
-    close_to(timing.target_ms(5, 2), floor);
+    close_to(timing.floor_ms(5, 20), 14.5);
+    close_to(timing.floor_ms(5, 40), 24.5);
+    close_to(timing.floor_ms(40, 10), 27.0);
     const auto start = NetClock::now();
-    timing.observe(start, 100);
-    timing.observe(start + 13ms, 105);
-    close_to(timing.jitter_ms(), 0.5);
-    close_to(timing.peak_ms(), 8.0);
-    close_to(timing.target_ms(5, 2), floor + 8.0);
-    timing.observe(start + 8013ms, 8105);
-    close_to(timing.jitter_ms(), 0.46875);
-    close_to(timing.peak_ms(), 8.0 * std::exp(-1.0));
-    close_to(timing.target_ms(5, 2), floor + 8.0 * std::exp(-1.0));
-    timing.observe(start + 8513ms, 8110);
-    close_to(timing.target_ms(5, 2), 120.0);
-    timing.break_timing();
-    timing.observe(start + 16513ms, 9000);
-    close_to(timing.peak_ms(), 495.0 * std::exp(-1.0));
+    timing.observe(start, 10, 5, 100, 2);
+    close_to(timing.target_ms(), floor);
+    const auto steady_jitter = 8.0 * -std::expm1(-0.005);
+    timing.observe(start + 13ms, 11, 5, 104, 2);
+    close_to(timing.jitter_ms(), steady_jitter);
+    close_to(timing.peak_ms(start + 13ms), 8.0);
+    close_to(timing.target_ms(), floor + 8.0);
+    close_to(timing.peak_ms(start + 8013ms), 8.0 * std::exp(-1.0));
+    timing.advance_target(start + 1013ms, 5, 2);
+    close_to(timing.target_ms(), floor + 8.0 * std::exp(-0.125));
+    timing.observe(start + 1013ms, 12, 5, 1104, 2);
+    close_to(timing.jitter_ms(), steady_jitter);
+    timing.observe(start + 1058ms, 13, 5, 1109, 2);
+    close_to(timing.peak_ms(start + 1058ms), 40.0);
+    const auto pulse_target = floor + 40.0;
+    close_to(timing.target_ms(), pulse_target);
+    timing.observe(start + 1063ms, 14, 5, 1114, 2);
+    close_to(timing.target_ms(), pulse_target - 0.005);
+    timing.advance_target(start + 2058ms, 5, 2);
+    close_to(timing.target_ms(), pulse_target - 1.0);
+    close_to(net_max_buffer_ms(40, 40), 200.0);
+    close_to(net_rebuffer_delay_ms(40), 80.0);
+    close_to(net_standby_delay_ms(40), 160.0);
+    close_to(net_media_packet_ms(BandWidth::CDQuality, 220), 5.0);
+    close_to(net_media_packet_ms(BandWidth::CDQuality, 221), 5.0);
+    close_to(net_media_packet_ms(BandWidth::Full, 72), 1.5);
 
-    JitterBuffer buffer(BandWidth::Full, 1);
+    JitterStats burst;
+    for (std::uint32_t sequence = 0; sequence < 2400; ++sequence)
+        burst.observe(start + 40ms * (sequence / 8), sequence, 5.0, 0, 40.0);
+    check(std::abs(burst.jitter_ms() - 8.75) < 0.1, "Eight packets per burst retain the media-weighted mean");
+
+    for (const auto period : {2ms, 40ms})
+    {
+        JitterStats constant_deviation;
+        const auto duration = static_cast<double>(period.count());
+        constexpr auto total = 4800ms;
+        constant_deviation.observe(start, 0, duration, 0, 10);
+        for (auto elapsed = period; elapsed <= total; elapsed += period)
+        {
+            const auto number = elapsed / period;
+            // Alternating 1 ms timing errors have the same mean and total elapsed time.
+            constant_deviation.observe(start + elapsed + (number % 2 ? 1ms : 0ms),
+                                       static_cast<std::uint32_t>(number), duration, 0, 10);
+        }
+        close_to(constant_deviation.jitter_ms(), -std::expm1(-4.8));
+        close_to(constant_deviation.target_ms(),
+                 JitterStats::floor_ms(duration, 10) + 4.0 * -std::expm1(-4.8));
+    }
+
+    JitterBuffer buffer(BandWidth::Full, 1, 96);
+    check(buffer.slot_capacity_frames() == 96, "Allocate the 2 ms packet tier");
     const auto last = std::numeric_limits<std::uint32_t>::max();
     buffer.reset(last);
     const std::uint8_t pcm[2]{0, 32};
@@ -134,10 +181,16 @@ void network_jitter()
     AudioPacket front;
     check(buffer.front(front) == JitterBuffer::Next::Missing && buffer.contiguous_frames() == 0,
           "Buffered frames beyond a gap are not contiguous");
+    check(!buffer.complete_until(1), "A gap before EOS blocks completion across sequence wrap");
     check(push(last) == JitterBuffer::Admission::Accept && buffer.contiguous_frames() == 2, "Accept and reorder");
+    check(buffer.complete_until(1) && !buffer.complete_until(2), "EOS completion stops at the first missing sequence");
     check(buffer.front(front) == JitterBuffer::Next::Packet && front.header.sequence == last, "Read before wrap");
+    buffer.ensure_capacity(BandWidth::Full, 480);
+    check(buffer.slot_capacity_frames() == 480 && buffer.contiguous_frames() == 2,
+          "Grow to the 10 ms tier while retaining queued packets");
     buffer.advance();
-    check(buffer.front(front) == JitterBuffer::Next::Packet && front.header.sequence == 0, "Read after wrap");
+    check(buffer.front(front) == JitterBuffer::Next::Packet && front.header.sequence == 0 && front.pcm[1] == 32,
+          "Read the preserved payload after wrap");
     buffer.advance();
     check(buffer.front(front) == JitterBuffer::Next::Empty, "Separate empty from sequence gap");
     buffer.reset(11);
@@ -164,8 +217,10 @@ void network_clock_drift()
             control.update(before, after, target, rate, batch, rate);
         }
         check(std::abs(control.drift_ppm() - drift) <= 75, "Converge at +/- 500 ppm");
+        const auto clock = control.clock_ppm();
         control.reset_filter();
-        check(std::abs(control.drift_ppm() - drift) <= 75, "Hard trim preserves estimated crystal drift");
+        close_to(control.clock_ppm(), clock);
+        close_to(control.drift_ppm(), clock);
     }
 }
 
@@ -283,8 +338,7 @@ void network_loopback()
     check(json.find("\"net_rx\"") != std::string::npos && json.find("\"muted\":true") != std::string::npos,
           "Diagnostic source state is visible");
     check(json.find("\"mute_rules\":[{\"session_ip\":\"\",\"gateway_ip\":\"\",\"send_token\":9},"
-                    "{\"session_ip\":\"127.0.0.1\",\"gateway_ip\":\"127.0.0.2\",\"send_token\":10}]") != std::string::npos &&
-          json.find("\"loss_pct\"") == std::string::npos, "Report wildcard and exact mute rules without derived loss");
+                    "{\"session_ip\":\"127.0.0.1\",\"gateway_ip\":\"127.0.0.2\",\"send_token\":10}]") != std::string::npos, "Report wildcard and exact mute rules");
     check(json.find("\"sources\":[{\"session_ip\":\"127.0.0.1\",\"gateway_ip\":\"127.0.0.1\"") != std::string::npos,
           "Report source addresses in dotted decimal");
 
@@ -375,9 +429,9 @@ void network_shared_rx_scratch()
 void network_tx_periods()
 {
     check(net_poll_interval(BlockPeriod::INR_02MS) == 1ms && net_poll_interval(BlockPeriod::INR_05MS) == 2ms &&
-              net_poll_interval(BlockPeriod::INR_10MS) == 5ms && net_poll_interval(BlockPeriod::INR_20MS) == 5ms &&
-              net_poll_interval(BlockPeriod::INR_40MS) == 5ms,
-          "The shared send and receive clock clamps the half-period to 1–5 ms");
+              net_poll_interval(BlockPeriod::INR_10MS) == 5ms && net_poll_interval(BlockPeriod::INR_20MS) == 10ms &&
+              net_poll_interval(BlockPeriod::INR_40MS) == 10ms,
+          "The shared send and receive clock clamps the half-period to 1–10 ms");
     const PortSpec spec{BandWidth::Full, 2, SampleFormat::S16LE};
     for (const auto period : {BlockPeriod::INR_02MS, BlockPeriod::INR_05MS, BlockPeriod::INR_10MS})
     {
@@ -417,6 +471,102 @@ void network_tx_periods()
     }
 }
 
+void network_tx_pacing()
+{
+    asio::io_context io;
+    udp::socket socket_a(io, udp::endpoint(udp::v4(), 0));
+    udp::socket socket_b(io, udp::endpoint(udp::v4(), 0));
+    socket_a.non_blocking(true);
+    socket_b.non_blocking(true);
+
+    // 40 ms graph with 48 kHz stereo splits each block into eight 5 ms packets, finer than the 10 ms poll interval.
+    const PortSpec spec{BandWidth::Full, 2, SampleFormat::S16LE};
+    AudioCenter center(BlockPeriod::INR_40MS);
+    configure_loopback(center);
+    const auto source = create_ipush(center, spec);
+    const auto tx = create_onet(center, 14, spec.bandwidth, spec.channels);
+    center.connect(source, tx);
+    const NetDestination dest_a{"127.0.0.1", socket_a.local_endpoint().port(), 21};
+    const NetDestination dest_b{"127.0.0.1", socket_b.local_endpoint().port(), 22};
+    check_status(add_net_destination(center, tx, dest_a));
+    check_status(add_net_destination(center, tx, dest_b));
+    center.start();
+
+    constexpr std::size_t packet_frames = 240;
+    constexpr std::size_t packet_count = 8;
+    constexpr std::size_t block = packet_frames * packet_count;
+    std::vector<std::uint8_t> audio(block * 4, 0);
+    for (std::size_t pkt = 0; pkt < packet_count; ++pkt)
+        for (std::size_t frame = 0; frame < packet_frames; ++frame)
+        {
+            const auto offset = (pkt * packet_frames + frame) * 4;
+            audio[offset + 1] = static_cast<std::uint8_t>(16 + pkt * 8);
+            audio[offset + 3] = static_cast<std::uint8_t>(20 + pkt * 8);
+        }
+    check(push(center, source, audio.data(), block) == block, "Queue one 40 ms block for paced transmission");
+
+    std::array<NetTimePoint, packet_count> arrivals{};
+    std::array<std::uint8_t, net_max_tx_bytes> bytes{};
+    udp::endpoint peer;
+    for (std::uint32_t sequence = 0; sequence < packet_count; ++sequence)
+    {
+        std::size_t size = 0;
+        wait_for([&] {
+            asio::error_code error;
+            size = socket_a.receive_from(asio::buffer(bytes), peer, 0, error);
+            check(!error || error == asio::error::would_block || error == asio::error::try_again,
+                  "Receive paced packet");
+            return size != 0;
+        }, "Receive each paced 5 ms packet from the 40 ms block");
+        arrivals[sequence] = NetClock::now();
+        AudioPacket packet;
+        check(parse_net_packet({bytes.data(), size}, packet) == ParseResult::Pcm &&
+                  packet.header.sequence == sequence && packet.frames == packet_frames &&
+                  packet.header.recv_token == 21,
+              "Paced packets carry sequential numbers and 5 ms payloads");
+        const auto expected_left = static_cast<std::uint8_t>(16 + sequence * 8);
+        const auto expected_right = static_cast<std::uint8_t>(20 + sequence * 8);
+        check(packet.pcm[1] == expected_left && packet.pcm[3] == expected_right &&
+                  packet.pcm[(packet_frames - 1) * 4 + 1] == expected_left &&
+                  packet.pcm[(packet_frames - 1) * 4 + 3] == expected_right,
+              "Paced packets preserve each block slice's samples");
+        if (sequence == 3)
+            check_status(remove_net_destination(center, tx, dest_b));
+    }
+
+    unsigned spaced_gaps = 0;
+    for (std::size_t i = 1; i < packet_count; ++i)
+        if (arrivals[i] - arrivals[i - 1] >= 2ms)
+            ++spaced_gaps;
+    check(arrivals.back() - arrivals.front() >= 20ms && spaced_gaps >= 4,
+          "Sub-block 5 ms packets pace finer than the 10 ms shared poll interval");
+
+    bool saw_b_eos = false;
+    wait_for([&] {
+        for (;;)
+        {
+            asio::error_code error;
+            const auto size = socket_b.receive_from(asio::buffer(bytes), peer, 0, error);
+            if (!size)
+                return saw_b_eos;
+            AudioPacket packet;
+            if (parse_net_packet({bytes.data(), size}, packet) == ParseResult::Eos &&
+                packet.header.sequence >= 4 && packet.header.recv_token == 22)
+                saw_b_eos = true;
+        }
+    }, "Removed destination receives EOS mid-stream while remaining destination continues");
+
+    wait_for([&] {
+        asio::error_code error;
+        const auto size = socket_a.receive_from(asio::buffer(bytes), peer, 0, error);
+        if (!size)
+            return false;
+        AudioPacket packet;
+        return parse_net_packet({bytes.data(), size}, packet) == ParseResult::Eos &&
+               packet.header.sequence == packet_count && packet.header.recv_token == 21;
+    }, "Remaining destination receives EOS once the block ends");
+}
+
 void network_tx_tail()
 {
     asio::io_context io;
@@ -438,7 +588,7 @@ void network_tx_tail()
 
     udp::endpoint peer;
     std::array<std::uint8_t, net_max_tx_bytes> bytes{};
-    for (std::uint32_t sequence = 0; sequence < 3; ++sequence)
+    for (std::uint32_t sequence = 0; sequence <= 3; ++sequence)
     {
         std::size_t size = 0;
         wait_for([&] {
@@ -449,6 +599,13 @@ void network_tx_tail()
             return size != 0;
         }, "Wake from idle and flush the last partial packet");
         AudioPacket packet;
+        if (sequence == 3)
+        {
+            check(parse_net_packet({bytes.data(), size}, packet) == ParseResult::Eos &&
+                  packet.header.sequence == sequence && packet.header.recv_token == 21 && peer == sender,
+                  "The sender marks the end with the next PCM sequence number");
+            break;
+        }
         check(parse_net_packet({bytes.data(), size}, packet) == ParseResult::Pcm && packet.frames == 192 &&
               packet.header.sequence == sequence && packet.header.recv_token == 21, "96 kHz stereo packet geometry");
         check(peer == sender && packet.header.session_ip == sender.address().to_v4().to_uint(),
@@ -459,6 +616,9 @@ void network_tx_tail()
                   "Send tail samples followed by silence");
     }
     std::this_thread::sleep_for(15ms);
+    asio::error_code absent;
+    socket.receive_from(asio::buffer(bytes), peer, 0, absent);
+    check(absent == asio::error::would_block || absent == asio::error::try_again, "EOS is sent only once");
     const auto snapshot = center_snapshot(center);
     check(snapshot.find("\"packets_sent\":3") != std::string::npos, "Stop sending after one tail");
     check(snapshot.find("\"net_tx\":{\"send_token\":14,\"high_priority\":false,\"listen_port\":" +
@@ -471,6 +631,145 @@ void network_tx_tail()
     check(snapshot.find("\"packet_frames\"") == std::string::npos && queue.find("\"bound\"") == std::string::npos &&
           queue.find("\"online\"") == std::string::npos,
           "The sender queue omits the derived binding and online fields");
+}
+
+void network_rx_eos()
+{
+    asio::io_context io;
+    udp::socket socket(io, udp::endpoint(udp::v4(), 0));
+    AudioCenter center(BlockPeriod::INR_40MS);
+    const auto destination = configure_loopback(center);
+    const auto rx = create_inet(center, 7, BandWidth::Full, 1);
+    const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
+    center.connect(rx[1], sink);
+    center.start();
+
+    const auto send = [&](std::uint8_t token, std::uint32_t sequence, std::int16_t tail) {
+        constexpr std::size_t frames = 240;
+        std::array<std::uint8_t, net_header_size + frames * 2> bytes{};
+        encode_net_header(bytes.data(), {token, 7, 1, BandWidth::Full, sequence, 0, 0, true});
+        for (std::size_t frame = frames - 8; frame < frames; ++frame)
+            write_le(bytes.data() + net_header_size + frame * 2, static_cast<std::uint16_t>(tail));
+        const auto size = tail ? bytes.size() : net_header_size;
+        check(socket.send_to(asio::buffer(bytes.data(), size), destination) == size, "Send PCM or EOS");
+    };
+    send(6, 1, 0);
+    send(5, 0, 16000);
+    send(5, 1, 0);
+    send(5, 1, -16000);
+    send(5, 2, 0);
+    bool first = false, second = false;
+    wait_for([&] {
+        std::array<std::uint8_t, 3840> bytes{};
+        const auto frames = pull(center, sink, bytes.data(), bytes.size() / 2);
+        for (std::size_t frame = 0; frame < frames; ++frame)
+        {
+            const auto bits = read_le<std::uint16_t>(bytes.data() + frame * 2);
+            const auto sample = bits >= 0x8000 ? static_cast<int>(bits) - 0x10000 : bits;
+            first |= sample > 8000;
+            if (sample < -8000)
+            {
+                check(first, "New audio starts after the old tail plays");
+                second = true;
+            }
+        }
+        return second && center_snapshot(center).find("\"phase\":\"standby\"") != std::string::npos;
+    }, "Both short utterances play their final samples and drain");
+    const auto clean = center_snapshot(center);
+    check(clean.find("\"send_token\":6,") == std::string::npos &&
+          clean.find("\"concealed_packets\":0,") != std::string::npos &&
+          clean.find("\"rebuffer_count\":0,") != std::string::npos &&
+          clean.find("\"underrun_frames\":0") != std::string::npos,
+          "EOS does not create sources or report short tails as damage");
+
+    send(5, 0, 16000);
+    send(5, 1, 0);
+    bool restarted = false;
+    wait_for([&] {
+        restarted |= saw_signal(center, sink, 1);
+        return restarted && center_snapshot(center).find("\"phase\":\"standby\"") != std::string::npos;
+    }, "A short source plays sequence zero after restarting");
+
+    send(5, 1, 16000);
+    send(5, 3, 0);
+    wait_for([&] {
+        const auto state = center_snapshot(center);
+        return state.find("\"phase\":\"standby\"") != std::string::npos &&
+               state.find("\"concealed_packets\":1,") != std::string::npos &&
+               state.find("\"rebuffer_count\":0,") != std::string::npos &&
+               state.find("\"underrun_frames\":0") != std::string::npos;
+    }, "A missing tail triggers one concealment and no rebuffer");
+}
+
+void network_eos_priority()
+{
+    const PortSpec spec{BandWidth::Full, 1, SampleFormat::F32P};
+    Engine engine(BlockPeriod::INR_10MS);
+    ClockedGraph clock(engine);
+    const auto background = engine.emplace_node<FloatSource>(spec.bandwidth, 1, constant_samples(0.5f));
+    const auto receiver = engine.emplace_node<NetRx>(spec);
+    const auto mixer = engine.emplace_node<Mixer>(spec.bandwidth, 1, 2);
+    const auto sink = engine.emplace_node<PacketSink>(spec);
+    connect(engine, background, mixer);
+    connect(engine, receiver[1], mixer, 1);
+    connect(engine, mixer, sink);
+    auto &mix = *engine.node<Mixer>(mixer);
+    mix.set_high_priority(1, true);
+    engine.commit();
+    auto &slot = engine.node<NetRx>(receiver)->slot(0);
+    auto &captured = *engine.node<PacketSink>(sink);
+    clock.start();
+
+    slot.open(true);
+    clock.advance();
+    check(mix.suppressed(0), "An empty online network slot keeps the high priority route active");
+    slot.reset_underrun();
+    Buffer tail;
+    tail.resize(1, 240);
+    tail.block(240).clear();
+    check(slot.write(tail.block(240)) == 240, "Queue a partial high-priority block");
+    slot.begin_drain(true);
+    clock.advance();
+    check(mix.suppressed(0), "The partial tail block keeps the high priority route active");
+    clock.advance();
+    check(!mix.suppressed(0) && captured.sample(0) > 0.0f && captured.sample(479) == 0.5f &&
+          slot.underrun_frames() == 0,
+          "The next empty draining tick fades the background in without an underrun");
+}
+
+void network_rx_priority_change()
+{
+    asio::io_context io;
+    udp::socket socket(io, udp::endpoint(udp::v4(), 0));
+    AudioCenter center(BlockPeriod::INR_10MS);
+    const auto destination = configure_loopback(center);
+    const auto rx = create_inet(center, 7, BandWidth::Full, 1);
+    const PortSpec spec{BandWidth::Full, 1, SampleFormat::S16LE};
+    const auto normal = create_opull(center, spec);
+    const auto high = create_opull(center, spec);
+    center.connect(rx[0], normal);
+    center.connect(rx[1], high);
+    center.start();
+
+    std::array<std::uint8_t, net_header_size + 480> bytes{};
+    for (std::size_t i = net_header_size + 1; i < bytes.size(); i += 2)
+        bytes[i] = 32;
+    const auto send = [&](std::uint32_t seq, bool priority, std::size_t size) {
+        encode_net_header(bytes.data(), {5, 7, 1, BandWidth::Full, seq, 0, 0, priority});
+        check(socket.send_to(asio::buffer(bytes.data(), size), destination) == size, "Send PCM or EOS");
+    };
+    // Both packets enter the jitter queue before a 10 ms graph block can be primed.
+    send(0, false, bytes.size());
+    send(1, true, bytes.size());
+    send(2, true, net_header_size);
+
+    bool normal_played = false;
+    bool high_played = false;
+    wait_for([&] {
+        normal_played |= saw_signal(center, normal, 1);
+        high_played |= saw_signal(center, high, 1);
+        return normal_played && high_played;
+    }, "Play queued audio on both sides of a priority change");
 }
 
 void network_rx_deadline()
@@ -494,17 +793,16 @@ void network_rx_deadline()
     send(400, 1000);
     send(402, 1040);
     send(401, 1020);
+    wait_for([&] {
+        const auto snapshot = center_snapshot(center);
+        return snapshot.find("\"phase\":\"playing\"") != std::string::npos &&
+               snapshot.find("\"concealed_packets\":0,") != std::string::npos;
+    }, "Reorder a packet queued before the playout deadline");
     send(404, 1080);
     wait_for([&] {
         const auto snapshot = center_snapshot(center);
-        return snapshot.find("\"ooo_packets\":1") != std::string::npos &&
-               snapshot.find("\"lost_packets\":1") != std::string::npos;
-    }, "Reorder one packet and conceal one confirmed gap");
-    send(403, 1060);
-    send(0, 1100);
-    send(1, 1120);
-    wait_for([&] { return center_snapshot(center).find("\"late_packets\":3") != std::string::npos; },
-             "Reject packets older than the committed cursor, including a low-sequence pair");
+        return snapshot.find("\"concealed_packets\":1,") != std::string::npos;
+    }, "Conceal the confirmed gap at the next playout deadline");
 }
 
 void network_rx_window_recovery()
@@ -523,34 +821,22 @@ void network_rx_window_recovery()
         encode_net_header(bytes.data(), {5, 7, 1, rate, seq, 0, timestamp, false});
         check(socket.send_to(asio::buffer(bytes), destination) == bytes.size(), "Send recovery test PCM");
     };
-    const auto resumed = static_cast<std::uint32_t>(JitterBuffer::slots) + 3;
+    const auto resumed = static_cast<std::uint32_t>(JitterBuffer::slots);
     send(0, 1000);
     send(resumed, 1134);
     send(resumed, 1134, BandWidth::SemiSuperWide);
-    wait_for([&] {
-        const auto snapshot = center_snapshot(center);
-        return snapshot.find("\"rx_packets\":1") != std::string::npos &&
-               snapshot.find("\"dropped_packets\":2") != std::string::npos &&
-               snapshot.find("\"rate\":48000") != std::string::npos;
-    }, "Reject in-flight forward jumps even when they carry a different format");
-
     send(1, 1002);
     wait_for([&] {
         const auto snapshot = center_snapshot(center);
-        return snapshot.find("\"rx_packets\":2") != std::string::npos &&
+        return snapshot.find("\"phase\":\"playing\"") != std::string::npos &&
+               snapshot.find("\"rate\":48000") != std::string::npos &&
                snapshot.find("\"jitter_buffer_ms\":0,") != std::string::npos;
-    }, "Drain the jitter window before testing a forward jump");
+    }, "Reject the forward jump and play the contiguous original format");
     for (std::size_t i = net_header_size + 1; i < bytes.size(); i += 2)
         bytes[i] = 32;
     const auto resumed_at = NetClock::now();
-    send(resumed, 1004);
-    wait_for([&] {
-        const auto snapshot = center_snapshot(center);
-        return snapshot.find("\"rx_packets\":3") != std::string::npos &&
-               snapshot.find("\"dropped_packets\":2") != std::string::npos &&
-               snapshot.find("\"rate\":48000") != std::string::npos;
-    }, "Accept a forward jump as soon as the jitter window is empty");
-    auto sequence = resumed;
+    send(resumed + 3, 1004);
+    auto sequence = resumed + 3;
     auto last_sent = resumed_at;
     wait_for([&] {
         if (saw_signal(center, sink, 1))
@@ -564,6 +850,55 @@ void network_rx_window_recovery()
         }
         return false;
     }, "Resume PCM after losing an entire reorder window");
+}
+
+void network_rx_steady_jitter()
+{
+    for (const auto period : {BlockPeriod::INR_20MS, BlockPeriod::INR_40MS})
+    {
+        asio::io_context io;
+        udp::socket socket(io, udp::endpoint(udp::v4(), 0));
+        AudioCenter center(period);
+        const auto destination = configure_loopback(center);
+        const auto rx = create_inet(center, 7, BandWidth::Full, 1);
+        const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
+        center.connect(rx[1], sink);
+        center.start();
+
+        std::array<std::uint8_t, net_header_size + 480> bytes{};
+        for (std::size_t i = net_header_size + 1; i < bytes.size(); i += 2)
+            bytes[i] = 32;
+        const auto start = NetClock::now();
+        const auto send = [&](std::uint32_t seq, bool eos = false) {
+            encode_net_header(bytes.data(), {5, 7, 1, BandWidth::Full, seq, 0, 1000u + 5u * seq, true});
+            const auto size = eos ? net_header_size : bytes.size();
+            check(socket.send_to(asio::buffer(bytes.data(), size), destination) == size, "Send high-priority PCM or EOS");
+        };
+        constexpr std::uint32_t count = 400;
+        constexpr std::uint32_t preroll = 12;
+        for (std::uint32_t seq = 0; seq < count; ++seq)
+        {
+            // Let this socket test focus on EOS even when the host delays the sending thread.
+            if (seq >= preroll)
+            {
+                const auto jitter = seq % 2 ? 500us : 0us;
+                std::this_thread::sleep_until(start + 5ms * (seq - preroll + 1) + jitter);
+            }
+            send(seq);
+        }
+        send(count, true);
+        bool audible = false;
+        std::string snapshot;
+        wait_for([&] {
+            audible |= saw_signal(center, sink, 1);
+            snapshot = center_snapshot(center);
+            return audible && snapshot.find("\"phase\":\"standby\"") != std::string::npos;
+        }, "Play and drain two seconds of high-priority audio after EOS");
+        if (snapshot.find("\"concealed_packets\":0,") == std::string::npos ||
+            snapshot.find("\"underrun_frames\":0") == std::string::npos ||
+            snapshot.find("\"rebuffer_count\":0,") == std::string::npos)
+            throw std::runtime_error("Unexpected playback damage after EOS: " + snapshot);
+    }
 }
 
 void network_mute_window()
@@ -597,7 +932,7 @@ void network_mute_window()
     for (std::size_t i = net_header_size + 1; i < bytes.size(); i += 2)
         bytes[i] = 32;
     send(2);
-    wait_for([&] { return center_snapshot(center).find("\"rx_packets\":3") != std::string::npos; },
+    wait_for([&] { return center_snapshot(center).find("\"jitter_buffer_ms\":5,") != std::string::npos; },
              "Receive one packet while muted");
     check_status(set_muted(center, rx, source, true));
     check(center_snapshot(center).find("\"buffered_ms\":5,\"jitter_buffer_ms\":5,\"playout_buffer_ms\":0") != std::string::npos,
@@ -609,13 +944,12 @@ void network_mute_window()
 
     for (std::uint32_t seq = 3; seq < 14; ++seq)
         send(seq);
-    std::string snapshot;
-    wait_for([&] {
-        snapshot = center_snapshot(center);
-        return snapshot.find("\"rx_packets\":14") != std::string::npos;
-    }, "Receive the full burst while muted");
-    check(snapshot.find("\"dropped_packets\":0") != std::string::npos &&
-          snapshot.find("\"lost_packets\":0") != std::string::npos, "Window trimming is not packet loss");
+    bytes[0] = 0xB9;
+    check(socket.send_to(asio::buffer(bytes), destination) == bytes.size(), "Send an unsupported codec after the burst");
+    wait_for([&] { return center_snapshot(center).find("\"dropped_unsupported_codec\":1") != std::string::npos; },
+             "Process the burst while the source is muted");
+    check(center_snapshot(center).find("\"overflow_drops\":0") != std::string::npos,
+          "Muted trimming leaves the overflow counter clear");
     check(!saw_signal(center, sink, 2), "The muted high-priority source stays silent");
 
     check_status(set_muted(center, rx, source, false));
@@ -631,6 +965,41 @@ void network_mute_window()
     for (std::size_t frame = block_frames / 2; frame < block_frames; ++frame)
         check(block[frame * 4 + 1] > 8 && block[frame * 4 + 3] > 8,
               "The first audible block has PCM beyond the first 5 ms");
+}
+
+void network_standby_lru()
+{
+    asio::io_context io;
+    udp::socket socket(io, udp::endpoint(udp::v4(), 0));
+    AudioCenter center(BlockPeriod::INR_10MS);
+    const auto destination = configure_loopback(center);
+    const auto rx = create_inet(center, 7, BandWidth::Full, 1);
+    const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
+    center.connect(rx, sink);
+    center.start();
+
+    std::array<std::uint8_t, net_header_size + 192> bytes{};
+    const auto send = [&](std::uint8_t token, std::uint32_t sequence) {
+        encode_net_header(bytes.data(), {token, 7, 1, BandWidth::Full, sequence, 0, 0, false});
+        check(socket.send_to(asio::buffer(bytes), destination) == bytes.size(), "Send a short packet");
+    };
+    for (std::uint8_t token = 0; token < NetRx::slot_count; ++token)
+        send(token, 0);
+    send(0, 1);
+    wait_for([&] { return center_snapshot(center).find("\"jitter_buffer_ms\":4,") != std::string::npos; },
+             "Update slot zero after the other seven sources arrive");
+    wait_for([&] {
+        const auto state = center_snapshot(center);
+        return state.find("\"send_token\":7,") != std::string::npos &&
+               state.find("\"phase\":\"priming\"") == std::string::npos;
+    }, "All eight sources enter standby after receiving a more recent packet in slot zero");
+    send(static_cast<std::uint8_t>(NetRx::slot_count), 0);
+    wait_for([&] {
+        const auto state = center_snapshot(center);
+        return state.find("\"send_token\":8,") != std::string::npos &&
+               state.find("\"send_token\":0,") != std::string::npos &&
+               state.find("\"send_token\":1,") == std::string::npos;
+    }, "Recycle the least recently active standby source");
 }
 
 void network_legacy_receive()
@@ -681,8 +1050,6 @@ void network_legacy_receive()
 
     wait_for([&] { return center_snapshot(center).find("\"phase\":\"standby\"") != std::string::npos; },
              "Pause after the legacy sender stops");
-    check(center_snapshot(center).find("\"lost_packets\":0") != std::string::npos,
-          "Intentional silence does not consume sequence numbers");
     send(0, 2000);
     wait_for([&] {
         return center_snapshot(center).find("\"phase\":\"playing\"") != std::string::npos &&
@@ -699,9 +1066,15 @@ int main(int argc, char **argv)
                                   {"network_loopback", network_loopback},
                                   {"network_shared_rx_scratch", network_shared_rx_scratch},
                                   {"network_tx_periods", network_tx_periods},
+                                  {"network_tx_pacing", network_tx_pacing},
                                   {"network_tx_tail", network_tx_tail},
+                                  {"network_rx_eos", network_rx_eos},
+                                  {"network_eos_priority", network_eos_priority},
+                                  {"network_rx_priority_change", network_rx_priority_change},
                                   {"network_rx_deadline", network_rx_deadline},
+                                  {"network_rx_steady_jitter", network_rx_steady_jitter},
                                   {"network_rx_window_recovery", network_rx_window_recovery},
                                   {"network_mute_window", network_mute_window},
+                                  {"network_standby_lru", network_standby_lru},
                                   {"network_legacy_receive", network_legacy_receive}});
 }

@@ -20,8 +20,15 @@ constexpr double max_asrc_correction = max_clock_drift_ppm / ppm_per_unit;
 class AsrcController
 {
   public:
+    explicit AsrcController(double proportional_gain = 0.5, double integral_gain = 0.06) noexcept
+        : proportional_gain_(proportional_gain), integral_gain_(integral_gain)
+    {
+    }
+
     double scale() const noexcept { return 1.0 + correction.load(std::memory_order_relaxed); }
     double drift_ppm() const noexcept { return correction.load(std::memory_order_relaxed) * ppm_per_unit; }
+    /// @brief Drift estimate for diagnostics on the controller's worker.
+    double clock_ppm() const noexcept { return integral * ppm_per_unit; }
     void reset() noexcept;
     /// @brief Forget a queue transient and retain the accumulated drift estimate.
     void reset_filter() noexcept
@@ -33,6 +40,8 @@ class AsrcController
                 BandWidth logical_rate, std::size_t device_frames, BandWidth device_rate) noexcept;
 
   private:
+    const double proportional_gain_;
+    const double integral_gain_;
     double filtered_error = 0.0;
     double integral = 0.0;
     std::atomic<double> correction{0.0};
@@ -62,6 +71,7 @@ class SincResampler
 
     /// @brief Zero input frames sufficient to flush the FIR history at end of stream.
     std::size_t tail_frames() const noexcept;
+    static std::size_t max_tail_frames() noexcept;
 
     /// @brief Clear FIR history and reset stream phase while keeping prepared storage.
     void reset() noexcept;

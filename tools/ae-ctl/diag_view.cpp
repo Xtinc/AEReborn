@@ -88,7 +88,7 @@ static std::string lower(std::string value)
 static Style state_style(const std::string &state)
 {
     const auto name = lower(state);
-    if (name == "run" || name == "running" || name == "online" || name == "playing")
+    if (name == "run" || name == "running" || name == "online" || name == "playing" || name == "draining")
         return Style::Ok;
     if (name == "ready")
         return Style::Accent;
@@ -388,15 +388,9 @@ static void append_endpoint_errors(StyledText &result, const Json &device, const
         append(result, error_tag(driver), " ");
 }
 
-static double loss_pct(std::uint64_t received, std::uint64_t lost)
-{
-    const auto total = static_cast<double>(received) + lost;
-    return total ? 100.0 * lost / total : 0.0;
-}
-
 static bool active_phase(const Json &phase)
 {
-    return phase == "priming" || phase == "playing";
+    return phase == "priming" || phase == "playing" || phase == "draining";
 }
 
 struct NetworkEndpoint
@@ -897,18 +891,14 @@ static StyledText source_identity(const Json &source, const char *address_spacin
 
 static StyledText source_metrics(const Json &source, bool detailed)
 {
-    const auto received = number(source, "rx_packets");
-    const auto lost = number(source, "lost_packets");
     auto line = StyledText("buf=" + decimal(source, "buffered_ms", 1) + '/' + decimal(source, "target_ms", 1) + "ms");
     if (detailed)
         line += " (jb=" + decimal(source, "jitter_buffer_ms", 1) +
                 " po=" + decimal(source, "playout_buffer_ms", 1) + ')';
-    line += "  drift=" + fmt_drift(field(source, "drift_ppm"), "-ppm") + "  ";
-    line += StyledText("loss=" + fixed(loss_pct(received, lost), 2) + '%', lost ? Style::Error : Style::Plain);
+    line += "  clk=" + fmt_drift(field(source, "clock_ppm"), "-ppm");
+    if (detailed)
+        line += "  drift=" + fmt_drift(field(source, "drift_ppm"), "-ppm");
     line += "  jit=" + decimal(source, "jitter_avg_ms", 1) + '/' + decimal(source, "jitter_max_ms", 1) + "ms";
-    if (!detailed)
-        line += "  pkts=" + std::to_string(received) + '/' + std::to_string(lost) +
-                '/' + std::to_string(number(source, "dropped_packets"));
     return line;
 }
 
@@ -972,7 +962,7 @@ void DiagView::render_net(UiWriter &ui) const
 
     if (!active_sources.empty())
     {
-        ui.section("Active Sources", section_count(active_sources.size()) + "  [pkts: rx/lost/drop]");
+        ui.section("Active Sources", section_count(active_sources.size()));
         for (const auto &entry : active_sources)
         {
             if (&entry != &active_sources.front())
@@ -1018,32 +1008,32 @@ static std::vector<StyledText> network_status(const NetworkView &net, std::vecto
         if (drops.any())
             alerts.push_back(label + "drop(codec/inv/src)=" + drops.counts());
         const auto &sources = array_field(rx, "sources");
-        double worst_loss = 0, worst_jitter = 0;
+        double worst_jitter = 0;
         for (const auto &source : sources)
         {
-            const auto lost = number(source, "lost_packets");
-            const auto loss = loss_pct(number(source, "rx_packets"), lost);
-            worst_loss = std::max(worst_loss, loss);
             const auto &jitter = field(source, "jitter_max_ms");
             if (jitter.is_number())
                 worst_jitter = std::max(worst_jitter, jitter.get<double>());
-            const auto dropped = number(source, "dropped_packets");
-            const auto &drift = field(source, "drift_ppm");
-            const bool drifting = large_drift(drift);
-            if (!lost && !dropped && !drifting)
+            const auto overflow = number(source, "overflow_drops");
+            const auto underruns = number(source, "underrun_frames");
+            const auto rebuffers = number(source, "rebuffer_count");
+            const auto &clock = field(source, "clock_ppm");
+            const bool drifting = large_drift(clock);
+            if (!overflow && !underruns && !rebuffers && !drifting)
                 continue;
             auto alert = label + token_text(source, "send_token") + "  " + fmt_source_addr(source, "  ");
-            if (lost || dropped)
-                alert += "  loss=" + fixed(loss, 2) + "% (lost=" + std::to_string(lost) +
-                         ", drop=" + std::to_string(dropped) + ')';
             if (drifting)
-                alert += "  drift=" + fmt_drift(drift);
+                alert += "  clk=" + fmt_drift(clock);
+            if (overflow)
+                alert += "  ovf=" + std::to_string(overflow);
+            if (underruns)
+                alert += "  underrun=" + std::to_string(underruns) + 'f';
+            if (rebuffers)
+                alert += "  rebuf=" + std::to_string(rebuffers);
             alerts.push_back(std::move(alert));
         }
         auto line = StyledText("  RX  #" + id + "  " + token_text(rx, "recv_token") +
             "  src=" + std::to_string(sources.size()));
-        if (worst_loss > 0)
-            line += StyledText("  loss=" + fixed(worst_loss, 2) + '%', Style::Error);
         if (!sources.empty())
             line += "  jit_max=" + fixed(worst_jitter, 1) + "ms";
         lines.push_back(std::move(line));
@@ -1228,11 +1218,9 @@ static StyledText node_summary(const Json &value, const Json &driver, std::size_
     if (rx.is_object())
     {
         const auto &sources = array_field(rx, "sources");
-        std::size_t playing = 0, priming = 0, muted = 0;
-        double worst_loss = 0;
+        std::size_t playing = 0, priming = 0, draining = 0, muted = 0;
         for (const auto &source : sources)
         {
-            worst_loss = std::max(worst_loss, loss_pct(number(source, "rx_packets"), number(source, "lost_packets")));
             const auto &phase = field(source, "phase");
             if (!active_phase(phase))
                 continue;
@@ -1240,6 +1228,8 @@ static StyledText node_summary(const Json &value, const Json &driver, std::size_
                 ++muted;
             else if (phase == "playing")
                 ++playing;
+            else if (phase == "draining")
+                ++draining;
             else
                 ++priming;
         }
@@ -1247,14 +1237,14 @@ static StyledText node_summary(const Json &value, const Json &driver, std::size_
         StyledText phases;
         if (playing)
             append(phases, StyledText(std::to_string(playing) + " playing", Style::Ok), ", ");
+        if (draining)
+            append(phases, StyledText(std::to_string(draining) + " draining", Style::Ok), ", ");
         if (priming)
             append(phases, StyledText(std::to_string(priming) + " priming", Style::Warn), ", ");
         if (muted)
             append(phases, StyledText(std::to_string(muted) + " muted", Style::Warn), ", ");
         if (!phases.empty())
             result += " (" + phases + ")";
-        if (worst_loss > 0)
-            result += StyledText(" loss=" + fixed(worst_loss, 2) + '%', Style::Error);
         return result;
     }
 
@@ -1478,12 +1468,10 @@ static void render_rx_node(UiWriter &ui, const Json &rx)
         const std::string prefix(indent, ' ');
         ui.wrapped("  [" + label + "] " + source_identity(source), indent);
         ui.wrapped(prefix + source_metrics(source, true), indent);
-        ui.wrapped(prefix + "pkts: rx=" + std::to_string(number(source, "rx_packets")) +
-            "  lost=" + std::to_string(number(source, "lost_packets")) +
-            "  ooo=" + std::to_string(number(source, "ooo_packets")) +
-            "  late=" + std::to_string(number(source, "late_packets")) +
-            "  dup=" + std::to_string(number(source, "duplicate_packets")) +
-            "  drop=" + std::to_string(number(source, "dropped_packets")), indent);
+        ui.wrapped(prefix + "playout: conceal=" + std::to_string(number(source, "concealed_packets")) +
+            "  rebuf=" + std::to_string(number(source, "rebuffer_count")) +
+            "  underrun=" + std::to_string(number(source, "underrun_frames")) + "f  ovf=" +
+            std::to_string(number(source, "overflow_drops")), indent);
     }
 }
 

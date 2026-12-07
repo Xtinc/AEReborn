@@ -591,13 +591,12 @@ def network_views():
                                         dict(ip="192.168.1.12", port=9001, recv_token=1)]))
     source = dict(session_ip="192.168.100.124", gateway_ip="10.0.0.1", send_token=3, phase="priming",
                   high=True, muted=True, rate=16000, channels=1, target_ms=22.0, buffered_ms=15.0,
-                  jitter_buffer_ms=15.0, playout_buffer_ms=0.0, drift_ppm=-1500.0,
-                  jitter_avg_ms=4.1, jitter_max_ms=11.2, rx_packets=316, lost_packets=4,
-                  ooo_packets=2, late_packets=1, duplicate_packets=1, dropped_packets=2)
+                  jitter_buffer_ms=15.0, playout_buffer_ms=0.0, clock_ppm=-1500.0, drift_ppm=-1800.0,
+                  jitter_avg_ms=4.1, jitter_max_ms=11.2, overflow_drops=2,
+                  concealed_packets=3, rebuffer_count=1, underrun_frames=48)
     standby = dict(session_ip="0.0.0.0", gateway_ip="0.0.0.0", send_token=4, phase="standby", rate=48000, channels=2,
-                   buffered_ms=0, target_ms=8.5, drift_ppm=0, jitter_avg_ms=0, jitter_max_ms=0,
-                   rx_packets=3, lost_packets=0)
-    direct = dict(standby, session_ip="192.168.100.123", gateway_ip="192.168.100.123", send_token=1, phase="playing")
+                   buffered_ms=0, target_ms=8.5, drift_ppm=0, jitter_avg_ms=0, jitter_max_ms=0)
+    direct = dict(standby, session_ip="192.168.100.123", gateway_ip="192.168.100.123", send_token=1, phase="draining")
     rx = dict(id=11, type="NetRx", in_plan=True, paused=False, inputs=[], outputs=[spec, spec],
               net_rx=dict(recv_token=0, listen_port=9000, receive_errors=5, dropped_invalid_packets=2,
                           mute_rules=[dict(session_ip="", gateway_ip="10.0.0.1", send_token=3)],
@@ -614,17 +613,17 @@ def network_views():
     view, status, nodes, senders, receivers, tx_node, rx_node, help_text = render(
         doc, "net", "status", "nodes net", "nodes nettx", "nodes netrx", "node 9", "node 11", "help")
     assert b"rx_err=6 [!]" in view and view.count(b"rx_err=") == 1
-    assert b"Active Sources (2)  [pkts: rx/lost/drop]" in view and b"standby" not in view
+    assert b"Active Sources (2)" in view and b"standby" not in view
     assert b"session=192.168.100.124 gw=10.0.0.1" in view and b"from=192.168.100.123" in view
-    assert b"[HIGH, MUTE]" in view and b"loss=1.25%" in view and b"pkts=316/4/2" in view
+    assert b"[HIGH, MUTE]" in view and b"jit=4.1/11.2ms" in view and b"clk=-1500.0ppm" in view
     assert view.count(b"SPEC") == 2 and b"FLAGS" in view and b"F32P" not in view
     assert re.search(rb"12 +RUN +1 +48k/2ch +0 +0 +-", view), view
     assert status.count(b"socket_rx_errors=") == 1 and b"socket_rx_errors=6" in status
     assert b"send_errors=3  overflow=480f" in status and b"drop(codec/inv/src)=0/2/0" in status
-    assert b"tok=3  session=192.168.100.124  gw=10.0.0.1" in status and b"drift=-1500.0ppm" in status
-    assert b"Network  udp=:9000  session=192.168.1.20" in status and b"loss=1.25%  jit_max=11.2ms" in status
+    assert b"tok=3  session=192.168.100.124  gw=10.0.0.1" in status and b"clk=-1500.0ppm" in status
+    assert b"Network  udp=:9000  session=192.168.1.20" in status and b"jit_max=11.2ms" in status
     assert b"NetTx" in nodes and b"NetRx" in nodes and b"q: 20%  tok=255 5ms" in nodes and b"tok=0  src=3" in nodes
-    assert b"(1 playing, 1 muted)" in nodes
+    assert b"(1 draining, 1 muted)" in nodes and b"draining" in view and b"draining" in rx_node
     assert b"NetTx" in senders and b"NetRx" not in senders and b"NetRx" in receivers and b"NetTx" not in receivers
     assert b"[RUN]  48k/2ch F32P  tok=255  5ms  [HIGH]" in tx_node and b"Destinations (2)" in tx_node
     assert b"[##--------]  20% (192/960)" in tx_node
@@ -632,7 +631,8 @@ def network_views():
     assert b"Mute Rules (1)" in rx_node and re.search(rb"\*\s+10\.0\.0\.1\s+3", rx_node), rx_node
     assert b"Sources (3)" in rx_node and b"from=0.0.0.0" in rx_node
     assert b"buf=15.0/22.0ms (jb=15.0 po=0.0)" in rx_node
-    assert b"pkts: rx=316  lost=4  ooo=2  late=1  dup=1  drop=2" in rx_node
+    assert b"drift=-1800.0ppm" in rx_node and b"conceal=3  rebuf=1  underrun=48f  ovf=2" in rx_node
+    assert all(part in status for part in (b"ovf=2", b"underrun=48f", b"rebuf=1"))
     assert b"session=192.168.100.124  gw=10.0.0.1" in rx_node
     _, tx_sections = tx_node.split(b"\n\n", 1)
     check_sections(tx_sections, b"Routing", b"Tx", b"Destinations")
@@ -644,8 +644,8 @@ def network_views():
     assert re.search(rb"^net +Show network audio", help_text, re.M), help_text
     assert max(len(line) for report in (view, status, nodes, tx_node, rx_node) for line in report.splitlines()) <= 105
 
-    drift_only = dict(source, lost_packets=0, dropped_packets=0, session_ip="10.0.0.1")
-    below_threshold = dict(drift_only, send_token=8, drift_ppm=1499.9)
+    drift_only = dict(source, overflow_drops=0, rebuffer_count=0, underrun_frames=0, session_ip="10.0.0.1")
+    below_threshold = dict(drift_only, send_token=8, clock_ppm=1499.9)
     rx = dict(rx, net_rx=dict(rx["net_rx"], sources=[drift_only, below_threshold]))
     status, = render(dict(snapshot(), nodes=[rx]), "status")
     assert b"tok=3  from=10.0.0.1" in status and b"tok=8" not in status
@@ -658,7 +658,7 @@ def network_views():
     view, status, tx_node, rx_node = render(healthy, "net", "status", "n 9", "n 11")
     assert all(marker not in view for marker in (b"rx_err=", b"Active Sources", b"Standby Sources"))
     assert re.search(rb"\[----------\]   0% +- +18420 +- +-", view), view
-    assert all(marker not in status for marker in (b"Alerts", b"err=", b"loss="))
+    assert all(marker not in status for marker in (b"Alerts", b"err="))
     assert b"[HIGH]" not in tx_node
     assert b"Drops" not in rx_node and b"Mute Rules" not in rx_node
 

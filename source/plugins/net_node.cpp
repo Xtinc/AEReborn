@@ -1,5 +1,6 @@
 #include "net_node.h"
 #include "core/sinc_resampler.h"
+#include "net/jitter_buffer.h"
 
 using namespace aereborn;
 
@@ -39,15 +40,18 @@ void NetRx::prepare(BlockPeriod period)
     if (!is_block_period(period))
         throw Error(RetCode::EPARAM);
     const auto block = max_block_frames(spec().bandwidth, period);
-    const auto largest_packet = SincResampler::max_output_frames(BandWidth::Narrow, spec().bandwidth,
-        max_block_frames(BandWidth::Narrow, BlockPeriod::INR_40MS), max_asrc_correction);
-    refill_frames_ = block + max_block_frames(spec().bandwidth, BlockPeriod::INR_02MS);
+    const auto max_input = net_max_frames(BandWidth::Narrow) + SincResampler::max_tail_frames();
+    const auto largest_packet_with_tail =
+        SincResampler::max_output_frames(BandWidth::Narrow, spec().bandwidth, max_input, max_asrc_correction);
+    refill_frames_ = block + frames_ceil_from_ms(spec().bandwidth, net_floor_margin_ms);
     scratch_.resize(spec().channels, block);
     for (auto &slot : slots_)
-        slot.prepare(spec().channels, refill_frames_ + largest_packet);
+        slot.prepare(spec().channels, refill_frames_ + largest_packet_with_tail);
 }
 
 void NetRx::process(const ProcessContext &context) noexcept
 {
-    mix_playback_slots(context, scratch_, slots_);
+    const auto tick = NetClock::now();
+    mix_playback_slots(context, scratch_, slots_, true);
+    last_tick_.store(tick.time_since_epoch().count(), std::memory_order_release);
 }

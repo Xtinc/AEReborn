@@ -2,6 +2,7 @@
 #define AEREBORN_PLUGINS_NET_NODE_H
 
 #include "core/graph_node.h"
+#include "net/net_protocol.h"
 #include "playback_slot.h"
 
 namespace aereborn
@@ -45,11 +46,16 @@ class NetRx final : public NodeT<0, 2>
     PlaybackSlot &slot(std::size_t index) noexcept { return slots_[index]; }
     std::size_t refill_frames() const noexcept { return refill_frames_; }
     std::size_t packet_capacity() const noexcept { return slots_.front().capacity() - refill_frames_; }
+    NetTimePoint last_tick() const noexcept
+    {
+        return NetTimePoint(NetClock::duration(last_tick_.load(std::memory_order_acquire)));
+    }
 
   private:
     std::array<PlaybackSlot, slot_count> slots_;
     Buffer scratch_;
     std::size_t refill_frames_ = 0;
+    std::atomic<NetClock::rep> last_tick_{0};
 };
 
 } // namespace aereborn

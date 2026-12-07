@@ -4,42 +4,78 @@
 
 using namespace aereborn;
 
-void JitterStats::observe(NetTimePoint arrival, std::uint64_t send_ms) noexcept
+void JitterStats::observe(NetTimePoint arrival, std::uint32_t sequence, double packet_ms, std::uint64_t send_ms,
+                          double engine_ms) noexcept
 {
-    const auto arrival_ms =
-        have_arrival_ ? std::chrono::duration<double, std::milli>(arrival - previous_arrival_).count() : 0.0;
-    peak_ms_ *= std::exp(-arrival_ms / 8000.0);
+    peak_ms_ = peak_ms(arrival);
     if (have_previous_)
     {
+        const auto arrival_ms = FractionalMilliseconds(arrival - previous_arrival_).count();
+        const auto diff = static_cast<std::int32_t>(sequence - previous_sequence_);
+        const auto expected = diff * packet_ms;
         const auto send_delta = send_ms >= previous_send_ms_
                                     ? static_cast<double>(send_ms - previous_send_ms_)
                                     : -static_cast<double>(previous_send_ms_ - send_ms);
-        const auto deviation = std::abs(arrival_ms - send_delta);
-        jitter_ms_ += (deviation - jitter_ms_) / 16.0;
-        peak_ms_ = std::max(deviation, peak_ms_);
+        const bool paused = send_ms && previous_send_ms_ &&
+                            std::abs(send_delta - expected) > std::max(100.0, 2.0 * packet_ms);
+        if (diff && diff >= -64 && diff <= 64 && std::abs(packet_ms - previous_packet_ms_) <= 0.2 && !paused)
+        {
+            const auto deviation = std::abs(arrival_ms - expected);
+            const auto elapsed = std::min(1000.0, std::abs(expected));
+            jitter_ms_ += -std::expm1(-elapsed / 1000.0) * (deviation - jitter_ms_);
+            peak_ms_ = std::max(deviation, peak_ms_);
+        }
     }
     previous_arrival_ = arrival;
     previous_send_ms_ = send_ms;
-    have_arrival_ = true;
+    previous_sequence_ = sequence;
+    previous_packet_ms_ = packet_ms;
     have_previous_ = true;
+    advance_target(arrival, packet_ms, engine_ms);
 }
 
-double JitterStats::floor_ms(double packet_ms, double engine_ms) const noexcept
+double JitterStats::peak_ms(NetTimePoint now) const noexcept
 {
-    constexpr double margin_ms = AEREBORN_OS_WINDOWS ? 2.0 : 1.5;
-    return (packet_ms + engine_ms) * 0.5 + margin_ms;
+    if (now <= previous_arrival_ || peak_ms_ == 0.0)
+        return peak_ms_;
+    const auto elapsed = FractionalMilliseconds(now - previous_arrival_).count();
+    return peak_ms_ * std::exp(-elapsed / 8000.0);
 }
 
-double JitterStats::target_ms(double packet_ms, double engine_ms) const noexcept
+double JitterStats::floor_ms(double packet_ms, double engine_ms) noexcept
 {
-    const auto floor = floor_ms(packet_ms, engine_ms);
-    return std::min(net_max_buffer_ms, floor + std::max(4.0 * jitter_ms_, peak_ms_));
+    return (packet_ms + engine_ms) * 0.5 + net_floor_margin_ms;
 }
 
-JitterBuffer::JitterBuffer(BandWidth rate, std::size_t channels)
+void JitterStats::advance_target(NetTimePoint now, double packet_ms, double engine_ms) noexcept
+{
+    constexpr double max_fall_ms_per_second = 1.0;
+    const auto maximum = net_max_buffer_ms(packet_ms, engine_ms);
+    const auto jitter_margin = std::max(4.0 * jitter_ms_, peak_ms(now));
+    const auto raw = std::min(maximum, floor_ms(packet_ms, engine_ms) + jitter_margin);
+    const auto elapsed = std::chrono::duration<double>(now - target_at_).count();
+    const auto fall = max_fall_ms_per_second * std::max(0.0, elapsed);
+    smoothed_target_ms_ = std::max(raw, std::min(maximum, smoothed_target_ms_) - fall);
+    target_at_ = now;
+}
+
+JitterBuffer::JitterBuffer(BandWidth rate, std::size_t channels, std::size_t packet_frames)
     : frame_bytes_(channels * sample_bytes(SampleFormat::S16LE)),
-      stride_(max_block_frames(rate, BlockPeriod::INR_40MS) * frame_bytes_), pcm_(slots * stride_)
+      stride_(max_block_frames(rate, net_frames_period(rate, packet_frames)) * frame_bytes_), pcm_(slots * stride_)
 {
+}
+
+void JitterBuffer::ensure_capacity(BandWidth rate, std::size_t packet_frames)
+{
+    if (packet_frames <= slot_capacity_frames())
+        return;
+    const auto stride = max_block_frames(rate, net_frames_period(rate, packet_frames)) * frame_bytes_;
+    std::vector<std::uint8_t> pcm(slots * stride);
+    for (std::size_t i = 0; i < slots; ++i)
+        if (packets_[i].frames)
+            std::memcpy(pcm.data() + i * stride, pcm_.data() + i * stride_, packets_[i].frames * frame_bytes_);
+    pcm_.swap(pcm);
+    stride_ = stride;
 }
 
 void JitterBuffer::reset(std::uint32_t next) noexcept
@@ -99,11 +135,20 @@ std::size_t JitterBuffer::contiguous_frames() const noexcept
     return frames;
 }
 
-std::uint32_t JitterBuffer::skip_gap() noexcept
+bool JitterBuffer::complete_until(std::uint32_t end) const noexcept
 {
-    const auto start = next_;
-    if (frames_)
-        while (!packets_[next_ % slots].frames)
-            ++next_;
-    return next_ - start;
+    if (end - next_ > slots)
+        return false;
+    for (auto sequence = next_; sequence != end; ++sequence)
+        if (!packets_[sequence % slots].frames)
+            return false;
+    return true;
+}
+
+void JitterBuffer::skip_gap() noexcept
+{
+    if (!frames_)
+        return;
+    while (!packets_[next_ % slots].frames)
+        ++next_;
 }
