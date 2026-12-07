@@ -1,2 +1,6 @@
 add_executable(local_broadcast local_broadcast.cpp)
 target_link_libraries(local_broadcast PRIVATE aereborn::aereborn)
+add_executable(intercom_sender intercom_sender.cpp)
+target_link_libraries(intercom_sender PRIVATE aereborn::aereborn)
+add_executable(intercom_receiver intercom_receiver.cpp)
+target_link_libraries(intercom_receiver PRIVATE aereborn::aereborn)
