@@ -6,11 +6,12 @@
 #include <asio/io_context.hpp>
 #include <asio/ip/udp.hpp>
 #include <asio/steady_timer.hpp>
-#include <algorithm>
 #include <array>
 #include <bitset>
 #include <chrono>
+#include <cstddef>
 #include <limits>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -21,12 +22,7 @@ namespace aereborn
 class GraphService;
 struct NetDestination;
 struct NetSourceId;
-
-constexpr std::chrono::milliseconds net_poll_interval(BlockPeriod period) noexcept
-{
-    const auto half_ms = static_cast<unsigned>(period) / 2;
-    return std::chrono::milliseconds(std::max(1u, std::min(10u, half_ms)));
-}
+struct RxScratch;
 
 class NetService
 {
@@ -49,6 +45,12 @@ class NetService
     class TxBinding;
     class RxBinding;
     template <class Endpoint> class EndpointBinding;
+    template <class T> class HandlerAllocator;
+
+    struct HandlerStorage
+    {
+        alignas(std::max_align_t) unsigned char bytes[1024];
+    };
 
     static constexpr std::size_t token_count = std::numeric_limits<std::uint8_t>::max() + 1;
     static constexpr std::size_t tx_max_frames =
@@ -61,16 +63,15 @@ class NetService
 
     template <class Fn> void sync(Fn &&fn);
     void start_receive();
-    bool route_datagram(std::size_t size);
-    void arm_timer(NetTimePoint next);
-    void rearm_timer();
-    void cancel_timer() noexcept;
-    void cancel_if_idle() noexcept;
+    void route_datagram(std::size_t size);
+    void sync_timer();
 
     std::uint16_t listen_port_;
     const std::uint32_t session_ip_;
     const BlockPeriod period_;
     const std::chrono::milliseconds poll_interval_;
+    // Asio can release a pending wait while destroying the context.
+    HandlerStorage timer_storage_;
     asio::io_context io_{1};
     asio::executor_work_guard<asio::io_context::executor_type> work_{io_.get_executor()};
     asio::ip::udp::socket socket_{io_};
@@ -79,13 +80,15 @@ class NetService
     std::vector<NetBinding *> bindings_;
     std::bitset<token_count> send_tokens_;
     std::array<RxBinding *, token_count> receivers_by_token_{};
+    const std::unique_ptr<RxScratch> rx_scratch_;
     std::array<float, net_max_channels * tx_max_frames> tx_samples_;
     std::array<std::uint8_t, net_max_tx_bytes> tx_buffer_;
     std::array<std::uint8_t, net_max_rx_bytes + 1> rx_buffer_;
     asio::ip::udp::endpoint peer_;
     NetTimePoint timer_at_ = NetTimePoint::max();
+    NetTimePoint poll_at_ = NetTimePoint::max();
     std::uint64_t receive_errors_ = 0;
-    std::uint64_t timer_generation_ = 0;
+    bool timer_pending_ = false;
     bool receive_pending_ = false;
 };
 

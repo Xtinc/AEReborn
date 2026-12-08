@@ -149,6 +149,13 @@ template <class T> class FloatBlock
         return {data_ ? data_ + offset : nullptr, channels_, frames, channel_stride_};
     }
 
+    /// @brief Borrow the leading channels with the original channel stride.
+    FloatBlock first_channels(std::size_t channels) const noexcept
+    {
+        assert(channels <= channels_);
+        return {data_, channels, frames_, channel_stride_};
+    }
+
     /// @brief Zero the processing span of each channel in a writable block.
     template <class U = T, typename std::enable_if<!std::is_const<U>::value, int>::type = 0> void clear() const noexcept
     {

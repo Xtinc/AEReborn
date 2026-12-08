@@ -20,8 +20,8 @@ int network_host(std::uint16_t send_port, std::uint16_t receive_port)
     configure_network(receiver, receive_port, "127.0.0.1");
     const PortSpec pcm{BandWidth::Full, 2, SampleFormat::S16LE};
     const auto input = create_ipush(sender, pcm);
-    const auto tx = create_onet(sender, 9);
-    const auto rx = create_inet(receiver, 7);
+    const auto tx = create_onet(sender, 9, BandWidth::Full, 2);
+    const auto rx = create_inet(receiver, 7, BandWidth::Full, 2);
     const auto output = create_opull(receiver, pcm);
     sender.connect(input, tx);
     receiver.connect(rx, output);

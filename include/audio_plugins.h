@@ -41,7 +41,7 @@ std::uint16_t configure_network(AudioCenter &center, std::uint16_t listen_port, 
 /// @throws Error RetCode::ESTATE if the network service has yet to be configured.
 /// @throws Error RetCode::BUSY if the send token is in use in this center.
 NodeId create_onet(AudioCenter &center, std::uint8_t send_token,
-                   BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2);
+                   BandWidth bandwidth, std::size_t channels);
 
 /// @brief Add a UDP destination identified by its IPv4 address, port, and receive token.
 /// @return OK on success, or the validation or operation error.
@@ -50,14 +50,14 @@ RetCode add_net_destination(AudioCenter &center, NodeId sender, const NetDestina
 /// @brief Remove the given destination. Pass an empty IP, zero port and zero receive token to remove all.
 /// @return OK on success, or EPARAM if the IP is empty and the port or receive token is nonzero.
 ///         Other validation or operation errors are also returned.
-RetCode remove_net_destination(AudioCenter &center, NodeId sender, const NetDestination &dest = {});
+RetCode remove_net_destination(AudioCenter &center, NodeId sender, const NetDestination &dest);
 
 /// @brief Create a PCM receiver with mono or stereo F32P outputs for normal (0) and high (1) priority.
 /// @note For ducking, connect output 1 to a mixer input marked high priority.
 /// @throws Error RetCode::ESTATE if the network service has yet to be configured.
 /// @throws Error RetCode::BUSY if the receive token is in use in this center.
 NodeId create_inet(AudioCenter &center, std::uint8_t recv_token,
-                   BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2);
+                   BandWidth bandwidth, std::size_t channels);
 
 /// @brief Add or remove a remote source mute rule. Any matching rule keeps a source muted.
 /// @return OK on success, or EPARAM if either nonempty address is not a valid IPv4 address.

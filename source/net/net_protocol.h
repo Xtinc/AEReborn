@@ -2,6 +2,7 @@
 #define AEREBORN_NET_NET_PROTOCOL_H
 
 #include "core/audio_primitives.h"
+#include <algorithm>
 #include <chrono>
 #include <tuple>
 
@@ -10,6 +11,12 @@ namespace aereborn
 
 using NetClock = std::chrono::steady_clock;
 using NetTimePoint = NetClock::time_point;
+
+constexpr std::chrono::milliseconds net_poll_interval(BlockPeriod period) noexcept
+{
+    const auto half_ms = static_cast<unsigned>(period) / 2;
+    return std::chrono::milliseconds(std::max(1u, std::min(10u, half_ms)));
+}
 
 constexpr std::size_t net_header_size = 24;
 constexpr std::size_t net_recv_token_offset = 2;

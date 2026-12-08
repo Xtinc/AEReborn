@@ -82,9 +82,11 @@ aereborn_test_group(io diagnostics_tests.cpp aereborn::aereborn
     diagnostic_reports mixer_priority_diagnostics endpoint_diagnostics)
 aereborn_test_group(io network_tests.cpp "aereborn::aereborn;asio"
     network_protocol network_jitter network_clock_drift network_loopback network_shared_rx_scratch
-    network_tx_periods network_tx_pacing network_tx_tail network_rx_eos network_eos_priority network_rx_priority_change
-    network_rx_deadline network_rx_steady_jitter network_rx_window_recovery network_mute_window network_standby_lru
-    network_legacy_receive)
+    network_tx_periods network_tx_pacing network_tx_tail network_rx_eos network_eos_priority
+    network_rx_periodic_refill network_rx_po_watermark network_rx_priority_change
+    network_rx_deadline network_rx_gap_early_plc network_rx_low_latency_steady
+    network_rx_steady_jitter network_rx_window_recovery network_rx_overflow network_mute_window
+    network_standby_lru network_legacy_receive)
 aereborn_test_group(io diag_service_tests.cpp "aereborn::aereborn;asio"
     diag_protocol diag_snapshots diag_request_errors diag_meters diag_invalid_frames diag_frame_timeouts
     diag_session_limit diag_dump_failures diag_write_timeout diag_inflight_shutdown diag_shutdown_stress)

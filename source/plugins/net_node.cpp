@@ -40,10 +40,14 @@ void NetRx::prepare(BlockPeriod period)
     if (!is_block_period(period))
         throw Error(RetCode::EPARAM);
     const auto block = max_block_frames(spec().bandwidth, period);
+    const auto engine_duration = std::chrono::milliseconds(static_cast<unsigned>(period));
     const auto max_input = net_max_frames(BandWidth::Narrow) + SincResampler::max_tail_frames();
     const auto largest_packet_with_tail =
         SincResampler::max_output_frames(BandWidth::Narrow, spec().bandwidth, max_input, max_asrc_correction);
-    refill_frames_ = block + frames_ceil_from_ms(spec().bandwidth, net_floor_margin_ms);
+    const auto margin = frames_ceil_from_ms(spec().bandwidth, net_floor_margin_ms);
+    // Allow a read at either end of the longest budgeted interval between refills.
+    const auto reads = (net_poll_interval(period) + net_refill_slack) / engine_duration + 1;
+    refill_frames_ = static_cast<std::size_t>(reads) * block + margin;
     scratch_.resize(spec().channels, block);
     for (auto &slot : slots_)
         slot.prepare(spec().channels, refill_frames_ + largest_packet_with_tail);

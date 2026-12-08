@@ -11,6 +11,10 @@ namespace aereborn
 
 /// Headroom added to half a packet plus half a graph block for the minimum playout target.
 constexpr double net_floor_margin_ms = 2.0;
+/// Budget for scheduling and processing variation beyond the nominal refill interval.
+constexpr std::chrono::milliseconds net_refill_slack{6};
+/// Maximum lead time before the next audio tick when scheduling concealment for a missing or empty queue.
+constexpr double net_plc_lead_ms = 3.0;
 /// Length of the fade to silence that conceals a missing packet.
 constexpr double net_fade_ms = 3.0;
 /// A source in standby for this long releases its session.
@@ -68,7 +72,8 @@ class JitterBuffer
     Admission classify(std::uint32_t sequence) const noexcept;
     // The packet matches the prepared format and its sequence has been admitted.
     void push(const AudioPacket &packet) noexcept;
-    Next front(AudioPacket &packet) const noexcept;
+    // Report the cursor state and optionally borrow the packet at that position.
+    Next front(AudioPacket *packet) const noexcept;
     void advance() noexcept;
     std::uint32_t next_sequence() const noexcept { return next_; }
     std::size_t buffered_frames() const noexcept { return frames_; }

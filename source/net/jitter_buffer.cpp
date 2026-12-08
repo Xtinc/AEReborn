@@ -104,13 +104,14 @@ void JitterBuffer::push(const AudioPacket &packet) noexcept
     frames_ += packet.frames;
 }
 
-JitterBuffer::Next JitterBuffer::front(AudioPacket &packet) const noexcept
+JitterBuffer::Next JitterBuffer::front(AudioPacket *packet) const noexcept
 {
     const auto index = next_ % slots;
     const auto &slot = packets_[index];
     if (!slot.frames)
         return frames_ ? Next::Missing : Next::Empty;
-    packet = {slot.header, slot.frames, {pcm_.data() + index * stride_, slot.frames * frame_bytes_}};
+    if (packet)
+        *packet = {slot.header, slot.frames, {pcm_.data() + index * stride_, slot.frames * frame_bytes_}};
     return Next::Packet;
 }
 
