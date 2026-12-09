@@ -114,19 +114,15 @@ enum class BandWidth : std::uint32_t
     SemiSuperWide = 24000,
     SuperWideband = 32000,
     CDQuality     = 44100,
-    Full          = 48000,
-    DoubleCD      = 88200,
-    UltraFull     = 96000
+    Full          = 48000
 };
 
 /// @brief Supported durations of one engine tick, in milliseconds.
 enum class BlockPeriod : std::uint32_t
 {
-    INR_02MS = 2,
     INR_05MS = 5,
     INR_10MS = 10,
-    INR_20MS = 20,
-    INR_40MS = 40
+    INR_20MS = 20
 };
 
 /// @brief Sample storage format, including channel layout and byte order.

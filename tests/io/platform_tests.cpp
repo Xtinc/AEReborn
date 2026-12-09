@@ -152,7 +152,7 @@ void alsa_prefer_mmap() { alsa_duplex(true); }
 void alsa_public_endpoints()
 {
     const DevConfig virtual_pcm{"plug:null"};
-    for (const auto period : {BlockPeriod::INR_02MS, BlockPeriod::INR_05MS, BlockPeriod::INR_10MS})
+    for (const auto period : {BlockPeriod::INR_05MS, BlockPeriod::INR_10MS, BlockPeriod::INR_20MS})
     {
         exercise_device(true, virtual_pcm, DevFlags::RECOVERSOFT | DevFlags::MEMCPY, period);
         exercise_device(false, virtual_pcm, DevFlags::NONE, period);
@@ -284,7 +284,7 @@ void wasapi_device(bool input, const std::wstring &id)
     auto config = device_config(id, friendly);
     const auto endpoint_id = WasapiBackend::resolve_device_id(config.name, input);
     check(!endpoint_id.empty(), "Resolve the configured endpoint ID without opening a stream");
-    for (const auto period : {BlockPeriod::INR_02MS, BlockPeriod::INR_05MS, BlockPeriod::INR_10MS})
+    for (const auto period : {BlockPeriod::INR_05MS, BlockPeriod::INR_10MS, BlockPeriod::INR_20MS})
         exercise_device(input, config, DevFlags::MEMCPY, period);
     AudioCenter audio;
     expect_error(RetCode::EPARAM, [&] { input ? create_odev(audio, config) : create_idev(audio, config); });

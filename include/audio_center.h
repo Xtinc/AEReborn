@@ -16,7 +16,7 @@ class AudioCenter
 {
   public:
     /// @brief Construct a graph with the given software clock period.
-    /// @param period Duration of one engine tick.
+    /// @param period Duration of one engine tick (5, 10, or 20 ms).
     /// @throws Error RetCode::EPARAM if the period is unsupported.
     explicit AudioCenter(BlockPeriod period = BlockPeriod::INR_10MS);
 

@@ -108,8 +108,6 @@ void Matrix::process(const ProcessContext &context) noexcept
             : interpolate_gain(ramp_start_, ramp_target_, ramp_position_, ramp_frames_, 1.0 / ramp_frames_);
         ramp_target_ = target;
         ramp_frames_ = frames;
-        if (context.block_period < BlockPeriod::INR_05MS)
-            ramp_frames_ = std::max(frames, max_block_frames(inputs()[0].bandwidth, BlockPeriod::INR_05MS));
         ramp_position_ = 0;
     }
     const bool steady = ramp_position_ == ramp_frames_;

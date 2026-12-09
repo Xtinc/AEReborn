@@ -9,7 +9,8 @@ void NetTx::prepare(BlockPeriod period)
     if (!is_block_period(period))
         throw Error(RetCode::EPARAM);
     const auto block = max_block_frames(spec().bandwidth, period);
-    ring_.prepare(spec().channels, endpoint_ring_capacity(block, block));
+    const auto packet = max_block_frames(spec().bandwidth, packet_period_);
+    ring_.prepare(spec().channels, endpoint_ring_capacity(block, packet));
 }
 
 void NetTx::close() noexcept
@@ -17,6 +18,7 @@ void NetTx::close() noexcept
     gate_.close();
     ring_.clear();
     input_active_.store(false, std::memory_order_release);
+    last_tick_.store(0, std::memory_order_release);
 }
 
 void NetTx::process(const ProcessContext &context) noexcept
@@ -32,6 +34,7 @@ void NetTx::process(const ProcessContext &context) noexcept
         const auto written = ring_.write(input);
         if (written < input.frames())
             overflow_.fetch_add(input.frames() - written, std::memory_order_relaxed);
+        last_tick_.store(NetClock::now().time_since_epoch().count(), std::memory_order_release);
     }
 }
 
@@ -56,6 +59,6 @@ void NetRx::prepare(BlockPeriod period)
 void NetRx::process(const ProcessContext &context) noexcept
 {
     const auto tick = NetClock::now();
-    mix_playback_slots(context, scratch_, slots_, true);
     last_tick_.store(tick.time_since_epoch().count(), std::memory_order_release);
+    mix_playback_slots(context, scratch_, slots_, true);
 }

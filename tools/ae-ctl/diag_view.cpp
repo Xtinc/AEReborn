@@ -460,10 +460,22 @@ static std::string token_text(const Json &endpoint, const char *key)
     return "tok=" + std::to_string(number(endpoint, key));
 }
 
+static std::string tx_packet_spec(const Json &tx, const char *separator)
+{
+    const auto codec = text(tx, "codec", "");
+    const auto period = std::to_string(number(tx, "packet_period_ms")) + "ms";
+    return codec.empty() ? period : codec + separator + period;
+}
+
+static std::string tx_identity(const Json &tx, const char *spacing)
+{
+    return token_text(tx, "send_token") + spacing + tx_packet_spec(tx, spacing);
+}
+
 static std::string tx_summary(const Json &tx, const char *spacing)
 {
-    return token_text(tx, "send_token") + spacing + std::to_string(number(tx, "packet_period_ms")) +
-           "ms  dst=" + std::to_string(count(field(tx, "destinations"))) + spacing +
+    return tx_identity(tx, spacing) +
+           "  dst=" + std::to_string(count(field(tx, "destinations"))) + spacing +
            "sent=" + std::to_string(number(tx, "packets_sent"));
 }
 
@@ -884,9 +896,12 @@ void DiagView::render_summary(UiWriter &ui) const
 
 static StyledText source_identity(const Json &source, const char *address_spacing = "  ")
 {
-    return token_text(source, "send_token") + "  " + fmt_source_addr(source, address_spacing) + "  " +
-        styled_state(text(source, "phase")) + "  " + fmt_spec(source, true) +
-        StyledText(source_flags(source), Style::Warn);
+    auto line = token_text(source, "send_token") + "  " + fmt_source_addr(source, address_spacing) + "  " +
+        styled_state(text(source, "phase")) + "  " + fmt_spec(source, true);
+    const auto codec = text(source, "codec", "");
+    if (!codec.empty())
+        line += " " + codec;
+    return line + StyledText(source_flags(source), Style::Warn);
 }
 
 static StyledText source_metrics(const Json &source, bool detailed)
@@ -930,7 +945,7 @@ void DiagView::render_net(UiWriter &ui) const
             const auto errors = number(tx, "send_errors");
             table.rows.push_back({std::to_string(sender.id), styled_node_state(sender.node),
                 std::to_string(number(tx, "send_token")), node_spec(sender.node, false),
-                std::to_string(number(tx, "packet_period_ms")) + "ms", std::to_string(count(field(tx, "destinations"))),
+                tx_packet_spec(tx, "/"), std::to_string(count(field(tx, "destinations"))),
                 styled_queue_bar(ui.glyphs(), queue),
                 overflow ? styled_error_count("", overflow, "f") : StyledText("-"),
                 std::to_string(number(tx, "packets_sent")), errors ? styled_error_count("", errors) : StyledText("-"),
@@ -1297,7 +1312,7 @@ static void render_node_header(UiWriter &ui, std::uint64_t id, const Json &value
         line += "  " + styled_badge("OFFLINE", Style::Dim);
     else if (view != NodeView::Generic && tx.is_object())
     {
-        line += "  " + token_text(tx, "send_token") + "  " + std::to_string(number(tx, "packet_period_ms")) + "ms";
+        line += "  " + tx_identity(tx, "  ");
         if (flag(tx, "high_priority"))
             line += "  " + styled_badge("HIGH", Style::Warn);
     }

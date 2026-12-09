@@ -47,34 +47,36 @@ double JitterStats::floor_ms(double packet_ms, double engine_ms) noexcept
     return (packet_ms + engine_ms) * 0.5 + net_floor_margin_ms;
 }
 
-void JitterStats::advance_target(NetTimePoint now, double packet_ms, double engine_ms) noexcept
+void JitterStats::advance_target(NetTimePoint now, double packet_ms, double engine_ms, double hold_floor_ms) noexcept
 {
     constexpr double max_fall_ms_per_second = 1.0;
-    const auto maximum = net_max_buffer_ms(packet_ms, engine_ms);
+    const auto maximum = net_max_target_ms(packet_ms, engine_ms);
     const auto jitter_margin = std::max(4.0 * jitter_ms_, peak_ms(now));
     const auto raw = std::min(maximum, floor_ms(packet_ms, engine_ms) + jitter_margin);
     const auto elapsed = std::chrono::duration<double>(now - target_at_).count();
     const auto fall = max_fall_ms_per_second * std::max(0.0, elapsed);
-    smoothed_target_ms_ = std::max(raw, std::min(maximum, smoothed_target_ms_) - fall);
+    auto next = std::max(raw, std::min(maximum, smoothed_target_ms_) - fall);
+    if (hold_floor_ms >= 0.0 && raw < next && hold_floor_ms < next)
+        next = std::max(raw, hold_floor_ms);
+    smoothed_target_ms_ = next;
     target_at_ = now;
 }
 
-JitterBuffer::JitterBuffer(BandWidth rate, std::size_t channels, std::size_t packet_frames)
-    : frame_bytes_(channels * sample_bytes(SampleFormat::S16LE)),
-      stride_(max_block_frames(rate, net_frames_period(rate, packet_frames)) * frame_bytes_), pcm_(slots * stride_)
+JitterBuffer::JitterBuffer(std::size_t initial_slot_bytes)
+    : stride_(initial_slot_bytes), payloads_(slots * stride_)
 {
 }
 
-void JitterBuffer::ensure_capacity(BandWidth rate, std::size_t packet_frames)
+void JitterBuffer::ensure_capacity(std::size_t payload_bytes)
 {
-    if (packet_frames <= slot_capacity_frames())
+    if (payload_bytes <= stride_)
         return;
-    const auto stride = max_block_frames(rate, net_frames_period(rate, packet_frames)) * frame_bytes_;
-    std::vector<std::uint8_t> pcm(slots * stride);
+    const auto stride = std::max(payload_bytes, std::min(2 * stride_, net_max_rx_bytes - net_header_size));
+    std::vector<std::uint8_t> payloads(slots * stride);
     for (std::size_t i = 0; i < slots; ++i)
         if (packets_[i].frames)
-            std::memcpy(pcm.data() + i * stride, pcm_.data() + i * stride_, packets_[i].frames * frame_bytes_);
-    pcm_.swap(pcm);
+            std::memcpy(payloads.data() + i * stride, payloads_.data() + i * stride_, packets_[i].bytes);
+    payloads_.swap(payloads);
     stride_ = stride;
 }
 
@@ -98,21 +100,37 @@ JitterBuffer::Admission JitterBuffer::classify(std::uint32_t sequence) const noe
 void JitterBuffer::push(const AudioPacket &packet) noexcept
 {
     const auto index = packet.header.sequence % slots;
-    assert(packet.pcm.size() <= stride_);
-    std::memcpy(pcm_.data() + index * stride_, packet.pcm.data(), packet.pcm.size());
-    packets_[index] = {packet.header, packet.frames};
+    assert(packet.frames && !packet.payload.empty() && packet.payload.size() <= stride_);
+    std::memcpy(payloads_.data() + index * stride_, packet.payload.data(), packet.payload.size());
+    packets_[index] = {packet.header, packet.frames, packet.payload.size()};
     frames_ += packet.frames;
 }
 
 JitterBuffer::Next JitterBuffer::front(AudioPacket *packet) const noexcept
 {
     const auto index = next_ % slots;
-    const auto &slot = packets_[index];
-    if (!slot.frames)
+    if (!packets_[index].frames)
         return frames_ ? Next::Missing : Next::Empty;
     if (packet)
-        *packet = {slot.header, slot.frames, {pcm_.data() + index * stride_, slot.frames * frame_bytes_}};
+        *packet = read_slot(index);
     return Next::Packet;
+}
+
+bool JitterBuffer::peek(std::size_t offset, AudioPacket &packet) const noexcept
+{
+    if (offset >= slots)
+        return false;
+    const auto index = (next_ + static_cast<std::uint32_t>(offset)) % slots;
+    if (!packets_[index].frames)
+        return false;
+    packet = read_slot(index);
+    return true;
+}
+
+AudioPacket JitterBuffer::read_slot(std::size_t index) const noexcept
+{
+    const auto &slot = packets_[index];
+    return {slot.header, slot.frames, {payloads_.data() + index * stride_, slot.bytes}};
 }
 
 void JitterBuffer::advance() noexcept

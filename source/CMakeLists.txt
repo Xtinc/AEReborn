@@ -20,6 +20,7 @@ add_library(aereborn STATIC
     backend/wav_file.cpp
     diag/graph_diagnostics.cpp
     net/jitter_buffer.cpp
+    net/net_codec.cpp
     app/audio_center.cpp
     app/audio_plugins.cpp
     app/channel_map.cpp
@@ -38,6 +39,11 @@ target_include_directories(aereborn
 )
 target_compile_features(aereborn PUBLIC cxx_std_14)
 target_link_libraries(aereborn PRIVATE Threads::Threads asio)
+
+if(AEREBORN_ENABLE_OPUS)
+    target_link_libraries(aereborn PRIVATE Opus::opus)
+    set_source_files_properties(net/net_codec.cpp PROPERTIES COMPILE_DEFINITIONS AEREBORN_HAS_OPUS=1)
+endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     if(ALSA_FOUND)

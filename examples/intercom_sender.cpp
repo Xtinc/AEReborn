@@ -28,9 +28,11 @@ int main(int argc, char *argv[])
         configure_network(center, local_port, local_ip);
         NodeId wav = create_iwav(center, wav_path, /*repeat=*/-1);
         PortSpec spec = center.output_spec(wav);
-        NodeId tx = create_onet(center, kSendToken, spec.bandwidth, spec.channels);
+        NodeId conv = create_convert(center, spec.bandwidth, BandWidth::Full, spec.channels);
+        center.connect(wav, conv);
+        NodeId tx = create_onet(center, kSendToken, BandWidth::Full, spec.channels, NetCodec::Opus);
         add_net_destination(center, tx, NetDestination{dest_ip, dest_port, kRecvToken});
-        center.connect(wav, tx);
+        center.connect(conv, tx);
         center.start();
 
         std::cout << "Sending \"" << wav_path << "\" -> " << dest_ip << ":" << dest_port

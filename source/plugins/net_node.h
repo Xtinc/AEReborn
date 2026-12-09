@@ -11,7 +11,7 @@ namespace aereborn
 class NetTx final : public NodeT<1, 0>
 {
   public:
-    explicit NetTx(PortSpec spec) : NodeT({spec}, {}) {}
+    NetTx(PortSpec spec, BlockPeriod packet_period) : NodeT({spec}, {}), packet_period_(packet_period) {}
     const char *type_name() const noexcept override { return "NetTx"; }
     void prepare(BlockPeriod period) override;
     void process(const ProcessContext &context) noexcept override;
@@ -23,12 +23,18 @@ class NetTx final : public NodeT<1, 0>
     std::size_t capacity() const noexcept { return ring_.capacity(); }
     std::size_t read(OFBlock output) noexcept { return ring_.read(output); }
     bool input_active() const noexcept { return input_active_.load(std::memory_order_acquire); }
+    NetTimePoint last_tick() const noexcept
+    {
+        return NetTimePoint(NetClock::duration(last_tick_.load(std::memory_order_acquire)));
+    }
     std::uint64_t overflow() const noexcept { return overflow_.load(std::memory_order_relaxed); }
 
   private:
+    const BlockPeriod packet_period_;
     FrameRing ring_;
     GraphGate gate_;
     std::atomic<bool> input_active_{false};
+    std::atomic<NetClock::rep> last_tick_{0};
     std::atomic<std::uint64_t> overflow_{0};
 };
 

@@ -33,7 +33,7 @@ class NetService
     std::uint16_t listen_port() const noexcept { return listen_port_; }
     void shutdown() noexcept;
 
-    NodeId create_tx(GraphService &graph, std::uint8_t token, PortSpec spec);
+    NodeId create_tx(GraphService &graph, std::uint8_t token, PortSpec spec, NetCodec codec);
     NodeId create_rx(GraphService &graph, std::uint8_t token, PortSpec spec);
     static void add_destination(GraphService &graph, NodeId sender, const NetDestination &destination);
     static void remove_destination(GraphService &graph, NodeId sender, const NetDestination &destination);
@@ -53,13 +53,6 @@ class NetService
     };
 
     static constexpr std::size_t token_count = std::numeric_limits<std::uint8_t>::max() + 1;
-    static constexpr std::size_t tx_max_frames =
-        (net_max_tx_bytes - net_header_size) / sample_bytes(SampleFormat::S16LE);
-
-    OFBlock tx_sample_block(std::size_t channels, std::size_t frames) noexcept
-    {
-        return {tx_samples_.data(), channels, frames, tx_max_frames};
-    }
 
     template <class Fn> void sync(Fn &&fn);
     void start_receive();
@@ -81,7 +74,7 @@ class NetService
     std::bitset<token_count> send_tokens_;
     std::array<RxBinding *, token_count> receivers_by_token_{};
     const std::unique_ptr<RxScratch> rx_scratch_;
-    std::array<float, net_max_channels * tx_max_frames> tx_samples_;
+    std::array<float, net_max_channels * net_max_packet_frames> tx_samples_;
     std::array<std::uint8_t, net_max_tx_bytes> tx_buffer_;
     std::array<std::uint8_t, net_max_rx_bytes + 1> rx_buffer_;
     asio::ip::udp::endpoint peer_;

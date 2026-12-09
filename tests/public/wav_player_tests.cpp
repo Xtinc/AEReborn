@@ -161,6 +161,13 @@ void player_validation_and_lifecycle()
     check_status(play(audio, player, path, 0, false, std::numeric_limits<float>::quiet_NaN()), RetCode::EPARAM);
     check_status(play(audio, player, path, 0, false, -0.25f), RetCode::EPARAM);
     check_status(play(audio, player, stereo), RetCode::INVFMT);
+    const auto unsupported = files.path("-unsupported-rate.wav");
+    for (const auto rate : {88200u, 96000u})
+    {
+        expect_error(RetCode::EPARAM, [&] { create_player(audio, static_cast<BandWidth>(rate)); });
+        write_fixture(unsupported, rate, 16, 1, 0x1000, 480);
+        check_status(play(audio, player, unsupported), RetCode::INVFMT);
+    }
 
     const auto generation = engine_counter(center_snapshot(audio), "plan");
     audio.disconnect(capture.sink());
@@ -359,13 +366,13 @@ void player_formats_and_repeat()
     audio.stop();
 
     // A long render block requires several small slices before playback opens the slot.
-    for (auto tick : {BlockPeriod::INR_02MS, BlockPeriod::INR_05MS, BlockPeriod::INR_20MS, BlockPeriod::INR_40MS})
+    for (auto tick : {BlockPeriod::INR_05MS, BlockPeriod::INR_10MS, BlockPeriod::INR_20MS})
     {
         AudioCenter timed(tick);
         const auto source = create_player(timed, BandWidth::Full, 1);
-        if (tick == BlockPeriod::INR_02MS)
-            check(center_snapshot(timed).find("\"player\":{\"capacity\":1152,") != std::string::npos,
-                  "The 2 ms graph can buffer the player's 10 ms disk batches");
+        if (tick == BlockPeriod::INR_05MS)
+            check(center_snapshot(timed).find("\"player\":{\"capacity\":1440,") != std::string::npos,
+                  "The 5 ms graph can buffer the player's 10 ms disk batches");
         PullAudio samples(timed, 48 * static_cast<std::size_t>(tick));
         timed.connect(source, samples.sink());
         timed.start();
@@ -466,9 +473,9 @@ void player_recycles_files()
     const auto path = files.path();
     constexpr std::size_t frames = 199;
     write_level(path, frames, 0.25f);
-    AudioCenter audio(BlockPeriod::INR_02MS);
+    AudioCenter audio(BlockPeriod::INR_05MS);
     const auto player = create_player(audio, BandWidth::Full, 1);
-    PullAudio capture(audio, 96);
+    PullAudio capture(audio, 240);
     audio.connect(player, capture.sink());
     audio.start();
     check_status(play(audio, player, path, -1));
@@ -481,7 +488,7 @@ void player_recycles_files()
 #endif
     capture.drain();
     // Observe two silence blocks before the finite-playback checks.
-    capture.collect([](float sample) { return sample == 0.0f; }, 192);
+    capture.collect([](float sample) { return sample == 0.0f; }, 480);
     const std::vector<float> expected(frames, 0.25f);
     const auto renamed = files.path("-renamed.wav");
     for (int pass = 0; pass < 32; ++pass)

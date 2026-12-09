@@ -332,9 +332,9 @@ void matrix_and_mix_activity()
           "Steady zero gain emits inactive, zero-filled output");
 }
 
-void matrix_short_period_ramp()
+void matrix_block_ramp()
 {
-    constexpr auto tick_period = BlockPeriod::INR_02MS;
+    constexpr auto tick_period = BlockPeriod::INR_05MS;
     const PortSpec mono(rate, 1, SampleFormat::F32P);
     const auto frames = max_block_frames(rate, tick_period);
     std::vector<float> signal(frames, 1.0f), scaled(frames);
@@ -348,7 +348,7 @@ void matrix_short_period_ramp()
     for (std::uint64_t tick = 0; tick < 4; ++tick)
     {
         matrix.process({tick_period, tick, {&input, 1}, {&output, 1}, {}, {&active, 1}});
-        check(active == (tick < 3), "The three blocks with a fade stay active");
+        check(active == (tick == 0), "The fade keeps the first block active");
         for (std::size_t frame = 0; frame < frames; ++frame)
         {
             const auto position = std::min<std::size_t>(tick * frames + frame + 1, ramp_frames);
@@ -500,7 +500,7 @@ void mixer_priority_single_frame_and_reset()
 
 void check_convert_tail(BandWidth from, BandWidth to, std::uint64_t flush_blocks)
 {
-    constexpr auto tick_period = BlockPeriod::INR_02MS;
+    constexpr auto tick_period = BlockPeriod::INR_05MS;
     const PortSpec input_spec(from, 2, SampleFormat::F32P), output_spec(to, 2, SampleFormat::F32P);
     Convert convert(input_spec, output_spec);
     SincResampler reference;
@@ -552,8 +552,8 @@ void check_convert_tail(BandWidth from, BandWidth to, std::uint64_t flush_blocks
 void convert_activity_and_tail()
 {
     check_convert_tail(BandWidth::Full, BandWidth::Wide, 1);
-    check_convert_tail(BandWidth::Wide, BandWidth::Full, 3);
-    check_convert_tail(BandWidth::QuarterCD, BandWidth::CDQuality, 5);
+    check_convert_tail(BandWidth::Wide, BandWidth::Full, 2);
+    check_convert_tail(BandWidth::QuarterCD, BandWidth::CDQuality, 2);
 
     const PortSpec input_spec(rate, 1, SampleFormat::F32P);
     const float zero[2]{};
@@ -632,7 +632,7 @@ int main(int argc, char **argv)
                                                 {"float_channel_bits", float_channel_bits},
                                                 {"matrix_and_mix_contracts", matrix_and_mix_contracts},
                                                 {"matrix_and_mix_activity", matrix_and_mix_activity},
-                                                {"matrix_short_period_ramp", matrix_short_period_ramp},
+                                                {"matrix_block_ramp", matrix_block_ramp},
                                                 {"mixer_priority_limits", mixer_priority_limits},
                                                 {"mixer_priority_transitions", mixer_priority_transitions},
                                                 {"mixer_priority_single_frame_and_reset", mixer_priority_single_frame_and_reset},

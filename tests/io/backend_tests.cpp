@@ -15,18 +15,16 @@ const PortSpec pcm(rate, 1, SampleFormat::F32LE);
 
 void endpoint_prefill_bounds()
 {
-    const BlockPeriod periods[]{BlockPeriod::INR_02MS, BlockPeriod::INR_05MS, BlockPeriod::INR_10MS,
-                                BlockPeriod::INR_20MS, BlockPeriod::INR_40MS};
+    const BlockPeriod periods[]{BlockPeriod::INR_05MS, BlockPeriod::INR_10MS, BlockPeriod::INR_20MS};
     constexpr auto margin = AEREBORN_OS_WINDOWS ? 6ms : 3ms;
     const auto platform_frames = static_cast<std::size_t>(io_frame_budget(rate, margin, 0));
     const PortSpec planar(rate, 1, SampleFormat::F32P);
     for (const auto graph_period : periods)
-        for (const auto io_period : periods)
+        for (const auto duration : {2ms, 5ms, 10ms, 20ms, 40ms})
         {
-            const auto duration = std::chrono::milliseconds(static_cast<unsigned>(io_period));
             const auto block = max_block_frames(rate, graph_period);
             const auto batch = static_cast<std::size_t>(io_frame_budget(rate, duration, max_clock_drift_ppm));
-            const auto device_batch = max_block_frames(rate, io_period);
+            const auto device_batch = frames_ceil(rate, duration);
             const auto high = std::max(block, batch);
             const auto phase_peak = (high + 1) / 2 + std::min(block, batch);
             const auto target = std::max(high, phase_peak) + platform_frames;
@@ -389,8 +387,7 @@ class CrossingRate
     float previous_ = 0.5f;
 };
 
-void verify_sample_clock_drift(BlockPeriod graph_period, std::chrono::milliseconds batch_period,
-                               bool verify_rate = true)
+void verify_sample_clock_drift(BlockPeriod graph_period, std::chrono::milliseconds batch_period)
 {
     constexpr auto sample_rate = BandWidth::Narrow;
     const auto block_frames = max_block_frames(sample_rate, graph_period);
@@ -456,24 +453,22 @@ void verify_sample_clock_drift(BlockPeriod graph_period, std::chrono::millisecon
         check(capture.underrun_frames() == 0 && playback.overflow_frames() == 0 &&
                   device_in.last_error() == RetCode::OK && device_out.last_error() == RetCode::OK,
               "Both directions sustain the device clock without dropping or inserting frames at the queue");
-        if (verify_rate)
-            check(std::abs(captured.scale() - 1 - ppm * 1e-6) < 0.0002 &&
-                      std::abs(played.scale() - 1 + ppm * 1e-6) < 0.0002,
-                  "Both resamplers converge on the device clock across jitter and signed drift");
+        check(std::abs(captured.scale() - 1 - ppm * 1e-6) < 0.0002 &&
+                  std::abs(played.scale() - 1 + ppm * 1e-6) < 0.0002,
+              "Both resamplers converge on the device clock across jitter and signed drift");
     }
 }
 
 void sample_clock_drift()
 {
-    verify_sample_clock_drift(BlockPeriod::INR_02MS, 5ms);
-    verify_sample_clock_drift(BlockPeriod::INR_02MS, 16ms);
+    verify_sample_clock_drift(BlockPeriod::INR_05MS, 5ms);
+    verify_sample_clock_drift(BlockPeriod::INR_05MS, 16ms);
     verify_sample_clock_drift(BlockPeriod::INR_10MS, 10ms);
 }
 
 void sample_clock_drift_long_periods()
 {
     verify_sample_clock_drift(BlockPeriod::INR_20MS, 20ms);
-    verify_sample_clock_drift(BlockPeriod::INR_40MS, 40ms, false);
 }
 } // namespace
 

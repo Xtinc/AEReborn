@@ -18,8 +18,8 @@ constexpr std::uint64_t micros_per_second = 1000000;
 
 namespace detail
 {
-inline std::uint64_t frames_from_micros(BandWidth bandwidth, std::chrono::microseconds duration,
-                                       std::uint64_t clock_second, bool round_up) noexcept
+constexpr std::uint64_t frames_from_micros(BandWidth bandwidth, std::chrono::microseconds duration,
+                                          std::uint64_t clock_second, bool round_up) noexcept
 {
     const auto rate = static_cast<std::uint32_t>(bandwidth);
     const auto micros = static_cast<std::uint64_t>(duration.count());
@@ -36,8 +36,8 @@ inline std::uint64_t frames_floor(BandWidth bandwidth, std::chrono::microseconds
 
 /// @brief Round a nonnegative duration up to whole sample frames.
 /// @pre The clock second is in (0, micros_per_second] and the frame count fits in uint64_t.
-inline std::uint64_t frames_ceil(BandWidth bandwidth, std::chrono::microseconds duration,
-                                 std::uint64_t clock_second = micros_per_second) noexcept
+constexpr std::uint64_t frames_ceil(BandWidth bandwidth, std::chrono::microseconds duration,
+                                    std::uint64_t clock_second = micros_per_second) noexcept
 {
     return detail::frames_from_micros(bandwidth, duration, clock_second, true);
 }
@@ -176,8 +176,6 @@ constexpr bool is_bandwidth(BandWidth bandwidth) noexcept
     case BandWidth::SuperWideband:
     case BandWidth::CDQuality:
     case BandWidth::Full:
-    case BandWidth::DoubleCD:
-    case BandWidth::UltraFull:
         return true;
     case BandWidth::Unknown:
         break;
@@ -187,11 +185,10 @@ constexpr bool is_bandwidth(BandWidth bandwidth) noexcept
 /// @brief Check whether the engine supports this tick duration.
 constexpr bool is_block_period(BlockPeriod period) noexcept
 {
-    return period == BlockPeriod::INR_02MS || period == BlockPeriod::INR_05MS || period == BlockPeriod::INR_10MS ||
-           period == BlockPeriod::INR_20MS || period == BlockPeriod::INR_40MS;
+    return period == BlockPeriod::INR_05MS || period == BlockPeriod::INR_10MS || period == BlockPeriod::INR_20MS;
 }
 /// @brief Return the maximum frame count in one graph block for buffer sizing.
-inline std::size_t max_block_frames(BandWidth bandwidth, BlockPeriod period) noexcept
+constexpr std::size_t max_block_frames(BandWidth bandwidth, BlockPeriod period) noexcept
 {
     const auto duration = std::chrono::milliseconds(static_cast<std::uint32_t>(period));
     return static_cast<std::size_t>(frames_ceil(bandwidth, duration));

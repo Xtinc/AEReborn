@@ -328,11 +328,12 @@ std::uint16_t configure_network(AudioCenter &center, std::uint16_t listen_port, 
     return CenterAccess::sync(center, [&] { return CenterAccess::configure_net(center, listen_port, session_ip); });
 }
 
-NodeId create_onet(AudioCenter &center, std::uint8_t send_token, BandWidth bandwidth, std::size_t channels)
+NodeId create_onet(AudioCenter &center, std::uint8_t send_token, BandWidth bandwidth, std::size_t channels,
+                   NetCodec codec)
 {
     return CenterAccess::sync(center, [&] {
         const auto spec = net_spec(bandwidth, channels);
-        return CenterAccess::net(center).create_tx(CenterAccess::graph(center), send_token, spec);
+        return CenterAccess::net(center).create_tx(CenterAccess::graph(center), send_token, spec, codec);
     });
 }
 

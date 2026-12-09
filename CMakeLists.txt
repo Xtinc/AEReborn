@@ -35,6 +35,27 @@ if(WIN32)
     target_link_libraries(asio INTERFACE ws2_32)
 endif()
 
+option(AEREBORN_ENABLE_OPUS "Enable Opus network codec support" ON)
+if(AEREBORN_ENABLE_OPUS)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/opus-1.6.1/CMakeLists.txt")
+        message(STATUS "Using vendored Opus 1.6.1")
+        FetchContent_Declare(opus SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/opus-1.6.1")
+    else()
+        FetchContent_Declare(opus
+            URL https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz
+            URL_HASH SHA256=6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1
+        )
+    endif()
+    function(aereborn_add_opus)
+        # Opus also reads BUILD_TESTING. Keep AEReborn's CTest setting outside this scope.
+        set(BUILD_TESTING OFF)
+        set(OPUS_BUILD_TESTING OFF)
+        set(OPUS_BUILD_PROGRAMS OFF)
+        FetchContent_MakeAvailable(opus)
+    endfunction()
+    aereborn_add_opus()
+endif()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(ALSA QUIET)
     if(ALSA_FOUND)
