@@ -3,6 +3,7 @@
 
 #include "graph_node.h"
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -205,7 +206,7 @@ class Engine
     class Clock;
     void require_control_thread() const;
     NodeId insert_node(std::unique_ptr<Node> instance);
-    bool tick() noexcept;
+    bool tick(std::chrono::steady_clock::time_point tick_time) noexcept;
 
     const BlockPeriod period_;
     State state_ = State::Unprepared;

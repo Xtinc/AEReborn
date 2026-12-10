@@ -27,6 +27,10 @@ class NetTx final : public NodeT<1, 0>
     {
         return NetTimePoint(NetClock::duration(last_tick_.load(std::memory_order_acquire)));
     }
+    NetClock::duration take_max_lateness() noexcept
+    {
+        return NetClock::duration(max_lateness_.exchange(0, std::memory_order_relaxed));
+    }
     std::uint64_t overflow() const noexcept { return overflow_.load(std::memory_order_relaxed); }
 
   private:
@@ -35,6 +39,7 @@ class NetTx final : public NodeT<1, 0>
     GraphGate gate_;
     std::atomic<bool> input_active_{false};
     std::atomic<NetClock::rep> last_tick_{0};
+    std::atomic<NetClock::rep> max_lateness_{0};
     std::atomic<std::uint64_t> overflow_{0};
 };
 

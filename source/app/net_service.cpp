@@ -55,7 +55,6 @@ using std::chrono::milliseconds;
 constexpr double tx_slack_base_ms = AEREBORN_OS_WINDOWS ? 1.0 : 0.4;
 constexpr double tx_slack_max_ms = AEREBORN_OS_WINDOWS ? 4.0 : 2.5;
 constexpr double tx_peak_tau_ms = 8000.0;
-constexpr double tx_grid_relax = 0.005;
 
 struct Wakeup
 {
@@ -983,15 +982,12 @@ class NetService::TxBinding final : public EndpointBinding<NetTx>
     void deactivate(NetTimePoint now) noexcept
     {
         end_stream(now);
-        observed_tick_ = {};
         endpoint_->close();
     }
     void close_endpoint() noexcept override
     {
         if (active())
             deactivate(NetClock::now());
-        reset_pacing();
-        observed_tick_ = {};
         jitter_peak_ms_ = 0.0;
         jitter_at_ = {};
         started_ = false;
@@ -1001,17 +997,12 @@ class NetService::TxBinding final : public EndpointBinding<NetTx>
     void send_audio(NetTimePoint now, std::size_t frames) noexcept;
     void end_stream(NetTimePoint now) noexcept
     {
-        reset_pacing();
+        paced_packet_at_ = NetTimePoint::max();
         if (!streaming_)
             return;
         send_datagram(now, 0, {destinations_.data(), destinations_.size()});
         encoder_->reset();
         streaming_ = false;
-    }
-    void reset_pacing() noexcept
-    {
-        paced_packet_at_ = NetTimePoint::max();
-        tick_grid_ = {};
     }
     double decay_jitter(NetTimePoint now) const noexcept
     {
@@ -1020,32 +1011,14 @@ class NetService::TxBinding final : public EndpointBinding<NetTx>
         const auto elapsed = FractionalMilliseconds(now - jitter_at_).count();
         return jitter_peak_ms_ * std::exp(-elapsed / tx_peak_tau_ms);
     }
-    void observe_tick(NetTimePoint last_tick, NetTimePoint now, milliseconds engine_duration) noexcept
+    void update_jitter(NetTimePoint now) noexcept
     {
-        if (last_tick == NetTimePoint{} || last_tick == observed_tick_)
+        const auto lateness_ms = FractionalMilliseconds(endpoint_->take_max_lateness()).count();
+        if (lateness_ms <= 0.0)
             return;
-        observed_tick_ = last_tick;
-        const auto engine_ms = static_cast<double>(engine_duration.count());
-        const auto delta_ms = tick_grid_ == NetTimePoint{} ? -1.0
-                                                           : FractionalMilliseconds(last_tick - tick_grid_).count();
-        if (delta_ms <= 0.0 || delta_ms > 500.0)
-        {
-            tick_grid_ = last_tick;
-            return;
-        }
-        const auto ticks = std::max<std::int64_t>(
-            1, static_cast<std::int64_t>(std::floor((delta_ms + 0.2 * engine_ms) / engine_ms)));
-        const auto expected = tick_grid_ + static_cast<NetClock::rep>(ticks) * engine_duration;
-        const auto error_ms = FractionalMilliseconds(last_tick - expected).count();
-        if (error_ms <= 0.0)
-        {
-            tick_grid_ = last_tick;
-            return;
-        }
         constexpr double max_peak = tx_slack_max_ms - tx_slack_base_ms;
-        jitter_peak_ms_ = std::min(max_peak, std::max(decay_jitter(now), error_ms));
+        jitter_peak_ms_ = std::min(max_peak, std::max(decay_jitter(now), lateness_ms));
         jitter_at_ = now;
-        tick_grid_ = expected + from_ms(error_ms * tx_grid_relax);
     }
 
     const PortSpec spec_;
@@ -1053,8 +1026,6 @@ class NetService::TxBinding final : public EndpointBinding<NetTx>
     const std::unique_ptr<NetEncoder> encoder_;
     std::vector<Target> destinations_;
     NetTimePoint paced_packet_at_ = NetTimePoint::max();
-    NetTimePoint tick_grid_{};
-    NetTimePoint observed_tick_{};
     NetTimePoint jitter_at_{};
     double jitter_peak_ms_ = 0.0;
     std::uint64_t packet_index_ = 0;
@@ -1109,6 +1080,7 @@ void NetService::TxBinding::service(NetTimePoint now, bool poll_due) noexcept
     if (!active() || (paced_packet_at_ == never ? !poll_due : now < paced_packet_at_))
         return;
 
+    update_jitter(now);
     const auto engine_duration = milliseconds(static_cast<std::uint32_t>(service_.period_));
     const auto packet_duration = milliseconds(static_cast<std::uint32_t>(period_));
     const auto engine_frames = max_block_frames(spec_.bandwidth, service_.period_);
@@ -1122,17 +1094,15 @@ void NetService::TxBinding::service(NetTimePoint now, bool poll_due) noexcept
         const auto last_tick = endpoint_->last_tick();
         const auto available = endpoint_->available();
         const bool input_active = endpoint_->input_active();
-        if (input_active)
-            observe_tick(last_tick, now, engine_duration);
         const bool tail = available < frames;
         if (!available || (tail && input_active))
         {
             paced_packet_at_ = never;
-            if (input_active && tick_grid_ != NetTimePoint{})
+            if (input_active && last_tick != NetTimePoint{})
             {
                 const auto ticks_needed = (frames - available + engine_frames - 1) / engine_frames;
-                const auto slack = from_ms(std::min(tx_slack_max_ms, tx_slack_base_ms + decay_jitter(now)));
-                const auto next = tick_grid_ + static_cast<NetClock::rep>(ticks_needed) * engine_duration + slack;
+                const auto slack = from_ms(tx_slack_base_ms + decay_jitter(now));
+                const auto next = last_tick + static_cast<NetClock::rep>(ticks_needed) * engine_duration + slack;
                 if (next > now)
                     paced_packet_at_ = next;
             }

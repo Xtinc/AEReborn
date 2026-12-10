@@ -1,8 +1,8 @@
 #ifndef AEREBORN_CORE_AUDIO_PRIMITIVES_H
 #define AEREBORN_CORE_AUDIO_PRIMITIVES_H
 
-#include "audio_types.h"
 #include "audio_block.h"
+#include "audio_types.h"
 #include "platform.h"
 #include <chrono>
 #include <cmath>
@@ -16,22 +16,19 @@ namespace aereborn
 
 constexpr std::uint64_t micros_per_second = 1000000;
 
-namespace detail
-{
 constexpr std::uint64_t frames_from_micros(BandWidth bandwidth, std::chrono::microseconds duration,
-                                          std::uint64_t clock_second, bool round_up) noexcept
+                                           std::uint64_t clock_second, bool round_up) noexcept
 {
     const auto rate = static_cast<std::uint32_t>(bandwidth);
     const auto micros = static_cast<std::uint64_t>(duration.count());
     const auto remainder = (micros % clock_second) * rate;
     return (micros / clock_second) * rate + remainder / clock_second + (round_up && remainder % clock_second != 0);
 }
-} // namespace detail
 
 /// @brief Round a nonnegative duration down to whole sample frames.
 inline std::uint64_t frames_floor(BandWidth bandwidth, std::chrono::microseconds duration) noexcept
 {
-    return detail::frames_from_micros(bandwidth, duration, micros_per_second, false);
+    return frames_from_micros(bandwidth, duration, micros_per_second, false);
 }
 
 /// @brief Round a nonnegative duration up to whole sample frames.
@@ -39,7 +36,7 @@ inline std::uint64_t frames_floor(BandWidth bandwidth, std::chrono::microseconds
 constexpr std::uint64_t frames_ceil(BandWidth bandwidth, std::chrono::microseconds duration,
                                     std::uint64_t clock_second = micros_per_second) noexcept
 {
-    return detail::frames_from_micros(bandwidth, duration, clock_second, true);
+    return frames_from_micros(bandwidth, duration, clock_second, true);
 }
 
 using FractionalMilliseconds = std::chrono::duration<double, std::milli>;
@@ -100,25 +97,44 @@ constexpr const char *ret_code_name(RetCode::Code code) noexcept
 {
     switch (code)
     {
-    case RetCode::OK: return "OK";
-    case RetCode::FAILED: return "FAILED";
-    case RetCode::EPARAM: return "EPARAM";
-    case RetCode::EPORT: return "EPORT";
-    case RetCode::ETYPE: return "ETYPE";
-    case RetCode::ESTATE: return "ESTATE";
-    case RetCode::BUSY: return "BUSY";
-    case RetCode::INPUTBUSY: return "INPUTBUSY";
-    case RetCode::ENODE: return "ENODE";
-    case RetCode::ECONN: return "ECONN";
-    case RetCode::IOFAILED: return "IOFAILED";
-    case RetCode::INVFMT: return "INVFMT";
-    case RetCode::TOOLARGE: return "TOOLARGE";
-    case RetCode::DUPLICATE: return "DUPLICATE";
-    case RetCode::CYCLE: return "CYCLE";
-    case RetCode::DEVLOST: return "DEVLOST";
-    case RetCode::EOS: return "EOS";
-    case RetCode::CANCELLED: return "CANCELLED";
-    case RetCode::TIMEOUT: return "TIMEOUT";
+    case RetCode::OK:
+        return "OK";
+    case RetCode::FAILED:
+        return "FAILED";
+    case RetCode::EPARAM:
+        return "EPARAM";
+    case RetCode::EPORT:
+        return "EPORT";
+    case RetCode::ETYPE:
+        return "ETYPE";
+    case RetCode::ESTATE:
+        return "ESTATE";
+    case RetCode::BUSY:
+        return "BUSY";
+    case RetCode::INPUTBUSY:
+        return "INPUTBUSY";
+    case RetCode::ENODE:
+        return "ENODE";
+    case RetCode::ECONN:
+        return "ECONN";
+    case RetCode::IOFAILED:
+        return "IOFAILED";
+    case RetCode::INVFMT:
+        return "INVFMT";
+    case RetCode::TOOLARGE:
+        return "TOOLARGE";
+    case RetCode::DUPLICATE:
+        return "DUPLICATE";
+    case RetCode::CYCLE:
+        return "CYCLE";
+    case RetCode::DEVLOST:
+        return "DEVLOST";
+    case RetCode::EOS:
+        return "EOS";
+    case RetCode::CANCELLED:
+        return "CANCELLED";
+    case RetCode::TIMEOUT:
+        return "TIMEOUT";
     }
     return "Unknown";
 }
@@ -128,12 +144,18 @@ constexpr const char *sample_format_name(SampleFormat format) noexcept
 {
     switch (format)
     {
-    case SampleFormat::F32P: return "F32P";
-    case SampleFormat::S16LE: return "S16LE";
-    case SampleFormat::S24_3LE: return "S24_3LE";
-    case SampleFormat::S24LE: return "S24LE";
-    case SampleFormat::S32LE: return "S32LE";
-    case SampleFormat::F32LE: return "F32LE";
+    case SampleFormat::F32P:
+        return "F32P";
+    case SampleFormat::S16LE:
+        return "S16LE";
+    case SampleFormat::S24_3LE:
+        return "S24_3LE";
+    case SampleFormat::S24LE:
+        return "S24LE";
+    case SampleFormat::S32LE:
+        return "S32LE";
+    case SampleFormat::F32LE:
+        return "F32LE";
     }
     return "?";
 }
@@ -297,6 +319,7 @@ template <class Byte> class ByteBlock
         assert(spec_.format == SampleFormat::F32P);
         return {reinterpret_cast<Float *>(data_), spec_.channels, frames_, frames_};
     }
+
   private:
     Byte *data_ = nullptr;
     PortSpec spec_;
@@ -342,12 +365,13 @@ struct Connection
 /// @note Each supplied activity view has one flag per corresponding port.
 struct ProcessContext
 {
-    BlockPeriod block_period;                ///< Duration of the current engine tick.
-    std::uint64_t tick_position;             ///< Zero-based position of the current tick.
-    View<const IBBlock> inputs;              ///< Read-only input blocks in port index order.
-    View<const OBBlock> outputs;             ///< Output blocks with writable samples in port index order.
-    View<const std::uint8_t> input_active{}; ///< Per-input flags. Zero guarantees a zero-filled block.
-    View<std::uint8_t> output_active{};      ///< Per-output flags initialized by the engine.
+    BlockPeriod block_period;                          ///< Duration of the current engine tick.
+    std::uint64_t tick_position;                       ///< Zero-based position of the current tick.
+    View<const IBBlock> inputs;                        ///< Read-only input blocks in port index order.
+    View<const OBBlock> outputs;                       ///< Output blocks with writable samples in port index order.
+    View<const std::uint8_t> input_active{};           ///< Per-input flags. Zero guarantees a zero-filled block.
+    View<std::uint8_t> output_active{};                ///< Per-output flags initialized by the engine.
+    std::chrono::steady_clock::time_point tick_time{}; ///< Nominal deadline for this tick, or epoch when unclocked.
 
     /// @brief Check whether the input block should be processed as active.
     /// @pre index is a valid input port index.

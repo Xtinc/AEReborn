@@ -491,7 +491,7 @@ class Engine::Clock
             {
                 lock.unlock();
                 const auto started = std::chrono::steady_clock::now();
-                const bool swapped = engine.tick();
+                const bool swapped = engine.tick(deadline);
                 lock.lock();
                 if (swapped)
                     applied_.notify_one();
@@ -602,7 +602,7 @@ class Engine::Runner
                 entry->node->reset();
     }
 
-    bool render(BlockPeriod period, std::uint64_t tick) noexcept
+    bool render(BlockPeriod period, std::uint64_t tick, std::chrono::steady_clock::time_point tick_time) noexcept
     {
         const auto plan = submitted_.load(std::memory_order_acquire);
         if (plan)
@@ -612,7 +612,7 @@ class Engine::Runner
             submitted_.store(nullptr, std::memory_order_release);
         }
 
-        rendering_->render(period, tick);
+        rendering_->render(period, tick, tick_time);
         return plan != nullptr;
     }
 
@@ -635,7 +635,7 @@ class Engine::Runner
             return {data, spec, frames};
         }
 
-        void render(BlockPeriod period, std::uint64_t tick) noexcept
+        void render(BlockPeriod period, std::uint64_t tick, std::chrono::steady_clock::time_point tick_time) noexcept
         {
             if (has_fractional_ports)
             {
@@ -665,7 +665,7 @@ class Engine::Runner
                 step.node->process({period, tick, port_range(inputs.data(), step.first_input, step.input_count),
                                     port_range(outputs.data(), step.first_output, step.output_count),
                                     port_range(input_active.data(), step.first_input, step.input_count),
-                                    output_flags});
+                                    output_flags, tick_time});
             }
         }
 
@@ -799,10 +799,10 @@ void Engine::require_control_thread() const
         throw Error(RetCode::BUSY);
 }
 
-bool Engine::tick() noexcept
+bool Engine::tick(std::chrono::steady_clock::time_point tick_time) noexcept
 {
     const auto tick = position_.load(std::memory_order_relaxed);
-    const bool swapped = runner_->render(period_, tick);
+    const bool swapped = runner_->render(period_, tick, tick_time);
     position_.store(tick + 1, std::memory_order_release);
     return swapped;
 }

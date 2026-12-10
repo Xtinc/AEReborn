@@ -19,6 +19,7 @@ void NetTx::close() noexcept
     ring_.clear();
     input_active_.store(false, std::memory_order_release);
     last_tick_.store(0, std::memory_order_release);
+    max_lateness_.store(0, std::memory_order_relaxed);
 }
 
 void NetTx::process(const ProcessContext &context) noexcept
@@ -34,7 +35,15 @@ void NetTx::process(const ProcessContext &context) noexcept
         const auto written = ring_.write(input);
         if (written < input.frames())
             overflow_.fetch_add(input.frames() - written, std::memory_order_relaxed);
-        last_tick_.store(NetClock::now().time_since_epoch().count(), std::memory_order_release);
+        const auto now = NetClock::now();
+        const auto tick = context.tick_time != NetTimePoint{} ? context.tick_time : now;
+        const auto lateness = now > tick ? (now - tick).count() : NetClock::rep{0};
+        auto peak = max_lateness_.load(std::memory_order_relaxed);
+        while (lateness > peak &&
+               !max_lateness_.compare_exchange_weak(peak, lateness, std::memory_order_relaxed))
+        {
+        }
+        last_tick_.store(tick.time_since_epoch().count(), std::memory_order_release);
     }
 }
 
@@ -58,7 +67,7 @@ void NetRx::prepare(BlockPeriod period)
 
 void NetRx::process(const ProcessContext &context) noexcept
 {
-    const auto tick = NetClock::now();
+    const auto tick = context.tick_time != NetTimePoint{} ? context.tick_time : NetClock::now();
     last_tick_.store(tick.time_since_epoch().count(), std::memory_order_release);
     mix_playback_slots(context, scratch_, slots_, true);
 }
