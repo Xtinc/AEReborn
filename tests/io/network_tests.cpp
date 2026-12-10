@@ -295,16 +295,17 @@ void network_jitter()
     check(push(last + static_cast<std::uint32_t>(JitterBuffer::slots)) == JitterBuffer::Admission::OutsideWindow,
           "Bound reorder distance");
     AudioPacket front;
-    check(buffer.front(nullptr) == JitterBuffer::Next::Missing && buffer.contiguous_frames() == 0,
+    const auto before_gap = buffer.contiguous();
+    check(buffer.front(nullptr) == JitterBuffer::Next::Missing && before_gap.frames == 0 && before_gap.packets == 0,
           "Buffered frames beyond a gap are not contiguous");
     check(buffer.peek(1, front) && front.header.sequence == 0 && front.payload.size() == 2 &&
           !buffer.peek(0, front) && !buffer.peek(JitterBuffer::slots, front), "Look ahead across sequence wrap");
-    check(!buffer.complete_until(1), "A gap before EOS blocks completion across sequence wrap");
-    check(push(last) == JitterBuffer::Admission::Accept && buffer.contiguous_frames() == 2, "Accept and reorder");
-    check(buffer.complete_until(1) && !buffer.complete_until(2), "EOS completion stops at the first missing sequence");
+    check(push(last) == JitterBuffer::Admission::Accept, "Accept the late-arriving packet before wrap");
+    const auto reordered = buffer.contiguous();
+    check(reordered.frames == 2 && reordered.packets == 2, "Count reordered packets up to the first gap across wrap");
     check(buffer.front(&front) == JitterBuffer::Next::Packet && front.header.sequence == last, "Read before wrap");
     buffer.ensure_capacity(960);
-    check(buffer.contiguous_frames() == 2, "Retain queued packets when growing the payload slots");
+    check(buffer.contiguous().frames == 2, "Retain queued packets when growing the payload slots");
     buffer.advance();
     check(buffer.front(&front) == JitterBuffer::Next::Packet && front.header.sequence == 0 && front.payload[1] == 32,
           "Read the preserved payload after wrap");
@@ -319,6 +320,8 @@ void network_jitter()
           front.payload[larger_payload.size() - 1] == larger_payload.back(),
           "Store and read the full payload after growing the slot");
     buffer.advance();
+    const auto after_gap = buffer.contiguous();
+    check(after_gap.frames == 480 && after_gap.packets == 1, "Count packets separately from audio frames");
     check(push(11) == JitterBuffer::Admission::Late, "Drop after the cursor advances at the deadline");
 }
 
@@ -877,10 +880,10 @@ void network_rx_eos()
         check(socket.send_to(asio::buffer(bytes.data(), size), destination) == size, "Send PCM or EOS");
     };
     send(6, 1, 0);
-    send(5, 0, 16000);
+    send(5, std::numeric_limits<std::uint32_t>::max(), 16000);
+    send(5, 0, 0);
+    send(5, 0, -16000);
     send(5, 1, 0);
-    send(5, 1, -16000);
-    send(5, 2, 0);
     bool first = false, second = false;
     wait_for([&] {
         std::array<std::uint8_t, 3840> bytes{};
@@ -897,7 +900,7 @@ void network_rx_eos()
             }
         }
         return second && center_snapshot(center).find("\"phase\":\"standby\"") != std::string::npos;
-    }, "Both short utterances play their final samples and drain");
+    }, "Both short utterances play their final samples and drain across sequence wrap");
     const auto clean = center_snapshot(center);
     check(clean.find("\"send_token\":6,") == std::string::npos &&
           clean.find("\"concealed_packets\":0,") != std::string::npos &&

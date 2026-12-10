@@ -550,13 +550,14 @@ bool SourceSession::try_start_playing(NetTimePoint now) noexcept
 {
     const auto target = initial_ ? JitterStats::floor_ms(packet_ms_, engine_duration_.count()) : timing_.target_ms();
     const auto ready = priming_frames(target);
-    const auto window_end = jitter_.next_sequence() + static_cast<std::uint32_t>(JitterBuffer::slots);
+    const auto queued = jitter_.contiguous();
     // Short packets can fill every slot before their audio duration reaches the target.
-    if (jitter_.contiguous_frames() < ready && !jitter_.complete_until(window_end))
+    if (queued.frames < ready && queued.packets < JitterBuffer::slots)
     {
         // Once the priming deadline elapses, wait for more packets without rearming it.
         const bool expired = now >= playout_deadline_ || playout_deadline_ == NetTimePoint::max();
-        const bool finish_short = end_.received && (expired || jitter_.complete_until(end_.sequence));
+        const auto packets_until_end = end_.sequence - jitter_.next_sequence();
+        const bool finish_short = end_.received && (expired || packets_until_end <= queued.packets);
         if (!finish_short && (!expired || jitter_.buffered_frames() < ready))
         {
             if (expired)
@@ -886,9 +887,8 @@ class NetService::EndpointBinding : public NetBinding
 class NetService::TxBinding final : public EndpointBinding<NetTx>
 {
   public:
-    TxBinding(NetService &service, std::uint8_t token, PortSpec spec, BlockPeriod period,
-              std::unique_ptr<NetEncoder> encoder)
-        : EndpointBinding(service, token), spec_(spec), period_(period), encoder_(std::move(encoder))
+    TxBinding(NetService &service, std::uint8_t token, std::unique_ptr<NetEncoder> encoder)
+        : EndpointBinding(service, token), encoder_(std::move(encoder))
     {
     }
 
@@ -1021,8 +1021,6 @@ class NetService::TxBinding final : public EndpointBinding<NetTx>
         jitter_at_ = now;
     }
 
-    const PortSpec spec_;
-    const BlockPeriod period_;
     const std::unique_ptr<NetEncoder> encoder_;
     std::vector<Target> destinations_;
     NetTimePoint paced_packet_at_ = NetTimePoint::max();
@@ -1041,8 +1039,9 @@ void NetService::TxBinding::send_datagram(NetTimePoint now, std::size_t payload_
 {
     const auto timestamp = std::chrono::duration_cast<milliseconds>(now.time_since_epoch()).count();
     const auto high = high_.load(std::memory_order_acquire);
+    const auto spec = endpoint_->spec();
     auto *packet = service_.tx_buffer_.data();
-    encode_net_header(packet, {token_, 0, static_cast<std::uint8_t>(spec_.channels), spec_.bandwidth,
+    encode_net_header(packet, {token_, 0, static_cast<std::uint8_t>(spec.channels), spec.bandwidth,
                                static_cast<std::uint32_t>(packet_index_), service_.session_ip_,
                                static_cast<std::uint64_t>(timestamp), high, encoder_->codec()});
     const auto size = net_header_size + payload_bytes;
@@ -1060,7 +1059,7 @@ void NetService::TxBinding::send_datagram(NetTimePoint now, std::size_t payload_
 
 void NetService::TxBinding::send_audio(NetTimePoint now, std::size_t frames) noexcept
 {
-    const OFBlock samples{service_.tx_samples_.data(), spec_.channels, frames, net_max_packet_frames};
+    const OFBlock samples{service_.tx_samples_.data(), endpoint_->spec().channels, frames, net_max_packet_frames};
     const auto read = endpoint_->read(samples);
     samples.subblock(read, frames - read).clear();
     const auto payload_bytes = encoder_->encode(samples, {service_.tx_buffer_.data() + net_header_size,
@@ -1081,16 +1080,18 @@ void NetService::TxBinding::service(NetTimePoint now, bool poll_due) noexcept
         return;
 
     update_jitter(now);
+    const auto rate = endpoint_->spec().bandwidth;
+    const auto packet_period = endpoint_->packet_period();
     const auto engine_duration = milliseconds(static_cast<std::uint32_t>(service_.period_));
-    const auto packet_duration = milliseconds(static_cast<std::uint32_t>(period_));
-    const auto engine_frames = max_block_frames(spec_.bandwidth, service_.period_);
-    const bool split = period_ < service_.period_;
+    const auto packet_duration = milliseconds(static_cast<std::uint32_t>(packet_period));
+    const auto engine_frames = max_block_frames(rate, service_.period_);
+    const bool split = packet_period < service_.period_;
     // Yield after a batch of datagrams. Finish each packet's fanout before starting the next.
     constexpr std::size_t max_datagrams = 16;
     const auto fanout = destinations_.size();
     for (std::size_t sent_datagrams = 0;; sent_datagrams += fanout)
     {
-        const auto frames = block_frames(spec_.bandwidth, period_, packet_index_);
+        const auto frames = block_frames(rate, packet_period, packet_index_);
         const auto last_tick = endpoint_->last_tick();
         const auto available = endpoint_->available();
         const bool input_active = endpoint_->input_active();
@@ -1151,7 +1152,7 @@ void NetService::TxBinding::inspect(DiagWriter &out) const
     out.field_bool("high_priority", high);
     out.field_uint("listen_port", service_.listen_port_);
     out.field_string("session_ip", format_source_address(service_.session_ip_).c_str());
-    out.field_uint("packet_period_ms", static_cast<std::uint32_t>(period_));
+    out.field_uint("packet_period_ms", static_cast<std::uint32_t>(endpoint_->packet_period()));
     out.field_string("codec", net_codec_name(encoder_->codec()));
     out.field_uint("packets_sent", sent);
     out.field_uint("send_errors", errors);
@@ -1554,7 +1555,7 @@ NodeId NetService::create_tx(GraphService &graph, std::uint8_t token, PortSpec s
 {
     auto encoder = NetEncoder::create(codec, spec);
     const auto packet_period = encoder->suggest_period(period_);
-    auto binding = std::make_shared<TxBinding>(*this, token, spec, packet_period, std::move(encoder));
+    auto binding = std::make_shared<TxBinding>(*this, token, std::move(encoder));
     return graph.add_endpoint(std::make_unique<NetTx>(spec, packet_period), std::move(binding));
 }
 

@@ -17,6 +17,7 @@ class NetTx final : public NodeT<1, 0>
     void process(const ProcessContext &context) noexcept override;
 
     PortSpec spec() const noexcept { return inputs()[0]; }
+    BlockPeriod packet_period() const noexcept { return packet_period_; }
     void open() noexcept { gate_.open(); }
     void close() noexcept;
     std::size_t available() const noexcept { return ring_.available(); }

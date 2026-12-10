@@ -141,27 +141,17 @@ void JitterBuffer::advance() noexcept
     ++next_;
 }
 
-std::size_t JitterBuffer::contiguous_frames() const noexcept
+JitterBuffer::Contiguous JitterBuffer::contiguous() const noexcept
 {
-    std::size_t frames = 0;
-    for (std::size_t offset = 0; offset < slots; ++offset)
+    Contiguous result;
+    for (; result.packets < slots; ++result.packets)
     {
-        const auto &slot = packets_[(next_ + static_cast<std::uint32_t>(offset)) % slots];
+        const auto &slot = packets_[(next_ + static_cast<std::uint32_t>(result.packets)) % slots];
         if (!slot.frames)
             break;
-        frames += slot.frames;
+        result.frames += slot.frames;
     }
-    return frames;
-}
-
-bool JitterBuffer::complete_until(std::uint32_t end) const noexcept
-{
-    if (end - next_ > slots)
-        return false;
-    for (auto sequence = next_; sequence != end; ++sequence)
-        if (!packets_[sequence % slots].frames)
-            return false;
-    return true;
+    return result;
 }
 
 void JitterBuffer::skip_gap() noexcept

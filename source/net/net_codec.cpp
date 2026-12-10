@@ -13,9 +13,13 @@ using namespace aereborn;
 namespace
 {
 
-constexpr auto pcm_sample_bytes = sample_bytes(SampleFormat::S16LE);
+constexpr std::size_t pcm_frame_bytes(std::size_t channels) noexcept
+{
+    return channels * sample_bytes(SampleFormat::S16LE);
+}
+
 static_assert(net_header_size + max_block_frames(BandWidth::Full, BlockPeriod::INR_05MS) *
-                  net_max_channels * pcm_sample_bytes <= net_max_tx_bytes,
+                  pcm_frame_bytes(net_max_channels) <= net_max_tx_bytes,
               "A 5 ms PCM packet must fit at the highest rate and channel count");
 using LastSamples = std::array<float, net_max_channels>;
 
@@ -51,7 +55,7 @@ class PcmEncoder final : public NetEncoder
     {
         for (const auto period : {BlockPeriod::INR_20MS, BlockPeriod::INR_10MS})
             if (period <= graph_period &&
-                net_header_size + max_block_frames(spec_.bandwidth, period) * spec_.channels * pcm_sample_bytes <=
+                net_header_size + max_block_frames(spec_.bandwidth, period) * pcm_frame_bytes(spec_.channels) <=
                     net_max_tx_bytes)
                 return period;
         return BlockPeriod::INR_05MS;
@@ -59,7 +63,7 @@ class PcmEncoder final : public NetEncoder
 
     std::size_t encode(IFBlock input, View<std::uint8_t> output) noexcept override
     {
-        const auto bytes = input.frames() * spec_.channels * pcm_sample_bytes;
+        const auto bytes = input.frames() * pcm_frame_bytes(spec_.channels);
         if (bytes > output.size())
             return 0;
         encode_pcm(input, {output.data(), spec_, input.frames()});
@@ -80,7 +84,7 @@ class PcmDecoder final : public NetDecoder
     std::size_t initial_slot_bytes(std::size_t packet_frames) const noexcept override
     {
         const auto period = net_frames_period(spec_.bandwidth, packet_frames);
-        return max_block_frames(spec_.bandwidth, period) * spec_.channels * pcm_sample_bytes;
+        return max_block_frames(spec_.bandwidth, period) * pcm_frame_bytes(spec_.channels);
     }
 
     std::size_t decode(View<const std::uint8_t> payload, OFBlock output) noexcept override
@@ -290,7 +294,7 @@ ParseResult NetDecoder::inspect_payload(NetCodec codec, BandWidth rate, std::siz
         return ParseResult::Invalid;
     if (codec == NetCodec::Pcm)
     {
-        const auto stride = channels * pcm_sample_bytes;
+        const auto stride = pcm_frame_bytes(channels);
         if (payload.size() % stride || payload.size() / stride > net_max_frames(rate))
             return ParseResult::Invalid;
         frames = payload.size() / stride;

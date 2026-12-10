@@ -70,6 +70,12 @@ class JitterBuffer
     enum class Admission { Accept, Late, Duplicate, OutsideWindow };
     enum class Next { Packet, Missing, Empty };
 
+    struct Contiguous
+    {
+        std::size_t frames = 0;
+        std::size_t packets = 0;
+    };
+
     JitterBuffer() = default;
     explicit JitterBuffer(std::size_t initial_slot_bytes);
     void ensure_capacity(std::size_t payload_bytes);
@@ -84,8 +90,7 @@ class JitterBuffer
     void advance() noexcept;
     std::uint32_t next_sequence() const noexcept { return next_; }
     std::size_t buffered_frames() const noexcept { return frames_; }
-    std::size_t contiguous_frames() const noexcept;
-    bool complete_until(std::uint32_t end) const noexcept;
+    Contiguous contiguous() const noexcept;
 
     // Advance to the first stored packet if a discontinuity leaves an empty prefix.
     void skip_gap() noexcept;
