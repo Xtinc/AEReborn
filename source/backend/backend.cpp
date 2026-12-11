@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
-#include <cstring>
 #include <limits>
 
 using namespace aereborn;
@@ -32,28 +31,18 @@ bool is_identity_map(std::size_t channels, View<const float> coefficients) noexc
 
 Backend::~Backend()
 {
-    assert(!capture_ && !playback_ && "Backend must release its endpoint before destruction");
+    assert(!endpoint_ && "Backend must release its endpoint before destruction");
 }
 
-void Backend::claim(Capture &endpoint)
+void Backend::claim(Endpoint &endpoint)
 {
-    claim_endpoint(endpoint, capture_);
-}
-
-void Backend::claim(Playback &endpoint)
-{
-    claim_endpoint(endpoint, playback_);
-}
-
-template <class Endpoint> void Backend::claim_endpoint(Endpoint &endpoint, Endpoint *&slot)
-{
-    if (capture_ || playback_)
+    if (endpoint_)
         throw Error(RetCode::BUSY);
     if (!endpoint.capacity())
         throw Error(RetCode::ESTATE);
     if (endpoint.backend_bound_.exchange(true, std::memory_order_acq_rel))
         throw Error(RetCode::BUSY);
-    slot = &endpoint;
+    endpoint_ = &endpoint;
 }
 
 void Backend::validate_channels(std::size_t requested_channels, std::size_t device_channels)
@@ -62,9 +51,9 @@ void Backend::validate_channels(std::size_t requested_channels, std::size_t devi
         throw Error(RetCode::INVFMT);
 }
 
-void Backend::prepare(PortSpec logical, PortSpec device, double max_rate_offset, View<const float> coefficients)
+void Backend::prepare(PortSpec device, std::size_t frames, double max_rate_offset, View<const float> coefficients)
 {
-    const auto frames = device_max_frames_;
+    const auto logical = endpoint_->spec();
     const auto capture = is_capture();
     const auto src_fs = capture ? device.bandwidth : logical.bandwidth;
     const auto dst_fs = capture ? logical.bandwidth : device.bandwidth;
@@ -85,8 +74,9 @@ void Backend::prepare(PortSpec logical, PortSpec device, double max_rate_offset,
     logical_frames_ = logical_frames;
 }
 
-void Backend::reset_workspace() noexcept
+void Backend::release() noexcept
 {
+    assert(endpoint_);
     device_spec_ = {};
     device_max_frames_ = 0;
     logical_frames_ = 0;
@@ -95,90 +85,30 @@ void Backend::reset_workspace() noexcept
     logical_planar_ = {};
     raw_planar_ = {};
     std::vector<float>().swap(channel_map_);
-}
-
-void Backend::release_endpoint() noexcept
-{
-    assert(!bound() && (capture_ || playback_));
-    auto &occupied = capture_ ? capture_->backend_bound_ : playback_->backend_bound_;
-    occupied.store(false, std::memory_order_release);
-    capture_ = nullptr;
-    playback_ = nullptr;
-}
-
-void Backend::release() noexcept
-{
-    reset_workspace();
-    release_endpoint();
-}
-
-void Backend::open_queue(bool prefill) noexcept
-{
-    if (capture_)
-        capture_->open(prefill);
-    else
-        playback_->open(prefill);
+    endpoint_->backend_bound_.store(false, std::memory_order_release);
+    endpoint_ = nullptr;
 }
 
 void Backend::close_queue() noexcept
 {
-    if (capture_)
-        capture_->close();
-    else
-        playback_->close();
+    endpoint_->close();
     resampler_.reset();
-}
-
-void Backend::close_playback_graph() noexcept
-{
-    playback_->close_graph();
 }
 
 const Node *Backend::endpoint_node() const noexcept
 {
-    if (!bound())
-        return nullptr;
-    if (capture_)
-        return capture_;
-    return playback_;
+    return bound() ? endpoint_ : nullptr;
 }
 
 PortSpec Backend::logical_spec() const noexcept
 {
-    if (capture_)
-        return capture_->spec();
-    return playback_ ? playback_->spec() : PortSpec{};
-}
-
-std::chrono::microseconds Backend::endpoint_period() const noexcept
-{
-    return capture_ ? capture_->io_period() : playback_->io_period();
+    return endpoint_ ? endpoint_->spec() : PortSpec{};
 }
 
 Result<std::size_t> Backend::endpoint_batch_limit(BandWidth rate) const noexcept
 {
-    const auto frames = capture_ ? capture_->io_frames() : playback_->io_frames();
+    const auto frames = endpoint_->io_frames();
     return frames ? Result<std::size_t>(frames) : frames_in_period(rate, endpoint_period());
-}
-
-bool Backend::steady() const noexcept
-{
-    return capture_ ? capture_->steady() : playback_->steady();
-}
-
-std::size_t Backend::available() const noexcept
-{
-    return capture_ ? capture_->available() : playback_->available();
-}
-
-std::size_t Backend::target_frames() const noexcept
-{
-    return capture_ ? capture_->target_frames() : playback_->target_frames();
-}
-
-std::size_t Backend::capture_free_frames() const noexcept
-{
-    return capture_->capacity() - capture_->available();
 }
 
 void Backend::decode_to_capture(IBBlock input, double scale) noexcept
@@ -196,7 +126,7 @@ void Backend::decode_to_capture(IBBlock input, double scale) noexcept
     if (fir)
         emit_capture(planar, scale);
     else
-        capture_->write(planar);
+        endpoint_->ring_.write(planar);
 }
 
 void Backend::flush_capture_tail(std::size_t frames) noexcept
@@ -211,13 +141,13 @@ void Backend::emit_capture(IFBlock input, double scale) noexcept
     const auto output = logical_block(logical_frames_);
     const auto result = resampler_.process(input, output, scale);
     assert(result.consumed == input.frames());
-    capture_->write(output.subblock(0, result.produced));
+    endpoint_->ring_.write(output.subblock(0, result.produced));
 }
 
 std::size_t Backend::read_playback(OFBlock output) noexcept
 {
     // A zero-frame batch must leave the playback prefill gate untouched.
-    return output.frames() ? playback_->read(output) : 0;
+    return output.frames() && endpoint_->prefill_ready() ? endpoint_->ring_.read(output) : 0;
 }
 
 OBBlock Backend::encode_from_playback(IFBlock input, OBBlock output, double scale) noexcept
@@ -232,7 +162,7 @@ OBBlock Backend::encode_from_playback(IFBlock input, OBBlock output, double scal
     }
 
     assert(source.frames() <= output.frames());
-    const OBBlock encoded(output.byte_view().data(), output.spec(), source.frames());
+    const auto encoded = output.subblock(0, source.frames());
     if (encoded.frames())
     {
         if (uses_channel_map())
@@ -246,7 +176,7 @@ OBBlock Backend::encode_from_playback(IFBlock input, OBBlock output, double scal
     return encoded;
 }
 
-Result<std::size_t> Backend::frames_in_period(BandWidth rate, std::chrono::microseconds period) noexcept
+Result<std::size_t> aereborn::frames_in_period(BandWidth rate, std::chrono::microseconds period) noexcept
 {
     if (period.count() <= 0)
         return RetCode::EPARAM;
@@ -284,24 +214,12 @@ void PassiveBackend::unbind() noexcept
     release();
 }
 
-void ActiveBackend::bind(Capture &endpoint, View<const float> coefficients)
-{
-    bind_endpoint(endpoint, coefficients);
-}
-
-void ActiveBackend::bind(Playback &endpoint, View<const float> coefficients)
-{
-    bind_endpoint(endpoint, coefficients);
-}
-
-template <class Endpoint>
-void ActiveBackend::bind_endpoint(Endpoint &endpoint, View<const float> coefficients)
+void ActiveBackend::bind(Endpoint &endpoint, View<const float> coefficients)
 {
     claim(endpoint);
     auto rollback = make_scope_exit([this]() noexcept {
-        reset_workspace();
         on_close();
-        release_endpoint();
+        release();
     });
 
     const auto logical = endpoint.spec();
@@ -314,22 +232,24 @@ void ActiveBackend::bind_endpoint(Endpoint &endpoint, View<const float> coeffici
             coefficients = {};
     }
 
-    const auto device = on_open(is_capture(), requested, endpoint_period()).value_or_throw();
-    const auto frames = device_max_frames();
-    if (!valid_pcm_spec(device) || !frames)
+    const auto config = on_open(is_capture(), requested, endpoint_period()).value_or_throw();
+    const auto device = config.spec;
+    if (!valid_pcm_spec(device))
         throw Error(RetCode::EPARAM);
     validate_channels(requested.channels, device.channels);
-    if (frames > endpoint_batch_limit(device.bandwidth).value_or_throw())
+    const auto limit = endpoint_batch_limit(device.bandwidth).value_or_throw();
+    const auto frames = config.max_frames ? config.max_frames : limit;
+    if (frames > limit)
         throw Error(RetCode::TOOLARGE);
 
-    prepare(logical, device, async_ ? max_asrc_correction : 0.0, coefficients);
+    prepare(device, frames, async_ ? max_asrc_correction : 0.0, coefficients);
     const auto width = sample_bytes(device.format);
     if (frames > device_bytes_.max_size() / device.channels / width)
         throw Error(RetCode::TOOLARGE);
     std::vector<std::uint8_t> device_bytes(frames * device.channels * width);
     throw_if_error(on_bind_ready(device));
     device_bytes_.swap(device_bytes);
-    complete_binding(device);
+    complete_binding(device, frames);
     last_error_.store({}, std::memory_order_release);
     rollback.dismiss();
     AUDIO_INFO_PRINT("type=%s logical=%uHz/%zuch dev=%uHz/%zuch/fmt=%u max_frames=%zu async=%d fir=%d map=%d",
@@ -341,6 +261,17 @@ void ActiveBackend::bind_endpoint(Endpoint &endpoint, View<const float> coeffici
 bool ActiveBackend::running() const noexcept
 {
     return state() != State::Stopped;
+}
+
+const char *ActiveBackend::state_name() const noexcept
+{
+    switch (state())
+    {
+    case State::Stopped: return "Stopped";
+    case State::Running: return "Running";
+    case State::Stopping: return drains_on_stop() ? "Draining" : "Stopping";
+    }
+    return "?";
 }
 
 void ActiveBackend::set_exit_signal(void (*signal)(void *), void *context) noexcept
@@ -451,14 +382,6 @@ void ActiveBackend::unbind() noexcept
     release();
 }
 
-void ActiveBackend::go_offline(RetCode error) noexcept
-{
-    close_queue();
-    asrc_.reset();
-    has_input_ = false;
-    record_io_error(error);
-}
-
 void ActiveBackend::record_io_error(RetCode error) noexcept
 {
     if (error || error == RetCode::CANCELLED)
@@ -487,8 +410,7 @@ RetCode ActiveBackend::on_write(IBBlock) noexcept
 
 RetCode ActiveBackend::on_write_silence(OBBlock scratch) noexcept
 {
-    const auto bytes = scratch.byte_view();
-    std::memset(bytes.data(), 0, bytes.size());
+    scratch.clear();
     return on_write(scratch);
 }
 
@@ -496,7 +418,7 @@ void ActiveBackend::wait_backpressure() noexcept
 {
     const auto wait = std::max(Microseconds(200), std::min(Microseconds(2000), endpoint_period() / 2));
     std::unique_lock<std::mutex> lock(wait_mutex_);
-    wait_cv_.wait_for(lock, wait, [this] { return worker_state_.load(std::memory_order_acquire) != State::Running; });
+    wait_cv_.wait_for(lock, wait, [this] { return state() != State::Running; });
 }
 
 OBBlock ActiveBackend::device_block(std::size_t frames) noexcept
@@ -516,7 +438,6 @@ RetCode ActiveBackend::transfer_capture(std::size_t &device_frames) noexcept
     if (!device_frames)
         return {};
 
-    has_input_ = true;
     const auto primed = async_ && steady();
     const auto queued_before = primed ? available() : 0;
     decode_to_capture(device_block(device_frames), asrc_.scale());
@@ -546,9 +467,7 @@ RetCode ActiveBackend::emit_playback(IFBlock input, std::size_t device_frames, d
 
     if (async_ && samples.frames() < device_frames)
     {
-        const auto bytes = batch.byte_view();
-        const auto encoded = samples.byte_view().size();
-        std::memset(bytes.data() + encoded, 0, bytes.size() - encoded);
+        batch.subblock(samples.frames(), device_frames - samples.frames()).clear();
         return on_write(batch);
     }
     return on_write(samples);
@@ -577,7 +496,8 @@ RetCode ActiveBackend::transfer_playback_async(std::size_t &device_frames) noexc
 
 RetCode ActiveBackend::run_sync_capture() noexcept
 {
-    while (worker_state_.load(std::memory_order_acquire) == State::Running)
+    bool has_input = false;
+    while (state() == State::Running)
     {
         if (capture_free_frames() < logical_frames())
         {
@@ -587,17 +507,18 @@ RetCode ActiveBackend::run_sync_capture() noexcept
         std::size_t frames = 0;
         const auto result = transfer_capture(frames);
         if (!result)
-            return result == RetCode::EOS ? drain_capture() : result;
+            return result == RetCode::EOS ? drain_capture(has_input) : result;
+        has_input |= frames != 0;
         if (!frames)
             wait_backpressure();
     }
     return {};
 }
 
-RetCode ActiveBackend::drain_capture() noexcept
+RetCode ActiveBackend::drain_capture(bool has_input) noexcept
 {
-    auto tail = has_input_ ? tail_frames() : 0;
-    while (worker_state_.load(std::memory_order_acquire) == State::Running)
+    auto tail = has_input ? tail_frames() : 0;
+    while (state() == State::Running)
     {
         if (!tail && !available())
             return RetCode::EOS;
@@ -615,32 +536,33 @@ RetCode ActiveBackend::drain_capture() noexcept
 
 RetCode ActiveBackend::run_sync_playback() noexcept
 {
-    while (worker_state_.load(std::memory_order_acquire) == State::Running)
+    bool has_input = false;
+    while (state() == State::Running)
     {
         const auto batch = next_playback_batch();
         if (!batch)
             return batch.ret_code();
         const auto requested = required_input(batch.value());
 
-        while (available() < requested && worker_state_.load(std::memory_order_acquire) == State::Running)
+        while (available() < requested && state() == State::Running)
             wait_backpressure();
-        if (worker_state_.load(std::memory_order_acquire) != State::Running)
+        if (state() != State::Running)
             break;
 
         const auto logical = logical_block(requested);
         const auto received = read_playback(logical);
         assert(received == requested);
-        has_input_ |= received != 0;
+        has_input |= received != 0;
         const auto result = emit_playback(logical, batch.value(), 1.0);
         if (!result)
             return result;
     }
-    return drain_playback();
+    return drain_playback(has_input);
 }
 
-RetCode ActiveBackend::drain_playback() noexcept
+RetCode ActiveBackend::drain_playback(bool has_input) noexcept
 {
-    auto tail = has_input_ || available() ? tail_frames() : 0;
+    auto tail = has_input || available() ? tail_frames() : 0;
     for (;;)
     {
         if (!tail && !available())
@@ -671,7 +593,7 @@ RetCode ActiveBackend::run_async() noexcept
 {
     const auto timeout = io_timeout();
     io_deadline_ = Clock::now() + timeout;
-    while (worker_state_.load(std::memory_order_acquire) == State::Running)
+    while (state() == State::Running)
     {
         std::size_t frames = 0;
         const auto result = is_capture() ? transfer_capture(frames) : transfer_playback_async(frames);
@@ -692,9 +614,11 @@ void ActiveBackend::run() noexcept
 {
     auto error = async_ ? run_async() : (is_capture() ? run_sync_capture() : run_sync_playback());
     on_stop();
-    if (worker_state_.load(std::memory_order_acquire) == State::Stopping && !drains_on_stop())
+    if (state() == State::Stopping && !drains_on_stop())
         error = {};
-    go_offline(error);
+    close_queue();
+    asrc_.reset();
+    record_io_error(error);
     const auto previous = worker_state_.exchange(State::Stopped, std::memory_order_acq_rel);
     if (previous == State::Running && exit_signal_)
         exit_signal_(exit_context_);

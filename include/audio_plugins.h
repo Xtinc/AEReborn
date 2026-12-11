@@ -117,11 +117,11 @@ class ChannelMap
     /// @brief Copy the dimensions and coefficients.
     ChannelMap(const ChannelMap &) = default;
     /// @brief Move the coefficients with their dimensions.
-    ChannelMap(ChannelMap &&) = default;
+    ChannelMap(ChannelMap &&other) noexcept;
     /// @brief Copy the map, preserving the destination if allocation fails.
     ChannelMap &operator=(const ChannelMap &other);
     /// @brief Replace this map with the moved coefficients and dimensions.
-    ChannelMap &operator=(ChannelMap &&) = default;
+    ChannelMap &operator=(ChannelMap &&other) noexcept;
 
     /// @brief Route every input to the corresponding output at unity gain.
     static ChannelMap identity(std::size_t channels);

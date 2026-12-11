@@ -1,7 +1,7 @@
 #ifndef AEREBORN_APP_NET_SERVICE_H
 #define AEREBORN_APP_NET_SERVICE_H
 
-#include "net/net_protocol.h"
+#include "net/rx_session.h"
 #include <asio/executor_work_guard.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/udp.hpp>
@@ -22,7 +22,6 @@ namespace aereborn
 class GraphService;
 struct NetDestination;
 struct NetSourceId;
-struct RxScratch;
 
 class NetService
 {
@@ -73,7 +72,7 @@ class NetService
     std::vector<NetBinding *> bindings_;
     std::bitset<token_count> send_tokens_;
     std::array<RxBinding *, token_count> receivers_by_token_{};
-    const std::unique_ptr<RxScratch> rx_scratch_;
+    RxScratch rx_scratch_;
     std::array<float, net_max_channels * net_max_packet_frames> tx_samples_;
     std::array<std::uint8_t, net_max_tx_bytes> tx_buffer_;
     std::array<std::uint8_t, net_max_rx_bytes + 1> rx_buffer_;

@@ -23,7 +23,7 @@ GraphService::~GraphService()
     assert(commands_.on_thread());
     // External calls have already returned, so teardown can unbind directly.
     for (auto it = bindings_.rbegin(); it != bindings_.rend(); ++it)
-        it->second->unbind();
+        it->second.get()->unbind();
     engine_.stop();
 }
 
@@ -33,27 +33,41 @@ NodeId GraphService::add_node(std::unique_ptr<Node> node)
     return engine_.add_node(std::move(node));
 }
 
-NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::shared_ptr<NodeBinding> binding)
+NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding)
+{
+    return add_endpoint(std::move(endpoint), std::move(binding), {});
+}
+
+NodeId GraphService::add_transfer_endpoint(std::unique_ptr<Node> endpoint, std::shared_ptr<NodeBinding> binding)
+{
+    return add_endpoint(std::move(endpoint), {}, std::move(binding));
+}
+
+NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> owned,
+                                  std::shared_ptr<NodeBinding> transfer)
 {
     assert(commands_.on_thread());
+    auto *binding = owned ? owned.get() : transfer.get();
     if (!binding)
         throw Error(RetCode::EPARAM);
     auto *node = endpoint.get();
     const auto id = engine_.add_prepared_node(std::move(endpoint));
     auto remove_node = make_scope_exit([&]() noexcept { engine_.remove_node(id); });
     // Reserve the binding entry before bind() can create a file.
-    const auto entry = bindings_.emplace(id, nullptr).first;
+    const auto entry = bindings_.emplace(id, BindingEntry{}).first;
     auto unbind = make_scope_exit([&]() noexcept {
         binding->unbind();
         bindings_.erase(entry);
     });
-    binding->bind(*node);
-    if (binding->caller_driven())
+    binding->bind(id, *node);
+    if (transfer)
     {
         const std::lock_guard<std::mutex> lock(transfers_mutex_);
-        transfers_.emplace(id, binding);
+        transfers_.emplace(id, transfer);
+        entry->second.transfer = binding;
     }
-    entry->second = std::move(binding);
+    else
+        entry->second.owned = std::move(owned);
     unbind.dismiss();
     remove_node.dismiss();
     return id;
@@ -102,12 +116,15 @@ void GraphService::remove(NodeId node)
     {
         auto endpoint = std::move(entry->second);
         bindings_.erase(entry);
-        if (endpoint->caller_driven())
+        std::shared_ptr<NodeBinding> transfer;
+        if (endpoint.transfer)
         {
             const std::lock_guard<std::mutex> lock(transfers_mutex_);
-            transfers_.erase(node);
+            const auto published = transfers_.find(node);
+            transfer = std::move(published->second);
+            transfers_.erase(published);
         }
-        endpoint->unbind();
+        endpoint.get()->unbind();
     }
     engine_.remove_node(node);
 }
@@ -169,14 +186,14 @@ void GraphService::notify_started(View<const NodeId> current, View<const NodeId>
 {
     for (const auto &entry : bindings_)
         if (contains_node(current, entry.first) && !contains_node(previous, entry.first))
-            entry.second->on_started();
+            entry.second.get()->on_started();
 }
 
 void GraphService::stop() noexcept
 {
     assert(commands_.on_thread());
     for (auto it = bindings_.rbegin(); it != bindings_.rend(); ++it)
-        it->second->stop();
+        it->second.get()->stop();
     engine_.stop();
 }
 
@@ -192,7 +209,7 @@ std::string GraphService::dump_json()
     std::vector<const Backend *> drivers;
     drivers.reserve(bindings_.size());
     for (const auto &entry : bindings_)
-        if (const auto *backend = entry.second->backend())
+        if (const auto *backend = entry.second.get()->backend())
             drivers.push_back(backend);
 
     const auto inspect_binding = [](NodeId id, DiagWriter &out, void *context) {

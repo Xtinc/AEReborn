@@ -236,15 +236,15 @@ class Engine::Graph
         found->second.paused = paused;
     }
 
-    Node *node(NodeId id)
-    {
-        const auto found = find_node(id);
-        return found->second.entry->node.get();
-    }
-
-    const Node *node(NodeId id) const
+    Node *node(NodeId id) const
     {
         return find_node(id)->second.entry->node.get();
+    }
+
+    const Node *node_if_present(NodeId id) const noexcept
+    {
+        const auto found = nodes_.find(id);
+        return found == nodes_.end() ? nullptr : found->second.entry->node.get();
     }
 
     bool paused(NodeId id) const
@@ -784,9 +784,15 @@ class Engine::Runner
     Plan *rendering_ = nullptr;
 };
 
+struct Engine::Impl
+{
+    Graph graph;
+    Runner runner;
+    Clock clock; // Its destructor joins before runner and graph are destroyed.
+};
+
 Engine::Engine(BlockPeriod period)
-    : period_(checked_period(period)), graph_(std::make_unique<Graph>()), runner_(std::make_unique<Runner>()),
-      clock_(std::make_unique<Clock>())
+    : period_(checked_period(period)), impl_(std::make_unique<Impl>())
 {
 }
 
@@ -802,7 +808,7 @@ void Engine::require_control_thread() const
 bool Engine::tick(std::chrono::steady_clock::time_point tick_time) noexcept
 {
     const auto tick = position_.load(std::memory_order_relaxed);
-    const bool swapped = runner_->render(period_, tick, tick_time);
+    const bool swapped = impl_->runner.render(period_, tick, tick_time);
     position_.store(tick + 1, std::memory_order_release);
     return swapped;
 }
@@ -816,53 +822,59 @@ NodeId Engine::add_node(std::unique_ptr<Node> instance)
 NodeId Engine::add_prepared_node(std::unique_ptr<Node> instance)
 {
     require_control_thread();
-    return graph_->add_node(std::move(instance), period_);
+    return impl_->graph.add_node(std::move(instance), period_);
 }
 
 NodeId Engine::insert_node(std::unique_ptr<Node> instance)
 {
-    return graph_->add_node(std::move(instance));
+    return impl_->graph.add_node(std::move(instance));
 }
 
 void Engine::remove_node(NodeId id)
 {
     require_control_thread();
     require_base_node_id(id);
-    graph_->remove_node(id);
+    impl_->graph.remove_node(id);
 }
 
 void Engine::replace_node(NodeId id, std::unique_ptr<Node> replacement)
 {
     require_control_thread();
     require_base_node_id(id);
-    graph_->replace_node(id, std::move(replacement));
+    impl_->graph.replace_node(id, std::move(replacement));
 }
 
 void Engine::set_paused(NodeId id, bool paused)
 {
     require_control_thread();
     require_base_node_id(id);
-    graph_->set_paused(id, paused);
+    impl_->graph.set_paused(id, paused);
 }
 
 Node *Engine::node(NodeId id)
 {
     require_control_thread();
     require_base_node_id(id);
-    return graph_->node(id);
+    return impl_->graph.node(id);
 }
 
 const Node *Engine::node(NodeId id) const
 {
     require_control_thread();
     require_base_node_id(id);
-    return static_cast<const Graph &>(*graph_).node(id);
+    return impl_->graph.node(id);
+}
+
+const Node *Engine::find_node(NodeId id) const noexcept
+{
+    assert(clock_engine != this);
+    return id.port() == 0 ? impl_->graph.node_if_present(id) : nullptr;
 }
 
 PortSpec Engine::output_spec(NodeId port) const
 {
     require_control_thread();
-    const auto &instance = *static_cast<const Graph &>(*graph_).node(port.base());
+    const auto &instance = *impl_->graph.node(port.base());
     const auto ports = instance.outputs();
     return ports[checked_port_index(instance, port, "output", ports.size())];
 }
@@ -871,52 +883,52 @@ bool Engine::paused(NodeId id) const
 {
     require_control_thread();
     require_base_node_id(id);
-    return graph_->paused(id);
+    return impl_->graph.paused(id);
 }
 
 ConnId Engine::connect(NodeId from, NodeId to)
 {
     require_control_thread();
-    return graph_->connect(from, to);
+    return impl_->graph.connect(from, to);
 }
 
 void Engine::disconnect(ConnId id)
 {
     require_control_thread();
-    graph_->disconnect(id);
+    impl_->graph.disconnect(id);
 }
 
 void Engine::disconnect(NodeId to)
 {
     require_control_thread();
-    graph_->disconnect_input(to);
+    impl_->graph.disconnect_input(to);
 }
 
 std::vector<NodeId> Engine::draft_nodes() const
 {
     require_control_thread();
-    return graph_->draft_nodes();
+    return impl_->graph.draft_nodes();
 }
 
 std::vector<Connection> Engine::draft_connections() const
 {
     require_control_thread();
-    return graph_->draft_connections();
+    return impl_->graph.draft_connections();
 }
 
 void Engine::commit()
 {
     require_control_thread();
-    if (!graph_->dirty())
+    if (!impl_->graph.dirty())
         return;
 
-    runner_->commit(graph_->resolve(), period_, state_ == State::Running ? clock_.get() : nullptr);
+    impl_->runner.commit(impl_->graph.resolve(), period_, state_ == State::Running ? &impl_->clock : nullptr);
     ++plan_generation_;
-    graph_->mark_clean();
+    impl_->graph.mark_clean();
     if (state_ == State::Unprepared)
         state_ = State::Ready;
     AUDIO_INFO_PRINT("plan=%llu nodes=%zu conns=%zu", static_cast<unsigned long long>(plan_generation_),
-                     runner_->nodes().size(), runner_->connections().size());
+                     impl_->runner.nodes().size(), impl_->runner.connections().size());
 }
 
 void Engine::start()
@@ -936,7 +948,7 @@ void Engine::start()
     }();
     (void)lock_result;
 #endif
-    clock_->start(*this);
+    impl_->clock.start(*this);
     state_ = State::Running;
     AUDIO_INFO_PRINT("engine started period=%ums plan=%llu", static_cast<unsigned>(period_),
                      static_cast<unsigned long long>(plan_generation_));
@@ -947,7 +959,7 @@ void Engine::stop()
     require_control_thread();
     if (state_ == State::Running)
     {
-        clock_->stop();
+        impl_->clock.stop();
         state_ = State::Ready;
         AUDIO_INFO_PRINT("engine stopped ticks=%llu missed=%llu", static_cast<unsigned long long>(tick_position()),
                          static_cast<unsigned long long>(missed_periods()));
@@ -959,8 +971,8 @@ void Engine::reset()
     require_control_thread();
     if (state_ == State::Running)
         throw Error(RetCode::BUSY);
-    runner_->reset(*graph_);
-    graph_->reset_nodes();
+    impl_->runner.reset(impl_->graph);
+    impl_->graph.reset_nodes();
     position_.store(0, std::memory_order_release);
     missed_periods_.store(0, std::memory_order_relaxed);
     last_tick_us_.store(0, std::memory_order_relaxed);
@@ -975,7 +987,7 @@ Engine::State Engine::state() const
 bool Engine::dirty() const
 {
     require_control_thread();
-    return graph_->dirty();
+    return impl_->graph.dirty();
 }
 
 std::uint64_t Engine::plan_generation() const
@@ -987,19 +999,19 @@ std::uint64_t Engine::plan_generation() const
 View<const NodeId> Engine::plan_nodes() const
 {
     require_control_thread();
-    return runner_->nodes();
+    return impl_->runner.nodes();
 }
 
 const Node &Engine::plan_node_at(std::size_t index) const
 {
     require_control_thread();
-    return runner_->node_at(index);
+    return impl_->runner.node_at(index);
 }
 
 View<const Connection> Engine::plan_connections() const
 {
     require_control_thread();
-    return runner_->connections();
+    return impl_->runner.connections();
 }
 
 std::uint64_t Engine::tick_position() const noexcept

@@ -25,16 +25,16 @@ class AsrcController
     {
     }
 
-    double scale() const noexcept { return 1.0 + correction.load(std::memory_order_relaxed); }
-    double drift_ppm() const noexcept { return correction.load(std::memory_order_relaxed) * ppm_per_unit; }
+    double scale() const noexcept { return 1.0 + correction_.load(std::memory_order_relaxed); }
+    double drift_ppm() const noexcept { return correction_.load(std::memory_order_relaxed) * ppm_per_unit; }
     /// @brief Drift estimate for diagnostics on the controller's worker.
-    double clock_ppm() const noexcept { return integral * ppm_per_unit; }
+    double clock_ppm() const noexcept { return integral_ * ppm_per_unit; }
     void reset() noexcept;
     /// @brief Forget a queue transient and retain the accumulated drift estimate.
     void reset_filter() noexcept
     {
-        filtered_error = 0.0;
-        correction.store(integral, std::memory_order_relaxed);
+        filtered_error_ = 0.0;
+        correction_.store(integral_, std::memory_order_relaxed);
     }
     void update(std::size_t queued_before, std::size_t queued_after, std::size_t target_frames,
                 BandWidth logical_rate, std::size_t device_frames, BandWidth device_rate) noexcept;
@@ -42,9 +42,9 @@ class AsrcController
   private:
     const double proportional_gain_;
     const double integral_gain_;
-    double filtered_error = 0.0;
-    double integral = 0.0;
-    std::atomic<double> correction{0.0};
+    double filtered_error_ = 0.0;
+    double integral_ = 0.0;
+    std::atomic<double> correction_{0.0};
 };
 
 /// @brief Decode interleaved PCM frames into planar F32P samples.

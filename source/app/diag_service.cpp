@@ -5,7 +5,7 @@
 #include "core/command_queue.h"
 #include "diag/diag_protocol.h"
 #include "graph_service.h"
-#include "plugins/meter.h"
+#include "plugins/dsp_nodes.h"
 #include <asio/read.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/write.hpp>
@@ -180,7 +180,7 @@ std::string DiagService::execute(const std::string &command)
     if (target.empty() || !extra.empty() || (attaching ? port.empty() : !port.empty()))
         throw Error(RetCode::EPARAM, "invalid control command arguments");
     if (detaching && target == "all")
-        return detach_meters({});
+        return detach_all_meters();
 
     const auto id = parse_diag_node_id(target);
     if (!id)
@@ -194,7 +194,7 @@ std::string DiagService::execute(const std::string &command)
         return attach_meter(id[index]);
     }
     if (detaching)
-        return detach_meters(id);
+        return detach_meter(id);
 
     graph_.node<Meter>(id).reset_hold();
     return "ok";
@@ -211,18 +211,13 @@ DiagService::MeterSet::iterator DiagService::prune_meters(MeterSet::iterator fir
     auto live = last;
     for (auto it = first; it != last;)
     {
-        try
+        if (!graph_.find_node<Meter>(*it))
+            it = diag_meters_.erase(it);
+        else
         {
-            graph_.node<Meter>(*it);
             if (live == last)
                 live = it;
             ++it;
-        }
-        catch (const Error &error)
-        {
-            if (error.code() != RetCode::ENODE && error.code() != RetCode::ETYPE)
-                throw;
-            it = diag_meters_.erase(it);
         }
     }
     return live;
@@ -258,15 +253,25 @@ std::string DiagService::attach_meter(NodeId from)
     return reply;
 }
 
-std::string DiagService::detach_meters(NodeId id)
+std::string DiagService::detach_meter(NodeId id)
 {
     require_clean_draft();
-    auto first = id ? diag_meters_.find(id) : diag_meters_.begin();
-    if (id && first == diag_meters_.end())
+    const auto first = diag_meters_.find(id);
+    if (first == diag_meters_.end())
         throw Error(RetCode::EPARAM, "node is not a diagnostic meter");
-    const auto last = id ? std::next(first) : diag_meters_.end();
+    return remove_meters(first, std::next(first));
+}
+
+std::string DiagService::detach_all_meters()
+{
+    require_clean_draft();
+    return remove_meters(diag_meters_.begin(), diag_meters_.end());
+}
+
+std::string DiagService::remove_meters(MeterSet::iterator first, MeterSet::iterator last)
+{
     first = prune_meters(first, last);
-    const auto count = id ? static_cast<std::size_t>(first != last) : diag_meters_.size();
+    const auto count = std::distance(first, last);
     auto reply = "removed=" + std::to_string(count);
     if (!count)
         return reply;

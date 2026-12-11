@@ -1,14 +1,10 @@
 #ifndef AEREBORN_APP_DEVICE_MONITOR_H
 #define AEREBORN_APP_DEVICE_MONITOR_H
 
-#include "core/platform.h"
 #include <functional>
 #include <memory>
 #include <string>
 #include <vector>
-#if AEREBORN_OS_LINUX || AEREBORN_OS_WINDOWS
-#include <thread>
-#endif
 
 namespace aereborn
 {
@@ -31,9 +27,10 @@ struct RawDeviceEvent
 class DeviceMonitor
 {
   public:
+    DeviceMonitor();
     ~DeviceMonitor();
 
-    using EventSink = std::function<void(RawDeviceEvent)>;
+    using EventSink = std::function<void(const RawDeviceEvent &)>;
 
     /// @brief Start listening. Return false if the OS monitor is unavailable.
     /// @pre Call at most once on the owning thread.
@@ -44,23 +41,15 @@ class DeviceMonitor
     static std::vector<std::string> enumerate_usb(bool capture);
 
   private:
-    bool subscribe(EventSink sink);
-    void stop_subscription() noexcept;
-
-    std::shared_ptr<EventSink> sink_;
-#if AEREBORN_OS_LINUX
-    int wake_fd_ = -1;
-#elif AEREBORN_OS_WINDOWS
+    struct Subscription;
     class NotificationClient;
-    struct ReleaseNotificationClient
-    {
-        void operator()(NotificationClient *client) const noexcept;
-    };
-    std::unique_ptr<NotificationClient, ReleaseNotificationClient> notification_client_;
-#endif
-#if AEREBORN_OS_LINUX || AEREBORN_OS_WINDOWS
-    std::thread worker_;
-#endif
+    bool subscribe();
+    void dispatch(RawDeviceEvent event);
+    void log_stopped() const noexcept;
+
+    CommandQueue *commands_ = nullptr;
+    std::shared_ptr<EventSink> sink_;
+    std::unique_ptr<Subscription> subscription_;
 };
 
 } // namespace aereborn

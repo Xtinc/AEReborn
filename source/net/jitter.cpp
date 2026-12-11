@@ -1,11 +1,110 @@
-#include "jitter_histogram.h"
+#include "jitter.h"
 #include "core/sinc_resampler.h"
-#include "jitter_buffer.h"
 #include <algorithm>
+#include <cassert>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 using namespace aereborn;
+
+void JitterBuffer::ensure_capacity(std::size_t payload_bytes)
+{
+    if (payload_bytes <= stride_)
+        return;
+    assert(payload_bytes <= net_max_rx_bytes - net_header_size);
+    const auto stride = std::max(payload_bytes, std::min(2 * stride_, net_max_rx_bytes - net_header_size));
+    std::vector<std::uint8_t> payloads(slots * stride);
+    for (std::size_t i = 0; i < slots; ++i)
+        if (packets_[i].frames)
+            std::memcpy(payloads.data() + i * stride, payloads_.data() + i * stride_, packets_[i].bytes);
+    payloads_.swap(payloads);
+    stride_ = stride;
+}
+
+void JitterBuffer::reset(std::uint32_t next) noexcept
+{
+    for (auto &slot : packets_)
+        slot.frames = 0;
+    frames_ = 0;
+    next_ = next;
+}
+
+JitterBuffer::Admission JitterBuffer::classify(std::uint32_t sequence) const noexcept
+{
+    if (net_sequence_before(sequence, next_))
+        return Admission::Late;
+    if (sequence - next_ >= slots)
+        return Admission::OutsideWindow;
+    return packets_[sequence % slots].frames ? Admission::Duplicate : Admission::Accept;
+}
+
+void JitterBuffer::push(const AudioPacket &packet) noexcept
+{
+    const auto index = packet.header.sequence % slots;
+    assert(packet.frames && packet.frames <= net_max_packet_frames && !packet.payload.empty() &&
+           packet.payload.size() <= stride_);
+    std::memcpy(payloads_.data() + index * stride_, packet.payload.data(), packet.payload.size());
+    packets_[index] = {static_cast<std::uint32_t>(packet.frames), static_cast<std::uint32_t>(packet.payload.size()),
+                       packet.header.high};
+    frames_ += packet.frames;
+}
+
+JitterBuffer::Next JitterBuffer::front(QueuedPacket *packet) const noexcept
+{
+    const auto index = next_ % slots;
+    if (!packets_[index].frames)
+        return frames_ ? Next::Missing : Next::Empty;
+    if (packet)
+        *packet = read_slot(index);
+    return Next::Packet;
+}
+
+bool JitterBuffer::peek(std::size_t offset, QueuedPacket &packet) const noexcept
+{
+    if (offset >= slots)
+        return false;
+    const auto index = (next_ + static_cast<std::uint32_t>(offset)) % slots;
+    if (!packets_[index].frames)
+        return false;
+    packet = read_slot(index);
+    return true;
+}
+
+JitterBuffer::QueuedPacket JitterBuffer::read_slot(std::size_t index) const noexcept
+{
+    const auto &slot = packets_[index];
+    return {slot.frames, {payloads_.data() + index * stride_, slot.bytes}, slot.high};
+}
+
+void JitterBuffer::advance() noexcept
+{
+    auto &slot = packets_[next_ % slots];
+    frames_ -= slot.frames;
+    slot.frames = 0;
+    ++next_;
+}
+
+JitterBuffer::Contiguous JitterBuffer::contiguous() const noexcept
+{
+    Contiguous result;
+    for (; result.packets < slots; ++result.packets)
+    {
+        const auto &slot = packets_[(next_ + static_cast<std::uint32_t>(result.packets)) % slots];
+        if (!slot.frames)
+            break;
+        result.frames += slot.frames;
+    }
+    return result;
+}
+
+void JitterBuffer::skip_gap() noexcept
+{
+    if (!frames_)
+        return;
+    while (!packets_[next_ % slots].frames)
+        ++next_;
+}
 
 namespace
 {
@@ -47,15 +146,13 @@ void Histogram::break_timing() noexcept
 {
     has_previous_ = false;
     missing_sequences_ = 0;
-    skew_window_ = {};
-    skew_history_ = {};
-    skew_pending_count_ = 0;
+    skew_.break_segment();
     queue_delay_ms_ = 0.0;
 }
 
 double Histogram::skew_ppm() const noexcept
 {
-    return skew_ * ppm_per_unit;
+    return skew_.value() * ppm_per_unit;
 }
 
 void Histogram::observe(NetTimePoint arrival, std::uint32_t sequence, std::uint64_t send_ms,
@@ -86,14 +183,14 @@ void Histogram::observe(NetTimePoint arrival, std::uint32_t sequence, std::uint6
                 if (!(missing_sequences_ & gap))
                     return;
                 missing_sequences_ &= ~gap;
-                const auto delay_ms = std::max(0.0, queue_delay_ms_ + arrival_step_ms - media_step_ms / (1.0 + skew_));
+                const auto delay_ms = std::max(0.0, queue_delay_ms_ + arrival_step_ms - media_step_ms / (1.0 + skew_.value()));
                 add_sample(delay_ms, packet_ms, 0.0);
                 advance_target(arrival, previous_packet_ms_, engine_ms);
                 return;
             }
 
-            update_skew(arrival, media_step_ms);
-            const auto delay_step_ms = arrival_step_ms - media_step_ms / (1.0 + skew_);
+            skew_.update(arrival, media_step_ms);
+            const auto delay_step_ms = arrival_step_ms - media_step_ms / (1.0 + skew_.value());
             queue_delay_ms_ = std::max(0.0, std::exp(-media_step_ms / baseline_tau_ms) * queue_delay_ms_ + delay_step_ms);
             add_sample(queue_delay_ms_, packet_ms, media_step_ms);
             const auto gaps = (std::uint64_t{1} << (seq_step - 1)) - 1;
@@ -103,7 +200,7 @@ void Histogram::observe(NetTimePoint arrival, std::uint32_t sequence, std::uint6
     else if (kind == Arrival::Late)
         return;
     if (!has_previous_)
-        skew_window_.start = skew_window_.minimum = {0.0, arrival};
+        skew_.start(arrival);
     previous_arrival_ = arrival;
     previous_sequence_ = sequence;
     previous_send_ms_ = send_ms;
@@ -112,39 +209,53 @@ void Histogram::observe(NetTimePoint arrival, std::uint32_t sequence, std::uint6
     advance_target(arrival, packet_ms, engine_ms, kind == Arrival::Recovery);
 }
 
-void Histogram::update_skew(NetTimePoint arrival, double media_step_ms) noexcept
+void Histogram::SkewEstimator::break_segment() noexcept
 {
-    auto &window = skew_window_;
-    window.media_ms += media_step_ms;
-    const SkewAnchor current{window.media_ms, arrival};
-    const auto media_span_ms = window.media_ms - window.start.media_ms;
+    start_ = {};
+    minimum_ = {};
+    media_ms_ = min_offset_ms_ = 0.0;
+    history_ = {};
+    pending_count_ = 0;
+    pending_late_ = false;
+}
+
+void Histogram::SkewEstimator::start(NetTimePoint arrival) noexcept
+{
+    start_ = minimum_ = {0.0, arrival};
+}
+
+void Histogram::SkewEstimator::update(NetTimePoint arrival, double media_step_ms) noexcept
+{
+    media_ms_ += media_step_ms;
+    const Anchor current{media_ms_, arrival};
+    const auto media_span_ms = media_ms_ - start_.media_ms;
     if (media_span_ms >= skew_window_ms)
     {
-        submit_skew_anchor(window.minimum);
-        window.start = window.minimum = current;
-        window.min_offset_ms = 0.0;
+        submit(minimum_);
+        start_ = minimum_ = current;
+        min_offset_ms_ = 0.0;
         return;
     }
 
-    const auto offset_ms = FractionalMilliseconds(arrival - window.start.arrival).count() - media_span_ms / (1.0 + skew_);
-    if (offset_ms < window.min_offset_ms)
+    const auto offset_ms = FractionalMilliseconds(arrival - start_.arrival).count() - media_span_ms / (1.0 + skew_);
+    if (offset_ms < min_offset_ms_)
     {
-        window.minimum = current;
-        window.min_offset_ms = offset_ms;
+        minimum_ = current;
+        min_offset_ms_ = offset_ms;
     }
 }
 
-double Histogram::SkewAnchor::offset_from(const SkewAnchor &origin) const noexcept
+double Histogram::SkewEstimator::Anchor::offset_from(const Anchor &origin) const noexcept
 {
     return FractionalMilliseconds(arrival - origin.arrival).count() - (media_ms - origin.media_ms);
 }
 
-const Histogram::SkewAnchor &Histogram::SkewHistory::at(std::size_t index) const noexcept
+const Histogram::SkewEstimator::Anchor &Histogram::SkewEstimator::History::at(std::size_t index) const noexcept
 {
     return anchors[(oldest + index) % anchors.size()];
 }
 
-void Histogram::SkewHistory::push(const SkewAnchor &anchor) noexcept
+void Histogram::SkewEstimator::History::push(const Anchor &anchor) noexcept
 {
     anchors[(oldest + count) % anchors.size()] = anchor;
     if (count == anchors.size())
@@ -153,9 +264,9 @@ void Histogram::SkewHistory::push(const SkewAnchor &anchor) noexcept
         ++count;
 }
 
-void Histogram::submit_skew_anchor(const SkewAnchor &anchor) noexcept
+void Histogram::SkewEstimator::submit(const Anchor &anchor) noexcept
 {
-    auto &history = skew_history_;
+    auto &history = history_;
     double residual_ms = 0.0;
     if (history.count >= skew_gate_anchors && history.fitted)
     {
@@ -169,29 +280,29 @@ void Histogram::submit_skew_anchor(const SkewAnchor &anchor) noexcept
     if (std::abs(residual_ms) > skew_gate_ms)
     {
         const bool late = residual_ms > 0.0;
-        if (late != skew_pending_late_)
-            skew_pending_count_ = 0;
-        skew_pending_late_ = late;
-        skew_pending_[skew_pending_count_++] = anchor;
-        if (skew_pending_count_ < skew_pending_.size())
+        if (late != pending_late_)
+            pending_count_ = 0;
+        pending_late_ = late;
+        pending_[pending_count_++] = anchor;
+        if (pending_count_ < pending_.size())
             return;
 
         // Rebase on the new path and keep the current correction until the next anchor.
         history = {};
-        std::copy(skew_pending_.begin(), skew_pending_.end(), history.anchors.begin());
-        history.count = skew_pending_count_;
-        skew_pending_count_ = 0;
+        std::copy(pending_.begin(), pending_.end(), history.anchors.begin());
+        history.count = pending_count_;
+        pending_count_ = 0;
         return;
     }
 
-    skew_pending_count_ = 0;
+    pending_count_ = 0;
     history.push(anchor);
-    fit_skew();
+    fit();
 }
 
-void Histogram::fit_skew() noexcept
+void Histogram::SkewEstimator::fit() noexcept
 {
-    auto &history = skew_history_;
+    auto &history = history_;
     history.fitted = false;
     const auto &origin = history.at(0);
     if (history.count < 2 || history.at(history.count - 1).media_ms - origin.media_ms < skew_min_span_ms)

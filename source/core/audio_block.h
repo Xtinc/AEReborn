@@ -177,6 +177,19 @@ template <class T> class FloatBlock
 using IFBlock = FloatBlock<const float>;
 using OFBlock = FloatBlock<float>;
 
+inline void accumulate_unity(OFBlock output, IFBlock input) noexcept
+{
+    const auto frames = output.frames();
+    assert(frames == input.frames() && output.channels() == input.channels());
+    for (std::size_t ch = 0; ch < output.channels(); ++ch)
+    {
+        auto *dst = output.channel(ch);
+        const auto *src = input.channel(ch);
+        for (std::size_t frame = 0; frame < frames; ++frame)
+            dst[frame] += src[frame];
+    }
+}
+
 /// @brief Own a planar float workspace prepared for reuse during processing.
 class Buffer
 {

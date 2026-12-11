@@ -1,8 +1,6 @@
 #include "tests/support/io_fixture.h"
-#include "backend/push_capture.h"
-#include "plugins/convert.h"
-#include "plugins/matrix.h"
-#include "plugins/mixer.h"
+#include "backend/pcm_backend.h"
+#include "plugins/dsp_nodes.h"
 
 namespace
 {

@@ -94,6 +94,9 @@ class Engine
     /// @copydoc node(NodeId)
     const Node *node(NodeId node_id) const;
 
+    /// @brief Borrow a draft node, returning nullptr for a port or absent node.
+    const Node *find_node(NodeId node_id) const noexcept;
+
     /// @brief Read a draft output port's specification, validating the port in the output direction.
     PortSpec output_spec(NodeId port) const;
 
@@ -204,6 +207,7 @@ class Engine
     class Graph;
     class Runner;
     class Clock;
+    struct Impl;
     void require_control_thread() const;
     NodeId insert_node(std::unique_ptr<Node> instance);
     bool tick(std::chrono::steady_clock::time_point tick_time) noexcept;
@@ -214,9 +218,7 @@ class Engine
     std::uint64_t plan_generation_ = 0;
     std::atomic<std::uint64_t> missed_periods_{0};
     std::atomic<std::uint64_t> last_tick_us_{0};
-    std::unique_ptr<Graph> graph_;
-    std::unique_ptr<Runner> runner_;
-    std::unique_ptr<Clock> clock_;
+    std::unique_ptr<Impl> impl_;
 };
 
 } // namespace aereborn

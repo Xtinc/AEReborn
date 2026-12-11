@@ -2,7 +2,12 @@
 #define AEREBORN_NET_NET_CODEC_H
 
 #include "net_protocol.h"
+#include <array>
 #include <memory>
+#include <vector>
+
+struct OpusEncoder;
+struct OpusDecoder;
 
 namespace aereborn
 {
@@ -14,18 +19,23 @@ constexpr const char *net_codec_name(NetCodec codec) noexcept
     return codec == NetCodec::Opus ? "opus" : "pcm";
 }
 
+BlockPeriod net_packet_period(NetCodec codec, PortSpec spec, BlockPeriod graph_period) noexcept;
+std::size_t net_initial_slot_bytes(NetCodec codec, BandWidth rate, std::size_t channels,
+                                   std::size_t packet_frames) noexcept;
+
 class NetEncoder
 {
   public:
-    virtual ~NetEncoder() = default;
-    // The graph has validated the mono or stereo F32P spec.
-    static std::unique_ptr<NetEncoder> create(NetCodec codec, PortSpec spec);
-
-    virtual NetCodec codec() const noexcept = 0;
-    virtual BlockPeriod suggest_period(BlockPeriod graph_period) const noexcept = 0;
+    NetEncoder(NetCodec codec, PortSpec spec);
+    NetCodec codec() const noexcept { return opus_ ? NetCodec::Opus : NetCodec::Pcm; }
     // Encode one packet of the selected period and return its payload size, or zero on failure.
-    virtual std::size_t encode(IFBlock input, View<std::uint8_t> output) noexcept = 0;
-    virtual void reset() noexcept {}
+    std::size_t encode(IFBlock input, View<std::uint8_t> output) noexcept;
+    void reset() noexcept;
+
+  private:
+    PortSpec spec_;
+    std::vector<float> interleaved_;
+    std::unique_ptr<OpusEncoder, void (*)(OpusEncoder *)> opus_{nullptr, nullptr};
 };
 
 class NetDecoder
@@ -33,23 +43,27 @@ class NetDecoder
   public:
     enum class Loss { Confirmed, Pending };
 
-    virtual ~NetDecoder() = default;
-    // Inspect a payload after the datagram size and header layout have been checked.
     static ParseResult inspect_payload(NetCodec codec, BandWidth rate, std::size_t channels,
                                        View<const std::uint8_t> payload, std::size_t &frames) noexcept;
-    // Construct a decoder for an inspected wire format.
-    static std::unique_ptr<NetDecoder> create(NetCodec codec, BandWidth rate, std::size_t channels);
 
-    virtual NetCodec codec() const noexcept = 0;
-    virtual std::size_t initial_slot_bytes(std::size_t packet_frames) const noexcept = 0;
+    NetDecoder() noexcept = default;
+    NetDecoder(NetCodec codec, BandWidth rate, std::size_t channels);
+    NetCodec codec() const noexcept { return opus_ ? NetCodec::Opus : NetCodec::Pcm; }
+    PortSpec spec() const noexcept { return spec_; }
     // The payload has been inspected, and output has the packet's channels and frame count.
-    virtual std::size_t decode(View<const std::uint8_t> payload, OFBlock output) noexcept = 0;
-    // Use FEC or PLC for a confirmed gap. Pending loss fills a graph read without advancing codec history.
-    // The caller requests at least one frame and provides nonempty scratch space in whole codec steps.
-    // Returns the positive number of frames written. Only confirmed loss may round up.
-    virtual std::size_t conceal(std::size_t requested_frames, View<const std::uint8_t> next_payload,
-                                OFBlock output, Loss loss = Loss::Confirmed) noexcept = 0;
-    virtual void reset() noexcept = 0;
+    std::size_t decode(View<const std::uint8_t> payload, OFBlock output) noexcept;
+    // Pending loss fills a graph read without advancing codec history. Only confirmed loss may round up.
+    std::size_t conceal(std::size_t requested_frames, View<const std::uint8_t> next_payload,
+                        OFBlock output, Loss loss = Loss::Confirmed) noexcept;
+    void reset() noexcept;
+
+  private:
+    std::size_t decode_opus(View<const std::uint8_t> payload, OFBlock output, bool fec) noexcept;
+
+    PortSpec spec_;
+    std::array<float, net_max_channels> last_{};
+    std::vector<float> interleaved_;
+    std::unique_ptr<OpusDecoder, void (*)(OpusDecoder *)> opus_{nullptr, nullptr};
 };
 
 } // namespace aereborn

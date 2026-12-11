@@ -1,0 +1,559 @@
+#include "dsp_nodes.h"
+#include "core/audio_primitives.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <iomanip>
+#include <limits>
+#include <locale>
+#include <sstream>
+
+using namespace aereborn;
+
+Convert::Convert(PortSpec input, PortSpec output)
+    : NodeT({input}, {output}), same_spec_(input == output)
+{
+    if (!input.valid() || !output.valid() || input.channels != output.channels)
+        throw Error(RetCode::EPARAM, "Invalid converter port specifications");
+}
+
+void Convert::prepare(BlockPeriod period)
+{
+    if (!is_block_period(period))
+        throw Error(RetCode::EPARAM);
+    if (same_spec_)
+        return;
+    const auto input = inputs()[0], output = outputs()[0];
+    const auto in_pcm = input.format != SampleFormat::F32P;
+    const auto out_pcm = output.format != SampleFormat::F32P;
+    const auto fir = input.bandwidth != output.bandwidth;
+    Buffer decoded, resampled;
+    if (in_pcm && (fir || out_pcm))
+        decoded.resize(input.channels, max_block_frames(input.bandwidth, period));
+    if (fir)
+    {
+        if (out_pcm)
+            resampled.resize(output.channels, max_block_frames(output.bandwidth, period));
+        resampler_.prepare(input.channels, input.bandwidth, output.bandwidth);
+    }
+    decoded_ = std::move(decoded);
+    resampled_ = std::move(resampled);
+    tail_remaining_ = 0;
+}
+
+void Convert::process(const ProcessContext &context) noexcept
+{
+    const auto input = context.inputs[0];
+    const auto output = context.outputs[0];
+    const bool active = context.has_input(0);
+    if (!active && tail_remaining_ == 0)
+    {
+        context.silence_output(0);
+        return;
+    }
+    context.set_output_active(0, true);
+
+    if (same_spec_)
+    {
+        // The byte copy preserves float bit patterns and PCM padding.
+        const auto bytes = input.byte_view();
+        if (!bytes.empty())
+            std::memcpy(output.byte_view().data(), bytes.data(), bytes.size());
+        return;
+    }
+
+    const auto in_pcm = input.spec().format != SampleFormat::F32P;
+    const auto out_pcm = output.spec().format != SampleFormat::F32P;
+    const auto fir = resampler_.needs_fir();
+    IFBlock source;
+    if (in_pcm)
+    {
+        const auto decoded = fir || out_pcm ? decoded_.block(input.frames()) : output.f32p_view();
+        decode_pcm(input, decoded);
+        source = decoded;
+    }
+    else
+        source = input.f32p_view();
+
+    if (fir)
+    {
+        // The block that finishes the flush may still contain tail samples.
+        tail_remaining_ =
+            active ? resampler_.tail_frames() : tail_remaining_ - std::min(tail_remaining_, input.frames());
+        const auto dest = out_pcm ? resampled_.block(output.frames()) : output.f32p_view();
+        resampler_.process_tick(source, dest, context.block_period, context.tick_position);
+        source = dest;
+    }
+    if (out_pcm)
+        encode_pcm(source, output);
+}
+
+void Convert::reset() noexcept
+{
+    resampler_.reset();
+    tail_remaining_ = 0;
+}
+
+namespace
+{
+
+void accumulate_ramp(float *dst, const float *src, std::size_t frames, float coefficient,
+                     double start, double target) noexcept
+{
+    const auto scale = 1.0 / frames;
+    const auto last = frames - 1;
+    for (std::size_t frame = 0; frame < last; ++frame)
+    {
+        // Scale after adding the weighted endpoints so exact crossings stay zero.
+        const auto gain = coefficient * static_cast<float>((start * (last - frame) + target * (frame + 1)) * scale);
+        if (gain != 0.0f)
+            dst[frame] += src[frame] * gain;
+    }
+    const auto end_gain = coefficient * static_cast<float>(target);
+    if (end_gain != 0.0f)
+        dst[last] += src[last] * end_gain;
+}
+
+} // namespace
+
+Matrix::Matrix(BandWidth rate, std::size_t channels, float gain)
+    : NodeT({PortSpec(rate, channels, SampleFormat::F32P)}, {PortSpec(rate, channels, SampleFormat::F32P)}),
+      target_(gain), applied_gain_(gain)
+{
+    if (!inputs()[0].valid() || !std::isfinite(gain))
+        throw Error(RetCode::EPARAM, "Invalid matrix specification");
+    if (channels > coefficients_.max_size() / channels)
+        throw Error(RetCode::TOOLARGE, "Channel matrix exceeds supported size");
+    coefficients_.resize(channels * channels, 0.0f);
+    for (std::size_t ch = 0; ch < channels; ++ch)
+        coefficients_[ch * channels + ch] = 1.0f;
+}
+Matrix::Matrix(BandWidth rate, std::size_t input_channels, std::size_t output_channels, View<const float> coefficients,
+               float gain)
+    : NodeT({PortSpec(rate, input_channels, SampleFormat::F32P)},
+            {PortSpec(rate, output_channels, SampleFormat::F32P)}),
+      target_(gain), applied_gain_(gain)
+{
+    if (!inputs()[0].valid() || !outputs()[0].valid() || !std::isfinite(gain))
+        throw Error(RetCode::EPARAM, "Invalid matrix specification");
+    if (output_channels > coefficients_.max_size() / input_channels)
+        throw Error(RetCode::TOOLARGE, "Channel matrix exceeds supported size");
+    if (coefficients.size() != input_channels * output_channels)
+        throw Error(RetCode::EPARAM, "Channel matrix dimensions do not match coefficients");
+    for (const auto value : coefficients)
+        if (!std::isfinite(value))
+            throw Error(RetCode::EPARAM, "Matrix coefficients must be finite");
+    coefficients_.assign(coefficients.begin(), coefficients.end());
+}
+Matrix::Matrix(BandWidth rate, std::size_t input_channels, std::size_t output_channels,
+               std::initializer_list<float> coefficients, float gain)
+    : Matrix(rate, input_channels, output_channels, {coefficients.begin(), coefficients.size()}, gain)
+{
+}
+void Matrix::set_gain(float gain)
+{
+    if (!std::isfinite(gain))
+        throw Error(RetCode::EPARAM);
+    target_.store(gain, std::memory_order_release);
+}
+float Matrix::gain() const noexcept
+{
+    return target_.load(std::memory_order_acquire);
+}
+void Matrix::prepare(BlockPeriod)
+{
+    reset();
+}
+void Matrix::reset() noexcept
+{
+    applied_gain_ = gain();
+}
+void Matrix::process(const ProcessContext &context) noexcept
+{
+    const auto output = context.outputs[0].f32p_view();
+    const auto frames = output.frames();
+    if (frames == 0)
+        return;
+    const auto target = target_.load(std::memory_order_acquire);
+    const auto start = applied_gain_;
+    applied_gain_ = target;
+    const bool steady = start == target;
+    if (!context.has_input(0) || (steady && target == 0.0f))
+    {
+        context.silence_output(0);
+        return;
+    }
+    context.set_output_active(0, true);
+    const auto input = context.inputs[0].f32p_view();
+    if (steady)
+    {
+        apply_channel_map(input, output, {coefficients_.data(), coefficients_.size()}, target);
+        return;
+    }
+
+    const auto input_channels = input.channels();
+    for (std::size_t dst_ch = 0; dst_ch < output.channels(); ++dst_ch)
+    {
+        auto *dst = output.channel(dst_ch);
+        const auto *row = coefficients_.data() + dst_ch * input_channels;
+        std::fill_n(dst, frames, 0.0f);
+        for (std::size_t src_ch = 0; src_ch < input_channels; ++src_ch)
+        {
+            const auto coefficient = row[src_ch];
+            if (coefficient == 0.0f)
+                continue;
+            const auto *src = input.channel(src_ch);
+            accumulate_ramp(dst, src, frames, coefficient, start, target);
+        }
+    }
+}
+void Matrix::inspect(DiagWriter &out) const
+{
+    const auto target = gain();
+    std::ostringstream summary;
+    summary.imbue(std::locale::classic());
+    summary << "gain=" << std::fixed << std::setprecision(2) << target;
+    if (target == 0.0f)
+        summary << " [MUTE]";
+    out.field_double("gain", target);
+    out.field_string("summary", summary.str().c_str());
+}
+
+namespace
+{
+
+PortSpec mixer_output(BandWidth rate, std::size_t channels, std::size_t inputs)
+{
+    const PortSpec spec(rate, channels, SampleFormat::F32P);
+    if (!spec.valid() || inputs == 0)
+        throw Error(RetCode::EPARAM, "Mixer needs valid ports and at least one input");
+    if (inputs > Mixer::max_inputs)
+        throw Error(RetCode::TOOLARGE);
+    return spec;
+}
+
+constexpr std::uint64_t input_bit(std::size_t input) noexcept
+{
+    return std::uint64_t{1} << input;
+}
+
+std::uint64_t checked_bit(std::size_t input, std::size_t count)
+{
+    if (input >= count)
+        throw Error(RetCode::EPORT);
+    return input_bit(input);
+}
+
+void set_bit(std::atomic<std::uint64_t> &mask, std::uint64_t bit, bool enabled) noexcept
+{
+    if (enabled)
+        mask.fetch_or(bit, std::memory_order_release);
+    else
+        mask.fetch_and(~bit, std::memory_order_release);
+}
+
+template <bool FadeOut>
+void accumulate_ramp(OFBlock output, IFBlock input, double scale) noexcept
+{
+    const auto last = output.frames() - 1;
+    for (std::size_t ch = 0; ch < output.channels(); ++ch)
+    {
+        auto *dst = output.channel(ch);
+        const auto *src = input.channel(ch);
+        for (std::size_t frame = 0; frame < last; ++frame)
+        {
+            const auto step = FadeOut ? last - frame : frame + 1;
+            dst[frame] += src[frame] * static_cast<float>(step * scale);
+        }
+        // The final frame reaches unity on fade-in. At zero gain no source read is needed.
+        if (!FadeOut)
+            dst[last] += src[last];
+    }
+}
+} // namespace
+
+constexpr std::size_t Mixer::max_inputs;
+
+Mixer::Mixer(BandWidth rate, std::size_t channels, std::size_t inputs)
+    : output_(mixer_output(rate, channels, inputs)), inputs_(inputs, output_)
+{
+}
+View<const PortSpec> Mixer::inputs() const noexcept
+{
+    return {inputs_.data(), inputs_.size()};
+}
+View<const PortSpec> Mixer::outputs() const noexcept
+{
+    return {&output_, 1};
+}
+void Mixer::set_muted(std::size_t input, bool muted)
+{
+    set_bit(muted_, checked_bit(input, inputs_.size()), muted);
+}
+
+bool Mixer::muted(std::size_t input) const
+{
+    const auto bit = checked_bit(input, inputs_.size());
+    return (muted_.load(std::memory_order_acquire) & bit) != 0;
+}
+
+void Mixer::set_high_priority(std::size_t input, bool high)
+{
+    set_bit(high_, checked_bit(input, inputs_.size()), high);
+}
+
+bool Mixer::high_priority(std::size_t input) const
+{
+    const auto bit = checked_bit(input, inputs_.size());
+    return (high_.load(std::memory_order_acquire) & bit) != 0;
+}
+
+bool Mixer::suppressed(std::size_t input) const
+{
+    const auto bit = checked_bit(input, inputs_.size());
+    return (suppressed_.load(std::memory_order_relaxed) & bit) != 0;
+}
+
+void Mixer::prepare(BlockPeriod)
+{
+    reset();
+}
+
+void Mixer::reset() noexcept
+{
+    was_suppressed_ = 0;
+    suppressed_.store(0, std::memory_order_relaxed);
+}
+
+void Mixer::process(const ProcessContext &context) noexcept
+{
+    const auto output = context.outputs[0].f32p_view();
+    const auto frames = output.frames();
+    if (frames == 0)
+        return;
+
+    const auto muted = muted_.load(std::memory_order_acquire);
+    const auto high = high_.load(std::memory_order_acquire);
+    const auto candidates = high & ~muted;
+    const auto count = inputs_.size();
+    std::uint64_t suppress = 0;
+    if (candidates)
+    {
+        const auto normal = (~std::uint64_t{0} >> (max_inputs - count)) & ~high;
+        if (normal)
+        {
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                if ((candidates & input_bit(i)) && context.has_input(i))
+                {
+                    suppress = normal;
+                    break;
+                }
+            }
+        }
+    }
+
+    const auto steady_suppressed = was_suppressed_ & suppress;
+    const auto fading = was_suppressed_ ^ suppress;
+    double scale = 0.0;
+    output.clear();
+    bool emitted = false;
+    std::uint64_t suppressed = 0;
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        const auto bit = input_bit(i);
+        if (!context.has_input(i) || (muted & bit))
+            continue;
+        suppressed |= suppress & bit;
+        if (steady_suppressed & bit)
+            continue;
+
+        emitted = true;
+        const auto input = context.inputs[i].f32p_view();
+        if (!(fading & bit))
+        {
+            accumulate_unity(output, input);
+            continue;
+        }
+        if (scale == 0.0)
+            scale = 1.0 / frames;
+        if (suppress & bit)
+            accumulate_ramp<true>(output, input, scale);
+        else
+            accumulate_ramp<false>(output, input, scale);
+    }
+    if (was_suppressed_ | suppress)
+        suppressed_.store(suppressed, std::memory_order_relaxed);
+    // Align offline normal inputs with the current suppression before they return.
+    was_suppressed_ = suppress;
+    context.set_output_active(0, emitted);
+}
+void Mixer::inspect(DiagWriter &out) const
+{
+    const auto high = high_.load(std::memory_order_acquire);
+    const auto muted = muted_.load(std::memory_order_acquire);
+    const auto suppressed = suppressed_.load(std::memory_order_relaxed);
+    out.begin_array("slots");
+    for (std::size_t i = 0; i < inputs_.size(); ++i)
+    {
+        out.begin_object();
+        const auto bit = input_bit(i);
+        out.field_bool("high", (high & bit) != 0);
+        out.field_bool("muted", (muted & bit) != 0);
+        out.field_bool("suppressed", (suppressed & bit) != 0);
+        out.end_object();
+    }
+    out.end_array();
+}
+
+namespace
+{
+
+void clear_history(MeterStats &stats) noexcept
+{
+    stats.peak_hold = 0.0f;
+    stats.clip_samples = 0;
+    stats.nonfinite_samples = 0;
+}
+
+double dbfs(float amplitude) noexcept
+{
+    return amplitude > 0.0f ? 20.0 * std::log10(static_cast<double>(amplitude))
+                           : -std::numeric_limits<double>::infinity();
+}
+
+void write_level(std::ostream &out, const char *label, double level)
+{
+    out << label << '=';
+    if (std::isfinite(level))
+        out << level << "dB";
+    else
+        out << '-';
+}
+
+} // namespace
+
+Meter::Meter(BandWidth rate, std::size_t channels)
+    : NodeT({PortSpec(rate, channels, SampleFormat::F32P)}, {})
+{
+    if (!inputs()[0].valid())
+        throw Error(RetCode::EPARAM, "Invalid meter specification");
+}
+
+void Meter::prepare(BlockPeriod period)
+{
+    if (!is_block_period(period))
+        throw Error(RetCode::EPARAM);
+    reset();
+}
+
+void Meter::process(const ProcessContext &context) noexcept
+{
+    const auto input = context.inputs[0].f32p_view();
+    MeterStats block;
+    block.active = context.has_input(0) && input.frames() != 0;
+    if (block.active)
+    {
+        double sum = 0.0;
+        std::size_t valid = 0;
+        for (std::size_t channel = 0; channel < input.channels(); ++channel)
+        {
+            const auto *samples = input.channel(channel);
+            for (std::size_t frame = 0; frame < input.frames(); ++frame)
+            {
+                const auto sample = samples[frame];
+                if (!std::isfinite(sample))
+                {
+                    ++block.nonfinite_samples;
+                    continue;
+                }
+                const auto amplitude = std::abs(sample);
+                block.peak = std::max(block.peak, amplitude);
+                block.clip_samples += amplitude >= 1.0f;
+                sum += static_cast<double>(sample) * sample;
+                ++valid;
+            }
+        }
+        if (valid)
+            block.rms = static_cast<float>(std::sqrt(sum / valid));
+    }
+
+    const std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (lock && reset_pending_)
+    {
+        clear_history(local_);
+        reset_pending_ = false;
+    }
+    block.peak_hold = std::max(local_.peak_hold, block.peak);
+    block.clip_samples += local_.clip_samples;
+    block.nonfinite_samples += local_.nonfinite_samples;
+    local_ = block;
+    if (lock)
+        published_ = block;
+}
+
+MeterStats Meter::stats() const noexcept
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return published_;
+}
+
+void Meter::reset_hold() noexcept
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    clear_history(published_);
+    reset_pending_ = true;
+}
+
+void Meter::reset() noexcept
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    local_ = {};
+    published_ = {};
+    reset_pending_ = false;
+}
+
+void Meter::inspect(DiagWriter &out) const
+{
+    const auto reading = stats();
+    const auto peak = dbfs(reading.peak);
+    const auto rms = dbfs(reading.rms);
+    const auto hold = dbfs(reading.peak_hold);
+    std::ostringstream summary;
+    summary.imbue(std::locale::classic());
+    summary << std::fixed << std::setprecision(1);
+    if (reading.active)
+    {
+        write_level(summary, "peak", peak);
+        summary << ' ';
+        write_level(summary, "rms", rms);
+    }
+    else
+        summary << "inactive";
+    if (reading.active || reading.peak_hold > 0.0f)
+    {
+        summary << ' ';
+        write_level(summary, "hold", hold);
+    }
+    out.field_string("summary", summary.str().c_str());
+    if (reading.clip_samples || reading.nonfinite_samples)
+    {
+        out.begin_array("alerts");
+        if (reading.clip_samples)
+            out.field_string(nullptr, ("clip=" + std::to_string(reading.clip_samples)).c_str());
+        if (reading.nonfinite_samples)
+            out.field_string(nullptr, ("nonfinite=" + std::to_string(reading.nonfinite_samples)).c_str());
+        out.end_array();
+    }
+    out.begin_object("meter");
+    out.field_bool("active", reading.active);
+    out.field_double("peak_dbfs", peak);
+    out.field_double("rms_dbfs", rms);
+    out.field_double("hold_dbfs", hold);
+    out.field_double("peak", reading.peak);
+    out.field_double("rms", reading.rms);
+    out.field_double("hold", reading.peak_hold);
+    out.field_uint("clip_samples", reading.clip_samples);
+    out.field_uint("nonfinite_samples", reading.nonfinite_samples);
+    out.end_object();
+}

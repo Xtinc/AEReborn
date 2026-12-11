@@ -891,7 +891,13 @@ void channel_map()
     auto moved = std::move(moved_from);
     check(moved.coefficients() == raw, "A dense map preserves coefficients through a move");
     expect_error(RetCode::EPARAM, [&] { moved_from.route(0, 0); });
-    check(moved_from.weight(0, 0) == 0.0f, "Moved-from maps are safe to query");
+    check(moved_from.empty() && moved_from.input_channels() == 0 && moved_from.output_channels() == 0 &&
+              moved_from.weight(0, 0) == 0.0f, "A move resets the original map to the empty layout");
+    auto reassigned = ChannelMap::identity(3);
+    reassigned = std::move(moved);
+    check(moved.empty() && reassigned.coefficients() == raw, "Move assignment replaces the old layout");
+    moved = ChannelMap::identity(2);
+    check(moved.weight(1, 1) == 1.0f, "A moved-from map can be reused");
 
     const auto infinity = std::numeric_limits<float>::infinity();
     expect_error(RetCode::EPARAM, [] { ChannelMap(0, 2); });

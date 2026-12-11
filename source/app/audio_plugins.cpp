@@ -3,14 +3,9 @@
 #include "device_service.h"
 #include "net_service.h"
 #include "player_service.h"
-#include "backend/callback_capture.h"
-#include "backend/callback_playback.h"
-#include "backend/pull_playback.h"
-#include "backend/push_capture.h"
+#include "backend/pcm_backend.h"
 #include "backend/wav_backend.h"
-#include "plugins/convert.h"
-#include "plugins/matrix.h"
-#include "plugins/mixer.h"
+#include "plugins/dsp_nodes.h"
 #include <cassert>
 #include <limits>
 #include <mutex>
@@ -34,7 +29,7 @@ struct ActiveBinding final : NodeBinding
     template <class... Args>
     explicit ActiveBinding(Args &&...args) : driver(std::forward<Args>(args)...) {}
 
-    void bind(Node &node) override { bind_driver<Endpoint>(driver, node); }
+    void bind(NodeId, Node &node) override { bind_driver<Endpoint>(driver, node); }
     const Backend *backend() const noexcept override { return &driver; }
     void start() override { driver.start(); }
     void stop() noexcept override { driver.stop(); }
@@ -48,12 +43,12 @@ struct PassiveBinding final : NodeBinding
 {
     // Constructing the driver validates the PCM spec before the frame limit is calculated.
     explicit PassiveBinding(PortSpec spec)
-        : NodeBinding(true), driver_(spec),
+        : driver_(spec),
           max_frames_(std::numeric_limits<std::size_t>::max() / spec.channels / sample_bytes(spec.format))
     {
     }
 
-    void bind(Node &node) override { bind_driver<Endpoint>(driver_, node); }
+    void bind(NodeId, Node &node) override { bind_driver<Endpoint>(driver_, node); }
     const Backend *backend() const noexcept override { return &driver_; }
 
     template <class Byte> std::size_t transfer_pcm(Byte *data, std::size_t frames) noexcept
@@ -104,7 +99,7 @@ template <class Endpoint, class Driver, class Callback>
 NodeId add_callback_endpoint(GraphService &graph, PortSpec spec, Callback callback, std::size_t frames)
 {
     const auto batch = frames ? frames : max_block_frames(spec.bandwidth, graph.block_period());
-    auto binding = std::make_shared<ActiveBinding<Endpoint, Driver>>(spec, callback);
+    auto binding = std::make_unique<ActiveBinding<Endpoint, Driver>>(spec, callback);
     const auto period = frame_duration_ceil(spec.bandwidth, batch);
     return graph.add_endpoint(
         std::make_unique<Endpoint>(spec.bandwidth, spec.channels, period, batch, EndpointClock::Graph),
@@ -141,14 +136,14 @@ namespace aereborn
 NodeId create_idev(AudioCenter &center, const DevConfig &config)
 {
     return CenterAccess::sync(center, [&] {
-        return CenterAccess::devices(center).create_idev(config);
+        return CenterAccess::devices(center).create_idev(CenterAccess::graph(center), config);
     });
 }
 
 NodeId create_odev(AudioCenter &center, const DevConfig &config)
 {
     return CenterAccess::sync(center, [&] {
-        return CenterAccess::devices(center).create_odev(config);
+        return CenterAccess::devices(center).create_odev(CenterAccess::graph(center), config);
     });
 }
 
@@ -184,7 +179,7 @@ NodeId create_iwav(AudioCenter &center, const std::string &path, int repeat)
         if (path.find('\0') != std::string::npos)
             throw Error(RetCode::EPARAM, "create_iwav: path contains NUL");
         using Binding = ActiveBinding<Capture, WavCapture>;
-        auto binding = std::make_shared<Binding>(path, repeat);
+        auto binding = std::make_unique<Binding>(path, repeat);
         const auto input = binding->driver.probe();
         if (!input)
         {
@@ -206,7 +201,7 @@ NodeId create_owav(AudioCenter &center, const std::string &path, PortSpec spec, 
         {
             throw_if_error(WavFile::max_write_frames(spec).ret_code());
             auto endpoint = std::make_unique<Playback>(spec.bandwidth, spec.channels, wav_io_period, 0, EndpointClock::Graph);
-            auto binding = std::make_shared<ActiveBinding<Playback, WavPlayback>>(path, spec.format, segment_duration);
+            auto binding = std::make_unique<ActiveBinding<Playback, WavPlayback>>(path, spec.format, segment_duration);
             return CenterAccess::graph(center).add_endpoint(std::move(endpoint), std::move(binding));
         }
         catch (const Error &error)
@@ -242,26 +237,26 @@ NodeId create_ocallback(AudioCenter &center, PortSpec spec, AudioCallback callba
     });
 }
 
-NodeId create_ipush(AudioCenter &center, PortSpec spec)
+template <class Endpoint, class Binding>
+static NodeId create_transfer_endpoint(AudioCenter &center, PortSpec spec)
 {
     return CenterAccess::sync(center, [&] {
         auto &graph = CenterAccess::graph(center);
-        auto binding = std::make_shared<PushBinding>(spec);
-        auto endpoint = std::make_unique<Capture>(spec.bandwidth, spec.channels, graph.block_duration(), 0,
-                                                  EndpointClock::Graph);
-        return graph.add_endpoint(std::move(endpoint), std::move(binding));
+        auto binding = std::make_shared<Binding>(spec);
+        auto endpoint = std::make_unique<Endpoint>(spec.bandwidth, spec.channels, graph.block_duration(), 0,
+                                                   EndpointClock::Graph);
+        return graph.add_transfer_endpoint(std::move(endpoint), std::move(binding));
     });
+}
+
+NodeId create_ipush(AudioCenter &center, PortSpec spec)
+{
+    return create_transfer_endpoint<Capture, PushBinding>(center, spec);
 }
 
 NodeId create_opull(AudioCenter &center, PortSpec spec)
 {
-    return CenterAccess::sync(center, [&] {
-        auto &graph = CenterAccess::graph(center);
-        auto binding = std::make_shared<PullBinding>(spec);
-        auto endpoint = std::make_unique<Playback>(spec.bandwidth, spec.channels, graph.block_duration(), 0,
-                                                   EndpointClock::Graph);
-        return graph.add_endpoint(std::move(endpoint), std::move(binding));
-    });
+    return create_transfer_endpoint<Playback, PullBinding>(center, spec);
 }
 
 std::size_t push(AudioCenter &center, NodeId node, const void *data, std::size_t frames) noexcept

@@ -34,9 +34,10 @@ struct CloseEvent
     void operator()(void *event) const noexcept { CloseHandle(event); }
 };
 
-RetCode record_failure(WasapiBackend::Failure &failure, const char *operation, HRESULT error) noexcept
+RetCode record_failure(WasapiBackend::Failure *failure, const char *operation, HRESULT error) noexcept
 {
-    failure = {operation, static_cast<std::int32_t>(error)};
+    if (failure)
+        *failure = {operation, static_cast<std::int32_t>(error)};
     if (error == AUDCLNT_E_WRONG_ENDPOINT_TYPE || error == E_INVALIDARG ||
         error == HRESULT_FROM_WIN32(ERROR_NO_UNICODE_TRANSLATION))
         return RetCode::EPARAM;
@@ -49,7 +50,7 @@ RetCode record_failure(WasapiBackend::Failure &failure, const char *operation, H
     return RetCode::IOFAILED;
 }
 
-Result<std::wstring> device_name(const std::string &name, WasapiBackend::Failure &failure)
+Result<std::wstring> device_name(const std::string &name, WasapiBackend::Failure *failure)
 {
     if (name.empty() || name == "default")
         return std::wstring{};
@@ -65,7 +66,7 @@ Result<std::wstring> device_name(const std::string &name, WasapiBackend::Failure
     return wide;
 }
 
-Result<ComPtr<IMMDeviceEnumerator>> open_enumerator(WasapiBackend::Failure &failure) noexcept
+Result<ComPtr<IMMDeviceEnumerator>> open_enumerator(WasapiBackend::Failure *failure = nullptr) noexcept
 {
     HRESULT rc;
     auto enumerator = make_enumerator(&rc);
@@ -85,7 +86,7 @@ bool read_friendly_name(IMMDevice &device, PropertyValue &friendly) noexcept
 }
 
 Result<ComPtr<IMMDevice>> find_friendly_name(IMMDeviceEnumerator &enumerator, const std::wstring &name,
-                                                EDataFlow direction, WasapiBackend::Failure &failure)
+                                                EDataFlow direction, WasapiBackend::Failure *failure)
 {
     ComPtr<IMMDevice> match;
     bool exact = false;
@@ -120,7 +121,7 @@ Result<ComPtr<IMMDevice>> find_friendly_name(IMMDeviceEnumerator &enumerator, co
 }
 
 Result<ComPtr<IMMDevice>> resolve_device(const std::string &selection,
-                                            EDataFlow direction, WasapiBackend::Failure &failure)
+                                            EDataFlow direction, WasapiBackend::Failure *failure = nullptr)
 {
     const auto name = device_name(selection, failure);
     if (!name)
@@ -160,7 +161,7 @@ Result<ComPtr<IMMDevice>> resolve_device(const std::string &selection,
     return device;
 }
 
-Result<ComBuffer<wchar_t>> get_endpoint_id(IMMDevice &device, WasapiBackend::Failure &failure) noexcept
+Result<ComBuffer<wchar_t>> get_endpoint_id(IMMDevice &device, WasapiBackend::Failure *failure = nullptr) noexcept
 {
     LPWSTR id = nullptr;
     const auto rc = device.GetId(&id);
@@ -169,7 +170,7 @@ Result<ComBuffer<wchar_t>> get_endpoint_id(IMMDevice &device, WasapiBackend::Fai
     return ComBuffer<wchar_t>(id);
 }
 
-Result<ComPtr<IAudioClient>> activate(IMMDevice &device, WasapiBackend::Failure &failure) noexcept
+Result<ComPtr<IAudioClient>> activate(IMMDevice &device, WasapiBackend::Failure *failure) noexcept
 {
     DWORD state = 0;
     auto rc = device.GetState(&state);
@@ -216,7 +217,7 @@ SampleFormat sample_format(const WAVEFORMATEX &format) noexcept
     return {};
 }
 
-Result<UINT32> initialize(IAudioClient &client, const WAVEFORMATEX &format, WasapiBackend::Failure &failure) noexcept
+Result<UINT32> initialize(IAudioClient &client, const WAVEFORMATEX &format, WasapiBackend::Failure *failure) noexcept
 {
     auto rc = client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                                 0, 0, &format, nullptr);
@@ -253,24 +254,22 @@ std::string WasapiBackend::endpoint_id() const
 std::string WasapiBackend::resolve_device_id(const std::string &name, bool capture)
 {
     const ComApartment com(COINIT_APARTMENTTHREADED);
-    if (FAILED(com.result) && com.result != RPC_E_CHANGED_MODE)
+    if (!com.ready(true))
         return {};
-    Failure failure;
-    const auto device = resolve_device(name, capture ? eCapture : eRender, failure);
+    const auto device = resolve_device(name, capture ? eCapture : eRender);
     if (!device)
         return {};
-    const auto id = get_endpoint_id(*device.value(), failure);
+    const auto id = get_endpoint_id(*device.value());
     return id ? utf8_id(id.value().get()) : std::string{};
 }
 
 std::vector<DeviceInfo> WasapiBackend::enumerate_devices()
 {
     const ComApartment com(COINIT_APARTMENTTHREADED);
-    if (FAILED(com.result) && com.result != RPC_E_CHANGED_MODE)
+    if (!com.ready(true))
         throw Error(RetCode::IOFAILED, "Could not initialize COM for WASAPI enumeration");
 
-    Failure failure;
-    const auto enumerator = open_enumerator(failure);
+    const auto enumerator = open_enumerator();
     if (!enumerator)
         throw Error(RetCode::IOFAILED, "Could not create the WASAPI device enumerator");
 
@@ -278,7 +277,7 @@ std::vector<DeviceInfo> WasapiBackend::enumerate_devices()
     for (const auto flow : {eCapture, eRender})
     {
         const auto enumeration = visit_active_endpoints(*enumerator.value(), flow, [&](const ComPtr<IMMDevice> &device) {
-            const auto id = get_endpoint_id(*device, failure);
+            const auto id = get_endpoint_id(*device);
             auto name = id ? utf8_id(id.value().get()) : std::string{};
             if (name.empty())
                 return true;
@@ -294,31 +293,31 @@ std::vector<DeviceInfo> WasapiBackend::enumerate_devices()
     return devices;
 }
 
-Result<PortSpec> WasapiBackend::on_open(bool capture, PortSpec requested, std::chrono::microseconds period)
+Result<OpenConfig> WasapiBackend::on_open(bool capture, PortSpec requested, std::chrono::microseconds period)
 {
     failure_ = {};
     ComApartment com(COINIT_APARTMENTTHREADED);
-    if (FAILED(com.result) && com.result != RPC_E_CHANGED_MODE)
-        return record_failure(failure_, "CoInitializeEx", com.result);
+    if (!com.ready(true))
+        return record_failure(&failure_, "CoInitializeEx", com.result);
 
-    const auto device = resolve_device(device_, capture ? eCapture : eRender, failure_);
+    const auto device = resolve_device(device_, capture ? eCapture : eRender, &failure_);
     if (!device)
         return device.ret_code();
-    const auto id = get_endpoint_id(*device.value(), failure_);
+    const auto id = get_endpoint_id(*device.value(), &failure_);
     if (!id)
         return id.ret_code();
 
-    const auto probe = activate(*device.value(), failure_);
+    const auto probe = activate(*device.value(), &failure_);
     if (!probe)
         return probe.ret_code();
     WAVEFORMATEX *format_ptr = nullptr;
     const auto rc = probe.value()->GetMixFormat(&format_ptr);
     if (FAILED(rc))
-        return record_failure(failure_, "IAudioClient::GetMixFormat", rc);
+        return record_failure(&failure_, "IAudioClient::GetMixFormat", rc);
     const ComBuffer<WAVEFORMATEX> format(format_ptr);
     const PortSpec spec{static_cast<BandWidth>(format->nSamplesPerSec), format->nChannels, sample_format(*format)};
     if (!valid_pcm_spec(spec) || requested.channels != spec.channels ||
-        format->nBlockAlign != spec.channels * sample_bytes(spec.format) ||
+        format->nBlockAlign != frame_bytes(spec) ||
         sizeof(*format) + format->cbSize > format_.size())
         return RetCode::INVFMT;
     const auto budget = frames_in_period(spec.bandwidth, period);
@@ -327,10 +326,10 @@ Result<PortSpec> WasapiBackend::on_open(bool capture, PortSpec requested, std::c
 
     std::unique_ptr<void, CloseEvent> ready(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     if (!ready)
-        return record_failure(failure_, "CreateEventW(ready)", HRESULT_FROM_WIN32(GetLastError()));
+        return record_failure(&failure_, "CreateEventW(ready)", HRESULT_FROM_WIN32(GetLastError()));
     std::unique_ptr<void, CloseEvent> cancelled(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     if (!cancelled)
-        return record_failure(failure_, "CreateEventW(cancelled)", HRESULT_FROM_WIN32(GetLastError()));
+        return record_failure(&failure_, "CreateEventW(cancelled)", HRESULT_FROM_WIN32(GetLastError()));
 
     static_assert(sizeof(WAVEFORMATEXTENSIBLE) == 40, "Unexpected WAVEFORMATEXTENSIBLE layout");
     format_.fill(0);
@@ -338,8 +337,7 @@ Result<PortSpec> WasapiBackend::on_open(bool capture, PortSpec requested, std::c
     device_id_.assign(id.value().get());
     ready_ = ready.release();
     cancelled_ = cancelled.release();
-    set_device_max_frames(budget.value());
-    return spec;
+    return OpenConfig{spec, budget.value()};
 }
 
 void WasapiBackend::on_close() noexcept
@@ -357,26 +355,26 @@ RetCode WasapiBackend::on_start() noexcept
 {
     failure_ = {};
     if (!ResetEvent(ready_) || !ResetEvent(cancelled_))
-        return record_failure(failure_, "ResetEvent", HRESULT_FROM_WIN32(GetLastError()));
+        return record_failure(&failure_, "ResetEvent", HRESULT_FROM_WIN32(GetLastError()));
     const auto source = is_capture();
     ComApartment com(COINIT_MULTITHREADED);
-    if (FAILED(com.result))
-        return record_failure(failure_, "CoInitializeEx", com.result);
-    const auto enumerator = open_enumerator(failure_);
+    if (!com.ready())
+        return record_failure(&failure_, "CoInitializeEx", com.result);
+    const auto enumerator = open_enumerator(&failure_);
     if (!enumerator)
         return enumerator.ret_code();
     IMMDevice *device_ptr = nullptr;
     auto rc = enumerator.value()->GetDevice(device_id_.c_str(), &device_ptr);
     if (FAILED(rc))
-        return record_failure(failure_, "GetDevice", rc);
+        return record_failure(&failure_, "GetDevice", rc);
     const ComPtr<IMMDevice> device(device_ptr);
-    auto activated = activate(*device, failure_);
+    auto activated = activate(*device, &failure_);
     if (!activated)
         return activated.ret_code();
     auto client = std::move(activated).value();
     WAVEFORMATEXTENSIBLE format;
     std::memcpy(&format, format_.data(), sizeof(format));
-    const auto initialized = initialize(*client, format.Format, failure_);
+    const auto initialized = initialize(*client, format.Format, &failure_);
     if (!initialized)
         return initialized.ret_code();
     const auto capacity = initialized.value();
@@ -399,13 +397,13 @@ RetCode WasapiBackend::on_start() noexcept
     }
     rc = client->SetEventHandle(ready_);
     if (FAILED(rc))
-        return record_failure(failure_, "IAudioClient::SetEventHandle", rc);
+        return record_failure(&failure_, "IAudioClient::SetEventHandle", rc);
 
     IAudioCaptureClient *capture = nullptr;
     IAudioRenderClient *render = nullptr;
     rc = source ? client->GetService(IID_PPV_ARGS(&capture)) : client->GetService(IID_PPV_ARGS(&render));
     if (FAILED(rc))
-        return record_failure(failure_, "IAudioClient::GetService", rc);
+        return record_failure(&failure_, "IAudioClient::GetService", rc);
     ComPtr<IAudioCaptureClient> capture_service(capture);
     ComPtr<IAudioRenderClient> render_service(render);
     if (render_service)
@@ -417,7 +415,7 @@ RetCode WasapiBackend::on_start() noexcept
     }
     rc = client->Start();
     if (FAILED(rc))
-        return record_failure(failure_, "IAudioClient::Start", rc);
+        return record_failure(&failure_, "IAudioClient::Start", rc);
 
     packet_offset_ = packet_size_ = 0;
     capacity_ = capacity;
@@ -461,14 +459,14 @@ RetCode WasapiBackend::wait() noexcept
     case WAIT_OBJECT_0 + 1: return {};
     case WAIT_TIMEOUT: return RetCode::TIMEOUT;
     case WAIT_FAILED:
-        return record_failure(failure_, "WaitForMultipleObjects", HRESULT_FROM_WIN32(GetLastError()));
+        return record_failure(&failure_, "WaitForMultipleObjects", HRESULT_FROM_WIN32(GetLastError()));
     default: return RetCode::IOFAILED;
     }
 }
 
 Result<std::size_t> WasapiBackend::on_read(OBBlock output) noexcept
 {
-    const auto width = output.spec().channels * sample_bytes(output.spec().format);
+    const auto width = frame_bytes(output.spec());
     const auto dest = output.byte_view();
     while (packet_offset_ == packet_size_)
     {
@@ -477,7 +475,7 @@ Result<std::size_t> WasapiBackend::on_read(OBBlock output) noexcept
         DWORD flags = 0;
         auto rc = capture_->GetBuffer(&bytes, &frames, &flags, nullptr, nullptr);
         if (FAILED(rc))
-            return record_failure(failure_, "IAudioCaptureClient::GetBuffer", rc);
+            return record_failure(&failure_, "IAudioCaptureClient::GetBuffer", rc);
         if (!frames)
         {
             // No packet needs releasing when GetBuffer reports zero frames.
@@ -505,7 +503,7 @@ Result<std::size_t> WasapiBackend::on_read(OBBlock output) noexcept
         }
         rc = capture_->ReleaseBuffer(frames);
         if (FAILED(rc))
-            return record_failure(failure_, "IAudioCaptureClient::ReleaseBuffer", rc);
+            return record_failure(&failure_, "IAudioCaptureClient::ReleaseBuffer", rc);
         if (remaining)
         {
             packet_offset_ = 0;
@@ -527,7 +525,7 @@ Result<std::size_t> WasapiBackend::on_wait_writable() noexcept
         UINT32 used = 0;
         const auto rc = client_->GetCurrentPadding(&used);
         if (FAILED(rc))
-            return record_failure(failure_, "IAudioClient::GetCurrentPadding", rc);
+            return record_failure(&failure_, "IAudioClient::GetCurrentPadding", rc);
         if (used < capacity_)
             return std::min<std::size_t>(capacity_ - used, device_max_frames());
         const auto ready = wait();
@@ -551,12 +549,12 @@ RetCode WasapiBackend::write(IAudioRenderClient &render, std::uint32_t frames, V
     BYTE *dest = nullptr;
     auto rc = render.GetBuffer(frames, &dest);
     if (FAILED(rc))
-        return record_failure(failure_, "IAudioRenderClient::GetBuffer", rc);
+        return record_failure(&failure_, "IAudioRenderClient::GetBuffer", rc);
     const auto silent = bytes.empty();
     if (!silent)
         std::memcpy(dest, bytes.data(), bytes.size());
     rc = render.ReleaseBuffer(frames, silent ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
-    return FAILED(rc) ? record_failure(failure_, "IAudioRenderClient::ReleaseBuffer", rc) : RetCode{};
+    return FAILED(rc) ? record_failure(&failure_, "IAudioRenderClient::ReleaseBuffer", rc) : RetCode{};
 }
 
 WasapiBackend::WasapiBackend(std::string device, bool fail_on_timeout)

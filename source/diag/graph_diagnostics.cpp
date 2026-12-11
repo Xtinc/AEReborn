@@ -24,17 +24,6 @@ const char *state_name(Engine::State state)
     return "?";
 }
 
-const char *state_name(ActiveBackend::State state)
-{
-    switch (state)
-    {
-    case ActiveBackend::State::Stopped: return "Stopped";
-    case ActiveBackend::State::Running: return "Running";
-    case ActiveBackend::State::Stopping: return "Stopping";
-    }
-    return "?";
-}
-
 void write_json_string(std::ostream &out, const char *text)
 {
     const char hex[] = "0123456789abcdef";
@@ -149,11 +138,7 @@ void write_json_node(JsonDiagWriter &out, NodeId id, const Node &node, bool in_p
 
 void write_json_backend(JsonDiagWriter &out, const Backend &backend, NodeId endpoint)
 {
-    const auto *active = dynamic_cast<const ActiveBackend *>(&backend);
-    using State = ActiveBackend::State;
-    const auto state = active ? active->state() : (backend.running() ? State::Running : State::Stopped);
-    const auto draining = active && state == State::Stopping && active->drains_on_stop();
-    const auto async = active && active->is_async();
+    const auto async = backend.is_async();
     const auto error = backend.last_error();
     out.begin_object();
     out.field_string("type", backend.type_name());
@@ -161,18 +146,18 @@ void write_json_backend(JsonDiagWriter &out, const Backend &backend, NodeId endp
         out.field_uint("node", endpoint.node());
     else
         out.field_null("node");
-    out.field_string("state", draining ? "Draining" : state_name(state));
+    out.field_string("state", backend.state_name());
     out.field_string("error", ret_code_name(error.code()));
     out.field_string("error_message", error.what());
     write_json_spec(out, "device", backend.device_spec());
     out.field_uint("max_frames", backend.device_max_frames());
     out.field_bool("fir", backend.uses_resampler());
     out.field_bool("async", async);
-    out.field_bool("active", active != nullptr);
+    out.field_bool("active", backend.is_active());
     out.field_bool("channel_map", backend.uses_channel_map());
     if (async)
     {
-        const auto drift = active->drift_ppm();
+        const auto drift = backend.drift_ppm();
         if (std::isfinite(drift))
             out.field_double("drift_ppm", drift);
     }

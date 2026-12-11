@@ -1,6 +1,7 @@
 #include "term_ui.h"
 
 #include <algorithm>
+#include <cassert>
 #include <ostream>
 #include <utility>
 
@@ -54,14 +55,16 @@ StyledText &StyledText::add(const StyledText &text)
 
 StyledText &StyledText::repeat(const char *glyph, std::size_t count, Style style)
 {
-    if (!count)
+    if (!count || !*glyph)
         return *this;
     const std::string unit(glyph);
     if (unit.size() == 1)
         return add(std::string(count, unit[0]), style, count);
+    std::string text;
+    text.reserve(count * unit.size());
     for (std::size_t i = 0; i < count; ++i)
-        add(unit, style, 1);
-    return *this;
+        text += unit;
+    return add(std::move(text), style, count);
 }
 
 std::string StyledText::columns() const
@@ -72,11 +75,8 @@ std::string StyledText::columns() const
     {
         if (span.text.size() == span.width)
             result += span.text;
-        else if (span.width)
-        {
-            result += '*';
-            result.append(span.width - 1, '\0');
-        }
+        else
+            result.append(span.width, '*');
     }
     return result;
 }
@@ -91,14 +91,11 @@ void StyledText::append_slice(const StyledText &source, std::size_t first, std::
         const auto end = start + span.width;
         if (end > first)
         {
-            if (span.text.size() == span.width)
-            {
-                const auto from = std::max(first, start);
-                const auto size = std::min(last, end) - from;
-                add(span.text.substr(from - start, size), span.style, size);
-            }
-            else
-                add(span.text, span.style, span.width);
+            // A repeated glyph is one display column and can occupy several bytes.
+            const auto stride = span.text.size() / span.width;
+            const auto from = std::max(first, start);
+            const auto size = std::min(last, end) - from;
+            add(span.text.substr((from - start) * stride, size * stride), span.style, size);
         }
         start = end;
     }
@@ -134,7 +131,7 @@ const Glyphs &UiWriter::glyphs() const
 
 void UiWriter::write_inline(const StyledText &text)
 {
-    static const char *const codes[] = {"", "\x1b[1m", "\x1b[1m", "\x1b[36m", "\x1b[2m",
+    static const char *const codes[] = {"", "\x1b[1m", "\x1b[36m", "\x1b[2m",
         "\x1b[1;36m", "\x1b[32m", "\x1b[33m", "\x1b[1;31m"};
     auto active_style = Style::Plain;
     for (const auto &span : text.spans_)
@@ -180,7 +177,7 @@ void UiWriter::section(const std::string &title, const std::string &meta)
 {
     if (has_content_)
         blank();
-    auto heading = StyledText(title, Style::Title);
+    auto heading = StyledText(title, Style::Bold);
     if (!meta.empty())
         heading += StyledText(" " + meta, Style::Dim);
     line(heading);
@@ -259,39 +256,42 @@ void UiWriter::wrapped(const StyledText &text, std::size_t continuation, std::si
         line({});
 }
 
-Table::Table(std::initializer_list<StyledText> headings, std::initializer_list<std::size_t> right,
-             std::initializer_list<std::size_t> unwrapped)
-    : Table(headings.size(), right, unwrapped)
+Table::Table(std::initializer_list<ColumnSpec> columns)
 {
-    set_header(headings);
+    layout_.reserve(columns.size());
+    Row headings;
+    headings.reserve(columns.size());
+    for (const auto &column : columns)
+    {
+        layout_.push_back(column.layout);
+        headings.emplace_back(column.heading);
+    }
+    set_header(std::move(headings));
 }
 
-Table::Table(std::size_t columns, std::initializer_list<std::size_t> right,
-             std::initializer_list<std::size_t> unwrapped) : layout_(columns, Column::Text)
+void Table::set_header(Row headings)
 {
-    for (const auto index : unwrapped)
-        layout_[index] = Column::Unwrapped;
-    for (const auto index : right)
-        right_align(index);
-}
-
-void Table::set_header(std::vector<StyledText> headings)
-{
+    assert(headings.size() == layout_.size());
     for (auto &heading : headings)
         for (auto &span : heading.spans_)
             span.style = Style::Header;
-    rows.push_back(std::move(headings));
-    has_header_ = true;
+    header_ = std::move(headings);
 }
 
-void Table::render(UiWriter &ui, std::size_t indent, bool limit_width,
-                   std::initializer_list<std::size_t> wrap_columns) const
+void Table::add_row(Row row)
+{
+    assert(row.size() == layout_.size());
+    rows_.push_back(std::move(row));
+}
+
+std::vector<std::size_t> Table::compute_widths(std::size_t indent, bool limit_width) const
 {
     const auto columns = layout_.size();
-    if (!columns)
-        return;
     std::vector<std::size_t> widths(columns, 0);
-    for (const auto &row : rows)
+    if (!header_.empty())
+        for (std::size_t i = 0; i < columns; ++i)
+            widths[i] = header_[i].width();
+    for (const auto &row : rows_)
         for (std::size_t i = 0; i < columns; ++i)
             widths[i] = std::max(widths[i], row[i].width());
 
@@ -301,9 +301,9 @@ void Table::render(UiWriter &ui, std::size_t indent, bool limit_width,
         for (const auto width : widths)
             total += width;
         const auto heading_width = [&](std::size_t column) {
-            return has_header_ ? rows.front()[column].width() : 0;
+            return header_.empty() ? 0 : header_[column].width();
         };
-        const auto can_wrap = [&](std::size_t column) { return layout_[column] == Column::Text; };
+        const auto can_wrap = [&](std::size_t column) { return layout_[column] == Text || layout_[column] == WrapFirst; };
         const auto shrink = [&](std::size_t column, std::size_t minimum) {
             minimum = std::max(minimum, heading_width(column));
             if (total > terminal_width && widths[column] > minimum && can_wrap(column))
@@ -314,8 +314,9 @@ void Table::render(UiWriter &ui, std::size_t indent, bool limit_width,
             }
         };
         shrink(columns - 1, 12);
-        for (const auto column : wrap_columns)
-            shrink(column, has_header_ ? 10 : 12);
+        for (std::size_t i = 0; i < columns; ++i)
+            if (layout_[i] == WrapFirst)
+                shrink(i, header_.empty() ? 12 : 10);
 
         if (total > terminal_width)
         {
@@ -334,63 +335,73 @@ void Table::render(UiWriter &ui, std::size_t indent, bool limit_width,
         }
     }
 
-    std::vector<std::size_t> starts(columns);
-    for (const auto &row : rows)
+    return widths;
+}
+
+void Table::render(UiWriter &ui, std::size_t indent, bool limit_width, const std::string &empty_label) const
+{
+    assert(!layout_.empty());
+    if (rows_.empty() && !empty_label.empty())
     {
-        std::vector<std::string> visible;
-        visible.reserve(columns);
-        for (const auto &cell : row)
-            visible.push_back(cell.columns());
-        std::fill(starts.begin(), starts.end(), 0);
-        bool remaining;
-        do
-        {
-            auto line = StyledText(std::string(indent, ' '));
-            remaining = false;
-            for (std::size_t i = 0; i < columns; ++i)
-            {
-                if (i)
-                    line += "  ";
-                const auto &cell = visible[i];
-                const auto start = starts[i];
-                auto end = cell.size();
-                if (end - start > widths[i])
-                {
-                    const auto limit = start + widths[i];
-                    end = cell.rfind(' ', limit);
-                    if (end == std::string::npos || end <= start)
-                    {
-                        const auto comma = cell.rfind(',', limit - 1);
-                        end = comma != std::string::npos && comma >= start ? comma + 1 : limit;
-                        while (end > start && cell[end] == '\0')
-                            --end;
-                        // A glyph wider than the entire column must be emitted on its own.
-                        if (end == start)
-                        {
-                            end = limit;
-                            while (end < cell.size() && cell[end] == '\0')
-                                ++end;
-                        }
-                    }
-                }
-                const auto pad = widths[i] - std::min(widths[i], end - start);
-                const bool numeric = layout_[i] == Column::Numeric;
-                if (numeric)
-                    line += std::string(pad, ' ');
-                if (cell == "-" && row[i].spans_.front().style == Style::Plain)
-                    line += StyledText("-", Style::Dim);
-                else
-                    line.append_slice(row[i], start, end);
-                if (!numeric && i + 1 < columns)
-                    line += std::string(pad, ' ');
-                const auto next = cell.find_first_not_of(' ', end);
-                starts[i] = next == std::string::npos ? cell.size() : next;
-                remaining |= starts[i] < cell.size();
-            }
-            line.trim_right();
-            ui.line(line);
-        } while (remaining);
+        ui.line(StyledText(std::string(indent, ' ') + empty_label, Style::Dim));
+        return;
     }
+    const auto widths = compute_widths(indent, limit_width);
+    std::vector<std::size_t> starts(layout_.size());
+    if (!header_.empty())
+        render_row(ui, header_, widths, starts, indent);
+    for (const auto &row : rows_)
+        render_row(ui, row, widths, starts, indent);
+}
+
+void Table::render_row(UiWriter &ui, const Row &row, const std::vector<std::size_t> &widths,
+                       std::vector<std::size_t> &starts, std::size_t indent) const
+{
+    const auto columns = layout_.size();
+    std::vector<std::string> visible;
+    visible.reserve(columns);
+    for (const auto &cell : row)
+        visible.push_back(cell.columns());
+    std::fill(starts.begin(), starts.end(), 0);
+    bool remaining;
+    do
+    {
+        auto line = StyledText(std::string(indent, ' '));
+        remaining = false;
+        for (std::size_t i = 0; i < columns; ++i)
+        {
+            if (i)
+                line += "  ";
+            const auto &cell = visible[i];
+            const auto start = starts[i];
+            auto end = cell.size();
+            if (end - start > widths[i])
+            {
+                const auto limit = start + widths[i];
+                end = cell.rfind(' ', limit);
+                if (end == std::string::npos || end <= start)
+                {
+                    const auto comma = cell.rfind(',', limit - 1);
+                    end = comma != std::string::npos && comma >= start ? comma + 1 : limit;
+                }
+            }
+            const auto pad = widths[i] - std::min(widths[i], end - start);
+            const bool numeric = layout_[i] == Column::Numeric;
+            if (numeric)
+                line += std::string(pad, ' ');
+            if (cell == "-" && row[i].spans_.front().style == Style::Plain)
+                line += StyledText("-", Style::Dim);
+            else
+                line.append_slice(row[i], start, end);
+            if (!numeric && i + 1 < columns)
+                line += std::string(pad, ' ');
+            const auto next = cell.find_first_not_of(' ', end);
+            starts[i] = next == std::string::npos ? cell.size() : next;
+            remaining |= starts[i] < cell.size();
+        }
+        line.trim_right();
+        ui.line(line);
+    } while (remaining);
 }
 
 } // namespace aereborn

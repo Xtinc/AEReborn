@@ -43,7 +43,12 @@ void device_parameters()
     expect_error(RetCode::EPARAM, [&] { create_odev(audio, invalid); }, {"DevConfig.secondary_map"});
     invalid.secondary_map = ChannelMap::identity(1);
     invalid.primary_map = std::move(invalid.secondary_map);
-    expect_error(RetCode::EPARAM, [&] { create_odev(audio, invalid); });
+    check(invalid.secondary_map.empty(), "Moving the secondary map leaves it unset");
+#if defined(AEREBORN_HAS_ALSA) || AEREBORN_OS_WINDOWS
+    check(static_cast<bool>(create_odev(audio, invalid)), "An unset secondary map is accepted");
+#else
+    expect_error(RetCode::IOFAILED, [&] { create_odev(audio, invalid); });
+#endif
     expect_error(RetCode::EPARAM, [&] { create_odev(audio, with_flags(config, static_cast<DevFlags>(16))); },
                  {"DevConfig.flags", "unknown bits"});
     expect_error(RetCode::EPARAM, [&] { create_idev(audio, with_flags(config, DevFlags::RECOVERSOFT | DevFlags::RECOVERHARD)); },

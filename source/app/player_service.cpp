@@ -4,7 +4,7 @@
 #include "backend/wav_file.h"
 #include "core/sinc_resampler.h"
 #include "graph_service.h"
-#include "plugins/player.h"
+#include "plugins/stream_nodes.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -81,7 +81,7 @@ void PlayerService::Voice::prepare_stream(PortSpec source)
     const auto capacity = player.capacity();
     assert(chunk_output <= capacity);
     refill_threshold = capacity - chunk_output;
-    const auto bytes = chunk_input * source.channels * sample_bytes(source.format);
+    const auto bytes = chunk_input * frame_bytes(source);
     if (pcm.size() < bytes)
         pcm.resize(bytes);
     tail_remaining = 0;
@@ -108,7 +108,7 @@ Result<std::size_t> PlayerService::Voice::read_frames() noexcept
     const auto frames = read.value();
     const auto decoded = resampler.needs_fir()
                              ? input.block(frames)
-                             : OFBlock(output.block(frames).channel(0), spec.channels, frames, chunk_output);
+                             : output.block(frames).first_channels(spec.channels);
     decode_pcm({pcm.data(), spec, frames}, decoded);
     if (at_end())
         tail_remaining = resampler.tail_frames();
@@ -122,7 +122,7 @@ bool PlayerService::Voice::pump() noexcept
     auto frames = read ? read.value() : 0;
     if (frames && resampler.needs_fir())
     {
-        const OFBlock converted(output.block(chunk_output).channel(0), channels, chunk_output, chunk_output);
+        const auto converted = output.block(chunk_output).first_channels(channels);
         const auto transfer = resampler.process(input.block(frames), converted);
         assert(transfer.consumed == frames);
         frames = transfer.produced;
@@ -172,7 +172,7 @@ struct PlayerService::PlayerBinding final : NodeBinding
 {
     explicit PlayerBinding(PlayerService &service) : service(service) {}
 
-    void bind(Node &node) override
+    void bind(NodeId, Node &node) override
     {
         assert(dynamic_cast<Player *>(&node));
         auto &endpoint = static_cast<Player &>(node);
@@ -222,15 +222,14 @@ struct PlayerService::PlayerBinding final : NodeBinding
     {
         std::unique_lock<std::mutex> lock(service.reader_mutex_);
         online = false;
-        stop_voices(std::move(lock));
+        stop_voices(lock);
     }
 
-    void stop_voices(std::unique_lock<std::mutex> lock) noexcept
+    void stop_voices(std::unique_lock<std::mutex> &lock) noexcept
     {
         using Phase = Voice::Phase;
         for (auto &voice : voices)
             voice.phase = Phase::Idle;
-        service.reader_cv_.notify_one();
         service.reader_cv_.wait(lock, [&] { return !service.reading_ || &service.reading_->player != player; });
         lock.unlock();
         for (auto &voice : voices)
@@ -253,7 +252,7 @@ struct PlayerService::PlayerBinding final : NodeBinding
             next = 0;
         online = false;
         // Only the reader's current operation can still borrow this player's voices.
-        stop_voices(std::move(lock));
+        stop_voices(lock);
         voices.clear();
         player->detach_producer();
         player = nullptr;
@@ -293,7 +292,7 @@ struct PlayerService::PlayerBinding final : NodeBinding
 NodeId PlayerService::create_player(GraphService &graph, BandWidth bandwidth, std::size_t channels)
 {
     return graph.add_endpoint(std::make_unique<Player>(bandwidth, channels, Player::default_voices, read_batch_period),
-                              std::make_shared<PlayerBinding>(*this));
+                              std::make_unique<PlayerBinding>(*this));
 }
 
 void PlayerService::play(GraphService &graph, NodeId player, const std::string &path, int repeat, bool high_priority,
@@ -365,9 +364,7 @@ PlayerService::Voice &PlayerService::find_free_voice(PlayerBinding &binding, con
     if (!drained)
         throw Error(RetCode::BUSY);
 
-    // The reader owns natural completion. Wait only when play needs an already emptied slot.
-    reader_cv_.notify_one();
-    reader_cv_.wait(lock, [&] { return drained->phase == Phase::Idle; });
+    reclaim_voice(lock, *drained);
     return *drained;
 }
 
@@ -377,7 +374,7 @@ void PlayerService::stop_play(GraphService &graph, NodeId player, const std::str
     std::unique_lock<std::mutex> lock(reader_mutex_);
     if (path.empty())
     {
-        binding.stop_voices(std::move(lock));
+        binding.stop_voices(lock);
         return;
     }
 
@@ -386,9 +383,12 @@ void PlayerService::stop_play(GraphService &graph, NodeId player, const std::str
     if (found == voices.end())
         return;
 
-    auto &voice = *found;
+    reclaim_voice(lock, *found);
+}
+
+void PlayerService::reclaim_voice(std::unique_lock<std::mutex> &lock, Voice &voice) noexcept
+{
     voice.phase = Voice::Phase::Idle;
-    reader_cv_.notify_one();
     reader_cv_.wait(lock, [&] { return reading_ != &voice; });
     if (voice.path.empty())
         return;
@@ -449,7 +449,7 @@ void PlayerService::read_loop() noexcept
         else if (!cancelled)
             voice.finish_slice(finished);
         reading_ = nullptr;
-        if (drained || cancelled)
+        if (cancelled)
             reader_cv_.notify_one();
     }
 }

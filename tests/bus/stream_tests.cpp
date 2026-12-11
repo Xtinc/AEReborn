@@ -1,10 +1,7 @@
 #include "tests/support/io_fixture.h"
-#include "backend/null_backend.h"
-#include "backend/pull_playback.h"
-#include "backend/push_capture.h"
-#include "backend/callback_playback.h"
+#include "backend/pcm_backend.h"
 #include "backend/wav_backend.h"
-#include "plugins/mixer.h"
+#include "plugins/dsp_nodes.h"
 #include "tests/support/test_backend.h"
 
 namespace

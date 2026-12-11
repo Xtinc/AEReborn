@@ -1,6 +1,6 @@
 #include "core/command_queue.h"
 #include "core/audio_engine.h"
-#include "plugins/matrix.h"
+#include "plugins/dsp_nodes.h"
 #include "tests/support/audio_fixture.h"
 #include <atomic>
 #include <future>

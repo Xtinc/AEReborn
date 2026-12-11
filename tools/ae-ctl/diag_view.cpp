@@ -1,6 +1,6 @@
 #include "diag_view.h"
+#include "audio_types.h"
 
-#include "audio_plugins.h"
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
@@ -381,10 +381,15 @@ static StyledText error_tag(const Json &status)
     return has_error(status) ? styled_badge(text(status, "error"), Style::Error) : StyledText();
 }
 
+static bool distinct_backend_error(const Json &device, const Json &driver)
+{
+    return field(driver, "error") != field(device, "error");
+}
+
 static void append_endpoint_errors(StyledText &result, const Json &device, const Json &driver)
 {
     append(result, error_tag(device), " ");
-    if (field(driver, "error") != field(device, "error"))
+    if (distinct_backend_error(device, driver))
         append(result, error_tag(driver), " ");
 }
 
@@ -620,7 +625,7 @@ static bool render_object_array(UiWriter &ui, const Json &array)
                 kinds[i] = CellKind::Other;
             row.push_back(diagnostic_value(cell));
         }
-        table.rows.push_back(std::move(row));
+        table.add_row(std::move(row));
     }
     for (std::size_t i = 0; i < keys.size(); ++i)
         if (kinds[i] == CellKind::Number)
@@ -656,21 +661,6 @@ static void render_generic_node(UiWriter &ui, const Json &node)
         else if (!render_object_array(ui, *it))
             ui.wrapped("  " + diagnostic_value(*it), 2, 88);
     }
-}
-
-void render_devices(UiWriter &ui, const std::vector<DeviceInfo> &devices)
-{
-    Table table({"DIRECTION", "DEVICE", "SELECTOR"});
-    for (const auto &device : devices)
-    {
-        const auto *direction = device.capture && device.playback ? "Capture / Playback"
-                              : device.capture ? "Capture" : "Playback";
-        table.rows.push_back({direction, device.description.empty() ? "-" : terminal_text(device.description),
-                              terminal_text(device.name)});
-    }
-    table.render(ui, 0, false);
-    if (devices.empty())
-        ui.line("No hardware audio devices found.");
 }
 
 static bool route_address(const Json &address)
@@ -862,7 +852,7 @@ static void append_voice_rows(Table &table, const PlayerView &player, const Glyp
         if (detailed && field(voice, "phase") == "playing" && field(slot, "online") == false)
             phase += StyledText(" !gate", Style::Warn);
         auto file = text(voice, "file");
-        table.rows.push_back({node_prefix + std::to_string(i), std::move(phase),
+        table.add_row({node_prefix + std::to_string(i), std::move(phase),
             flag(voice, "high") ? StyledText("HIGH", Style::Warn) : StyledText("-"), decimal(voice, "gain", 2),
             styled_queue_bar(glyphs, field(slot, "frames"), player.capacity, label),
             detailed ? std::move(file) : fmt_target(file)});
@@ -935,15 +925,16 @@ void DiagView::render_net(UiWriter &ui) const
     if (!net.senders.empty())
     {
         ui.section("Senders", section_count(net.senders.size()));
-        Table table({"ID", "STATE", "TOK", "SPEC", "PKT", "DST", "QUEUE", "OVF", "SENT", "ERR", "FLAGS"},
-                    {0, 2, 4, 5, 7, 8, 9}, {6});
+        Table table({{"ID", Table::Numeric}, "STATE", {"TOK", Table::Numeric}, "SPEC", {"PKT", Table::Numeric},
+                 {"DST", Table::Numeric}, {"QUEUE", Table::Fixed}, {"OVF", Table::Numeric},
+                 {"SENT", Table::Numeric}, {"ERR", Table::Numeric}, "FLAGS"});
         for (const auto &sender : net.senders)
         {
             const auto &tx = sender.data;
             const auto &queue = field(sender.node, "queue");
             const auto overflow = number(queue, "overflow");
             const auto errors = number(tx, "send_errors");
-            table.rows.push_back({std::to_string(sender.id), styled_node_state(sender.node),
+            table.add_row({std::to_string(sender.id), styled_node_state(sender.node),
                 std::to_string(number(tx, "send_token")), node_spec(sender.node, false),
                 tx_packet_spec(tx, "/"), std::to_string(count(field(tx, "destinations"))),
                 styled_queue_bar(ui.glyphs(), queue),
@@ -958,13 +949,14 @@ void DiagView::render_net(UiWriter &ui) const
     if (!net.receivers.empty())
     {
         ui.section("Receivers", section_count(net.receivers.size()));
-        Table table({"ID", "STATE", "TOK", "SPEC", "SRC", "MUTES", "DROP(codec/inv/src)"}, {0, 2, 4, 5, 6});
+        Table table({{"ID", Table::Numeric}, "STATE", {"TOK", Table::Numeric}, "SPEC", {"SRC", Table::Numeric},
+                 {"MUTES", Table::Numeric}, {"DROP(codec/inv/src)", Table::Numeric}});
         for (const auto &receiver : net.receivers)
         {
             const auto &rx = receiver.data;
             const auto &sources = array_field(rx, "sources");
             const ReceiveDrops drops(rx);
-            table.rows.push_back({std::to_string(receiver.id), styled_node_state(receiver.node),
+            table.add_row({std::to_string(receiver.id), styled_node_state(receiver.node),
                 std::to_string(number(rx, "recv_token")), node_spec(receiver.node, false), std::to_string(sources.size()),
                 std::to_string(count(field(rx, "mute_rules"))),
                 drops.any() ? StyledText(drops.counts(), Style::Error) : StyledText("-")});
@@ -1056,6 +1048,50 @@ static std::vector<StyledText> network_status(const NetworkView &net, std::vecto
     return lines;
 }
 
+static void append_endpoint_status(Table &endpoints, std::vector<std::string> &alerts, const Glyphs &glyphs,
+                                   const std::string &id, const Json &value, const Json &driver)
+{
+    const auto label = text(value, "type");
+    const auto &queue = field(value, "queue");
+    const auto &device = field(value, "device_status");
+    if (node_view(field(value, "type")) != NodeView::Endpoint && !queue.is_object() &&
+        !device.is_object() && driver.is_null())
+        return;
+    const auto unavailable = unavailable_device_state(device);
+    const auto underrun = number(queue, "underrun");
+    const auto overflow = number(queue, "overflow");
+    auto target = backend_target(value, driver);
+    auto family = endpoint_backend(driver, unavailable, false);
+    const auto &drift = backend_drift(driver);
+    auto drift_info = fmt_drift(drift, "");
+    const bool drifting = hardware_drift_alert(drift, family);
+    const bool device_alert = alert_error(device);
+    const bool backend_alert = alert_error(driver);
+    if (!unavailable.empty() || underrun || overflow || drifting || device_alert || backend_alert)
+    {
+        auto alert = '#' + id + ' ' + label;
+        if (!unavailable.empty())
+            alert += "  " + unavailable;
+        if (device_alert)
+            alert += " (" + text(device, "error") + ')';
+        if (backend_alert && distinct_backend_error(device, driver))
+            alert += "  backend error=" + backend_error(driver);
+        if (underrun)
+            alert += "  underrun=" + std::to_string(underrun) + 'f';
+        if (overflow)
+            alert += "  overflow=" + std::to_string(overflow) + 'f';
+        if (drifting)
+            alert += "  drift=" + drift_info;
+        if (!target.empty())
+            alert += (field(driver, "file").is_string() ? "  file=" : "  dev=") + quote_terminal(target);
+        alerts.push_back(std::move(alert));
+    }
+    endpoints.add_row({id, label, styled_node_state(value),
+        queue.is_object() ? styled_queue_bar(glyphs, queue) : StyledText("-"), styled_xruns(underrun, overflow),
+        StyledText(std::move(family), state_style(unavailable)), target.empty() ? "-" : std::move(target),
+        endpoint_info(std::move(drift_info), device, driver)});
+}
+
 void DiagView::render_status(UiWriter &ui) const
 {
     render_summary(ui);
@@ -1064,9 +1100,10 @@ void DiagView::render_status(UiWriter &ui) const
     std::vector<std::string> alerts;
     if (const auto missed = number(engine, "missed_periods"))
         alerts.push_back("engine: missed periods=" + std::to_string(missed));
-    Table endpoints({"ID", "TYPE", "STATE", "QUEUE", "XRUN", "BACKEND", "TARGET", "INFO"},
-                    {0}, {3, 5, 6});
-    Table players({"NODE", "PHASE", "PRIO", "GAIN", "QUEUE", "FILE"}, {0, 3}, {4, 5});
+    Table endpoints({{"ID", Table::Numeric}, "TYPE", "STATE", {"QUEUE", Table::Fixed}, "XRUN",
+                     {"BACKEND", Table::Fixed}, {"TARGET", Table::Fixed}, "INFO"});
+    Table players({{"NODE", Table::Numeric}, "PHASE", "PRIO", {"GAIN", Table::Numeric}, {"QUEUE", Table::Fixed},
+                   {"FILE", Table::Fixed}});
     std::size_t planned_nodes = 0, paused_nodes = 0, player_slots = 0;
     bool has_players = false;
     for (const auto &entry : nodes_)
@@ -1091,45 +1128,7 @@ void DiagView::render_status(UiWriter &ui) const
             continue;
         }
 
-        const auto &queue = field(value, "queue");
-        const auto &device = field(value, "device_status");
-        const auto &driver = backend(entry.first);
-        if (view != NodeView::Endpoint && !queue.is_object() &&
-            !device.is_object() && driver.is_null())
-            continue;
-        const auto unavailable = unavailable_device_state(device);
-        const auto underrun = number(queue, "underrun");
-        const auto overflow = number(queue, "overflow");
-        auto target = backend_target(value, driver);
-        auto family = endpoint_backend(driver, unavailable, false);
-        const auto &drift = backend_drift(driver);
-        auto drift_info = fmt_drift(drift, "");
-        const bool drifting = hardware_drift_alert(drift, family);
-        const bool device_alert = alert_error(device);
-        const bool backend_alert = alert_error(driver);
-        if (!unavailable.empty() || underrun || overflow || drifting || device_alert || backend_alert)
-        {
-            auto alert = '#' + id + ' ' + label;
-            if (!unavailable.empty())
-                alert += "  " + unavailable;
-            if (device_alert)
-                alert += " (" + text(device, "error") + ')';
-            if (backend_alert && field(driver, "error") != field(device, "error"))
-                alert += "  backend error=" + backend_error(driver);
-            if (underrun)
-                alert += "  underrun=" + std::to_string(underrun) + 'f';
-            if (overflow)
-                alert += "  overflow=" + std::to_string(overflow) + 'f';
-            if (drifting)
-                alert += "  drift=" + drift_info;
-            if (!target.empty())
-                alert += (field(driver, "file").is_string() ? "  file=" : "  dev=") + quote_terminal(target);
-            alerts.push_back(std::move(alert));
-        }
-        endpoints.rows.push_back({id, label, styled_node_state(value),
-            queue.is_object() ? styled_queue_bar(ui.glyphs(), queue) : StyledText("-"), styled_xruns(underrun, overflow),
-            StyledText(std::move(family), state_style(unavailable)), target.empty() ? "-" : std::move(target),
-            endpoint_info(std::move(drift_info), device, driver)});
+        append_endpoint_status(endpoints, alerts, ui.glyphs(), id, value, backend(entry.first));
     }
     for (const auto *driver : detached_backends_)
     {
@@ -1158,10 +1157,7 @@ void DiagView::render_status(UiWriter &ui) const
             ui.wrapped("  " + styled_badge("!", Style::Error) + " " + alert);
     }
     ui.section("Endpoints & Devices", endpoints.size() ? section_count(endpoints.size()) : "");
-    if (endpoints.size())
-        endpoints.render(ui, 2);
-    else
-        ui.line(StyledText("  (none)", Style::Dim));
+    endpoints.render(ui, 2, true, "(none)");
     if (has_players)
     {
         ui.section("Players", players.size() ? '(' + std::to_string(players.size()) + " active / " +
@@ -1179,90 +1175,79 @@ void DiagView::render_status(UiWriter &ui) const
     }
 }
 
-static StyledText node_summary(const Json &value, const Json &driver, std::size_t connected_inputs)
+static StyledText player_summary(const Json &value)
 {
-    const auto view = node_view(field(value, "type"));
-    auto summary = StyledText(node_metadata_summary(value, view));
-    if (view == NodeView::Generic || view == NodeView::Matrix)
+    const PlayerView player(value);
+    std::size_t active = 0;
+    const Json *first_file = nullptr;
+    for (const auto &voice : player.voices)
     {
-        append(summary, StyledText(format_node_alerts(value, true), Style::Error), "  ");
-        return summary.empty() ? "-" : summary;
+        if (!active_voice(voice))
+            continue;
+        ++active;
+        if (!first_file && field(voice, "file").is_string())
+            first_file = &voice;
     }
-    if (!summary.empty())
-        return summary;
-    if (view == NodeView::Mixer)
-        return mixer_summary(value, connected_inputs);
-    if (view == NodeView::Player)
+    auto label = std::to_string(active) + '/' + std::to_string(player.total) + " active";
+    if (first_file)
     {
-        const PlayerView player(value);
-        std::size_t active = 0;
-        const Json *first_file = nullptr;
-        for (const auto &voice : player.voices)
-        {
-            if (!active_voice(voice))
-                continue;
-            ++active;
-            if (!first_file && field(voice, "file").is_string())
-                first_file = &voice;
-        }
-        auto label = std::to_string(active) + '/' + std::to_string(player.total) + " active";
-        if (first_file)
-        {
-            label += " (" + fmt_target(text(*first_file, "file"));
-            if (active > 1)
-                label += " +" + std::to_string(active - 1);
-            label += ')';
-        }
-        auto result = StyledText(std::move(label));
-        if (player.offline)
-            result += " " + styled_badge("OFFLINE", Style::Dim);
-        return result;
+        label += " (" + fmt_target(text(*first_file, "file"));
+        if (active > 1)
+            label += " +" + std::to_string(active - 1);
+        label += ')';
     }
-    const auto &queue = field(value, "queue");
-    const auto &tx = field(value, "net_tx");
-    if (tx.is_object())
-    {
-        auto result = StyledText(compact_queue(queue) + "  " + tx_summary(tx, " "));
-        if (const auto errors = number(tx, "send_errors"))
-            result += styled_error_count(" err=", errors);
-        if (const auto overflow = number(queue, "overflow"))
-            append(result, styled_xruns(0, overflow), " ");
-        return result;
-    }
-    const auto &rx = field(value, "net_rx");
-    if (rx.is_object())
-    {
-        const auto &sources = array_field(rx, "sources");
-        std::size_t playing = 0, priming = 0, draining = 0, muted = 0;
-        for (const auto &source : sources)
-        {
-            const auto &phase = field(source, "phase");
-            if (!active_phase(phase))
-                continue;
-            if (flag(source, "muted"))
-                ++muted;
-            else if (phase == "playing")
-                ++playing;
-            else if (phase == "draining")
-                ++draining;
-            else
-                ++priming;
-        }
-        auto result = StyledText(token_text(rx, "recv_token") + "  src=" + std::to_string(sources.size()));
-        StyledText phases;
-        if (playing)
-            append(phases, StyledText(std::to_string(playing) + " playing", Style::Ok), ", ");
-        if (draining)
-            append(phases, StyledText(std::to_string(draining) + " draining", Style::Ok), ", ");
-        if (priming)
-            append(phases, StyledText(std::to_string(priming) + " priming", Style::Warn), ", ");
-        if (muted)
-            append(phases, StyledText(std::to_string(muted) + " muted", Style::Warn), ", ");
-        if (!phases.empty())
-            result += " (" + phases + ")";
-        return result;
-    }
+    auto result = StyledText(std::move(label));
+    if (player.offline)
+        result += " " + styled_badge("OFFLINE", Style::Dim);
+    return result;
+}
 
+static StyledText tx_node_summary(const Json &tx, const Json &queue)
+{
+    auto result = StyledText(compact_queue(queue) + "  " + tx_summary(tx, " "));
+    if (const auto errors = number(tx, "send_errors"))
+        result += styled_error_count(" err=", errors);
+    if (const auto overflow = number(queue, "overflow"))
+        append(result, styled_xruns(0, overflow), " ");
+    return result;
+}
+
+static StyledText rx_node_summary(const Json &rx)
+{
+    const auto &sources = array_field(rx, "sources");
+    std::size_t playing = 0, priming = 0, draining = 0, muted = 0;
+    for (const auto &source : sources)
+    {
+        const auto &phase = field(source, "phase");
+        if (!active_phase(phase))
+            continue;
+        if (flag(source, "muted"))
+            ++muted;
+        else if (phase == "playing")
+            ++playing;
+        else if (phase == "draining")
+            ++draining;
+        else
+            ++priming;
+    }
+    auto result = StyledText(token_text(rx, "recv_token") + "  src=" + std::to_string(sources.size()));
+    StyledText phases;
+    if (playing)
+        append(phases, StyledText(std::to_string(playing) + " playing", Style::Ok), ", ");
+    if (draining)
+        append(phases, StyledText(std::to_string(draining) + " draining", Style::Ok), ", ");
+    if (priming)
+        append(phases, StyledText(std::to_string(priming) + " priming", Style::Warn), ", ");
+    if (muted)
+        append(phases, StyledText(std::to_string(muted) + " muted", Style::Warn), ", ");
+    if (!phases.empty())
+        result += " (" + phases + ")";
+    return result;
+}
+
+static StyledText endpoint_summary(const Json &value, const Json &driver)
+{
+    const auto &queue = field(value, "queue");
     StyledText result;
     if (queue.is_object())
         result = compact_queue(queue);
@@ -1278,9 +1263,38 @@ static StyledText node_summary(const Json &value, const Json &driver, std::size_
     return result.empty() ? "-" : result;
 }
 
+static StyledText node_summary(const Json &value, const Json &driver, std::size_t connected_inputs)
+{
+    const auto view = node_view(field(value, "type"));
+    auto summary = StyledText(node_metadata_summary(value, view));
+    switch (view)
+    {
+    case NodeView::Generic:
+    case NodeView::Matrix:
+        append(summary, StyledText(format_node_alerts(value, true), Style::Error), "  ");
+        return summary.empty() ? "-" : summary;
+    case NodeView::Mixer:
+        return summary.empty() ? mixer_summary(value, connected_inputs) : summary;
+    case NodeView::Player:
+        return summary.empty() ? player_summary(value) : summary;
+    default:
+        break;
+    }
+    if (!summary.empty())
+        return summary;
+    // Runtime fields can supply a summary even when the node type does not describe them.
+    const auto &tx = field(value, "net_tx");
+    if (tx.is_object())
+        return tx_node_summary(tx, field(value, "queue"));
+    const auto &rx = field(value, "net_rx");
+    if (rx.is_object())
+        return rx_node_summary(rx);
+    return endpoint_summary(value, driver);
+}
+
 void DiagView::render_nodes(UiWriter &ui, const std::string &type_filter) const
 {
-    Table table({"ID", "TYPE", "STATE", "IO", "SPEC", "SUMMARY"}, {0});
+    Table table({{"ID", Table::Numeric}, "TYPE", "STATE", "IO", "SPEC", "SUMMARY"});
     const auto filter = lower(type_filter);
     for (const auto &entry : nodes_)
     {
@@ -1290,7 +1304,7 @@ void DiagView::render_nodes(UiWriter &ui, const std::string &type_filter) const
             continue;
         const auto io = std::to_string(count(field(value, "inputs"))) + "->" +
                         std::to_string(count(field(value, "outputs")));
-        table.rows.push_back({std::to_string(entry.first), type, styled_node_state(value), io, node_spec(value, false),
+        table.add_row({std::to_string(entry.first), type, styled_node_state(value), io, node_spec(value, false),
                               node_summary(value, backend(entry.first), routes(entry.first).inputs.size())});
     }
     table.render(ui);
@@ -1342,7 +1356,8 @@ void DiagView::render_node_routing(UiWriter &ui, std::uint64_t id, const Json &v
     const bool show_spec = type == "Matrix" || type == "Convert";
     ui.section("Routing", mixer ? '(' + std::to_string(links.inputs.size()) + '/' +
         std::to_string(count(field(value, "inputs"))) + " I connected)" : "");
-    Table table(show_spec ? 5u : 4u);
+    auto table = show_spec ? Table({Table::Text, Table::Text, Table::Text, Table::WrapFirst, Table::Text})
+                           : Table({Table::Text, Table::Text, Table::WrapFirst, Table::Text});
     const auto add = [&](const std::string &port, const Json &spec, bool input,
                          const StyledText &peers, const StyledText &tags) {
         std::vector<StyledText> row{port};
@@ -1351,7 +1366,7 @@ void DiagView::render_node_routing(UiWriter &ui, std::uint64_t id, const Json &v
         row.emplace_back(input ? "<-" : "->");
         row.push_back(peers);
         row.push_back(tags);
-        table.rows.push_back(std::move(row));
+        table.add_row(std::move(row));
     };
     for (const bool input : {true, false})
     {
@@ -1401,23 +1416,18 @@ void DiagView::render_node_routing(UiWriter &ui, std::uint64_t id, const Json &v
             }
         }
     }
-    if (table.rows.empty())
-        ui.line(StyledText("  (unconnected)", Style::Dim));
-    else
-        table.render(ui, 2, true, {show_spec ? 3u : 2u});
+    table.render(ui, 2, true, "(unconnected)");
 }
 
 static void render_player_node(UiWriter &ui, const Json &value)
 {
     const PlayerView player(value);
-    Table table({"SLOT", "PHASE", "PRIO", "GAIN", "QUEUE", "FILE"}, {0, 3}, {4, 5});
+    Table table({{"SLOT", Table::Numeric}, "PHASE", "PRIO", {"GAIN", Table::Numeric}, {"QUEUE", Table::Fixed},
+                 {"FILE", Table::Fixed}});
     append_voice_rows(table, player, ui.glyphs());
     ui.section("Voices", '(' + std::to_string(table.size()) + '/' + std::to_string(player.total) +
         " active, cap=" + std::to_string(player.capacity) + "f)");
-    if (table.size())
-        table.render(ui, 2);
-    else
-        ui.line(StyledText("  (idle)", Style::Dim));
+    table.render(ui, 2, true, "(idle)");
 }
 
 static void render_tx_node(UiWriter &ui, const Json &tx, const Json &queue)
@@ -1430,19 +1440,14 @@ static void render_tx_node(UiWriter &ui, const Json &tx, const Json &queue)
         styled_error_count("err=", errors));
     const auto &destinations = array_field(tx, "destinations");
     ui.section("Destinations", section_count(destinations.size()));
-    if (destinations.empty())
-    {
-        ui.line(StyledText("  (none)", Style::Dim));
-        return;
-    }
-    Table table({"#", "IP", "PORT", "RECV_TOK"}, {0, 2, 3});
+    Table table({{"#", Table::Numeric}, "IP", {"PORT", Table::Numeric}, {"RECV_TOK", Table::Numeric}});
     for (std::size_t i = 0; i < destinations.size(); ++i)
     {
         const auto &destination = destinations[i];
-        table.rows.push_back({std::to_string(i), text(destination, "ip"),
+        table.add_row({std::to_string(i), text(destination, "ip"),
             std::to_string(number(destination, "port")), std::to_string(number(destination, "recv_token"))});
     }
-    table.render(ui, 2);
+    table.render(ui, 2, true, "(none)");
 }
 
 static void render_rx_node(UiWriter &ui, const Json &rx)
@@ -1458,13 +1463,13 @@ static void render_rx_node(UiWriter &ui, const Json &rx)
     if (!rules.empty())
     {
         ui.section("Mute Rules", section_count(rules.size()));
-        Table table({"#", "SESSION_IP", "GATEWAY_IP", "SEND_TOK"}, {0, 3});
+        Table table({{"#", Table::Numeric}, "SESSION_IP", "GATEWAY_IP", {"SEND_TOK", Table::Numeric}});
         for (std::size_t i = 0; i < rules.size(); ++i)
         {
             const auto &rule = rules[i];
             const auto session = text(rule, "session_ip", "");
             const auto gateway = text(rule, "gateway_ip", "");
-            table.rows.push_back({std::to_string(i), session.empty() ? "*" : session,
+            table.add_row({std::to_string(i), session.empty() ? "*" : session,
                 gateway.empty() ? "*" : gateway, std::to_string(number(rule, "send_token"))});
         }
         table.render(ui, 2);
@@ -1549,7 +1554,7 @@ static void render_endpoint_node(UiWriter &ui, const Json &value, const Json &dr
         line = "  " + StyledText("error=" + text(device_failed ? device : driver, "error"), Style::Error);
         if (backend_failed)
         {
-            if (device_failed && field(device, "error") != field(driver, "error"))
+            if (device_failed && distinct_backend_error(device, driver))
                 line += "  " + StyledText("backend_error=" + text(driver, "error"), Style::Error);
             const auto message = text(driver, "error_message", "");
             if (!message.empty())
@@ -1613,10 +1618,12 @@ static std::vector<StyledText> backend_columns(const Json &value, const Json &dr
 
 void DiagView::render_backends(UiWriter &ui) const
 {
-    Table attached({"NODE", "TYPE", "STATE", "DEVICE SPEC", "MAXF", "FLAGS", "TARGET", "INFO", "ERROR"},
-                   {0, 4, 7}, {1, 6});
-    Table offline({"NODE", "TYPE", "STATE", "DEVICE", "ERROR"}, {0}, {3});
-    Table detached({"TYPE", "STATE", "DEVICE SPEC", "MAXF", "FLAGS", "TARGET", "ERROR"}, {3}, {0, 4, 5});
+    Table attached({{"NODE", Table::Numeric}, {"TYPE", Table::Fixed}, "STATE", {"DEVICE SPEC", Table::WrapFirst},
+                    {"MAXF", Table::Numeric}, {"FLAGS", Table::WrapFirst}, {"TARGET", Table::Fixed},
+                    {"INFO", Table::Numeric}, "ERROR"});
+    Table offline({{"NODE", Table::Numeric}, "TYPE", "STATE", {"DEVICE", Table::Fixed}, "ERROR"});
+    Table detached({{"TYPE", Table::Fixed}, "STATE", "DEVICE SPEC", {"MAXF", Table::Numeric},
+                    {"FLAGS", Table::Fixed}, {"TARGET", Table::Fixed}, "ERROR"});
     for (const auto &entry : nodes_)
     {
         const auto &value = *entry.second;
@@ -1627,23 +1634,20 @@ void DiagView::render_backends(UiWriter &ui) const
         {
             auto row = backend_columns(value, driver);
             row.insert(row.begin(), id);
-            attached.rows.push_back(std::move(row));
+            attached.add_row(std::move(row));
         }
         else if (device.is_object())
         {
             const auto name = backend_target(value, driver);
-            offline.rows.push_back({id, text(value, "type"), styled_state(text(device, "state")),
+            offline.add_row({id, text(value, "type"), styled_state(text(device, "state")),
                                     name.empty() ? "-" : name, styled_error(device)});
         }
     }
     for (const auto *driver : detached_backends_)
-        detached.rows.push_back(backend_columns(null_value, *driver));
+        detached.add_row(backend_columns(null_value, *driver));
 
     ui.section("Backends", section_count(attached.size()));
-    if (attached.size())
-        attached.render(ui, 2, true, {3, 5});
-    else
-        ui.line(StyledText("  (none)", Style::Dim));
+    attached.render(ui, 2, true, "(none)");
     if (offline.size())
     {
         ui.section("Offline Devices", section_count(offline.size()));
@@ -1658,9 +1662,15 @@ void DiagView::render_backends(UiWriter &ui) const
 
 void DiagView::render_graph(UiWriter &ui) const
 {
+    render_plan_order(ui);
+    render_connections(ui);
+    render_off_plan_nodes(ui);
+}
+
+void DiagView::render_plan_order(UiWriter &ui) const
+{
     const auto &engine = doc_["engine"];
     const auto &plan = doc_["plan_order"];
-    const auto &connections = doc_["connections"];
     ui.section("Plan Order", "(plan=#" + std::to_string(number(engine, "plan")) + ", " +
         std::to_string(plan.size()) + " nodes)");
     std::string line = "  ";
@@ -1690,8 +1700,12 @@ void DiagView::render_graph(UiWriter &ui) const
     ui.line(line);
     if (!pending_removed.empty())
         ui.wrapped("  Pending remove (in plan until commit): " + pending_removed, 2);
+}
 
-    Table table({"CONN", "FROM", "TO", "SPEC", "PLAN", "NOTE"}, {0});
+void DiagView::render_connections(UiWriter &ui) const
+{
+    const auto &connections = doc_["connections"];
+    Table table({{"CONN", Table::Numeric}, "FROM", "TO", "SPEC", "PLAN", "NOTE"});
     for (const auto &route : connections)
     {
         const auto &from = route["from"];
@@ -1712,12 +1726,16 @@ void DiagView::render_graph(UiWriter &ui) const
         if (field(field(source, "queue"), "online") == false)
             append(note, StyledText("src OFFLINE", Style::Dim), ", ");
         const bool in_plan = flag(route, "in_plan");
-        table.rows.push_back({std::to_string(number(route, "id")), endpoint(from), endpoint(to), std::move(port),
+        table.add_row({std::to_string(number(route, "id")), endpoint(from), endpoint(to), std::move(port),
                               in_plan ? "yes" : "no", note.empty() ? "-" : note});
     }
     ui.section("Connections", '(' + std::to_string(connections.size()) + " total, " +
         std::to_string(planned_connections_) + " in plan)");
     table.render(ui, 2);
+}
+
+void DiagView::render_off_plan_nodes(UiWriter &ui) const
+{
     const auto off_plan = std::count_if(nodes_.begin(), nodes_.end(),
         [](const auto &entry) { return !flag(*entry.second, "in_plan"); });
     if (off_plan == 0)
@@ -1746,7 +1764,7 @@ void DiagView::render_graph(UiWriter &ui) const
     }
 
     ui.section("Off-Plan Nodes", section_count(off_plan));
-    Table off_plan_nodes(4, {0});
+    Table off_plan_nodes({Table::Numeric, Table::Text, Table::Text, Table::Text});
     for (const auto &entry : nodes_)
     {
         const auto &value = *entry.second;
@@ -1765,7 +1783,7 @@ void DiagView::render_graph(UiWriter &ui) const
             reason = "(pending commit)";
         else if (has_links)
             reason = "(no active sink)";
-        off_plan_nodes.rows.push_back({'#' + std::to_string(id), text(value, "type"), styled_node_state(value),
+        off_plan_nodes.add_row({'#' + std::to_string(id), text(value, "type"), styled_node_state(value),
                                       StyledText(std::move(reason), Style::Dim)});
     }
     off_plan_nodes.render(ui, 2);

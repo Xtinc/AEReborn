@@ -342,9 +342,9 @@ void SincResampler::prepare(std::size_t channels, BandWidth src_fs, BandWidth ds
 
 void AsrcController::reset() noexcept
 {
-    filtered_error = 0;
-    integral = 0;
-    correction.store(0.0, std::memory_order_relaxed);
+    filtered_error_ = 0;
+    integral_ = 0;
+    correction_.store(0.0, std::memory_order_relaxed);
 }
 
 void AsrcController::update(std::size_t queued_before, std::size_t queued_after, std::size_t target_frames,
@@ -356,14 +356,14 @@ void AsrcController::update(std::size_t queued_before, std::size_t queued_after,
     const auto fill_frames = (static_cast<double>(queued_before) + static_cast<double>(queued_after)) * 0.5;
     const auto error_seconds =
         (fill_frames - static_cast<double>(target_frames)) / static_cast<std::uint32_t>(logical_rate);
-    filtered_error += -std::expm1(-batch_seconds / filter_seconds) * (error_seconds - filtered_error);
-    const auto proportional = proportional_gain_ * filtered_error;
-    const auto next_integral = integral + integral_gain_ * filtered_error * batch_seconds;
+    filtered_error_ += -std::expm1(-batch_seconds / filter_seconds) * (error_seconds - filtered_error_);
+    const auto proportional = proportional_gain_ * filtered_error_;
+    const auto next_integral = integral_ + integral_gain_ * filtered_error_ * batch_seconds;
     const auto requested_correction = proportional + next_integral;
-    if (std::abs(requested_correction) <= max_asrc_correction || requested_correction * filtered_error < 0)
-        integral = next_integral;
-    const auto bounded = std::max(-max_asrc_correction, std::min(max_asrc_correction, proportional + integral));
-    correction.store(bounded, std::memory_order_relaxed);
+    if (std::abs(requested_correction) <= max_asrc_correction || requested_correction * filtered_error_ < 0)
+        integral_ = next_integral;
+    const auto bounded = std::max(-max_asrc_correction, std::min(max_asrc_correction, proportional + integral_));
+    correction_.store(bounded, std::memory_order_relaxed);
 }
 
 std::size_t SincResampler::tail_frames() const noexcept

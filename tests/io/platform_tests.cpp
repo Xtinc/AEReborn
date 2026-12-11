@@ -2,12 +2,10 @@
 #include "tests/support/test_center.h"
 #include "audio_plugins.h"
 #include "backend/alsa_backend.h"
-#include "backend/null_backend.h"
-#include "backend/pull_playback.h"
+#include "backend/pcm_backend.h"
 #include "backend/wasapi_backend.h"
 #include "core/platform.h"
-#include "plugins/matrix.h"
-#include "plugins/mixer.h"
+#include "plugins/dsp_nodes.h"
 #include <cstdlib>
 
 #if AEREBORN_OS_WINDOWS

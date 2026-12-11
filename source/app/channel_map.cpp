@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 using namespace aereborn;
 
@@ -36,6 +37,23 @@ ChannelMap &ChannelMap::operator=(const ChannelMap &other)
         coefficients_ = other.coefficients_;
     input_channels_ = other.input_channels_;
     output_channels_ = other.output_channels_;
+    return *this;
+}
+
+ChannelMap::ChannelMap(ChannelMap &&other) noexcept
+{
+    *this = std::move(other);
+}
+
+ChannelMap &ChannelMap::operator=(ChannelMap &&other) noexcept
+{
+    if (this != &other)
+    {
+        coefficients_ = std::move(other.coefficients_);
+        input_channels_ = std::exchange(other.input_channels_, 0);
+        output_channels_ = std::exchange(other.output_channels_, 0);
+        other.coefficients_.clear();
+    }
     return *this;
 }
 
@@ -125,14 +143,14 @@ ChannelMap &ChannelMap::mix(const std::vector<std::size_t> &from, std::size_t to
 
 float ChannelMap::weight(std::size_t from, std::size_t to) const noexcept
 {
-    if (from >= input_channels_ || to >= output_channels_ || coefficients_.size() != input_channels_ * output_channels_)
+    if (from >= input_channels_ || to >= output_channels_)
         return 0.0f;
     return coefficients_[to * input_channels_ + from];
 }
 
 float *ChannelMap::output_row(std::size_t to)
 {
-    if (to >= output_channels_ || coefficients_.size() != input_channels_ * output_channels_)
+    if (to >= output_channels_)
         throw Error(RetCode::EPARAM);
     return coefficients_.data() + to * input_channels_;
 }

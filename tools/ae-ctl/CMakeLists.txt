@@ -1,5 +1,4 @@
 add_executable(ae-ctl
-    main.cpp
     ae_ctl.cpp
     diag_client.cpp
     diag_view.cpp

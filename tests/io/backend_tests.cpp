@@ -1,9 +1,6 @@
 #include "tests/support/io_fixture.h"
 #include "tests/support/test_backend.h"
-#include "backend/pull_playback.h"
-#include "backend/push_capture.h"
-#include "backend/callback_capture.h"
-#include "backend/callback_playback.h"
+#include "backend/pcm_backend.h"
 #include <fstream>
 
 namespace

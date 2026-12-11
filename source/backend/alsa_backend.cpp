@@ -147,38 +147,17 @@ AlsaBackend::AlsaBackend(std::string device, bool use_mmap, bool fail_on_timeout
 {
 }
 
-Result<PortSpec> AlsaBackend::configure_pcm(snd_pcm_t *handle, PortSpec requested,
-                                            std::chrono::microseconds duration, std::size_t &buffer_frames) noexcept
+namespace
 {
-    const auto access = use_mmap_ ? SND_PCM_ACCESS_MMAP_INTERLEAVED : SND_PCM_ACCESS_RW_INTERLEAVED;
-    snd_pcm_hw_params_t *hw;
-    snd_pcm_hw_params_alloca(&hw);
-    if (snd_pcm_hw_params_any(handle, hw) < 0 ||
-        snd_pcm_hw_params_set_access(handle, hw, access) < 0 ||
-        snd_pcm_hw_params_set_channels(handle, hw, static_cast<unsigned>(requested.channels)) < 0)
-        return RetCode::INVFMT;
 
-    const std::pair<snd_pcm_format_t, SampleFormat> formats[] = {
-        {SND_PCM_FORMAT_FLOAT_LE, SampleFormat::F32LE}, {SND_PCM_FORMAT_S32_LE, SampleFormat::S32LE},
-        {SND_PCM_FORMAT_S24_3LE, SampleFormat::S24_3LE}, {SND_PCM_FORMAT_S24_LE, SampleFormat::S24LE},
-        {SND_PCM_FORMAT_S16_LE, SampleFormat::S16LE}};
-    snd_pcm_hw_params_t *format_params;
-    snd_pcm_hw_params_alloca(&format_params);
-    for (const auto &entry : formats)
-    {
-        snd_pcm_hw_params_copy(format_params, hw);
-        if (snd_pcm_hw_params_set_format(handle, format_params, entry.first) < 0)
-            continue;
-        const PortSpec candidate(requested.bandwidth, requested.channels, entry.second);
-        const auto spec = configure_format(handle, format_params, candidate, duration, buffer_frames);
-        if (spec.ret_code() != RetCode::INVFMT)
-            return spec;
-    }
-    return RetCode::INVFMT;
-}
+struct AlsaPcmConfig
+{
+    OpenConfig open;
+    snd_pcm_uframes_t buffer_frames;
+};
 
-Result<PortSpec> AlsaBackend::configure_format(snd_pcm_t *handle, snd_pcm_hw_params_t *hw, PortSpec requested,
-                                               std::chrono::microseconds duration, std::size_t &buffer_frames) noexcept
+Result<AlsaPcmConfig> configure_format(snd_pcm_t *handle, snd_pcm_hw_params_t *hw, PortSpec requested,
+                                       std::chrono::microseconds duration, bool is_usb) noexcept
 {
     auto hz = static_cast<unsigned>(requested.bandwidth);
     if (snd_pcm_hw_params_set_rate_near(handle, hw, &hz, nullptr) < 0 ||
@@ -206,7 +185,7 @@ Result<PortSpec> AlsaBackend::configure_format(snd_pcm_t *handle, snd_pcm_hw_par
         return RetCode::INVFMT;
 
     auto target_periods = snd_pcm_stream(handle) == SND_PCM_STREAM_CAPTURE ? 4u : 2u;
-    if (is_usb_)
+    if (is_usb)
     {
         const auto target_buffer = max_block_frames(rate, BlockPeriod::INR_20MS);
         target_periods = std::max(4u, static_cast<unsigned>((target_buffer + period - 1) / period));
@@ -232,12 +211,42 @@ Result<PortSpec> AlsaBackend::configure_format(snd_pcm_t *handle, snd_pcm_hw_par
         return RetCode::IOFAILED;
     if (!period || period > budget.value())
         return RetCode::INVFMT;
-    buffer_frames = buffer;
-    set_device_max_frames(period);
-    return PortSpec{rate, requested.channels, requested.format};
+    return AlsaPcmConfig{{{rate, requested.channels, requested.format}, period}, buffer};
 }
 
-Result<PortSpec> AlsaBackend::on_open(bool capture, PortSpec requested, std::chrono::microseconds duration)
+Result<AlsaPcmConfig> configure_pcm(snd_pcm_t *handle, PortSpec requested,
+                                    std::chrono::microseconds duration, bool use_mmap, bool is_usb) noexcept
+{
+    const auto access = use_mmap ? SND_PCM_ACCESS_MMAP_INTERLEAVED : SND_PCM_ACCESS_RW_INTERLEAVED;
+    snd_pcm_hw_params_t *hw;
+    snd_pcm_hw_params_alloca(&hw);
+    if (snd_pcm_hw_params_any(handle, hw) < 0 ||
+        snd_pcm_hw_params_set_access(handle, hw, access) < 0 ||
+        snd_pcm_hw_params_set_channels(handle, hw, static_cast<unsigned>(requested.channels)) < 0)
+        return RetCode::INVFMT;
+
+    const std::pair<snd_pcm_format_t, SampleFormat> formats[] = {
+        {SND_PCM_FORMAT_FLOAT_LE, SampleFormat::F32LE}, {SND_PCM_FORMAT_S32_LE, SampleFormat::S32LE},
+        {SND_PCM_FORMAT_S24_3LE, SampleFormat::S24_3LE}, {SND_PCM_FORMAT_S24_LE, SampleFormat::S24LE},
+        {SND_PCM_FORMAT_S16_LE, SampleFormat::S16LE}};
+    snd_pcm_hw_params_t *format_params;
+    snd_pcm_hw_params_alloca(&format_params);
+    for (const auto &entry : formats)
+    {
+        snd_pcm_hw_params_copy(format_params, hw);
+        if (snd_pcm_hw_params_set_format(handle, format_params, entry.first) < 0)
+            continue;
+        const PortSpec candidate(requested.bandwidth, requested.channels, entry.second);
+        const auto spec = configure_format(handle, format_params, candidate, duration, is_usb);
+        if (spec.ret_code() != RetCode::INVFMT)
+            return spec;
+    }
+    return RetCode::INVFMT;
+}
+
+} // namespace
+
+Result<OpenConfig> AlsaBackend::on_open(bool capture, PortSpec requested, std::chrono::microseconds duration)
 {
     if (requested.channels > std::numeric_limits<unsigned>::max())
         return RetCode::TOOLARGE;
@@ -251,12 +260,11 @@ Result<PortSpec> AlsaBackend::on_open(bool capture, PortSpec requested, std::chr
     snd_pcm_info_t *info;
     snd_pcm_info_alloca(&info);
     is_usb_ = snd_pcm_info(handle, info) < 0 || is_usb_or_unknown_card(snd_pcm_info_get_card(info));
-    std::size_t buffer_frames = 0;
-    const auto spec = configure_pcm(handle, requested, duration, buffer_frames);
-    if (!spec)
-        return spec;
+    const auto config = configure_pcm(handle, requested, duration, use_mmap_, is_usb_);
+    if (!config)
+        return config.ret_code();
 
-    const auto frames = device_max_frames();
+    const auto frames = config.value().open.max_frames;
     snd_pcm_sw_params_t *sw;
     snd_pcm_sw_params_alloca(&sw);
     if (snd_pcm_sw_params_current(handle, sw) < 0 || snd_pcm_sw_params_set_avail_min(handle, sw, frames) < 0)
@@ -264,7 +272,7 @@ Result<PortSpec> AlsaBackend::on_open(bool capture, PortSpec requested, std::chr
     if (!capture)
     {
         snd_pcm_uframes_t boundary = 0;
-        if (snd_pcm_sw_params_set_start_threshold(handle, sw, buffer_frames) < 0 ||
+        if (snd_pcm_sw_params_set_start_threshold(handle, sw, config.value().buffer_frames) < 0 ||
             snd_pcm_sw_params_set_silence_threshold(handle, sw, 0) < 0 ||
             snd_pcm_sw_params_get_boundary(sw, &boundary) < 0 ||
             snd_pcm_sw_params_set_silence_size(handle, sw, boundary) < 0)
@@ -286,7 +294,7 @@ Result<PortSpec> AlsaBackend::on_open(bool capture, PortSpec requested, std::chr
     descriptors.back() = {wake, POLLIN, 0};
     poll_ = std::move(descriptors);
     pcm_ = pcm.release();
-    return spec;
+    return config.value().open;
 }
 
 RetCode AlsaBackend::on_start() noexcept
@@ -339,6 +347,8 @@ void AlsaBackend::on_close() noexcept
 
 RetCode AlsaBackend::recover(int error) noexcept
 {
+    if (error == -EAGAIN || error == -EINTR)
+        return {};
     if (error == -ESTRPIPE)
     {
         pollfd cancel{poll_.back().fd, POLLIN, 0};
@@ -417,7 +427,7 @@ Result<std::size_t> AlsaBackend::on_read(OBBlock output) noexcept
         const auto rc = read_frames(pcm_, output.byte_view().data(), output.frames());
         if (rc > 0)
             return static_cast<std::size_t>(rc);
-        if (rc < 0 && rc != -EAGAIN && rc != -EINTR)
+        if (rc < 0)
         {
             const auto code = recover(static_cast<int>(rc));
             if (!code)
@@ -443,7 +453,7 @@ Result<std::size_t> AlsaBackend::on_wait_writable() noexcept
         const auto frames = snd_pcm_avail_update(pcm_);
         if (frames > 0)
             return std::min<std::size_t>(frames, device_max_frames());
-        if (frames < 0 && frames != -EAGAIN && frames != -EINTR)
+        if (frames < 0)
         {
             const auto code = recover(static_cast<int>(frames));
             if (!code)
@@ -454,21 +464,19 @@ Result<std::size_t> AlsaBackend::on_wait_writable() noexcept
 
 RetCode AlsaBackend::on_write(IBBlock input) noexcept
 {
-    const auto width = input.spec().channels * sample_bytes(input.spec().format);
-    const auto *bytes = input.byte_view().data();
     std::size_t written = 0;
     auto count = input.frames();
     const auto write_frames = use_mmap_ ? snd_pcm_mmap_writei : snd_pcm_writei;
     for (;;)
     {
-        const auto rc = write_frames(pcm_, bytes + written * width, count);
+        const auto rc = write_frames(pcm_, input.subblock(written, count).byte_view().data(), count);
         if (rc > 0)
         {
             written += static_cast<std::size_t>(rc);
             if (written == input.frames())
                 return {};
         }
-        else if (rc < 0 && rc != -EAGAIN && rc != -EINTR)
+        else if (rc < 0)
         {
             const auto code = recover(static_cast<int>(rc));
             if (!code)

@@ -19,6 +19,13 @@ constexpr std::chrono::milliseconds net_poll_interval(BlockPeriod period) noexce
                                            : std::chrono::milliseconds(10);
 }
 
+constexpr std::uint8_t net_header_magic = 0xB1;
+constexpr std::uint8_t net_header_magic_mask = 0xF1;
+constexpr std::uint8_t net_priority_mask = 0x0C;
+constexpr std::uint8_t net_normal_priority = 0x04;
+constexpr std::uint8_t net_high_priority = 0x08;
+constexpr std::uint8_t net_pcm_flag = 0x02;
+
 constexpr std::size_t net_header_size = 24;
 constexpr std::size_t net_recv_token_offset = 2;
 constexpr std::size_t net_max_tx_bytes = 1400;
@@ -85,8 +92,8 @@ inline double net_media_packet_ms(BandWidth rate, std::size_t frames) noexcept
 
 inline void encode_net_header(std::uint8_t *dst, const PacketHeader &header) noexcept
 {
-    dst[0] = static_cast<std::uint8_t>((header.high ? 0xB9u : 0xB5u) |
-                                      (header.codec == NetCodec::Pcm ? 0x02u : 0x00u));
+    dst[0] = static_cast<std::uint8_t>(net_header_magic | (header.high ? net_high_priority : net_normal_priority) |
+                                      (header.codec == NetCodec::Pcm ? net_pcm_flag : 0));
     dst[1] = header.send_token;
     dst[net_recv_token_offset] = header.recv_token;
     dst[3] = header.channels;

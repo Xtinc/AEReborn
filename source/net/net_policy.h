@@ -1,10 +1,8 @@
-#ifndef AEREBORN_NET_JITTER_BUFFER_H
-#define AEREBORN_NET_JITTER_BUFFER_H
+#ifndef AEREBORN_NET_POLICY_H
+#define AEREBORN_NET_POLICY_H
 
 #include "net_protocol.h"
 #include <algorithm>
-#include <array>
-#include <vector>
 
 namespace aereborn
 {
@@ -34,60 +32,14 @@ constexpr double net_max_target_ms(double packet_ms, double engine_ms) noexcept
     return std::max(150.0, net_scaled_target_ms(packet_ms, engine_ms));
 }
 
-class JitterBuffer
-{
-  public:
-    static constexpr std::size_t slots = 64; // 320 ms at the shortest standard (5 ms) packet.
-    enum class Admission { Accept, Late, Duplicate, OutsideWindow };
-    enum class Next { Packet, Missing, Empty };
-
-    struct Contiguous
-    {
-        std::size_t frames = 0;
-        std::size_t packets = 0;
-    };
-
-    JitterBuffer() = default;
-    explicit JitterBuffer(std::size_t initial_slot_bytes);
-    void ensure_capacity(std::size_t payload_bytes);
-    void reset(std::uint32_t next) noexcept;
-    Admission classify(std::uint32_t sequence) const noexcept;
-    // The packet matches the prepared format and its sequence has been admitted.
-    void push(const AudioPacket &packet) noexcept;
-    // Report the cursor state and optionally borrow the packet at that position.
-    Next front(AudioPacket *packet) const noexcept;
-    // Borrow a packet at an offset from the cursor until the buffer is next modified.
-    bool peek(std::size_t offset, AudioPacket &packet) const noexcept;
-    void advance() noexcept;
-    std::uint32_t next_sequence() const noexcept { return next_; }
-    std::size_t buffered_frames() const noexcept { return frames_; }
-    Contiguous contiguous() const noexcept;
-
-    // Advance to the first stored packet if a discontinuity leaves an empty prefix.
-    void skip_gap() noexcept;
-
-  private:
-    struct Slot
-    {
-        PacketHeader header{};
-        std::size_t frames = 0;
-        std::size_t bytes = 0;
-    };
-    AudioPacket read_slot(std::size_t index) const noexcept;
-
-    std::array<Slot, slots> packets_{};
-    std::size_t stride_ = 0;
-    std::vector<std::uint8_t> payloads_;
-    std::size_t frames_ = 0;
-    std::uint32_t next_ = 0;
-};
+constexpr std::size_t net_jitter_slots = 64; // 320 ms at 5 ms per packet.
 
 /// Upper bound of jitter plus playout buffering before trimming at standard packet periods.
 constexpr double net_max_buffer_ms(double packet_ms, double engine_ms) noexcept
 {
     const auto target_max = net_max_target_ms(packet_ms, engine_ms);
     const auto desired = target_max + std::max(160.0, target_max);
-    return std::min(desired, (JitterBuffer::slots - 2) * packet_ms);
+    return std::min(desired, (net_jitter_slots - 2) * packet_ms);
 }
 
 /// A gap that lasts this long stops concealment and primes the source again.
@@ -101,6 +53,11 @@ constexpr double net_standby_delay_ms(double packet_ms, double engine_ms) noexce
 {
     const auto drain_budget = net_max_target_ms(packet_ms, engine_ms) + net_rebuffer_delay_ms(packet_ms, engine_ms);
     return std::max(480.0, drain_budget + 150.0);
+}
+
+inline NetClock::duration net_duration_from_ms(double ms) noexcept
+{
+    return std::chrono::duration_cast<NetClock::duration>(FractionalMilliseconds(ms));
 }
 
 } // namespace aereborn

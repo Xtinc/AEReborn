@@ -16,13 +16,11 @@ class CommandQueue;
 
 struct NodeBinding
 {
-    /// @brief Enable caller-thread transfers when the binding serializes them with its lifecycle operations.
-    explicit NodeBinding(bool caller_driven = false) noexcept : caller_driven_(caller_driven) {}
     virtual ~NodeBinding() = default;
     /// @brief Bind to the prepared graph endpoint on the control thread.
     /// @note The endpoint stays alive until unbind() finishes.
     /// @pre The binding and endpoint types agree.
-    virtual void bind(Node &endpoint) = 0;
+    virtual void bind(NodeId id, Node &endpoint) = 0;
     /// @brief Borrow the current backend for immediate diagnostics on the control thread.
     /// @return The current backend, or nullptr when no backend is open.
     virtual const Backend *backend() const noexcept { return nullptr; }
@@ -30,8 +28,6 @@ struct NodeBinding
     /// @note Balance all nested objects and arrays before returning.
     ///       Place binding fields under a dedicated sub-object to avoid colliding with Node::inspect().
     virtual void inspect(DiagWriter & /*out*/) const {}
-    /// @brief Report whether the binding belongs in the caller-thread transfer table.
-    bool caller_driven() const noexcept { return caller_driven_; }
     virtual void start() = 0;
     /// @brief Publish a start once the entire graph operation has succeeded.
     virtual void on_started() noexcept {}
@@ -39,9 +35,6 @@ struct NodeBinding
     /// @brief Release any endpoint borrowed by this binding, including after a failed bind.
     /// @note Safe to call on the control thread when already unbound.
     virtual void unbind() noexcept = 0;
-
-  private:
-    const bool caller_driven_;
 };
 
 /// @brief Own the engine and manage endpoint bindings on the control thread.
@@ -56,7 +49,10 @@ class GraphService
     /// @brief Prepare, bind, and publish an endpoint on the control thread.
     /// @param binding The initially unbound backend binding to publish on success.
     /// @throws Error RetCode::EPARAM when an argument is empty.
-    NodeId add_endpoint(std::unique_ptr<Node> endpoint, std::shared_ptr<NodeBinding> binding);
+    NodeId add_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding);
+
+    /// @brief Publish a transfer binding whose lifecycle calls are serialized with caller-thread I/O.
+    NodeId add_transfer_endpoint(std::unique_ptr<Node> endpoint, std::shared_ptr<NodeBinding> binding);
 
     /// @brief Add a node to the draft graph.
     /// @pre Call on the control thread.
@@ -72,6 +68,12 @@ class GraphService
         return *engine_.node<T>(id);
     }
 
+    template <class T> const T *find_node(NodeId id) const noexcept
+    {
+        assert_on_thread();
+        return dynamic_cast<const T *>(engine_.find_node(id));
+    }
+
     /// @brief Borrow a draft endpoint's binding on the control thread.
     /// @throws Error RetCode::EPORT for a port handle, RetCode::ENODE for an absent node,
     ///               or RetCode::ETYPE for an incompatible or absent binding.
@@ -81,15 +83,6 @@ class GraphService
         if (auto *typed = dynamic_cast<T *>(find_binding(id)))
             return *typed;
         throw_unexpected_node_type(id, *engine_.node(id));
-    }
-
-    /// @brief Visit published bindings on the control thread.
-    template <class Fn> void for_each_binding(Fn &&fn) const
-    {
-        assert_on_thread();
-        for (const auto &entry : bindings_)
-            if (entry.second)
-                fn(entry.first, *entry.second);
     }
 
     BlockPeriod block_period() const noexcept { return engine_.block_period(); }
@@ -125,13 +118,22 @@ class GraphService
     std::string dump_json();
 
   private:
+    struct BindingEntry
+    {
+        std::unique_ptr<NodeBinding> owned;
+        NodeBinding *transfer = nullptr; // Owned by transfers_.
+        NodeBinding *get() const noexcept { return owned ? owned.get() : transfer; }
+    };
+
+    NodeId add_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> owned,
+                        std::shared_ptr<NodeBinding> transfer);
     void assert_on_thread() const noexcept;
     NodeBinding *find_binding(NodeId node) const noexcept;
     void notify_started(View<const NodeId> current, View<const NodeId> previous) noexcept;
 
     CommandQueue &commands_;
     Engine engine_;
-    std::map<NodeId, std::shared_ptr<NodeBinding>> bindings_;
+    std::map<NodeId, BindingEntry> bindings_;
     std::mutex transfers_mutex_;
     std::map<NodeId, std::shared_ptr<NodeBinding>> transfers_;
 };

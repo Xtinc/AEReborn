@@ -3,25 +3,17 @@ add_library(aereborn STATIC
     core/audio_engine.cpp
     core/sinc_resampler.cpp
     core/audio_primitives.cpp
-    plugins/convert.cpp
+    plugins/dsp_nodes.cpp
     plugins/endpoint.cpp
-    plugins/matrix.cpp
-    plugins/meter.cpp
-    plugins/mixer.cpp
-    plugins/net_node.cpp
-    plugins/player.cpp
+    plugins/stream_nodes.cpp
     backend/backend.cpp
-    backend/null_backend.cpp
-    backend/pull_playback.cpp
-    backend/push_capture.cpp
-    backend/callback_capture.cpp
-    backend/callback_playback.cpp
+    backend/pcm_backend.cpp
     backend/wav_backend.cpp
     backend/wav_file.cpp
     diag/graph_diagnostics.cpp
-    net/jitter_buffer.cpp
-    net/jitter_histogram.cpp
+    net/jitter.cpp
     net/net_codec.cpp
+    net/rx_session.cpp
     app/audio_center.cpp
     app/audio_plugins.cpp
     app/channel_map.cpp
@@ -53,6 +45,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_compile_definitions(aereborn PRIVATE AEREBORN_HAS_ALSA=1)
         message(STATUS "AEReborn found the ALSA library at ${ALSA_LIBRARY}")
         if(UDEV_INCLUDE_DIR AND UDEV_LIBRARY)
+            target_sources(aereborn PRIVATE app/device_monitor_udev.cpp)
             target_include_directories(aereborn PRIVATE "${UDEV_INCLUDE_DIR}")
             target_link_libraries(aereborn PRIVATE "${UDEV_LIBRARY}")
             target_compile_definitions(aereborn PRIVATE AEREBORN_HAS_UDEV=1)
@@ -64,6 +57,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         message(STATUS "AEReborn skipped ALSA because its development library or headers were not found")
     endif()
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Windows")
-    target_sources(aereborn PRIVATE backend/wasapi_backend.cpp)
+    target_sources(aereborn PRIVATE app/device_monitor_win.cpp backend/wasapi_backend.cpp)
     target_link_libraries(aereborn PRIVATE ole32 uuid winmm)
 endif()

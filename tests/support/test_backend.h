@@ -34,12 +34,13 @@ class TestBackend final : public ActiveBackend
 
     ~TestBackend() override { unbind(); }
 
-    Result<PortSpec> on_open(bool, PortSpec, std::chrono::microseconds) override
+    Result<OpenConfig> on_open(bool, PortSpec, std::chrono::microseconds) override
     {
         if (calls_)
             ++calls_->opens;
-        set_device_max_frames(frames_);
-        return spec_;
+        if (!frames_)
+            return RetCode::EPARAM;
+        return OpenConfig{spec_, frames_};
     }
 
     void on_close() noexcept override

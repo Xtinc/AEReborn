@@ -1,12 +1,8 @@
-#include "backend/pull_playback.h"
-#include "backend/push_capture.h"
-#include "backend/callback_playback.h"
+#include "backend/pcm_backend.h"
 #include "app/graph_service.h"
 #include "core/command_queue.h"
 #include "diag/graph_diagnostics.h"
-#include "plugins/convert.h"
-#include "plugins/matrix.h"
-#include "plugins/mixer.h"
+#include "plugins/dsp_nodes.h"
 #include "tests/support/io_fixture.h"
 #include "tests/support/test_backend.h"
 #include <array>
@@ -31,9 +27,6 @@ class Observer final : public NodeT<1, 0>
 class SampledBackend final : public Backend
 {
   public:
-    void start() override {}
-    void stop() noexcept override {}
-    void unbind() noexcept override {}
     bool running() const noexcept override { return ++reads == 1; }
     void inspect(DiagWriter &out) const override
     {
@@ -64,7 +57,7 @@ class InspectedSink final : public NodeT<1, 0>
 class InspectedBinding final : public NodeBinding
 {
   public:
-    void bind(Node &) override {}
+    void bind(NodeId, Node &) override {}
     void start() override {}
     void stop() noexcept override {}
     void unbind() noexcept override {}
@@ -150,7 +143,7 @@ void diagnostic_scopes()
     CommandQueue commands;
     commands.sync([&] {
         GraphService graph(commands, period);
-        const auto endpoint = graph.add_endpoint(std::make_unique<InspectedSink>(), std::make_shared<InspectedBinding>());
+        const auto endpoint = graph.add_endpoint(std::make_unique<InspectedSink>(), std::make_unique<InspectedBinding>());
         const auto snapshot = graph.dump_json();
         check(snapshot.find(node_prefix(endpoint)) != std::string::npos &&
                   snapshot.find(std::string(node_fields) + ",\"binding\":{\"label\":\"a\\\"b\\u000a\",\"empty\":{}}}")

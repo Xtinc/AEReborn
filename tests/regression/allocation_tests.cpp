@@ -1,15 +1,11 @@
 #include "app/graph_service.h"
 #include "tests/support/test_center.h"
 #include "audio_plugins.h"
-#include "backend/null_backend.h"
-#include "backend/pull_playback.h"
-#include "backend/push_capture.h"
+#include "backend/pcm_backend.h"
 #include "backend/wav_backend.h"
 #include "core/command_queue.h"
-#include "plugins/convert.h"
-#include "plugins/matrix.h"
-#include "plugins/mixer.h"
-#include "plugins/player.h"
+#include "plugins/dsp_nodes.h"
+#include "plugins/stream_nodes.h"
 #include "tests/support/diag_test_port.h"
 #include "tests/support/io_fixture.h"
 #include "tests/support/test_backend.h"
@@ -189,8 +185,8 @@ void passive_registry_allocation_rollback()
 
     struct Binding final : NodeBinding
     {
-        Binding(bool &bound, bool &unbound) : NodeBinding(true), bound(bound), unbound(unbound) {}
-        void bind(Node &) override { bound = true; }
+        Binding(bool &bound, bool &unbound) : bound(bound), unbound(unbound) {}
+        void bind(NodeId, Node &) override { bound = true; }
         void start() override {}
         void stop() noexcept override {}
         void unbind() noexcept override { unbound = true; }
@@ -210,7 +206,7 @@ void passive_registry_allocation_rollback()
             const auto *expected = binding.get();
             auto endpoint = std::make_unique<Sink>();
             NodeId sink;
-            if (allocation_fails(at, [&] { sink = graph.add_endpoint(std::move(endpoint), std::move(binding)); }))
+            if (allocation_fails(at, [&] { sink = graph.add_transfer_endpoint(std::move(endpoint), std::move(binding)); }))
             {
                 if (bound)
                 {
@@ -306,7 +302,7 @@ struct WavOutputBinding final : NodeBinding
     WavOutputBinding(const std::string &path, SampleFormat format)
         : driver(path, format) {}
 
-    void bind(Node &node) override
+    void bind(NodeId, Node &node) override
     {
         auto *endpoint = dynamic_cast<Playback *>(&node);
         if (!endpoint)
@@ -333,7 +329,7 @@ struct WavOutputBinding final : NodeBinding
 NodeId add_wav_output(GraphService &graph, const std::string &path, PortSpec spec)
 {
     auto endpoint = std::make_unique<Playback>(spec.bandwidth, spec.channels, 10ms);
-    auto binding = std::make_shared<WavOutputBinding>(path, spec.format);
+    auto binding = std::make_unique<WavOutputBinding>(path, spec.format);
     return graph.add_endpoint(std::move(endpoint), std::move(binding));
 }
 
@@ -344,7 +340,7 @@ void graph_service_binding_rollback()
     queue.sync([&] {
         GraphService graph(queue, period);
         const auto path = files.path();
-        const auto make_binding = [&] { return std::make_shared<WavOutputBinding>(path, pcm.format); };
+        const auto make_binding = [&] { return std::make_unique<WavOutputBinding>(path, pcm.format); };
         const auto make_endpoint = [] { return std::make_unique<Playback>(pcm.bandwidth, pcm.channels, 10ms); };
         expect_error(RetCode::EPARAM, [&] { graph.add_endpoint({}, make_binding()); });
         expect_error(RetCode::EPARAM, [&] { graph.add_endpoint(make_endpoint(), {}); });

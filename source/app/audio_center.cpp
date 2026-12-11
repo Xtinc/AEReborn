@@ -4,7 +4,6 @@
 #include "device_service.h"
 #include "diag_service.h"
 #include "net_service.h"
-#include "player_service.h"
 #include <exception>
 #include <functional>
 #include <utility>
@@ -15,10 +14,8 @@ AudioCenter::State::State(BlockPeriod period)
 {
     commands_.sync([&] {
         auto graph = std::make_unique<GraphService>(commands_, period);
-        auto devices = std::make_unique<DeviceService>(commands_, *graph);
-        auto player = std::make_unique<PlayerService>();
+        auto devices = std::make_unique<DeviceService>(commands_);
         devices_ = std::move(devices);
-        player_ = std::move(player);
         graph_ = std::move(graph);
     });
     try
@@ -43,7 +40,6 @@ AudioCenter::State::~State() noexcept
             net_->shutdown();
         graph_.reset();
         net_.reset();
-        player_.reset();
         devices_.reset();
         AUDIO_INFO_PRINT("audio center shutdown");
     };

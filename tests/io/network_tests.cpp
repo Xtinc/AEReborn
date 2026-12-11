@@ -1,12 +1,12 @@
 #include "audio_plugins.h"
 #include "tests/support/test_center.h"
 #include "app/net_service.h"
-#include "net/jitter_buffer.h"
-#include "net/jitter_histogram.h"
+#include "net/jitter.h"
+#include "net/net_policy.h"
 #include "net/net_codec.h"
 #include "core/sinc_resampler.h"
-#include "plugins/mixer.h"
-#include "plugins/net_node.h"
+#include "plugins/dsp_nodes.h"
+#include "plugins/stream_nodes.h"
 #include "tests/support/audio_fixture.h"
 #include "tests/support/test_harness.h"
 #include <asio/io_context.hpp>
@@ -135,8 +135,7 @@ void network_protocol()
 #endif
 
     const auto select = [](BandWidth rate, BlockPeriod graph) {
-        const auto encoder = NetEncoder::create(NetCodec::Pcm, {rate, 2, SampleFormat::F32P});
-        return encoder->suggest_period(graph);
+        return net_packet_period(NetCodec::Pcm, {rate, 2, SampleFormat::F32P}, graph);
     };
     check(select(BandWidth::Full, BlockPeriod::INR_20MS) == BlockPeriod::INR_05MS, "48 kHz stereo uses 5 ms");
     check(select(BandWidth::SuperWideband, BlockPeriod::INR_20MS) == BlockPeriod::INR_10MS,
@@ -197,12 +196,13 @@ void network_jitter()
     close_to(net_media_packet_ms(BandWidth::CDQuality, 221), 5.0);
     close_to(net_media_packet_ms(BandWidth::Full, 72), 1.5);
 
-    JitterBuffer buffer(192);
+    JitterBuffer buffer;
+    buffer.ensure_capacity(192);
     const auto last = std::numeric_limits<std::uint32_t>::max();
     buffer.reset(last);
     const std::uint8_t pcm[2]{0, 32};
     const auto push = [&](std::uint32_t seq) {
-        const AudioPacket packet{{3, 4, 1, BandWidth::Full, seq, 0, 0, false}, 1, {pcm, 2}};
+        const AudioPacket packet{{3, 4, 1, BandWidth::Full, seq, 0, 0, seq == 0}, 1, {pcm, 2}};
         const auto admission = buffer.classify(seq);
         if (admission == JitterBuffer::Admission::Accept)
             buffer.push(packet);
@@ -213,20 +213,22 @@ void network_jitter()
     check(push(last - 1) == JitterBuffer::Admission::Late, "Discard older than next sequence");
     check(push(last + static_cast<std::uint32_t>(JitterBuffer::slots)) == JitterBuffer::Admission::OutsideWindow,
           "Bound reorder distance");
-    AudioPacket front;
+    JitterBuffer::QueuedPacket front;
     const auto before_gap = buffer.contiguous();
     check(buffer.front(nullptr) == JitterBuffer::Next::Missing && before_gap.frames == 0 && before_gap.packets == 0,
           "Buffered frames beyond a gap are not contiguous");
-    check(buffer.peek(1, front) && front.header.sequence == 0 && front.payload.size() == 2 &&
+    check(buffer.peek(1, front) && front.high && front.payload.size() == 2 &&
           !buffer.peek(0, front) && !buffer.peek(JitterBuffer::slots, front), "Look ahead across sequence wrap");
     check(push(last) == JitterBuffer::Admission::Accept, "Accept the late-arriving packet before wrap");
     const auto reordered = buffer.contiguous();
     check(reordered.frames == 2 && reordered.packets == 2, "Count reordered packets up to the first gap across wrap");
-    check(buffer.front(&front) == JitterBuffer::Next::Packet && front.header.sequence == last, "Read before wrap");
+    check(buffer.front(&front) == JitterBuffer::Next::Packet && buffer.next_sequence() == last && !front.high,
+          "Read before wrap");
     buffer.ensure_capacity(960);
     check(buffer.contiguous().frames == 2, "Retain queued packets when growing the payload slots");
     buffer.advance();
-    check(buffer.front(&front) == JitterBuffer::Next::Packet && front.header.sequence == 0 && front.payload[1] == 32,
+    check(buffer.front(&front) == JitterBuffer::Next::Packet && buffer.next_sequence() == 0 && front.high &&
+          front.payload[1] == 32,
           "Read the preserved payload after wrap");
     buffer.advance();
     check(buffer.front(nullptr) == JitterBuffer::Next::Empty, "Separate empty from sequence gap");
@@ -1222,7 +1224,7 @@ void network_eos_priority()
     auto &captured = *engine.node<PacketSink>(sink);
     clock.start();
 
-    slot.open(true, false);
+    slot.open(true, true);
     clock.advance();
     check(mix.suppressed(0), "An empty online network slot keeps the high priority route active");
     slot.reset_underrun();
@@ -1485,9 +1487,9 @@ void network_rx_po_watermark()
         Buffer audio;
         audio.resize(spec.channels, item.frames);
         check(slot.write(audio.block(item.frames)) == item.frames, "Fill PO to the watermark");
-        slot.open(false, false);
+        slot.open(false, true);
         for (unsigned i = 0; i < item.reads; ++i)
-            check(slot.read(audio.block(block), true).frames == block, "Each budgeted read gets a full block");
+            check(slot.read(audio.block(block)).frames == block, "Each budgeted read gets a full block");
         check(slot.available() == 192 && !slot.underrun_frames(), "Keep 4 ms spare after the budgeted reads");
     }
 }
@@ -1911,10 +1913,10 @@ std::vector<std::uint8_t> opus_payload(NetEncoder &encoder, BandWidth bandwidth,
 
 void check_opus_recovery(std::size_t channels, std::size_t frames)
 {
-    const auto encoder = NetEncoder::create(NetCodec::Opus, {BandWidth::Full, channels, SampleFormat::F32P});
-    const auto fec = NetDecoder::create(NetCodec::Opus, BandWidth::Full, channels);
-    const auto plc = NetDecoder::create(NetCodec::Opus, BandWidth::Full, channels);
-    const auto pending = NetDecoder::create(NetCodec::Opus, BandWidth::Full, channels);
+    NetEncoder encoder(NetCodec::Opus, {BandWidth::Full, channels, SampleFormat::F32P});
+    NetDecoder fec(NetCodec::Opus, BandWidth::Full, channels);
+    NetDecoder plc(NetCodec::Opus, BandWidth::Full, channels);
+    NetDecoder pending(NetCodec::Opus, BandWidth::Full, channels);
     Buffer first, second, third;
     first.resize(channels, frames);
     second.resize(channels, frames);
@@ -1928,32 +1930,32 @@ void check_opus_recovery(std::size_t channels, std::size_t frames)
     bool recovered = false;
     for (unsigned seq = 0; seq < 30; ++seq)
     {
-        const auto payload = opus_payload(*encoder, BandWidth::Full, channels, frames, seq * frames);
+        const auto payload = opus_payload(encoder, BandWidth::Full, channels, frames, seq * frames);
         const View<const std::uint8_t> data{payload.data(), payload.size()};
         if (seq % 5 == 2 || seq % 5 == 3)
             continue;
         if (seq % 5 == 1)
-            check(pending->conceal(125, {}, third.block(frames), NetDecoder::Loss::Pending) == 125,
+            check(pending.conceal(125, {}, third.block(frames), NetDecoder::Loss::Pending) == 125,
                   "Fill only the requested frames while waiting for a late packet");
         if (seq % 5 == 4)
         {
             // The first loss has no usable lookahead. A failed FEC call must produce the same PLC.
             const std::uint8_t truncated[] = {0x03};
-            check(fec->conceal(frames, {}, first.block(frames)) == frames &&
-                  plc->conceal(frames, {}, second.block(frames)) == frames &&
-                  pending->conceal(frames, {truncated, sizeof(truncated)}, third.block(frames)) == frames &&
+            check(fec.conceal(frames, {}, first.block(frames)) == frames &&
+                  plc.conceal(frames, {}, second.block(frames)) == frames &&
+                  pending.conceal(frames, {truncated, sizeof(truncated)}, third.block(frames)) == frames &&
                   same_audio(first.block(frames), third.block(frames)), "Fall back to PLC after invalid FEC");
-            check(pending->conceal(125, {}, third.block(frames), NetDecoder::Loss::Pending) == 125,
+            check(pending.conceal(125, {}, third.block(frames), NetDecoder::Loss::Pending) == 125,
                   "Fill an imminent graph read before confirming the next lost packet");
-            check(fec->conceal(frames, data, first.block(frames)) == frames &&
-                  plc->conceal(frames, {}, second.block(frames)) == frames &&
-                  pending->conceal(frames, data, third.block(frames)) == frames, "Conceal the next loss with lookahead");
+            check(fec.conceal(frames, data, first.block(frames)) == frames &&
+                  plc.conceal(frames, {}, second.block(frames)) == frames &&
+                  pending.conceal(frames, data, third.block(frames)) == frames, "Conceal the next loss with lookahead");
             recovered |= !same_audio(first.block(frames), second.block(frames));
             check(same_audio(first.block(frames), third.block(frames)), "Pending loss preserves Opus state for FEC");
         }
-        check(fec->decode(data, first.block(frames)) == frames &&
-              plc->decode(data, second.block(frames)) == frames &&
-              pending->decode(data, third.block(frames)) == frames &&
+        check(fec.decode(data, first.block(frames)) == frames &&
+              plc.decode(data, second.block(frames)) == frames &&
+              pending.decode(data, third.block(frames)) == frames &&
               same_audio(first.block(frames), third.block(frames)), "Decode late and lookahead packets in order");
     }
     check(recovered, "48 kHz Opus sends recoverable FEC");
@@ -1964,18 +1966,18 @@ void network_opus_codec()
     for (const auto bandwidth : {BandWidth::Narrow, BandWidth::Wide, BandWidth::SemiSuperWide, BandWidth::Full})
         for (const auto channels : {1u, 2u})
         {
-            const auto encoder = NetEncoder::create(NetCodec::Opus, {bandwidth, channels, SampleFormat::F32P});
-            const auto decoder = NetDecoder::create(NetCodec::Opus, bandwidth, channels);
+            NetEncoder encoder(NetCodec::Opus, {bandwidth, channels, SampleFormat::F32P});
+            NetDecoder decoder(NetCodec::Opus, bandwidth, channels);
             const auto frames = max_block_frames(bandwidth, BlockPeriod::INR_10MS);
-            const auto payload = opus_payload(*encoder, bandwidth, channels, frames, 0);
+            const auto payload = opus_payload(encoder, bandwidth, channels, frames, 0);
             const View<const std::uint8_t> data{payload.data(), payload.size()};
             std::size_t parsed = 0;
             check(NetDecoder::inspect_payload(NetCodec::Opus, bandwidth, channels, data, parsed) == ParseResult::Audio &&
                   parsed == frames, "Inspect the exact Opus frame count at each supported rate");
             Buffer audio;
             audio.resize(channels, frames);
-            check(decoder->decode(data, audio.block(frames)) == frames, "Decode Opus at the sender's native rate");
-            check(decoder->conceal(1, {}, audio.block(frames)) == frames / 4, "Round Opus PLC to 2.5 ms");
+            check(decoder.decode(data, audio.block(frames)) == frames, "Decode Opus at the sender's native rate");
+            check(decoder.conceal(1, {}, audio.block(frames)) == frames / 4, "Round Opus PLC to 2.5 ms");
         }
 
     for (const auto channels : {1u, 2u})
@@ -2095,9 +2097,9 @@ void network_opus_receive()
         pcm[i] = 32;
     send(0xB7, 1, 0, {pcm.data(), pcm.size()});
     send(0xB7, 1, 1, {pcm.data(), pcm.size()});
-    const auto encoder = NetEncoder::create(NetCodec::Opus, {BandWidth::Full, 1, SampleFormat::F32P});
+    NetEncoder encoder(NetCodec::Opus, {BandWidth::Full, 1, SampleFormat::F32P});
     const auto send_opus = [&](std::uint8_t magic, std::uint8_t token, std::uint32_t seq) {
-        const auto payload = opus_payload(*encoder, BandWidth::Full, 1, 960, seq * 960);
+        const auto payload = opus_payload(encoder, BandWidth::Full, 1, 960, seq * 960);
         send(magic, token, seq, {payload.data(), payload.size()});
     };
     send_opus(0xB9, 2, 0);
@@ -2111,7 +2113,7 @@ void network_opus_receive()
                state.find("\"codec\":\"opus\"") != std::string::npos;
     }, "Mixed PCM and Opus sources use their respective priority outputs");
 
-    encoder->reset();
+    encoder.reset();
     send_opus(0xB1, 1, 2);
     send(0xB7, 1, 4, {}); // EOS from the previous format.
     send_opus(0xB5, 1, 3);
@@ -2139,7 +2141,7 @@ void network_opus_loss()
         center.connect(rx[0], sink);
         center.start();
 
-        const auto encoder = NetEncoder::create(NetCodec::Opus, {BandWidth::Full, 2, SampleFormat::F32P});
+        NetEncoder encoder(NetCodec::Opus, {BandWidth::Full, 2, SampleFormat::F32P});
         const auto frames = max_block_frames(BandWidth::Full, period);
         const auto packet_ms = static_cast<std::uint32_t>(period);
         std::array<std::uint8_t, net_max_tx_bytes> bytes{};
@@ -2154,7 +2156,7 @@ void network_opus_loss()
         {
             if (seq == 3)
                 std::this_thread::sleep_for(std::chrono::milliseconds(packet_ms));
-            const auto payload = opus_payload(*encoder, BandWidth::Full, 2, frames, seq * frames);
+            const auto payload = opus_payload(encoder, BandWidth::Full, 2, frames, seq * frames);
             if (seq != 3 && seq != 4 && seq != 6)
                 send(seq, payload);
         }
@@ -2186,14 +2188,14 @@ void network_opus_loss()
                 ++selected;
             }
         }
-        encoder->reset();
+        encoder.reset();
         double peak_buffered = 0;
         const auto start = NetClock::now();
         for (std::uint32_t seq = 0; seq < count; ++seq)
         {
             if (seq > 4)
                 std::this_thread::sleep_until(start + std::chrono::milliseconds((seq - 4) * packet_ms));
-            const auto payload = opus_payload(*encoder, BandWidth::Full, 2, frames, seq * frames);
+            const auto payload = opus_payload(encoder, BandWidth::Full, 2, frames, seq * frames);
             if (!losses[seq])
                 send(first + seq, payload);
             saw_signal(center, sink, 2, false);
@@ -2216,16 +2218,16 @@ void network_opus_loss()
             const auto source = snapshot.find("\"send_token\":6,");
             return source == std::string::npos ? std::string{} : snapshot.substr(source);
         };
-        encoder->reset();
+        encoder.reset();
         for (std::uint32_t seq = 0; seq < 3; ++seq)
-            send(seq, opus_payload(*encoder, BandWidth::Full, 2, frames, seq * frames), 6);
+            send(seq, opus_payload(encoder, BandWidth::Full, 2, frames, seq * frames), 6);
         wait_for([&] {
             saw_signal(center, sink, 2, false);
             state = late_snapshot();
             return !state.empty() && snapshot_number(state, "concealed_packets") > 0;
         }, "Wait for the empty queue to supply an early fill");
         for (std::uint32_t seq = 3; seq < 6; ++seq)
-            send(seq, opus_payload(*encoder, BandWidth::Full, 2, frames, seq * frames), 6);
+            send(seq, opus_payload(encoder, BandWidth::Full, 2, frames, seq * frames), 6);
         send(6, {}, 6);
         wait_for([&] {
             saw_signal(center, sink, 2, false);

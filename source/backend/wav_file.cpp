@@ -30,7 +30,7 @@ std::uint32_t wav_header_size(SampleFormat format) noexcept
 
 bool write_header(std::FILE *file, PortSpec spec, std::uint32_t data_size) noexcept
 {
-    const auto width = static_cast<std::uint16_t>(spec.channels * sample_bytes(spec.format));
+    const auto width = static_cast<std::uint16_t>(frame_bytes(spec));
     const auto rate = static_cast<std::uint32_t>(spec.bandwidth);
     const auto floating = spec.format == SampleFormat::F32LE;
     std::array<std::uint8_t, 58> header;
@@ -291,7 +291,7 @@ RetCode WavFile::open_write(const std::string &path, PortSpec spec, WriteMode mo
     writing_ = true;
     spec_ = spec;
     data_offset_ = wav_header_size(spec.format);
-    file_frame_bytes_ = spec.channels * sample_bytes(spec.format);
+    file_frame_bytes_ = frame_bytes(spec);
     write_limit_ = limit.value();
     return {};
 }
@@ -358,7 +358,7 @@ Result<std::size_t> WavFile::read(OBBlock output) noexcept
         return frames;
 
     auto *dst = output.byte_view().data();
-    if (file_frame_bytes_ == spec_.channels * sample_bytes(spec_.format))
+    if (file_frame_bytes_ == frame_bytes(spec_))
     {
         if (!read_bytes(file_, dst, frames * file_frame_bytes_))
             return RetCode::IOFAILED;
@@ -389,9 +389,6 @@ Result<std::size_t> WavFile::read_looping(OBBlock output, int &repeat) noexcept
     if (!first || first.value() == output.frames() || !repeat || !frame_count_)
         return first;
 
-    const auto spec = output.spec();
-    const auto width = spec.channels * sample_bytes(spec.format);
-    auto *destination = output.byte_view().data();
     auto frames = first.value();
     do
     {
@@ -400,7 +397,7 @@ Result<std::size_t> WavFile::read_looping(OBBlock output, int &repeat) noexcept
             return code;
         if (repeat > 0)
             --repeat;
-        const auto next = read({destination + frames * width, spec, output.frames() - frames});
+        const auto next = read(output.subblock(frames, output.frames() - frames));
         if (!next)
             return next;
         frames += next.value();

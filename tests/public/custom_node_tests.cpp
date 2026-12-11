@@ -1,5 +1,5 @@
 #include "audio_plugins.h"
-#include "plugins/meter.h"
+#include "plugins/dsp_nodes.h"
 #include "tests/support/test_center.h"
 #include "tests/support/test_common.h"
 #include <algorithm>

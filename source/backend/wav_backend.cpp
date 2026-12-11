@@ -29,7 +29,7 @@ Result<PortSpec> WavCapture::probe() noexcept
     return file_.spec();
 }
 
-Result<PortSpec> WavCapture::on_open(bool capture, PortSpec, std::chrono::microseconds period)
+Result<OpenConfig> WavCapture::on_open(bool capture, PortSpec, std::chrono::microseconds period)
 {
     if (!capture)
         return RetCode::EPARAM;
@@ -42,8 +42,7 @@ Result<PortSpec> WavCapture::on_open(bool capture, PortSpec, std::chrono::micros
         return count.ret_code();
 
     repeats_left_ = repeat_;
-    set_device_max_frames(count.value());
-    return spec;
+    return OpenConfig{spec, count.value()};
 }
 
 void WavCapture::on_close() noexcept
@@ -73,7 +72,7 @@ void WavPlayback::inspect(DiagWriter &out) const
     out.field_string("file", path_.c_str() + file_name_offset(path_));
 }
 
-Result<PortSpec> WavPlayback::on_open(bool capture, PortSpec logical, std::chrono::microseconds period)
+Result<OpenConfig> WavPlayback::on_open(bool capture, PortSpec logical, std::chrono::microseconds period)
 {
     if (capture)
         return RetCode::EPARAM;
@@ -107,8 +106,7 @@ Result<PortSpec> WavPlayback::on_open(bool capture, PortSpec logical, std::chron
         segment_path_.insert(segment_number_offset_, segment_number_width, '0');
         segment_index_ = 0;
     }
-    set_device_max_frames(count.value());
-    return logical;
+    return OpenConfig{logical, count.value()};
 }
 
 RetCode WavPlayback::on_bind_ready(PortSpec spec) noexcept
@@ -159,9 +157,6 @@ RetCode WavPlayback::on_write(IBBlock input) noexcept
     if (!segment_frames_)
         return file_.write(input);
 
-    const auto spec = input.spec();
-    const auto width = spec.channels * sample_bytes(spec.format);
-    const auto *bytes = input.byte_view().data();
     std::size_t written = 0;
     while (written < input.frames())
     {
@@ -170,13 +165,13 @@ RetCode WavPlayback::on_write(IBBlock input) noexcept
             const auto closed = file_.close();
             if (!closed)
                 return closed;
-            const auto opened = open_file(spec);
+            const auto opened = open_file(input.spec());
             if (!opened)
                 return opened;
             AUDIO_INFO_PRINT("rotated segment=\"%s\"", segment_path_.c_str());
         }
         const auto count = std::min(input.frames() - written, segment_frames_ - file_.frame_count());
-        const auto code = file_.write({bytes + written * width, spec, count});
+        const auto code = file_.write(input.subblock(written, count));
         if (!code)
             return code;
         written += count;

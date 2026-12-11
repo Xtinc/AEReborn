@@ -1,7 +1,6 @@
 #include "tests/support/audio_fixture.h"
 #include "core/frame_ring.h"
-#include "plugins/matrix.h"
-#include "plugins/mixer.h"
+#include "plugins/dsp_nodes.h"
 #include <algorithm>
 #include <future>
 

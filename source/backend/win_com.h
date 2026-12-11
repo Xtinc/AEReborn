@@ -26,6 +26,11 @@ class ComApartment
     ComApartment(const ComApartment &) = delete;
     ComApartment &operator=(const ComApartment &) = delete;
 
+    bool ready(bool allow_changed_mode = false) const noexcept
+    {
+        return SUCCEEDED(result) || (allow_changed_mode && result == RPC_E_CHANGED_MODE);
+    }
+
     void release() noexcept { owns_initialization_ = false; }
 
     const HRESULT result;

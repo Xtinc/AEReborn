@@ -5,6 +5,7 @@
 #include "core/command_queue.h"
 #include "device_monitor.h"
 #include <memory>
+#include <vector>
 
 namespace aereborn
 {
@@ -16,11 +17,11 @@ class GraphService;
 class DeviceService
 {
   public:
-    DeviceService(CommandQueue &commands, GraphService &graph);
+    explicit DeviceService(CommandQueue &commands);
     ~DeviceService();
 
-    NodeId create_idev(const DevConfig &config);
-    NodeId create_odev(const DevConfig &config);
+    NodeId create_idev(GraphService &graph, const DevConfig &config);
+    NodeId create_odev(GraphService &graph, const DevConfig &config);
 
     void set_callback(DeviceNotifyCallback callback, void *user_data);
 
@@ -30,9 +31,8 @@ class DeviceService
 
   private:
     struct DeviceBinding;
-    template <class Endpoint> NodeId create_device(const DevConfig &config);
+    template <class Endpoint> NodeId create_device(GraphService &graph, const DevConfig &config);
 
-    template <class Fn> void for_each_device(Fn &&fn) const;
     void ensure_monitor();
     void route_event(const RawDeviceEvent &event) noexcept;
     bool claimed_by_fixed(const std::string &name, bool capture) const;
@@ -40,7 +40,9 @@ class DeviceService
     void service_devices() noexcept;
 
     CommandQueue &commands_;
-    GraphService &graph_;
+    std::vector<DeviceBinding *> bindings_;
+    DeviceBinding *hotplug_slots_[2]{};
+    std::string hotplug_targets_[2];
     std::unique_ptr<DeviceMonitor> monitor_;
     bool monitor_attempted_ = false;
     DeviceNotifyCallback notify_cb_ = nullptr;

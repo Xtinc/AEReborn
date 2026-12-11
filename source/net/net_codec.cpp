@@ -45,115 +45,79 @@ std::size_t fade(OFBlock block, BandWidth rate, LastSamples &last) noexcept
     return block.frames();
 }
 
-class PcmEncoder final : public NetEncoder
-{
-  public:
-    explicit PcmEncoder(PortSpec spec) : spec_{spec.bandwidth, spec.channels, SampleFormat::S16LE} {}
-    NetCodec codec() const noexcept override { return NetCodec::Pcm; }
-
-    BlockPeriod suggest_period(BlockPeriod graph_period) const noexcept override
-    {
-        for (const auto period : {BlockPeriod::INR_20MS, BlockPeriod::INR_10MS})
-            if (period <= graph_period &&
-                net_header_size + max_block_frames(spec_.bandwidth, period) * pcm_frame_bytes(spec_.channels) <=
-                    net_max_tx_bytes)
-                return period;
-        return BlockPeriod::INR_05MS;
-    }
-
-    std::size_t encode(IFBlock input, View<std::uint8_t> output) noexcept override
-    {
-        const auto bytes = input.frames() * pcm_frame_bytes(spec_.channels);
-        if (bytes > output.size())
-            return 0;
-        encode_pcm(input, {output.data(), spec_, input.frames()});
-        return bytes;
-    }
-
-  private:
-    const PortSpec spec_;
-};
-
-class PcmDecoder final : public NetDecoder
-{
-  public:
-    PcmDecoder(BandWidth rate, std::size_t channels) : spec_{rate, channels, SampleFormat::S16LE} {}
-
-    NetCodec codec() const noexcept override { return NetCodec::Pcm; }
-
-    std::size_t initial_slot_bytes(std::size_t packet_frames) const noexcept override
-    {
-        const auto period = net_frames_period(spec_.bandwidth, packet_frames);
-        return max_block_frames(spec_.bandwidth, period) * pcm_frame_bytes(spec_.channels);
-    }
-
-    std::size_t decode(View<const std::uint8_t> payload, OFBlock output) noexcept override
-    {
-        decode_pcm({payload.data(), spec_, output.frames()}, output);
-        remember_last(output, last_);
-        return output.frames();
-    }
-
-    std::size_t conceal(std::size_t requested_frames, View<const std::uint8_t>, OFBlock output, Loss) noexcept override
-    {
-        const auto frames = std::min(requested_frames, output.frames());
-        return fade(output.subblock(0, frames), spec_.bandwidth, last_);
-    }
-
-    void reset() noexcept override { last_.fill(0.0f); }
-
-  private:
-    const PortSpec spec_;
-    LastSamples last_{};
-};
-
 #ifdef AEREBORN_HAS_OPUS
-
 bool opus_rate(BandWidth rate) noexcept
 {
     return rate == BandWidth::Narrow || rate == BandWidth::Wide ||
            rate == BandWidth::SemiSuperWide || rate == BandWidth::Full;
 }
 
-class OpusNetEncoder final : public NetEncoder
+#endif
+
+} // namespace
+
+BlockPeriod aereborn::net_packet_period(NetCodec codec, PortSpec spec, BlockPeriod graph_period) noexcept
 {
-  public:
-    explicit OpusNetEncoder(PortSpec spec)
-        : channels_(spec.channels),
-          interleaved_(channels_ > 1 ? channels_ * net_max_frames(spec.bandwidth) : 0),
-          encoder_(opus_encoder_create(static_cast<int>(spec.bandwidth), static_cast<int>(channels_),
-                                       OPUS_APPLICATION_VOIP, nullptr), opus_encoder_destroy)
+    if (codec == NetCodec::Opus)
+        return graph_period <= BlockPeriod::INR_10MS ? BlockPeriod::INR_10MS : BlockPeriod::INR_20MS;
+    for (const auto period : {BlockPeriod::INR_20MS, BlockPeriod::INR_10MS})
+        if (period <= graph_period &&
+            net_header_size + max_block_frames(spec.bandwidth, period) * pcm_frame_bytes(spec.channels) <= net_max_tx_bytes)
+            return period;
+    return BlockPeriod::INR_05MS;
+}
+
+std::size_t aereborn::net_initial_slot_bytes(NetCodec codec, BandWidth rate, std::size_t channels,
+                                            std::size_t packet_frames) noexcept
+{
+    if (codec == NetCodec::Opus)
+        return 512;
+    return max_block_frames(rate, net_frames_period(rate, packet_frames)) * pcm_frame_bytes(channels);
+}
+
+NetEncoder::NetEncoder(NetCodec codec, PortSpec spec)
+    : spec_(spec.bandwidth, spec.channels, SampleFormat::S16LE)
+{
+    assert(valid_format(spec.bandwidth, spec.channels) && spec.format == SampleFormat::F32P);
+    if (codec == NetCodec::Pcm)
+        return;
+#ifdef AEREBORN_HAS_OPUS
+    if (codec == NetCodec::Opus && opus_rate(spec.bandwidth))
     {
-        if (!encoder_)
+        if (spec.channels > 1)
+            interleaved_.resize(spec.channels * net_max_frames(spec.bandwidth));
+        opus_ = {opus_encoder_create(static_cast<int>(spec.bandwidth), static_cast<int>(spec.channels),
+                                     OPUS_APPLICATION_VOIP, nullptr), opus_encoder_destroy};
+        if (!opus_)
             throw Error(RetCode::INVFMT);
-        opus_encoder_ctl(encoder_.get(), OPUS_SET_INBAND_FEC(1));
-        opus_encoder_ctl(encoder_.get(), OPUS_SET_PACKET_LOSS_PERC(10));
-        opus_encoder_ctl(encoder_.get(), OPUS_SET_DTX(0));
-        opus_encoder_ctl(encoder_.get(), OPUS_SET_COMPLEXITY(5));
-        const bool stereo = channels_ == 2;
+        opus_encoder_ctl(opus_.get(), OPUS_SET_INBAND_FEC(1));
+        opus_encoder_ctl(opus_.get(), OPUS_SET_PACKET_LOSS_PERC(10));
+        opus_encoder_ctl(opus_.get(), OPUS_SET_DTX(0));
+        opus_encoder_ctl(opus_.get(), OPUS_SET_COMPLEXITY(5));
+        const bool stereo = spec.channels == 2;
         const auto bitrate = spec.bandwidth == BandWidth::Narrow ? (stereo ? 40000 : 24000)
                            : spec.bandwidth == BandWidth::Wide ? (stereo ? 56000 : 32000)
                            : spec.bandwidth == BandWidth::SemiSuperWide ? (stereo ? 80000 : 48000)
                                                                       : (stereo ? 112000 : 64000);
-        opus_encoder_ctl(encoder_.get(), OPUS_SET_BITRATE(bitrate));
+        opus_encoder_ctl(opus_.get(), OPUS_SET_BITRATE(bitrate));
+        return;
     }
+#endif
+    throw Error(RetCode::INVFMT);
+}
 
-    NetCodec codec() const noexcept override { return NetCodec::Opus; }
-
-    BlockPeriod suggest_period(BlockPeriod graph_period) const noexcept override
-    {
-        return graph_period <= BlockPeriod::INR_10MS ? BlockPeriod::INR_10MS : BlockPeriod::INR_20MS;
-    }
-
-    std::size_t encode(IFBlock input, View<std::uint8_t> output) noexcept override
+std::size_t NetEncoder::encode(IFBlock input, View<std::uint8_t> output) noexcept
+{
+#ifdef AEREBORN_HAS_OPUS
+    if (opus_)
     {
         const auto frames = input.frames();
-        assert(input.channels() == channels_);
+        assert(input.channels() == spec_.channels);
         const auto *left = input.channel(0);
         const auto *samples = left;
-        if (channels_ > 1)
+        if (spec_.channels > 1)
         {
-            assert(frames <= interleaved_.size() / channels_);
+            assert(frames <= interleaved_.size() / spec_.channels);
             const auto *right = input.channel(1);
             for (std::size_t frame = 0; frame < frames; ++frame)
             {
@@ -162,129 +126,113 @@ class OpusNetEncoder final : public NetEncoder
             }
             samples = interleaved_.data();
         }
-        const auto bytes = opus_encode_float(encoder_.get(), samples, static_cast<int>(frames),
+        const auto bytes = opus_encode_float(opus_.get(), samples, static_cast<int>(frames),
                                              output.data(), static_cast<opus_int32>(output.size()));
         return bytes > 0 ? static_cast<std::size_t>(bytes) : 0;
     }
-
-    void reset() noexcept override { opus_encoder_ctl(encoder_.get(), OPUS_RESET_STATE); }
-
-  private:
-    const std::size_t channels_;
-    std::vector<float> interleaved_;
-    std::unique_ptr<OpusEncoder, decltype(&opus_encoder_destroy)> encoder_;
-};
-
-class OpusNetDecoder final : public NetDecoder
-{
-  public:
-    OpusNetDecoder(BandWidth rate, std::size_t channels)
-        : rate_(rate), channels_(channels), step_(static_cast<unsigned>(rate) / 400),
-          interleaved_(channels > 1 ? channels * net_max_frames(rate) : 0),
-          decoder_(opus_decoder_create(static_cast<int>(rate), static_cast<int>(channels), nullptr),
-                   opus_decoder_destroy)
-    {
-        if (!decoder_)
-            throw Error(RetCode::INVFMT);
-    }
-
-    NetCodec codec() const noexcept override { return NetCodec::Opus; }
-    std::size_t initial_slot_bytes(std::size_t) const noexcept override { return 512; }
-
-    std::size_t decode(View<const std::uint8_t> payload, OFBlock output) noexcept override
-    {
-        return decode_into(payload, output, false);
-    }
-
-    std::size_t conceal(std::size_t requested_frames, View<const std::uint8_t> next_payload,
-                        OFBlock output, Loss loss) noexcept override
-    {
-        const auto frames = std::min(requested_frames, output.frames());
-        if (loss == Loss::Pending)
-        {
-            // A late packet will still be decoded at this cursor, so leave the Opus state untouched.
-            return fade(output.subblock(0, frames), rate_, last_);
-        }
-        const auto aligned = (frames + step_ - 1) / step_ * step_;
-        const auto block = output.subblock(0, aligned);
-        if (!next_payload.empty())
-        {
-            if (const auto decoded = decode_into(next_payload, block, true))
-                return decoded;
-        }
-        if (const auto decoded = decode_into({}, block, false))
-            return decoded;
-        return fade(block, rate_, last_);
-    }
-
-    void reset() noexcept override
-    {
-        opus_decoder_ctl(decoder_.get(), OPUS_RESET_STATE);
-        last_.fill(0.0f);
-    }
-
-  private:
-    std::size_t decode_into(View<const std::uint8_t> payload, OFBlock output, bool fec) noexcept
-    {
-        assert(channels_ == 1 || output.frames() <= interleaved_.size() / channels_);
-        auto *left = output.channel(0);
-        auto *samples = channels_ == 1 ? left : interleaved_.data();
-        const auto frames = opus_decode_float(decoder_.get(), payload.data(), static_cast<opus_int32>(payload.size()),
-                                              samples, static_cast<int>(output.frames()), fec);
-        if (frames <= 0)
-            return 0;
-        const auto decoded = output.subblock(0, frames);
-        if (channels_ > 1)
-        {
-            auto *right = decoded.channel(1);
-            for (std::size_t frame = 0; frame < decoded.frames(); ++frame)
-            {
-                left[frame] = interleaved_[2 * frame];
-                right[frame] = interleaved_[2 * frame + 1];
-            }
-        }
-        remember_last(decoded, last_);
-        return frames;
-    }
-
-    const BandWidth rate_;
-    const std::size_t channels_;
-    const std::size_t step_;
-    std::vector<float> interleaved_;
-    std::unique_ptr<OpusDecoder, decltype(&opus_decoder_destroy)> decoder_;
-    LastSamples last_{};
-};
-
 #endif
-
-} // namespace
-
-std::unique_ptr<NetEncoder> NetEncoder::create(NetCodec codec, PortSpec spec)
-{
-    assert(valid_format(spec.bandwidth, spec.channels) && spec.format == SampleFormat::F32P);
-    if (codec == NetCodec::Pcm)
-        return std::make_unique<PcmEncoder>(spec);
-#ifdef AEREBORN_HAS_OPUS
-    if (codec == NetCodec::Opus && opus_rate(spec.bandwidth))
-        return std::make_unique<OpusNetEncoder>(spec);
-#endif
-    throw Error(RetCode::INVFMT);
+    const auto bytes = input.frames() * frame_bytes(spec_);
+    if (bytes > output.size())
+        return 0;
+    encode_pcm(input, {output.data(), spec_, input.frames()});
+    return bytes;
 }
 
-std::unique_ptr<NetDecoder> NetDecoder::create(NetCodec codec, BandWidth rate, std::size_t channels)
+void NetEncoder::reset() noexcept
+{
+#ifdef AEREBORN_HAS_OPUS
+    if (opus_)
+        opus_encoder_ctl(opus_.get(), OPUS_RESET_STATE);
+#endif
+}
+
+NetDecoder::NetDecoder(NetCodec codec, BandWidth rate, std::size_t channels)
+    : spec_(rate, channels, SampleFormat::S16LE)
 {
     assert(valid_format(rate, channels));
     if (codec == NetCodec::Pcm)
-        return std::make_unique<PcmDecoder>(rate, channels);
+        return;
 #ifdef AEREBORN_HAS_OPUS
-    if (codec == NetCodec::Opus)
+    if (codec == NetCodec::Opus && opus_rate(rate))
     {
-        assert(opus_rate(rate));
-        return std::make_unique<OpusNetDecoder>(rate, channels);
+        if (channels > 1)
+            interleaved_.resize(channels * net_max_frames(rate));
+        opus_ = {opus_decoder_create(static_cast<int>(rate), static_cast<int>(channels), nullptr), opus_decoder_destroy};
+        if (opus_)
+            return;
     }
 #endif
     throw Error(RetCode::INVFMT);
 }
+
+std::size_t NetDecoder::decode(View<const std::uint8_t> payload, OFBlock output) noexcept
+{
+#ifdef AEREBORN_HAS_OPUS
+    if (opus_)
+        return decode_opus(payload, output, false);
+#endif
+    decode_pcm({payload.data(), spec_, output.frames()}, output);
+    remember_last(output, last_);
+    return output.frames();
+}
+
+std::size_t NetDecoder::conceal(std::size_t requested_frames, View<const std::uint8_t> next_payload,
+                               OFBlock output, Loss loss) noexcept
+{
+    const auto frames = std::min(requested_frames, output.frames());
+#ifdef AEREBORN_HAS_OPUS
+    if (opus_ && loss == Loss::Confirmed)
+    {
+        const auto step = static_cast<unsigned>(spec_.bandwidth) / 400;
+        const auto aligned = (frames + step - 1) / step * step;
+        const auto block = output.subblock(0, aligned);
+        if (!next_payload.empty())
+            if (const auto decoded = decode_opus(next_payload, block, true))
+                return decoded;
+        if (const auto decoded = decode_opus({}, block, false))
+            return decoded;
+        return fade(block, spec_.bandwidth, last_);
+    }
+#else
+    (void)next_payload;
+    (void)loss;
+#endif
+    return fade(output.subblock(0, frames), spec_.bandwidth, last_);
+}
+
+void NetDecoder::reset() noexcept
+{
+#ifdef AEREBORN_HAS_OPUS
+    if (opus_)
+        opus_decoder_ctl(opus_.get(), OPUS_RESET_STATE);
+#endif
+    last_.fill(0.0f);
+}
+
+#ifdef AEREBORN_HAS_OPUS
+std::size_t NetDecoder::decode_opus(View<const std::uint8_t> payload, OFBlock output, bool fec) noexcept
+{
+    assert(spec_.channels == 1 || output.frames() <= interleaved_.size() / spec_.channels);
+    auto *left = output.channel(0);
+    auto *samples = spec_.channels == 1 ? left : interleaved_.data();
+    const auto frames = opus_decode_float(opus_.get(), payload.data(), static_cast<opus_int32>(payload.size()),
+                                          samples, static_cast<int>(output.frames()), fec);
+    if (frames <= 0)
+        return 0;
+    const auto decoded = output.subblock(0, frames);
+    if (spec_.channels > 1)
+    {
+        auto *right = decoded.channel(1);
+        for (std::size_t frame = 0; frame < decoded.frames(); ++frame)
+        {
+            left[frame] = interleaved_[2 * frame];
+            right[frame] = interleaved_[2 * frame + 1];
+        }
+    }
+    remember_last(decoded, last_);
+    return frames;
+}
+#endif
 
 ParseResult NetDecoder::inspect_payload(NetCodec codec, BandWidth rate, std::size_t channels,
                                         View<const std::uint8_t> payload, std::size_t &frames) noexcept
@@ -326,14 +274,14 @@ ParseResult NetDecoder::inspect_payload(NetCodec codec, BandWidth rate, std::siz
 
 ParseResult aereborn::parse_net_packet(View<const std::uint8_t> datagram, AudioPacket &packet) noexcept
 {
-    if (datagram.size() < net_header_size || datagram.size() > net_max_rx_bytes || (datagram[0] & 0xF1) != 0xB1)
+    if (datagram.size() < net_header_size || datagram.size() > net_max_rx_bytes || (datagram[0] & net_header_magic_mask) != net_header_magic)
         return ParseResult::Invalid;
     const auto *src = datagram.data();
     const PacketHeader header{src[1], src[net_recv_token_offset], src[3],
                               static_cast<BandWidth>(read_le<std::uint32_t>(src + 4)),
                               read_le<std::uint32_t>(src + 8), read_le<std::uint32_t>(src + 12),
-                              read_le<std::uint64_t>(src + 16), (src[0] & 0x0C) == 0x08,
-                              (src[0] & 0x02) ? NetCodec::Pcm : NetCodec::Opus};
+                              read_le<std::uint64_t>(src + 16), (src[0] & net_priority_mask) == net_high_priority,
+                              (src[0] & net_pcm_flag) ? NetCodec::Pcm : NetCodec::Opus};
     const View<const std::uint8_t> payload{src + net_header_size, datagram.size() - net_header_size};
     std::size_t frames;
     const auto result = NetDecoder::inspect_payload(header.codec, header.rate, header.channels, payload, frames);

@@ -4,7 +4,6 @@
 #include "core/sinc_resampler.h"
 #include "core/error_handling.h"
 #include "plugins/endpoint.h"
-#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -16,6 +15,14 @@
 namespace aereborn
 {
 
+struct OpenConfig
+{
+    PortSpec spec;
+    std::size_t max_frames = 0; // Use the endpoint limit when the driver has no separate batch size.
+};
+
+Result<std::size_t> frames_in_period(BandWidth rate, std::chrono::microseconds period) noexcept;
+
 /// @brief Owns endpoint occupation and the PCM workspace for external I/O.
 /// @pre Unbind or destroy the backend before removing its endpoint or destroying Engine.
 /// @note Serialize diagnostic queries with backend lifecycle calls and destruction.
@@ -25,10 +32,6 @@ class Backend
     virtual ~Backend();
     Backend(const Backend &) = delete;
     Backend &operator=(const Backend &) = delete;
-
-    virtual void start() = 0;
-    virtual void stop() noexcept = 0;
-    virtual void unbind() noexcept = 0;
 
     /// @brief Return a static diagnostic name for the backend and its bound direction, when known.
     virtual const char *type_name() const noexcept { return "Backend"; }
@@ -40,11 +43,15 @@ class Backend
     /// @brief Report whether the endpoint and all working buffers are ready.
     bool bound() const noexcept { return device_spec_.channels != 0; }
     virtual bool running() const noexcept = 0;
+    virtual const char *state_name() const noexcept { return running() ? "Running" : "Stopped"; }
+    virtual bool is_active() const noexcept { return false; }
+    virtual bool is_async() const noexcept { return false; }
+    virtual float drift_ppm() const noexcept { return 0.0f; }
     /// @brief Return the runtime I/O status. Passive calls report errors directly.
     virtual RetCode last_error() const noexcept { return {}; }
     /// @brief Return the negotiated PCM specification, or an empty specification when unbound.
     PortSpec device_spec() const noexcept { return device_spec_; }
-    /// @brief Return the device batch limit, including the provisional value set by on_open().
+    /// @brief Return the device batch limit, or zero when unbound.
     std::size_t device_max_frames() const noexcept { return device_max_frames_; }
 
     /// @brief Borrow the bound graph endpoint, or return null when unbound.
@@ -55,40 +62,45 @@ class Backend
     PortSpec logical_spec() const noexcept;
 
     /// @brief Report whether the binding uses FIR resampling.
-    bool uses_resampler() const noexcept { return needs_fir(); }
+    bool uses_resampler() const noexcept { return resampler_.needs_fir(); }
     /// @brief Report whether the binding applies a non-identity channel map.
     bool uses_channel_map() const noexcept { return !channel_map_.empty(); }
 
   protected:
     Backend() = default;
 
-    void claim(Capture &endpoint);
-    void claim(Playback &endpoint);
-    // The adapter has validated the device rate, channels, and batch size.
-    void prepare(PortSpec logical, PortSpec device, double max_rate_offset, View<const float> coefficients = {});
-    // Publish only after the adapter has prepared all of its resources.
-    void complete_binding(PortSpec device) noexcept { device_spec_ = device; }
+    bool is_capture() const noexcept { return endpoint_ && endpoint_->is_capture(); }
 
-    // Keep endpoint occupation through driver rollback, even after clearing the workspace.
-    void reset_workspace() noexcept;
-    void release_endpoint() noexcept;
+    bool steady() const noexcept { return endpoint_->steady(); }
+    std::size_t available() const noexcept { return endpoint_->available(); }
+    std::size_t target_frames() const noexcept { return endpoint_->target_frames(); }
+    std::size_t capture_free_frames() const noexcept { return endpoint_->capacity() - endpoint_->available(); }
+
+  private:
+    friend class PassiveBackend;
+    friend class ActiveBackend;
+
+    void claim(Endpoint &endpoint);
+    // The adapter has validated the device rate, channels, and batch size.
+    void prepare(PortSpec device, std::size_t frames, double max_rate_offset,
+                 View<const float> coefficients = {});
+    // Publish only after the adapter has prepared all of its resources.
+    void complete_binding(PortSpec device, std::size_t frames) noexcept
+    {
+        device_max_frames_ = frames;
+        device_spec_ = device;
+    }
+
     void release() noexcept;
 
-    void open_queue(bool prefill) noexcept;
+    void open_queue(bool prefill) noexcept { endpoint_->open(prefill); }
     void close_queue() noexcept;
-    void close_playback_graph() noexcept;
+    void close_playback_graph() noexcept { endpoint_->gate_.close(); }
 
-    bool is_capture() const noexcept { return capture_ != nullptr; }
-    std::chrono::microseconds endpoint_period() const noexcept;
+    std::chrono::microseconds endpoint_period() const noexcept { return endpoint_->io_period(); }
     Result<std::size_t> endpoint_batch_limit(BandWidth rate) const noexcept;
-    void set_device_max_frames(std::size_t frames) noexcept { device_max_frames_ = frames; }
 
-    bool steady() const noexcept;
-    std::size_t available() const noexcept;
-    std::size_t target_frames() const noexcept;
-    std::size_t capture_free_frames() const noexcept;
     std::size_t logical_frames() const noexcept { return logical_frames_; }
-    bool needs_fir() const noexcept { return resampler_.needs_fir(); }
     std::size_t tail_frames() const noexcept { return resampler_.tail_frames(); }
 
     void decode_to_capture(IBBlock input, double scale) noexcept;
@@ -102,15 +114,11 @@ class Backend
     std::size_t read_playback(OFBlock output) noexcept;
     OBBlock encode_from_playback(IFBlock input, OBBlock output, double scale) noexcept;
 
-    static Result<std::size_t> frames_in_period(BandWidth rate, std::chrono::microseconds period) noexcept;
     static void validate_channels(std::size_t requested_channels, std::size_t device_channels);
 
-  private:
-    template <class Endpoint> void claim_endpoint(Endpoint &endpoint, Endpoint *&slot);
     void emit_capture(IFBlock input, double scale) noexcept;
 
-    Capture *capture_ = nullptr;
-    Playback *playback_ = nullptr;
+    Endpoint *endpoint_ = nullptr;
     PortSpec device_spec_;
     std::size_t device_max_frames_ = 0;
     std::size_t logical_frames_ = 0;
@@ -126,28 +134,25 @@ class Backend
 class PassiveBackend : public Backend
 {
   public:
-    void start() final;
-    void stop() noexcept final;
-    void unbind() noexcept final;
+    void start();
+    void stop() noexcept;
+    void unbind() noexcept;
     bool running() const noexcept final { return running_; }
 
   protected:
     ~PassiveBackend() override { unbind(); }
 
-    template <class Endpoint> void bind_pcm(Endpoint &endpoint, PortSpec device)
-    {
-        claim(endpoint);
-        auto rollback = make_scope_exit([this]() noexcept { release(); });
+    PassiveBackend(PortSpec spec, const char *invalid_spec);
+    void bind_pcm(Endpoint &endpoint);
+    void validate_block(IBBlock block) const;
 
-        // Bound scratch size and the queue threshold for large endpoints.
-        const auto period = std::min(endpoint_period(), std::chrono::microseconds(10000));
-        set_device_max_frames(frames_in_period(device.bandwidth, period).value_or_throw());
-        const auto logical = endpoint.spec();
-        validate_channels(logical.channels, device.channels);
-        prepare(logical, device, 0.0);
-        complete_binding(device);
-        rollback.dismiss();
-    }
+    using Backend::decode_to_capture;
+    using Backend::encode_from_playback;
+    using Backend::logical_block;
+    using Backend::logical_frames;
+    using Backend::read_playback;
+    using Backend::required_input;
+    const PortSpec spec_;
 
   private:
     bool running_ = false;
@@ -163,30 +168,26 @@ class ActiveBackend : public Backend
     /// @brief I/O worker lifecycle state.
     enum class State { Stopped, Running, Stopping };
 
-    /// @brief Open the source via on_open(), prepare DSP buffers, and bind to a prepared Capture node.
-    /// @param coefficients Hardware-to-graph matrix, borrowed for this call. Empty selects passthrough.
-    /// @pre A nonempty matrix has one row per endpoint channel.
+    /// @brief Open the driver and bind to a prepared endpoint.
+    /// @param coefficients Hardware-to-graph for capture, graph-to-hardware for playback. Empty selects passthrough.
     /// @throws Error If the endpoint is unprepared, occupied, or negotiation fails.
-    void bind(Capture &endpoint, View<const float> coefficients = {});
-    /// @brief Open the sink via on_open(), prepare DSP buffers, and bind to a prepared Playback node.
-    /// @param coefficients Graph-to-hardware matrix, borrowed for this call. Empty selects passthrough.
-    /// @pre A nonempty matrix has one column per endpoint channel.
-    /// @throws Error If the endpoint is unprepared, occupied, or negotiation fails.
-    void bind(Playback &endpoint, View<const float> coefficients = {});
+    void bind(Endpoint &endpoint, View<const float> coefficients = {});
 
     /// @brief Launch the I/O worker, wait for on_start(), and bring the endpoint online.
     /// @throws Error If unbound, already running, or on_start() reports an error.
     /// @note Thread creation exceptions propagate and leave the backend bound for retry.
-    void start() final;
+    void start();
     /// @brief Stop I/O, take the endpoint offline, and reset DSP/drift state.
     /// @note Sync playback closes graph writes and drains queued frames and the FIR tail before stopping.
     /// @note Keeps the endpoint bound and prepared buffers intact for fast restart.
-    void stop() noexcept final;
+    void stop() noexcept;
     /// @brief Stop I/O, release resources via on_close(), reset workspace, and detach the endpoint.
-    void unbind() noexcept final;
+    void unbind() noexcept;
 
     /// @brief Report whether I/O is running, draining, or stopping.
     bool running() const noexcept final;
+    const char *state_name() const noexcept final;
+    bool is_active() const noexcept final { return true; }
     RetCode last_error() const noexcept final { return last_error_.load(std::memory_order_acquire); }
 
     /// @brief Read the current I/O worker state.
@@ -200,10 +201,10 @@ class ActiveBackend : public Backend
     void set_exit_signal(void (*signal)(void *), void *context) noexcept;
 
     /// @brief Report whether the worker follows an independent device clock with ASRC.
-    bool is_async() const noexcept { return async_; }
+    bool is_async() const noexcept final { return async_; }
 
     /// @brief Read the latest ASRC correction in ppm. Zero before correction or while offline.
-    float drift_ppm() const noexcept;
+    float drift_ppm() const noexcept final;
 
   protected:
     /// @param async True for independent hardware clocks, false for graph-clocked I/O.
@@ -224,9 +225,8 @@ class ActiveBackend : public Backend
 
     /// @brief Open the device or file and return its negotiated interleaved PCM specification.
     /// @param requested Stream channel count and preferred sample rate.
-    /// @note Call set_device_max_frames() before returning success.
     /// @note Runs on the control thread. Setup exceptions propagate after on_close() rolls back the open.
-    virtual Result<PortSpec> on_open(bool capture, PortSpec requested, std::chrono::microseconds target_period) = 0;
+    virtual Result<OpenConfig> on_open(bool capture, PortSpec requested, std::chrono::microseconds target_period) = 0;
 
     /// @brief Finish opening the device after all binding buffers are allocated.
     virtual RetCode on_bind_ready(PortSpec) noexcept { return {}; }
@@ -259,10 +259,8 @@ class ActiveBackend : public Backend
     virtual RetCode on_write_silence(OBBlock scratch) noexcept;
 
   private:
-    template <class Endpoint> void bind_endpoint(Endpoint &endpoint, View<const float> coefficients);
     std::chrono::milliseconds io_timeout() const noexcept;
     void wait_backpressure() noexcept;
-    void go_offline(RetCode error) noexcept;
 
     OBBlock device_block(std::size_t frames) noexcept;
     RetCode transfer_capture(std::size_t &device_frames) noexcept;
@@ -274,8 +272,8 @@ class ActiveBackend : public Backend
     RetCode run_async() noexcept;
     RetCode run_sync_capture() noexcept;
     RetCode run_sync_playback() noexcept;
-    RetCode drain_capture() noexcept;
-    RetCode drain_playback() noexcept;
+    RetCode drain_capture(bool has_input) noexcept;
+    RetCode drain_playback(bool has_input) noexcept;
 
     const bool async_;
     const bool fail_on_timeout_;
@@ -283,7 +281,6 @@ class ActiveBackend : public Backend
     AsrcController asrc_;
     std::mutex wait_mutex_;
     std::condition_variable wait_cv_;
-    bool has_input_ = false;
     std::chrono::steady_clock::time_point io_deadline_;
     std::thread worker_;
     std::atomic<State> worker_state_{State::Stopped};

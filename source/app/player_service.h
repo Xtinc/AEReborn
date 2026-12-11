@@ -28,6 +28,7 @@ class PlayerService
     struct Voice;
 
     Voice &find_free_voice(PlayerBinding &binding, const std::string &path);
+    void reclaim_voice(std::unique_lock<std::mutex> &lock, Voice &voice) noexcept;
     void read_loop() noexcept;
 
     std::mutex reader_mutex_;

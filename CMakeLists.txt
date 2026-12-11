@@ -32,7 +32,7 @@ target_compile_definitions(asio INTERFACE
 )
 target_link_libraries(asio INTERFACE Threads::Threads)
 if(WIN32)
-    target_link_libraries(asio INTERFACE ws2_32)
+    target_link_libraries(asio INTERFACE ws2_32 mswsock)
 endif()
 
 option(AEREBORN_ENABLE_OPUS "Enable Opus network codec support" ON)

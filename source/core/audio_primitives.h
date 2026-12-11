@@ -258,6 +258,11 @@ constexpr std::size_t sample_bytes(SampleFormat format) noexcept
     return format == SampleFormat::S24LE ? 4 : sample_bits(format) / 8;
 }
 
+constexpr std::size_t frame_bytes(PortSpec spec) noexcept
+{
+    return spec.channels * sample_bytes(spec.format);
+}
+
 /// @brief Check whether format is a supported interleaved little-endian PCM format.
 constexpr bool is_interleaved_pcm(SampleFormat format) noexcept
 {
@@ -310,8 +315,24 @@ template <class Byte> class ByteBlock
     /// @brief Borrow all bytes represented by the block in its declared format.
     View<Byte> byte_view() const noexcept
     {
-        return {data_, frames_ * spec_.channels * sample_bytes(spec_.format)};
+        return {data_, frames_ * frame_bytes(spec_)};
     }
+    /// @brief Borrow a range of frames from an interleaved PCM block.
+    ByteBlock subblock(std::size_t offset, std::size_t frames) const noexcept
+    {
+        assert(is_interleaved_pcm(spec_.format));
+        assert(offset <= frames_ && frames <= frames_ - offset);
+        return {offset ? data_ + offset * frame_bytes(spec_) : data_, spec_, frames};
+    }
+
+    /// @brief Clear every sample in a writable block.
+    template <class T = Byte, typename std::enable_if<!std::is_const<T>::value, int>::type = 0>
+    void clear() const noexcept
+    {
+        if (frames_)
+            std::memset(data_, 0, frames_ * frame_bytes(spec_));
+    }
+
     /// @brief Borrow the block as contiguous planar float32 channels.
     /// @pre The declared format is F32P.
     FloatBlock<Float> f32p_view() const noexcept

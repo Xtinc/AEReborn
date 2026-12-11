@@ -31,7 +31,7 @@ class WavCapture final : public ActiveBackend
     void bind(Playback &, View<const float> = {}) = delete;
 
   private:
-    Result<PortSpec> on_open(bool capture, PortSpec logical, std::chrono::microseconds period) override;
+    Result<OpenConfig> on_open(bool capture, PortSpec logical, std::chrono::microseconds period) override;
     void on_close() noexcept override;
     Result<std::size_t> on_read(OBBlock output) noexcept override;
 
@@ -62,7 +62,7 @@ class WavPlayback final : public ActiveBackend
     void bind(Capture &, View<const float> = {}) = delete;
 
   private:
-    Result<PortSpec> on_open(bool capture, PortSpec logical, std::chrono::microseconds period) override;
+    Result<OpenConfig> on_open(bool capture, PortSpec logical, std::chrono::microseconds period) override;
     RetCode on_bind_ready(PortSpec spec) noexcept override;
     RetCode on_start() noexcept override;
     void on_stop() noexcept override;

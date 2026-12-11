@@ -1,9 +1,6 @@
 #include "tests/support/audio_fixture.h"
-#include "plugins/convert.h"
-#include "plugins/matrix.h"
-#include "plugins/meter.h"
-#include "plugins/mixer.h"
-#include "plugins/player.h"
+#include "plugins/dsp_nodes.h"
+#include "plugins/stream_nodes.h"
 #include <array>
 #include <atomic>
 #include <limits>
@@ -211,6 +208,18 @@ void pcm_byte_values()
         check(actual.front() == 0xcd && std::equal(bytes.begin() + 1, bytes.end(), actual.begin() + 1),
               "Integer encoding emits canonical little-endian sample bytes");
     }
+
+    const PortSpec padded_stereo(rate, 2, SampleFormat::S24LE);
+    std::array<std::uint8_t, 24> packed;
+    packed.fill(0xff);
+    const OBBlock packed_block(packed.data(), padded_stereo, 3);
+    const auto middle = packed_block.subblock(1, 1);
+    check(frame_bytes(padded_stereo) == 8 && middle.byte_view().data() == packed.data() + 8 &&
+              middle.byte_view().size() == 8, "The byte slice covers one padded stereo frame");
+    middle.clear();
+    packed_block.subblock(3, 0).clear();
+    for (std::size_t byte = 0; byte < packed.size(); ++byte)
+        check(packed[byte] == (byte >= 8 && byte < 16 ? 0 : 0xff), "Clear only the sliced PCM frame");
 
     const PortSpec s16(rate, 1, SampleFormat::S16LE);
     const float limits[]{std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),

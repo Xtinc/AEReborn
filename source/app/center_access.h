@@ -4,6 +4,7 @@
 #include "audio_center.h"
 #include "core/command_queue.h"
 #include "graph_service.h"
+#include "player_service.h"
 #include <cassert>
 #include <memory>
 #include <utility>
@@ -14,7 +15,6 @@ namespace aereborn
 class DeviceService;
 class DiagService;
 class NetService;
-class PlayerService;
 
 struct AudioCenter::State
 {
@@ -22,9 +22,9 @@ struct AudioCenter::State
     ~State() noexcept;
 
     CommandQueue commands_;
-    std::unique_ptr<GraphService> graph_;
+    PlayerService player_; // The graph releases the player bindings before the reader is joined.
     std::unique_ptr<DeviceService> devices_;
-    std::unique_ptr<PlayerService> player_;
+    std::unique_ptr<GraphService> graph_;
     std::unique_ptr<DiagService> diag_;
     std::unique_ptr<NetService> net_;
 };
@@ -57,7 +57,7 @@ struct CenterAccess
     static PlayerService &player(AudioCenter &center) noexcept
     {
         assert(center.state_->commands_.on_thread());
-        return *center.state_->player_;
+        return center.state_->player_;
     }
 
     /// @brief Borrow the configured network service on the control thread, or throw ESTATE.
