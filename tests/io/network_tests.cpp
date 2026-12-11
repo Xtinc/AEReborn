@@ -180,10 +180,13 @@ void network_jitter()
 {
     for (const auto packet_ms : {5.0, 10.0, 20.0})
     {
-        close_to(net_max_target_ms(packet_ms, packet_ms), 140.0);
-        close_to(net_max_buffer_ms(packet_ms, packet_ms), 300.0);
-        close_to(net_rebuffer_delay_ms(packet_ms, packet_ms), packet_ms == 20.0 ? 180.0 : 160.0);
-        close_to(net_standby_delay_ms(packet_ms, packet_ms), packet_ms == 20.0 ? 470.0 : 450.0);
+        for (const auto engine_ms : {5.0, 10.0, 20.0})
+        {
+            close_to(net_max_target_ms(packet_ms, engine_ms), 150.0);
+            close_to(net_max_buffer_ms(packet_ms, engine_ms), 310.0);
+            close_to(net_rebuffer_delay_ms(packet_ms, engine_ms), 170.0);
+            close_to(net_standby_delay_ms(packet_ms, engine_ms), 480.0);
+        }
     }
     close_to(net_max_target_ms(40, 40), 200.0);
     close_to(net_max_buffer_ms(2, 5), 124.0);
@@ -296,10 +299,13 @@ void network_jitter_histogram()
 
     Histogram capped;
     capped.observe(start, 0, 0, 10, 10);
-    capped.observe(start + 200ms, 1, 0, 10, 10);
-    close_to(capped.quantile_ms(0.0), 149.0);
-    close_to(capped.tail_ms(), 149.0);
-    close_to(capped.target_ms(), net_max_target_ms(10, 10));
+    capped.observe(start + 165ms, 1, 0, 10, 10);
+    close_to(capped.tail_ms(), 155.0);
+    close_to(capped.target_ms(), 150.0);
+    capped.observe(start + 200ms, 2, 0, 10, 10);
+    close_to(capped.quantile_ms(0.0), 155.0);
+    close_to(capped.tail_ms(), 159.0);
+    close_to(capped.target_ms(), 150.0);
     capped.reset();
     close_to(capped.quantile_ms(0.0), 0.0);
     close_to(capped.tail_ms(), 0.0);

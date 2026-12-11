@@ -22,10 +22,16 @@ constexpr std::chrono::milliseconds net_idle_timeout{10000};
 /// A sequence jump larger than this in either direction means the sender restarted.
 constexpr std::int32_t net_restart_gap = 10000;
 
+/// Playout target ceiling required by the packet and engine periods.
+constexpr double net_scaled_target_ms(double packet_ms, double engine_ms) noexcept
+{
+    return 2.0 * (packet_ms + engine_ms) + 40.0;
+}
+
 /// Adaptive playout target ceiling.
 constexpr double net_max_target_ms(double packet_ms, double engine_ms) noexcept
 {
-    return std::max(140.0, 2.0 * (packet_ms + engine_ms) + 40.0);
+    return std::max(150.0, net_scaled_target_ms(packet_ms, engine_ms));
 }
 
 class JitterBuffer
@@ -87,13 +93,14 @@ constexpr double net_max_buffer_ms(double packet_ms, double engine_ms) noexcept
 /// A gap that lasts this long stops concealment and primes the source again.
 constexpr double net_rebuffer_delay_ms(double packet_ms, double engine_ms) noexcept
 {
-    return std::max(160.0, net_max_target_ms(packet_ms, engine_ms) + 2.0 * packet_ms);
+    return std::max(170.0, net_scaled_target_ms(packet_ms, engine_ms) + 2.0 * packet_ms);
 }
 
 /// Silence after which a source without an end marker enters standby.
 constexpr double net_standby_delay_ms(double packet_ms, double engine_ms) noexcept
 {
-    return net_max_target_ms(packet_ms, engine_ms) + net_rebuffer_delay_ms(packet_ms, engine_ms) + 150.0;
+    const auto drain_budget = net_max_target_ms(packet_ms, engine_ms) + net_rebuffer_delay_ms(packet_ms, engine_ms);
+    return std::max(480.0, drain_budget + 150.0);
 }
 
 } // namespace aereborn

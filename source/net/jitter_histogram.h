@@ -33,7 +33,7 @@ class Histogram
     static double floor_ms(double packet_ms, double engine_ms) noexcept;
 
   private:
-    static constexpr std::size_t bin_count = 150;
+    static constexpr std::size_t bin_count = 160;
     static constexpr std::size_t skew_history_size = 24;
     static constexpr std::size_t skew_step_windows = 3;
 
