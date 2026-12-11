@@ -9,7 +9,7 @@
 namespace aereborn
 {
 
-class JitterHistogram
+class Histogram
 {
   public:
     void reset() noexcept;
@@ -24,28 +24,47 @@ class JitterHistogram
     double quantile_ms(double q) const noexcept;
     double median_ms() const noexcept { return quantile_ms(0.50); }
     double tail_ms() const noexcept { return tail_ms_; }
+    // Positive skew means the sender clock runs faster than the receiver clock.
+    double skew_ppm() const noexcept;
     static double floor_ms(double packet_ms, double engine_ms) noexcept;
 
   private:
     static constexpr std::size_t bin_count = 150;
+    static constexpr std::size_t skew_history_size = 24;
+    static constexpr std::size_t skew_step_windows = 3;
 
     struct SkewAnchor
     {
         double media_ms = 0.0;
         NetTimePoint arrival{};
+
+        double offset_from(const SkewAnchor &origin) const noexcept;
     };
 
     struct SkewWindow
     {
         SkewAnchor start;
         SkewAnchor minimum;
-        SkewAnchor previous_minimum;
         double media_ms = 0.0;
         double min_offset_ms = 0.0;
-        bool has_previous_minimum = false;
+    };
+
+    struct SkewHistory
+    {
+        const SkewAnchor &at(std::size_t index) const noexcept;
+        void push(const SkewAnchor &anchor) noexcept;
+
+        std::array<SkewAnchor, skew_history_size> anchors{};
+        std::size_t oldest = 0;
+        std::size_t count = 0;
+        double mean_media_ms = 0.0;
+        double mean_offset_ms = 0.0;
+        bool fitted = false;
     };
 
     void update_skew(NetTimePoint arrival, double media_step_ms) noexcept;
+    void submit_skew_anchor(const SkewAnchor &anchor) noexcept;
+    void fit_skew() noexcept;
     void add_sample(double delay_ms, double packet_ms, double media_step_ms) noexcept;
 
     NetTimePoint previous_arrival_{};
@@ -57,8 +76,11 @@ class JitterHistogram
     bool has_previous_ = false;
 
     SkewWindow skew_window_;
+    SkewHistory skew_history_;
+    std::array<SkewAnchor, skew_step_windows> skew_pending_{};
+    std::size_t skew_pending_count_ = 0;
+    bool skew_pending_late_ = false;
     double skew_ = 0.0;
-    bool has_skew_ = false;
     double queue_delay_ms_ = 0.0;
     std::array<float, bin_count> bins_{};
     double weight_ = 0.0;

@@ -241,10 +241,10 @@ void network_jitter_histogram()
     constexpr auto start = NetTimePoint{};
     constexpr std::uint32_t warmup = 3000;
     constexpr double floor = 14.0;
-    close_to(JitterHistogram::floor_ms(5, 10), 11.5);
+    close_to(Histogram::floor_ms(5, 10), 11.5);
 
-    JitterHistogram ramp;
-    JitterHistogram spike;
+    Histogram ramp;
+    Histogram spike;
     for (std::uint32_t seq = 0; seq <= warmup; ++seq)
     {
         const auto on_time = start + seq * 10ms;
@@ -284,7 +284,7 @@ void network_jitter_histogram()
         spike.observe(start + seq * 10ms, seq, 0, 10, 10);
     close_to(spike.quantile_ms(1.0), 0.0);
 
-    JitterHistogram capped;
+    Histogram capped;
     capped.observe(start, 0, 0, 10, 10);
     capped.observe(start + 200ms, 1, 0, 10, 10);
     close_to(capped.quantile_ms(0.0), 149.0);
@@ -299,7 +299,7 @@ void network_jitter_histogram()
 void network_jitter_skew_and_discontinuities()
 {
     constexpr auto start = NetTimePoint{};
-    JitterHistogram skewed;
+    Histogram skewed;
     // 19.990 ms of receiver time per 20 ms of sender media is about +500 ppm.
     for (std::uint32_t seq = 0; seq <= 500; ++seq)
         skewed.observe(start + seq * 19990us, seq, 0, 20, 10);
@@ -317,7 +317,7 @@ void network_jitter_skew_and_discontinuities()
         skewed.observe(start + seq * 19990us, seq, 0, 20, 10);
     check(skewed.tail_ms() <= 1.0, "Keep a low tail with steady sender clock skew");
 
-    JitterHistogram timing;
+    Histogram timing;
     constexpr std::uint64_t send_after_dtx = std::uint64_t{1} << 32;
     constexpr auto last = std::numeric_limits<std::uint32_t>::max();
     timing.observe(start, last - 1, send_after_dtx - 530, 10, 10);
@@ -340,10 +340,176 @@ void network_jitter_skew_and_discontinuities()
     close_to(timing.quantile_ms(0.25), 0.0);
 }
 
+constexpr std::uint32_t skew_window_packets = 500;
+constexpr double skew_packet_ms = 10.0;
+
+void observe_skew_packet(Histogram &timing, std::uint32_t seq, double arrival_ms,
+                         std::uint64_t sender_pause_ms = 0)
+{
+    // Use a large receiver clock origin and compare local clock durations in the fit.
+    const auto start = NetTimePoint{} + std::chrono::hours(24 * 365);
+    const auto arrival = start + std::chrono::duration_cast<NetClock::duration>(FractionalMilliseconds(arrival_ms));
+    timing.observe(arrival, seq, 1000 + seq * 10 + sender_pause_ms, skew_packet_ms, 10);
+}
+
+void check_skew(const Histogram &timing, double expected_ppm, double tolerance_ppm, const char *message)
+{
+    const auto measured = timing.skew_ppm();
+    if (!(std::abs(measured - expected_ppm) < tolerance_ppm))
+        throw std::runtime_error(std::string(message) + ": expected " + std::to_string(expected_ppm) +
+                                 " ppm, got " + std::to_string(measured) + " ppm");
+}
+
+void network_jitter_ols_accuracy()
+{
+    for (const auto ppm : {120.0, -250.0})
+    {
+        const auto scale = 1.0 + ppm / ppm_per_unit;
+        double squared_error = 0.0;
+        std::size_t samples = 0;
+        for (unsigned seed = 316; seed < 332; ++seed)
+        {
+            Histogram timing;
+            std::mt19937 random(seed);
+            const auto uniform = [&] { return static_cast<double>(random()) / random.max(); };
+            double floor_ms = 0.0;
+            double delay_ms = 0.0;
+            for (std::uint32_t seq = 0; seq <= 36 * skew_window_packets; ++seq)
+            {
+                if (seq % skew_window_packets == 0)
+                    floor_ms = 1.75 * uniform();
+                // Add 0.5 ms RMS variation in the queue floor and a right-skewed tail up to 15 ms.
+                delay_ms = std::max(delay_ms - 9.5, floor_ms + (15.0 - floor_ms) * std::pow(uniform(), 6));
+                observe_skew_packet(timing, seq, seq * skew_packet_ms / scale + delay_ms);
+                if (seq < 2 * skew_window_packets)
+                    close_to(timing.skew_ppm(), 0.0);
+                if (seq == 24 * skew_window_packets && seed == 316)
+                    check_skew(timing, ppm, 5.0, "Reach 5 ppm within two minutes on the reference trace");
+                if (seq >= 24 * skew_window_packets && seq % skew_window_packets == 0)
+                {
+                    const auto error = timing.skew_ppm() - ppm;
+                    squared_error += error * error;
+                    ++samples;
+                }
+            }
+        }
+        check(std::sqrt(squared_error / samples) < 4.0, "Keep RMS skew error below 4 ppm across noisy traces");
+    }
+
+    Histogram short_span;
+    for (std::uint32_t seq = 0; seq <= 2 * skew_window_packets; ++seq)
+    {
+        const auto media_ms = seq * skew_packet_ms;
+        const auto delay_ms = seq > skew_window_packets ? 4.0 : 0.0;
+        observe_skew_packet(short_span, seq, media_ms / 1.0005 + delay_ms);
+    }
+    close_to(short_span.skew_ppm(), 0.0); // The first two minima straddle the window boundary by 10 ms.
+
+    for (const auto sign : {-1, 1})
+    {
+        Histogram timing;
+        const auto scale = 1.0 + sign * 3000.0 / ppm_per_unit;
+        for (std::uint32_t seq = 0; seq <= 2 * skew_window_packets; ++seq)
+            observe_skew_packet(timing, seq, seq * skew_packet_ms / scale);
+        close_to(timing.skew_ppm(), sign * static_cast<double>(max_clock_drift_ppm));
+        timing.reset();
+        close_to(timing.skew_ppm(), 0.0);
+    }
+}
+
+void network_jitter_ols_route_steps()
+{
+    constexpr double ppm = 120.0;
+    constexpr double new_ppm = 124.0;
+    constexpr auto warmup = 26 * skew_window_packets;
+    constexpr std::array<double, 8> bursts{{25, 25, -15, 25, 25, 0, 25, 0}};
+    constexpr auto step_at = warmup + bursts.size() * skew_window_packets;
+    const auto scale = 1.0 + ppm / ppm_per_unit;
+    const auto new_scale = 1.0 + new_ppm / ppm_per_unit;
+    for (const auto route_step_ms : {20.0, -15.0})
+    {
+        Histogram timing;
+        double previous_arrival_ms = -1.0;
+        for (std::uint32_t seq = 0; seq <= step_at + 25 * skew_window_packets; ++seq)
+        {
+            auto arrival_ms = seq * skew_packet_ms / scale;
+            if (seq >= step_at)
+            {
+                const auto since_step_ms = (seq - step_at) * skew_packet_ms;
+                arrival_ms = step_at * skew_packet_ms / scale + route_step_ms + since_step_ms / new_scale;
+            }
+            else if (seq >= warmup)
+                arrival_ms += bursts[(seq - warmup) / skew_window_packets];
+            // At a negative delay step, the new packets can arrive as a batch.
+            arrival_ms = std::max(arrival_ms, previous_arrival_ms);
+            observe_skew_packet(timing, seq, arrival_ms);
+            previous_arrival_ms = arrival_ms;
+
+            if (seq >= warmup && seq < step_at + 4 * skew_window_packets)
+                check_skew(timing, ppm, 0.1, "Reject isolated bursts and hold the last estimate through route confirmation");
+            if (seq >= step_at + 4 * skew_window_packets)
+                check_skew(timing, new_ppm, 0.1, "Fit the fourth post-step window using only the new route");
+        }
+    }
+}
+
+void network_jitter_ols_timing_break()
+{
+    constexpr double ppm = 120.0;
+    constexpr auto warmup = 26 * skew_window_packets;
+    constexpr auto last_seq = warmup + 2 * skew_window_packets;
+    constexpr std::uint64_t pause_ms = 500;
+    const auto scale = 1.0 + ppm / ppm_per_unit;
+    Histogram timing;
+    for (std::uint32_t seq = 0; seq <= last_seq; ++seq)
+        observe_skew_packet(timing, seq, seq * skew_packet_ms / scale + (seq >= warmup ? 25.0 : 0.0));
+    const auto held_ppm = timing.skew_ppm();
+    check_skew(timing, ppm, 0.1, "Learn the old segment and reject two late anchors");
+
+    for (const auto resumed_ppm : {ppm, -250.0})
+    {
+        auto resumed = timing;
+        const auto start_ms = (last_seq + 1) * skew_packet_ms / scale + pause_ms;
+        const auto new_scale = 1.0 + resumed_ppm / ppm_per_unit;
+        for (std::uint32_t i = 0; i <= 3 * skew_window_packets; ++i)
+        {
+            if (i % 10 == 2)
+                continue;
+            const auto arrival_ms = start_ms + i * skew_packet_ms / new_scale;
+            const auto seq = last_seq + 1 + i;
+            observe_skew_packet(resumed, seq, arrival_ms, pause_ms);
+            // Late and duplicate arrivals cannot replace the forward clock anchor.
+            if (i % 10 == 3)
+                observe_skew_packet(resumed, seq - 1, arrival_ms + 0.01, pause_ms);
+            observe_skew_packet(resumed, seq, arrival_ms + 0.02, pause_ms);
+            if (i < 2 * skew_window_packets)
+                close_to(resumed.skew_ppm(), held_ppm);
+            if (i == 3 * skew_window_packets)
+                check_skew(resumed, resumed_ppm, 0.1, "Fit only the post-DTX anchors once they span 2.5 seconds");
+        }
+    }
+}
+
+void network_jitter_ols_temperature_drift()
+{
+    Histogram timing;
+    constexpr double start_ppm = -250.0;
+    constexpr double drift_per_ms = 1.0 / 60000.0 / ppm_per_unit;
+    constexpr double initial_scale = 1.0 + start_ppm / ppm_per_unit;
+    for (std::uint32_t seq = 0; seq <= 120 * skew_window_packets; ++seq)
+    {
+        const auto media_ms = seq * skew_packet_ms;
+        const auto arrival_ms = std::log1p(media_ms * drift_per_ms / initial_scale) / drift_per_ms;
+        observe_skew_packet(timing, seq, arrival_ms);
+        if (seq >= 24 * skew_window_packets)
+            check_skew(timing, start_ppm + media_ms / 60000.0, 2.0, "Track 1 ppm per minute of thermal drift");
+    }
+}
+
 void network_jitter_reordering()
 {
     constexpr auto start = NetTimePoint{};
-    JitterHistogram timing;
+    Histogram timing;
     timing.observe(start + 100ms, 10, 100, 10, 10);
     for (std::uint32_t seq = 12; seq <= 2010; seq += 2)
     {
@@ -362,7 +528,7 @@ void network_jitter_reordering()
 void network_jitter_decay()
 {
     constexpr auto start = NetTimePoint{};
-    JitterHistogram route;
+    Histogram route;
     route.observe(start, 0, 0, 10, 10);
     for (std::uint32_t seq = 1; seq <= 16000; ++seq)
     {
@@ -382,9 +548,9 @@ void network_jitter_decay()
     std::size_t index = 0;
     for (const auto period : {5ms, 20ms})
     {
-        JitterHistogram timing;
+        Histogram timing;
         const auto packet_ms = static_cast<double>(period.count());
-        const auto floor = JitterHistogram::floor_ms(packet_ms, 10);
+        const auto floor = Histogram::floor_ms(packet_ms, 10);
         for (auto elapsed = 0ms; elapsed <= 110s; elapsed += period)
         {
             auto delay = 0ms;
@@ -2050,6 +2216,10 @@ int main(int argc, char **argv)
                                   {"network_jitter", network_jitter},
                                   {"network_jitter_histogram", network_jitter_histogram},
                                   {"network_jitter_skew_and_discontinuities", network_jitter_skew_and_discontinuities},
+                                  {"network_jitter_ols_accuracy", network_jitter_ols_accuracy},
+                                  {"network_jitter_ols_route_steps", network_jitter_ols_route_steps},
+                                  {"network_jitter_ols_timing_break", network_jitter_ols_timing_break},
+                                  {"network_jitter_ols_temperature_drift", network_jitter_ols_temperature_drift},
                                   {"network_jitter_reordering", network_jitter_reordering},
                                   {"network_jitter_decay", network_jitter_decay},
                                   {"network_clock_drift", network_clock_drift},

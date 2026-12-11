@@ -82,6 +82,8 @@ aereborn_test_group(io diagnostics_tests.cpp aereborn::aereborn
     diagnostic_reports mixer_priority_diagnostics endpoint_diagnostics)
 aereborn_test_group(io network_tests.cpp "aereborn::aereborn;asio"
     network_protocol network_jitter network_jitter_histogram network_jitter_skew_and_discontinuities
+    network_jitter_ols_accuracy network_jitter_ols_route_steps network_jitter_ols_timing_break
+    network_jitter_ols_temperature_drift
     network_jitter_reordering network_jitter_decay
     network_clock_drift network_loopback network_shared_rx_scratch
     network_tx_periods network_tx_pacing network_tx_grid_lock network_tx_eos network_rx_eos network_eos_priority

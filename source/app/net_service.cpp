@@ -197,7 +197,7 @@ class SourceSession
     const std::size_t block_frames_;
     RxScratch &scratch_;
     JitterBuffer jitter_;
-    JitterHistogram histogram_;
+    Histogram histogram_;
     // A whole network packet can overshoot the startup target by tens of milliseconds.
     AsrcController asrc_{0.8, 0.05};
     SincResampler resampler_;
@@ -558,7 +558,7 @@ bool SourceSession::advance_draining(NetTimePoint now) noexcept
 
 bool SourceSession::try_start_playing(NetTimePoint now) noexcept
 {
-    const auto target = initial_ ? JitterHistogram::floor_ms(packet_ms_, engine_duration_.count()) : histogram_.target_ms();
+    const auto target = initial_ ? Histogram::floor_ms(packet_ms_, engine_duration_.count()) : histogram_.target_ms();
     const auto ready = priming_frames(target);
     const auto queued = jitter_.contiguous();
     // Short packets can fill every slot before their audio duration reaches the target.
