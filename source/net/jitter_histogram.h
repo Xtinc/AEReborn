@@ -12,14 +12,18 @@ namespace aereborn
 class Histogram
 {
   public:
+    enum class Arrival { InWindow, Late, Recovery };
+
     void reset() noexcept;
     // Start a new timing segment while retaining the distribution and estimated clock skew.
     void break_timing() noexcept;
+    // Late packets can fill a measured gap, but only packets in the playout window can anchor timing.
     void observe(NetTimePoint arrival, std::uint32_t sequence, std::uint64_t send_ms,
-                 double packet_ms, double engine_ms) noexcept;
-    void advance_target(NetTimePoint now, double packet_ms, double engine_ms, double hold_floor_ms = -1.0) noexcept;
+                 double packet_ms, double engine_ms, Arrival kind = Arrival::InWindow) noexcept;
+    void advance_target(NetTimePoint now, double packet_ms, double engine_ms, bool recovering = false) noexcept;
 
     double target_ms() const noexcept { return smoothed_target_ms_; }
+    double queue_delay_ms() const noexcept { return queue_delay_ms_; }
     // q is a fraction in [0, 1].
     double quantile_ms(double q) const noexcept;
     double median_ms() const noexcept { return quantile_ms(0.50); }

@@ -178,13 +178,18 @@ void network_protocol()
 
 void network_jitter()
 {
+    for (const auto packet_ms : {5.0, 10.0, 20.0})
+    {
+        close_to(net_max_target_ms(packet_ms, packet_ms), 140.0);
+        close_to(net_max_buffer_ms(packet_ms, packet_ms), 300.0);
+        close_to(net_rebuffer_delay_ms(packet_ms, packet_ms), packet_ms == 20.0 ? 180.0 : 160.0);
+        close_to(net_standby_delay_ms(packet_ms, packet_ms), packet_ms == 20.0 ? 470.0 : 450.0);
+    }
     close_to(net_max_target_ms(40, 40), 200.0);
-    close_to(net_max_buffer_ms(10, 10), 220.0);
-    close_to(net_max_buffer_ms(40, 40), 280.0);
-    close_to(net_rebuffer_delay_ms(20), 100.0);
-    close_to(net_rebuffer_delay_ms(40), 160.0);
-    close_to(net_standby_delay_ms(20), 250.0);
-    close_to(net_standby_delay_ms(40), 250.0);
+    close_to(net_max_buffer_ms(2, 5), 124.0);
+    close_to(net_max_buffer_ms(40, 40), 400.0);
+    close_to(net_rebuffer_delay_ms(40, 40), 280.0);
+    close_to(net_standby_delay_ms(40, 40), 630.0);
     close_to(net_media_packet_ms(BandWidth::CDQuality, 220), 5.0);
     close_to(net_media_packet_ms(BandWidth::CDQuality, 221), 5.0);
     close_to(net_media_packet_ms(BandWidth::Full, 72), 1.5);
@@ -266,15 +271,20 @@ void network_jitter_histogram()
     const auto last_arrival = start + (warmup + 30) * 10ms + 20ms;
     ramp.advance_target(last_arrival, 5, 5);
     close_to(ramp.target_ms(), floor + 20.0);
-    ramp.advance_target(last_arrival, 5, 5, 32.0);
-    close_to(ramp.target_ms(), 32.0);
-    ramp.advance_target(last_arrival, 5, 5, 0.0);
-    close_to(ramp.target_ms(), 29.0);
+    ramp.advance_target(last_arrival + 1s, 5, 5);
+    close_to(ramp.target_ms(), floor + 19.0);
 
     const auto delayed = warmup + 1;
-    spike.observe(start + delayed * 10ms + 80ms, delayed, 0, 10, 10);
+    const auto spike_at = start + delayed * 10ms + 80ms;
+    auto recovering = spike;
+    spike.observe(spike_at, delayed, 0, 10, 10);
     close_to(spike.quantile_ms(1.0), 80.0);
     close_to(spike.target_ms(), floor + 1.0);
+    recovering.observe(spike_at, delayed, 0, 10, 10, Histogram::Arrival::Recovery);
+    close_to(recovering.target_ms(), floor + 80.0);
+    recovering.advance_target(spike_at + 1s, 10, 10);
+    close_to(recovering.target_ms(), floor + 79.0);
+    close_to(recovering.tail_ms(), 1.0);
     // Resume at the first on-time packet after the spike has arrived.
     const auto resumed = delayed + 9;
     spike.observe(start + resumed * 10ms, resumed, 0, 10, 10);
@@ -338,6 +348,20 @@ void network_jitter_skew_and_discontinuities()
     timing.observe(start + 2160ms, 69, send_after_dtx + 1350, 20, 10);
     close_to(timing.tail_ms(), 6.0); // Packet length and large sequence changes start new segments.
     close_to(timing.quantile_ms(0.25), 0.0);
+
+    Histogram trimmed;
+    trimmed.observe(start, 40, 0, 10, 10);
+    trimmed.observe(start + 20ms, 41, 0, 10, 10);
+    close_to(trimmed.queue_delay_ms(), 10.0);
+    trimmed.break_timing();
+    close_to(trimmed.queue_delay_ms(), 0.0);
+    trimmed.observe(start + 21ms, 37, 0, 10, 10, Histogram::Arrival::Late);
+    trimmed.observe(start + 90ms, 42, 0, 10, 10);
+    close_to(trimmed.queue_delay_ms(), 0.0);
+    trimmed.observe(start + 110ms, 44, 0, 10, 10);
+    trimmed.observe(start + 130ms, 43, 0, 10, 10, Histogram::Arrival::Late);
+    close_to(trimmed.quantile_ms(1.0), 30.0);
+    close_to(trimmed.queue_delay_ms(), 0.0);
 }
 
 constexpr std::uint32_t skew_window_packets = 500;
@@ -540,7 +564,7 @@ void network_jitter_decay()
         else
             check(previous_target - route.target_ms() <= 0.01000001, "Limit target fall to 1 ms per second");
         if (seq == 1000)
-            close_to(route.median_ms(), 8.0);
+            close_to(route.median_ms(), 9.0);
     }
     close_to(route.target_ms(), 14.0);
 
@@ -1409,11 +1433,11 @@ void network_rx_overflow()
     center.connect(rx, sink);
     center.start();
 
-    std::array<std::uint8_t, net_header_size + 480> bytes{};
-    for (std::uint32_t sequence = 0; sequence < 50; ++sequence)
+    std::array<std::uint8_t, net_header_size + 960> bytes{};
+    for (std::uint32_t sequence = 0; sequence < 40; ++sequence)
     {
         encode_net_header(bytes.data(), {5, 7, 1, BandWidth::Full, sequence, 0, 0, false});
-        check(socket.send_to(asio::buffer(bytes), destination) == bytes.size(), "Send a burst of 5 ms packets");
+        check(socket.send_to(asio::buffer(bytes), destination) == bytes.size(), "Send a burst of 10 ms packets");
     }
 
     wait_for([&] {
@@ -1421,10 +1445,10 @@ void network_rx_overflow()
         if (state.find("\"overflow_drops\":") == std::string::npos ||
             state.find("\"overflow_drops\":0,") != std::string::npos)
             return false;
-        check(state.find("\"rebuffer_count\":0,") != std::string::npos,
+        check(!snapshot_number(state, "rebuffer_count") && !snapshot_number(state, "underrun_frames"),
               "Trimming a burst keeps the active playback queue open");
-        check(snapshot_number(state, "buffered_ms") < 70.0,
-              "Trimming returns total buffering near target instead of hovering at the cap");
+        check(snapshot_number(state, "buffered_ms") <= 150.0,
+              "Trimming returns total buffering near target plus the rest of the burst");
         return true;
     }, "Trim queued PCM after receiving more than the buffer limit");
 }

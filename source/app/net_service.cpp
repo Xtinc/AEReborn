@@ -179,11 +179,15 @@ class SourceSession
                  NetDecoder::Loss loss = NetDecoder::Loss::Confirmed) noexcept;
     void resample(IFBlock input) noexcept;
     bool missing() const noexcept { return missing_since_ != NetTimePoint{}; }
-    NetTimePoint silence_deadline() const noexcept { return last_arrival_ + from_ms(net_standby_delay_ms(packet_ms_)); }
+    NetTimePoint silence_deadline() const noexcept
+    {
+        return last_arrival_ + from_ms(net_standby_delay_ms(packet_ms_, engine_duration_.count()));
+    }
     bool reached_eos() const noexcept { return end_.received && end_.sequence == jitter_.next_sequence(); }
     double jitter_buffer_ms() const noexcept { return frame_duration(rate_, jitter_.buffered_frames()).count(); }
     double playout_buffer_ms() const noexcept { return frame_duration(output_.bandwidth, slot_.available()).count(); }
     double buffered_ms() const noexcept { return jitter_buffer_ms() + playout_buffer_ms(); }
+    double queue_adjusted_level_ms() const noexcept { return buffered_ms() + histogram_.queue_delay_ms(); }
     std::size_t priming_frames(double target) const noexcept
     {
         return std::max(frames_ceil_from_ms(rate_, std::max(target, static_cast<double>(engine_duration_.count()))),
@@ -235,6 +239,7 @@ void SourceSession::enter_standby() noexcept
     slot_.close();
     jitter_.reset(0);
     reset_decoder();
+    asrc_.reset_filter();
     end_ = {};
     playout_deadline_ = NetTimePoint::max();
     phase_ = Phase::Standby;
@@ -318,8 +323,7 @@ SourceSession::Admission SourceSession::admit_packet(
     case JitterBuffer::Admission::OutsideWindow:
         // Retain queued packets until their playout budget expires. An empty window can restart immediately.
         if (jitter_.buffered_frames() &&
-            now - last_arrival_ < from_ms(std::min(net_max_buffer_ms(packet_ms_, engine_duration_.count()),
-                                                   JitterBuffer::slots * packet_ms_)))
+            now - last_arrival_ < from_ms(net_max_buffer_ms(packet_ms_, engine_duration_.count())))
             return Admission::Reject;
         return Admission::Restart;
     case JitterBuffer::Admission::Accept:
@@ -337,7 +341,7 @@ void SourceSession::update_asrc(const AudioPacket &packet, NetTimePoint now) noe
     const auto age = FractionalMilliseconds(now - last_tick).count();
     const double engine_ms = engine_duration_.count();
     const auto offset = engine_ms * 0.5 - std::max(0.0, std::min(engine_ms, age));
-    const auto before = buffered_ms();
+    const auto before = queue_adjusted_level_ms();
     const auto after = before + frame_duration(rate_, packet.frames).count();
     asrc_.update(frames_ceil_from_ms(output_.bandwidth, before),
                  frames_ceil_from_ms(output_.bandwidth, after),
@@ -353,11 +357,13 @@ bool SourceSession::receive(const AudioPacket &packet, NetTimePoint now)
     const auto admission = admit_packet(sequence, now, sequence_restart);
     if (admission == Admission::Reject)
         return false;
+
+    const auto duration = net_media_packet_ms(packet.header.rate, packet.frames);
+    const auto engine_ms = engine_duration_.count();
     if (admission == Admission::Late)
     {
         if (delta < 0 && matches_format(packet.header))
-            histogram_.observe(now, sequence, packet.header.timestamp,
-                               net_media_packet_ms(packet.header.rate, packet.frames), engine_duration_.count());
+            histogram_.observe(now, sequence, packet.header.timestamp, duration, engine_ms, Histogram::Arrival::Late);
         return false;
     }
 
@@ -377,17 +383,19 @@ bool SourceSession::receive(const AudioPacket &packet, NetTimePoint now)
             histogram_.break_timing();
     }
 
-    const auto duration = net_media_packet_ms(packet.header.rate, packet.frames);
     if (!reordered)
     {
         highest_sequence_ = sequence;
         packet_frames_ = packet.frames;
         packet_ms_ = duration;
     }
-    histogram_.observe(now, sequence, packet.header.timestamp, duration, engine_duration_.count());
+    const bool restarting = admission == Admission::Restart || format_changed;
+    const bool recovering = !restarting && phase_ == Phase::Playing && !reordered && conceal_debt_;
+    histogram_.observe(now, sequence, packet.header.timestamp, duration, engine_ms,
+                       recovering ? Histogram::Arrival::Recovery : Histogram::Arrival::InWindow);
 
     const bool draining = phase_ == Phase::Draining;
-    if (admission == Admission::Restart || format_changed)
+    if (restarting)
     {
         jitter_.reset(sequence);
         if (!draining)
@@ -395,11 +403,20 @@ bool SourceSession::receive(const AudioPacket &packet, NetTimePoint now)
     }
     if (end_.received && (sequence_restart || !net_sequence_before(sequence, end_.sequence)))
         end_ = {};
-    if (phase_ == Phase::Playing && !muted_ && !reordered && !missing() &&
-        jitter_.front(nullptr) != JitterBuffer::Next::Missing && slot_.status().online)
+    // The controller weights updates by media duration, so skip closely spaced arrivals in a burst.
+    if (phase_ == Phase::Playing && !muted_ && !reordered && !missing() && !conceal_debt_ &&
+        now - last_arrival_ >= from_ms(0.5 * packet_ms_) &&
+        slot_.status().online && sequence - jitter_.next_sequence() == jitter_.contiguous().packets)
         update_asrc(packet, now);
 
     jitter_.push(packet);
+    if (recovering)
+    {
+        const auto debt_ms = frame_duration(rate_, conceal_debt_).count();
+        const auto deficit_ms = histogram_.target_ms() - (queue_adjusted_level_ms() - debt_ms);
+        if (deficit_ms > 0.0)
+            conceal_debt_ -= std::min(conceal_debt_, frames_ceil_from_ms(rate_, deficit_ms));
+    }
     last_arrival_ = now;
     if (!draining)
         trim(now);
@@ -429,7 +446,10 @@ bool SourceSession::receive_eos(const PacketHeader &header, NetTimePoint now) no
 void SourceSession::trim(NetTimePoint now) noexcept
 {
     const double engine_ms = engine_duration_.count();
-    const auto cap_ms = net_max_buffer_ms(packet_ms_, engine_ms);
+    const auto keep = std::max({packet_ms_, histogram_.target_ms(), engine_ms});
+    // Short legacy packets can make the slot-based cap smaller than the priming target.
+    const auto priming_cap_ms = keep + packet_ms_;
+    const auto cap_ms = std::max(net_max_buffer_ms(packet_ms_, engine_ms), priming_cap_ms);
     if (muted_)
     {
         const auto ready = std::max(packet_frames_, priming_frames(histogram_.target_ms()));
@@ -448,28 +468,30 @@ void SourceSession::trim(NetTimePoint now) noexcept
         return;
     }
 
-    if (buffered_ms() <= cap_ms)
+    const auto jitter_ms = jitter_buffer_ms();
+    const auto playout_ms = playout_buffer_ms();
+    if (!jitter_ms || jitter_ms + playout_ms <= cap_ms)
         return;
-    const auto keep = std::max({packet_ms_, histogram_.target_ms(), engine_ms});
-    const bool playing = slot_.status().online;
-    if (!playing && jitter_buffer_ms() <= keep + packet_ms_)
-        return; // Keep a whole packet of headroom when the priming target is at the cap.
 
-    // Preserve frames already queued for the graph. When playing, trim back toward target + 1 packet
-    // instead of hovering near cap_ms where ASRC takes tens of seconds to drain.
-    const auto trim_target = std::min(cap_ms - packet_ms_, keep + packet_ms_);
-    const auto limit = playing ? std::max(0.0, trim_target - playout_buffer_ms()) : keep;
-    if (jitter_buffer_ms() <= limit)
-        return;
-    if (!playing)
-        rebuffer(now);
-    else
+    auto limit_ms = keep;
+    if (slot_.status().online)
     {
+        // Preserve frames already queued for the graph and leave two packets above the target.
+        const auto trim_target = std::min(cap_ms - packet_ms_, keep + 2.0 * packet_ms_);
+        limit_ms = std::max(0.0, trim_target - playout_ms);
         jitter_.skip_gap();
         asrc_.reset_filter();
         reset_decoder();
+        fade_in_total_ = frames_ceil_from_ms(rate_, net_fade_ms);
+        histogram_.break_timing();
     }
-    while (jitter_buffer_ms() > limit)
+    else
+    {
+        if (jitter_ms <= priming_cap_ms)
+            return;
+        rebuffer(now);
+    }
+    while (jitter_buffer_ms() > limit_ms)
     {
         jitter_.advance();
         jitter_.skip_gap();
@@ -535,8 +557,6 @@ void SourceSession::conceal(std::size_t frames, View<const std::uint8_t> lookahe
             break;
         }
         conceal_debt_ += produced;
-        fade_in_total_ = frames_ceil_from_ms(rate_, net_fade_ms);
-        fade_in_pos_ = 0;
         emit_decoded(samples);
         frames -= produced;
     }
@@ -609,7 +629,7 @@ bool SourceSession::handle_missing_or_empty(JitterBuffer::Next next, NetTimePoin
     }
     if (!missing())
         missing_since_ = now;
-    else if (now - missing_since_ >= from_ms(net_rebuffer_delay_ms(packet_ms_)))
+    else if (now - missing_since_ >= from_ms(net_rebuffer_delay_ms(packet_ms_, engine_duration_.count())))
     {
         rebuffer(now);
         return false;
@@ -625,17 +645,18 @@ bool SourceSession::handle_missing_or_empty(JitterBuffer::Next next, NetTimePoin
         jitter_.advance();
         return true;
     }
+    if (asrc_.drift_ppm() > asrc_.clock_ppm())
+        asrc_.reset_filter();
     const auto needed = resampler_.required_input(block_frames_ - available, asrc_.scale());
+    fade_in_total_ = frames_ceil_from_ms(rate_, net_fade_ms);
+    fade_in_pos_ = 0;
     conceal(std::max<std::size_t>(1, needed), {}, NetDecoder::Loss::Pending);
     return false;
 }
 
 void SourceSession::pump(NetTimePoint now) noexcept
 {
-    const auto engine_ms = static_cast<double>(engine_duration_.count());
-    const auto hold_floor = phase_ == Phase::Playing && !missing()
-                                ? buffered_ms() + 0.5 * (packet_ms_ + engine_ms) : -1.0;
-    histogram_.advance_target(now, packet_ms_, engine_ms, hold_floor);
+    histogram_.advance_target(now, packet_ms_, engine_duration_.count());
 
     if (phase_ == Phase::Draining)
     {

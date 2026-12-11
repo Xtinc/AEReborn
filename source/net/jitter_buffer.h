@@ -28,17 +28,6 @@ constexpr double net_max_target_ms(double packet_ms, double engine_ms) noexcept
     return std::max(140.0, 2.0 * (packet_ms + engine_ms) + 40.0);
 }
 
-/// Upper bound of jitter plus playout buffering before trimming.
-constexpr double net_max_buffer_ms(double packet_ms, double engine_ms) noexcept
-{
-    return net_max_target_ms(packet_ms, engine_ms) + 80.0;
-}
-
-/// A gap that lasts this long stops concealment and primes the source again.
-constexpr double net_rebuffer_delay_ms(double packet_ms) noexcept { return std::max(100.0, 4.0 * packet_ms); }
-/// Silence after which a source without an end marker enters standby.
-constexpr double net_standby_delay_ms(double packet_ms) noexcept { return std::max(250.0, 6.0 * packet_ms); }
-
 class JitterBuffer
 {
   public:
@@ -86,6 +75,26 @@ class JitterBuffer
     std::size_t frames_ = 0;
     std::uint32_t next_ = 0;
 };
+
+/// Upper bound of jitter plus playout buffering before trimming at standard packet periods.
+constexpr double net_max_buffer_ms(double packet_ms, double engine_ms) noexcept
+{
+    const auto target_max = net_max_target_ms(packet_ms, engine_ms);
+    const auto desired = target_max + std::max(160.0, target_max);
+    return std::min(desired, (JitterBuffer::slots - 2) * packet_ms);
+}
+
+/// A gap that lasts this long stops concealment and primes the source again.
+constexpr double net_rebuffer_delay_ms(double packet_ms, double engine_ms) noexcept
+{
+    return std::max(160.0, net_max_target_ms(packet_ms, engine_ms) + 2.0 * packet_ms);
+}
+
+/// Silence after which a source without an end marker enters standby.
+constexpr double net_standby_delay_ms(double packet_ms, double engine_ms) noexcept
+{
+    return net_max_target_ms(packet_ms, engine_ms) + net_rebuffer_delay_ms(packet_ms, engine_ms) + 150.0;
+}
 
 } // namespace aereborn
 

@@ -19,7 +19,7 @@ constexpr double skew_min_span_ms = 2500.0;
 constexpr std::size_t skew_gate_anchors = 4;
 constexpr double skew_gate_ms = 5.0;
 
-constexpr double baseline_tau_ms = 10000.0;
+constexpr double baseline_tau_ms = 12000.0;
 constexpr double bin_width_ms = 1.0;
 constexpr double histogram_tau_ms = 15000.0;
 constexpr double max_histogram_step_ms = 1000.0;
@@ -59,12 +59,12 @@ double Histogram::skew_ppm() const noexcept
 }
 
 void Histogram::observe(NetTimePoint arrival, std::uint32_t sequence, std::uint64_t send_ms,
-                        double packet_ms, double engine_ms) noexcept
+                        double packet_ms, double engine_ms, Arrival kind) noexcept
 {
     if (has_previous_)
     {
         const auto seq_step = static_cast<std::int32_t>(sequence - previous_sequence_);
-        if (seq_step == 0 || seq_step < -max_seq_step)
+        if (seq_step == 0 || seq_step < -max_seq_step || (kind == Arrival::Late && seq_step > 0))
             return;
 
         const auto media_step_ms = seq_step * packet_ms;
@@ -100,6 +100,8 @@ void Histogram::observe(NetTimePoint arrival, std::uint32_t sequence, std::uint6
             missing_sequences_ = (seq_step == max_seq_step ? 0 : missing_sequences_ << seq_step) | gaps;
         }
     }
+    else if (kind == Arrival::Late)
+        return;
     if (!has_previous_)
         skew_window_.start = skew_window_.minimum = {0.0, arrival};
     previous_arrival_ = arrival;
@@ -107,7 +109,7 @@ void Histogram::observe(NetTimePoint arrival, std::uint32_t sequence, std::uint6
     previous_send_ms_ = send_ms;
     previous_packet_ms_ = packet_ms;
     has_previous_ = true;
-    advance_target(arrival, packet_ms, engine_ms);
+    advance_target(arrival, packet_ms, engine_ms, kind == Arrival::Recovery);
 }
 
 void Histogram::update_skew(NetTimePoint arrival, double media_step_ms) noexcept
@@ -284,14 +286,15 @@ double Histogram::floor_ms(double packet_ms, double engine_ms) noexcept
     return (packet_ms + engine_ms) * 0.5 + net_floor_margin_ms;
 }
 
-void Histogram::advance_target(NetTimePoint now, double packet_ms, double engine_ms, double hold_floor_ms) noexcept
+void Histogram::advance_target(NetTimePoint now, double packet_ms, double engine_ms, bool recovering) noexcept
 {
     const auto maximum = net_max_target_ms(packet_ms, engine_ms);
-    const auto raw = std::min(maximum, floor_ms(packet_ms, engine_ms) + tail_ms());
+    // An arrival after concealment can raise the target before its delay moves the percentile.
+    const auto jitter = recovering ? std::max(tail_ms(), queue_delay_ms_) : tail_ms();
+    const auto raw = std::min(maximum, floor_ms(packet_ms, engine_ms) + jitter);
     const auto elapsed = std::chrono::duration<double>(now - target_at_).count();
     const auto fall = max_target_fall_ms_per_second * std::max(0.0, elapsed);
     const auto falling_target = std::min(maximum, smoothed_target_ms_) - fall;
-    const auto limit = hold_floor_ms >= 0.0 ? std::min(falling_target, hold_floor_ms) : falling_target;
-    smoothed_target_ms_ = std::max(raw, limit);
+    smoothed_target_ms_ = std::max(raw, falling_target);
     target_at_ = now;
 }
