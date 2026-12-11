@@ -2,6 +2,7 @@
 #include "tests/support/test_center.h"
 #include "app/net_service.h"
 #include "net/jitter_buffer.h"
+#include "net/jitter_histogram.h"
 #include "net/net_codec.h"
 #include "core/sinc_resampler.h"
 #include "plugins/mixer.h"
@@ -177,42 +178,6 @@ void network_protocol()
 
 void network_jitter()
 {
-    JitterStats timing;
-    constexpr double floor = 9.0;
-    close_to(timing.floor_ms(5, 5), floor);
-    close_to(timing.floor_ms(5, 10), 11.5);
-    close_to(timing.floor_ms(10, 10), 14.0);
-    close_to(timing.floor_ms(20, 20), 24.0);
-    close_to(timing.floor_ms(20, 10), 19.0);
-    const auto start = NetClock::now();
-    timing.observe(start, 10, 5, 100, 5);
-    close_to(timing.target_ms(), floor);
-    const auto steady_jitter = 8.0 * -std::expm1(-0.005);
-    timing.observe(start + 13ms, 11, 5, 104, 5);
-    close_to(timing.jitter_ms(), steady_jitter);
-    close_to(timing.peak_ms(start + 13ms), 8.0);
-    close_to(timing.target_ms(), floor + 8.0);
-    close_to(timing.peak_ms(start + 8013ms), 8.0 * std::exp(-1.0));
-    timing.advance_target(start + 1013ms, 5, 5);
-    close_to(timing.target_ms(), floor + 8.0 * std::exp(-0.125));
-    timing.observe(start + 1013ms, 12, 5, 1104, 5);
-    close_to(timing.jitter_ms(), steady_jitter);
-    timing.observe(start + 1058ms, 13, 5, 1109, 5);
-    close_to(timing.peak_ms(start + 1058ms), 40.0);
-    const auto pulse_target = floor + 40.0;
-    close_to(timing.target_ms(), pulse_target);
-    timing.observe(start + 1063ms, 14, 5, 1114, 5);
-    close_to(timing.target_ms(), pulse_target - 0.005);
-    timing.advance_target(start + 2058ms, 5, 5);
-    close_to(timing.target_ms(), pulse_target - 1.0);
-    timing.advance_target(start + 2058ms, 5, 5, floor + 37.0);
-    close_to(timing.target_ms(), floor + 37.0);
-    timing.advance_target(start + 2068ms, 5, 5, floor);
-    close_to(timing.target_ms(), floor + timing.peak_ms(start + 2068ms));
-    JitterStats capped;
-    capped.observe(start, 0, 10, 1000, 10);
-    capped.observe(start + 200ms, 1, 10, 1010, 10);
-    close_to(capped.target_ms(), 140.0);
     close_to(net_max_target_ms(40, 40), 200.0);
     close_to(net_max_buffer_ms(10, 10), 220.0);
     close_to(net_max_buffer_ms(40, 40), 280.0);
@@ -223,60 +188,6 @@ void network_jitter()
     close_to(net_media_packet_ms(BandWidth::CDQuality, 220), 5.0);
     close_to(net_media_packet_ms(BandWidth::CDQuality, 221), 5.0);
     close_to(net_media_packet_ms(BandWidth::Full, 72), 1.5);
-
-    for (const auto period : {10ms, 20ms})
-    {
-        JitterStats impaired;
-        const auto period_ms = static_cast<double>(period.count());
-        const auto minimum = JitterStats::floor_ms(period_ms, period_ms);
-        constexpr std::uint32_t count = 200;
-        std::minstd_rand random(42);
-        std::uniform_int_distribution<int> delay(50, 100);
-        std::vector<std::pair<NetTimePoint, std::uint32_t>> arrivals;
-        for (std::uint32_t seq = 0; seq < count; ++seq)
-            if (seq % 20 != 19)
-                arrivals.emplace_back(start + seq * period + std::chrono::milliseconds(delay(random)), seq);
-        std::sort(arrivals.begin(), arrivals.end());
-        for (const auto &arrival : arrivals)
-            impaired.observe(arrival.first, arrival.second, period_ms, 1000 + arrival.second * period.count(), period_ms);
-        check(impaired.target_ms() > minimum + 40.0 && impaired.target_ms() <= net_max_target_ms(period_ms, period_ms),
-              "The target reacts to 50-100 ms delivery delays and 5% loss");
-
-        double previous = impaired.target_ms();
-        for (std::uint32_t seq = count; seq < count + 160s / period; ++seq)
-        {
-            impaired.observe(start + seq * period + 100ms, seq, period_ms, 1000 + seq * period.count(), period_ms);
-            // Exclude the transition from reordered delivery to the final constant-delay cadence.
-            if (seq > count)
-                check(previous - impaired.target_ms() <= period_ms / 1000.0 + 1e-8,
-                      "The target decreases by at most 1 ms per second during steady delivery");
-            previous = impaired.target_ms();
-        }
-        check(impaired.target_ms() < minimum + 0.001, "The target returns to its floor after sustained steady delivery");
-    }
-
-    JitterStats burst;
-    for (std::uint32_t sequence = 0; sequence < 2400; ++sequence)
-        burst.observe(start + 20ms * (sequence / 4), sequence, 5.0, 0, 20.0);
-    check(std::abs(burst.jitter_ms() - 7.5) < 0.1, "Four packets per burst retain the media-weighted mean");
-
-    for (const auto period : {5ms, 20ms})
-    {
-        JitterStats constant_deviation;
-        const auto duration = static_cast<double>(period.count());
-        constexpr auto total = 4800ms;
-        constant_deviation.observe(start, 0, duration, 0, 10);
-        for (auto elapsed = period; elapsed <= total; elapsed += period)
-        {
-            const auto number = elapsed / period;
-            // Alternating 1 ms timing errors have the same mean and total elapsed time.
-            constant_deviation.observe(start + elapsed + (number % 2 ? 1ms : 0ms),
-                                       static_cast<std::uint32_t>(number), duration, 0, 10);
-        }
-        close_to(constant_deviation.jitter_ms(), -std::expm1(-4.8));
-        close_to(constant_deviation.target_ms(),
-                 JitterStats::floor_ms(duration, 10) + 4.0 * -std::expm1(-4.8));
-    }
 
     JitterBuffer buffer(192);
     const auto last = std::numeric_limits<std::uint32_t>::max();
@@ -323,6 +234,175 @@ void network_jitter()
     const auto after_gap = buffer.contiguous();
     check(after_gap.frames == 480 && after_gap.packets == 1, "Count packets separately from audio frames");
     check(push(11) == JitterBuffer::Admission::Late, "Drop after the cursor advances at the deadline");
+}
+
+void network_jitter_histogram()
+{
+    constexpr auto start = NetTimePoint{};
+    constexpr std::uint32_t warmup = 3000;
+    constexpr double floor = 14.0;
+    close_to(JitterHistogram::floor_ms(5, 10), 11.5);
+
+    JitterHistogram ramp;
+    JitterHistogram spike;
+    for (std::uint32_t seq = 0; seq <= warmup; ++seq)
+    {
+        const auto on_time = start + seq * 10ms;
+        ramp.observe(on_time + (seq % 2) * 200us, seq, 0, 10, 10);
+        spike.observe(on_time + (seq % 2) * 1ms, seq, 0, 10, 10);
+    }
+    close_to(ramp.tail_ms(), 0.0);
+    close_to(ramp.target_ms(), floor);
+    close_to(spike.tail_ms(), 1.0);
+
+    for (std::uint32_t i = 1; i <= 30; ++i)
+    {
+        const auto seq = warmup + i;
+        ramp.observe(start + seq * 10ms + std::min(i, 10u) * 2ms, seq, 0, 10, 10);
+    }
+    close_to(ramp.median_ms(), 0.0);
+    close_to(ramp.tail_ms(), 20.0);
+    close_to(ramp.target_ms(), floor + 20.0);
+    const auto last_arrival = start + (warmup + 30) * 10ms + 20ms;
+    ramp.advance_target(last_arrival, 5, 5);
+    close_to(ramp.target_ms(), floor + 20.0);
+    ramp.advance_target(last_arrival, 5, 5, 32.0);
+    close_to(ramp.target_ms(), 32.0);
+    ramp.advance_target(last_arrival, 5, 5, 0.0);
+    close_to(ramp.target_ms(), 29.0);
+
+    const auto delayed = warmup + 1;
+    spike.observe(start + delayed * 10ms + 80ms, delayed, 0, 10, 10);
+    close_to(spike.quantile_ms(1.0), 80.0);
+    close_to(spike.target_ms(), floor + 1.0);
+    // Resume at the first on-time packet after the spike has arrived.
+    const auto resumed = delayed + 9;
+    spike.observe(start + resumed * 10ms, resumed, 0, 10, 10);
+    close_to(spike.quantile_ms(0.995), 1.0);
+    close_to(spike.target_ms(), floor + 1.0);
+    for (std::uint32_t seq = resumed + 1; seq <= resumed + 8min / 10ms; ++seq)
+        spike.observe(start + seq * 10ms, seq, 0, 10, 10);
+    close_to(spike.quantile_ms(1.0), 0.0);
+
+    JitterHistogram capped;
+    capped.observe(start, 0, 0, 10, 10);
+    capped.observe(start + 200ms, 1, 0, 10, 10);
+    close_to(capped.quantile_ms(0.0), 149.0);
+    close_to(capped.tail_ms(), 149.0);
+    close_to(capped.target_ms(), net_max_target_ms(10, 10));
+    capped.reset();
+    close_to(capped.quantile_ms(0.0), 0.0);
+    close_to(capped.tail_ms(), 0.0);
+    close_to(capped.target_ms(), 0.0);
+}
+
+void network_jitter_skew_and_discontinuities()
+{
+    constexpr auto start = NetTimePoint{};
+    JitterHistogram skewed;
+    // 19.990 ms of receiver time per 20 ms of sender media is about +500 ppm.
+    for (std::uint32_t seq = 0; seq <= 500; ++seq)
+        skewed.observe(start + seq * 19990us, seq, 0, 20, 10);
+
+    // Probe either side of a 0.5 ms bin boundary. Over 64 packets, 89 us is about 70 ppm.
+    for (const auto probe_delay : {10411us, 10589us})
+    {
+        auto probe = skewed;
+        probe.break_timing();
+        probe.observe(start + 11s, 0, 0, 20, 10);
+        probe.observe(start + 11s + 64 * 19990us + probe_delay, 64, 0, 20, 10);
+        close_to(probe.quantile_ms(1.0), probe_delay == 10411us ? 10.0 : 11.0);
+    }
+    for (std::uint32_t seq = 501; seq <= 1500; ++seq)
+        skewed.observe(start + seq * 19990us, seq, 0, 20, 10);
+    check(skewed.tail_ms() <= 1.0, "Keep a low tail with steady sender clock skew");
+
+    JitterHistogram timing;
+    constexpr std::uint64_t send_after_dtx = std::uint64_t{1} << 32;
+    constexpr auto last = std::numeric_limits<std::uint32_t>::max();
+    timing.observe(start, last - 1, send_after_dtx - 530, 10, 10);
+    timing.observe(start + 15ms, last, send_after_dtx - 520, 10, 10);
+    close_to(timing.tail_ms(), 5.0);
+    timing.observe(start + 17ms, last, send_after_dtx - 520, 10, 10);
+    timing.observe(start + 18ms, last - 1, send_after_dtx - 530, 10, 10);
+    timing.observe(start + 26ms, 0, send_after_dtx - 510, 10, 10);
+    close_to(timing.tail_ms(), 6.0); // Preserve the forward anchor across reordering and wrap.
+
+    timing.observe(start + 536ms, 1, send_after_dtx, 10, 10);
+    close_to(timing.tail_ms(), 6.0); // The sender paused for 500 ms, and its timestamp is still nonzero.
+    timing.observe(start + 549ms, 2, send_after_dtx + 10, 10.015, 10);
+    close_to(timing.quantile_ms(0.25), 3.0); // Accept a fractional packet length change and a fresh baseline.
+
+    timing.observe(start + 640ms, 3, send_after_dtx + 30, 20, 10);
+    timing.observe(start + 2140ms, 68, send_after_dtx + 1330, 20, 10);
+    timing.observe(start + 2160ms, 69, send_after_dtx + 1350, 20, 10);
+    close_to(timing.tail_ms(), 6.0); // Packet length and large sequence changes start new segments.
+    close_to(timing.quantile_ms(0.25), 0.0);
+}
+
+void network_jitter_reordering()
+{
+    constexpr auto start = NetTimePoint{};
+    JitterHistogram timing;
+    timing.observe(start + 100ms, 10, 100, 10, 10);
+    for (std::uint32_t seq = 12; seq <= 2010; seq += 2)
+    {
+        timing.observe(start + seq * 10ms, seq, seq * 10, 10, 10);
+        timing.observe(start + seq * 10ms + 5ms, seq - 1, (seq - 1) * 10, 10, 10);
+    }
+    close_to(timing.median_ms(), 0.0);
+    close_to(timing.quantile_ms(0.51), 15.0);
+    close_to(timing.tail_ms(), 15.0);
+    close_to(timing.target_ms(), 29.0);
+
+    timing.observe(start + 20100ms + 10ms, 2009, 20090, 10, 10);
+    close_to(timing.quantile_ms(1.0), 15.0);
+}
+
+void network_jitter_decay()
+{
+    constexpr auto start = NetTimePoint{};
+    JitterHistogram route;
+    route.observe(start, 0, 0, 10, 10);
+    for (std::uint32_t seq = 1; seq <= 16000; ++seq)
+    {
+        const auto previous_target = route.target_ms();
+        const auto arrival = start + seq * 10ms + 15ms;
+        route.observe(arrival, seq, 0, 10, 10);
+        if (seq == 1)
+            close_to(route.tail_ms(), 15.0);
+        else
+            check(previous_target - route.target_ms() <= 0.01000001, "Limit target fall to 1 ms per second");
+        if (seq == 1000)
+            close_to(route.median_ms(), 8.0);
+    }
+    close_to(route.target_ms(), 14.0);
+
+    std::array<double, 2> recovery_ms{};
+    std::size_t index = 0;
+    for (const auto period : {5ms, 20ms})
+    {
+        JitterHistogram timing;
+        const auto packet_ms = static_cast<double>(period.count());
+        const auto floor = JitterHistogram::floor_ms(packet_ms, 10);
+        for (auto elapsed = 0ms; elapsed <= 110s; elapsed += period)
+        {
+            auto delay = 0ms;
+            if (elapsed >= 20s && elapsed < 30s)
+                delay = std::min(15ms, std::max(0ms, 240ms - elapsed % 400ms));
+            timing.observe(start + elapsed + delay, static_cast<std::uint32_t>(elapsed / period), 0, packet_ms, 10);
+            if (elapsed == 30s)
+                close_to(timing.tail_ms(), 15.0);
+            if (elapsed > 30s && timing.target_ms() == floor)
+            {
+                recovery_ms[index] = (elapsed - 30s).count();
+                break;
+            }
+        }
+        check(recovery_ms[index] > 0.0, "Recover the floor after steady delivery resumes");
+        ++index;
+    }
+    check(std::abs(recovery_ms[0] - recovery_ms[1]) < 2000.0, "Decay over media time at either packet duration");
 }
 
 void network_clock_drift()
@@ -1069,6 +1149,11 @@ void network_rx_deadline()
         const auto snapshot = center_snapshot(center);
         return snapshot.find("\"concealed_packets\":1,") != std::string::npos;
     }, "Conceal the confirmed gap at the next playout deadline");
+
+    std::this_thread::sleep_for(20ms);
+    send(403, 1060);
+    wait_for([&] { return snapshot_number(center_snapshot(center), "jitter_max_ms") >= 35.0; },
+             "Measure the missing packet even after its playout deadline");
 }
 
 void network_rx_window_recovery()
@@ -1132,10 +1217,12 @@ void network_rx_window_recovery()
     const NetSourceId source{"", "", second_source};
     check_status(set_muted(center, rx, source, true));
 
-    // Reorder the last packet ahead of a full window so the target exceeds the window's 128 ms capacity.
+    // Build a target above the window's 128 ms capacity with a late arrival, then fill the window out of order.
+    std::this_thread::sleep_for(140ms);
     const auto window_end = 5 + static_cast<std::uint32_t>(JitterBuffer::slots);
+    send_second(5);
     send_second(window_end - 1);
-    for (std::uint32_t seq = 5; seq < window_end - 1; ++seq)
+    for (std::uint32_t seq = 6; seq < window_end - 1; ++seq)
         send_second(seq);
     wait_for([&] { return snapshot_number(second_snapshot(), "buffered_ms") == 128.0; },
              "Fill all 64 reorder slots while muted");
@@ -1961,6 +2048,10 @@ int main(int argc, char **argv)
 {
     return run_tests(argc, argv, {{"network_protocol", network_protocol},
                                   {"network_jitter", network_jitter},
+                                  {"network_jitter_histogram", network_jitter_histogram},
+                                  {"network_jitter_skew_and_discontinuities", network_jitter_skew_and_discontinuities},
+                                  {"network_jitter_reordering", network_jitter_reordering},
+                                  {"network_jitter_decay", network_jitter_decay},
                                   {"network_clock_drift", network_clock_drift},
                                   {"network_loopback", network_loopback},
                                   {"network_shared_rx_scratch", network_shared_rx_scratch},

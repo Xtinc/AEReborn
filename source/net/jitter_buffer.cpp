@@ -1,66 +1,7 @@
 #include "jitter_buffer.h"
-#include <cmath>
 #include <cstring>
 
 using namespace aereborn;
-
-void JitterStats::observe(NetTimePoint arrival, std::uint32_t sequence, double packet_ms, std::uint64_t send_ms,
-                          double engine_ms) noexcept
-{
-    peak_ms_ = peak_ms(arrival);
-    if (have_previous_)
-    {
-        const auto arrival_ms = FractionalMilliseconds(arrival - previous_arrival_).count();
-        const auto diff = static_cast<std::int32_t>(sequence - previous_sequence_);
-        const auto expected = diff * packet_ms;
-        const auto send_delta = send_ms >= previous_send_ms_
-                                    ? static_cast<double>(send_ms - previous_send_ms_)
-                                    : -static_cast<double>(previous_send_ms_ - send_ms);
-        const bool paused = send_ms && previous_send_ms_ &&
-                            std::abs(send_delta - expected) > std::max(100.0, 2.0 * packet_ms);
-        if (diff && diff >= -64 && diff <= 64 && std::abs(packet_ms - previous_packet_ms_) <= 0.2 && !paused)
-        {
-            const auto deviation = std::abs(arrival_ms - expected);
-            const auto elapsed = std::min(1000.0, std::abs(expected));
-            jitter_ms_ += -std::expm1(-elapsed / 1000.0) * (deviation - jitter_ms_);
-            peak_ms_ = std::max(deviation, peak_ms_);
-        }
-    }
-    previous_arrival_ = arrival;
-    previous_send_ms_ = send_ms;
-    previous_sequence_ = sequence;
-    previous_packet_ms_ = packet_ms;
-    have_previous_ = true;
-    advance_target(arrival, packet_ms, engine_ms);
-}
-
-double JitterStats::peak_ms(NetTimePoint now) const noexcept
-{
-    if (now <= previous_arrival_ || peak_ms_ == 0.0)
-        return peak_ms_;
-    const auto elapsed = FractionalMilliseconds(now - previous_arrival_).count();
-    return peak_ms_ * std::exp(-elapsed / 8000.0);
-}
-
-double JitterStats::floor_ms(double packet_ms, double engine_ms) noexcept
-{
-    return (packet_ms + engine_ms) * 0.5 + net_floor_margin_ms;
-}
-
-void JitterStats::advance_target(NetTimePoint now, double packet_ms, double engine_ms, double hold_floor_ms) noexcept
-{
-    constexpr double max_fall_ms_per_second = 1.0;
-    const auto maximum = net_max_target_ms(packet_ms, engine_ms);
-    const auto jitter_margin = std::max(4.0 * jitter_ms_, peak_ms(now));
-    const auto raw = std::min(maximum, floor_ms(packet_ms, engine_ms) + jitter_margin);
-    const auto elapsed = std::chrono::duration<double>(now - target_at_).count();
-    const auto fall = max_fall_ms_per_second * std::max(0.0, elapsed);
-    auto next = std::max(raw, std::min(maximum, smoothed_target_ms_) - fall);
-    if (hold_floor_ms >= 0.0 && raw < next && hold_floor_ms < next)
-        next = std::max(raw, hold_floor_ms);
-    smoothed_target_ms_ = next;
-    target_at_ = now;
-}
 
 JitterBuffer::JitterBuffer(std::size_t initial_slot_bytes)
     : stride_(initial_slot_bytes), payloads_(slots * stride_)

@@ -39,30 +39,6 @@ constexpr double net_rebuffer_delay_ms(double packet_ms) noexcept { return std::
 /// Silence after which a source without an end marker enters standby.
 constexpr double net_standby_delay_ms(double packet_ms) noexcept { return std::max(250.0, 6.0 * packet_ms); }
 
-class JitterStats
-{
-  public:
-    void observe(NetTimePoint arrival, std::uint32_t sequence, double packet_ms, std::uint64_t send_ms,
-                 double engine_ms) noexcept;
-    void advance_target(NetTimePoint now, double packet_ms, double engine_ms, double hold_floor_ms = -1.0) noexcept;
-    void break_timing() noexcept { have_previous_ = false; }
-    double jitter_ms() const noexcept { return jitter_ms_; }
-    double peak_ms(NetTimePoint now) const noexcept;
-    static double floor_ms(double packet_ms, double engine_ms) noexcept;
-    double target_ms() const noexcept { return smoothed_target_ms_; }
-
-  private:
-    NetTimePoint previous_arrival_{};
-    NetTimePoint target_at_{};
-    std::uint64_t previous_send_ms_ = 0;
-    std::uint32_t previous_sequence_ = 0;
-    double previous_packet_ms_ = 0.0;
-    bool have_previous_ = false;
-    double jitter_ms_ = 0.0;
-    double peak_ms_ = 0.0;
-    double smoothed_target_ms_ = 0.0;
-};
-
 class JitterBuffer
 {
   public:

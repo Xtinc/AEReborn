@@ -20,6 +20,7 @@ add_library(aereborn STATIC
     backend/wav_file.cpp
     diag/graph_diagnostics.cpp
     net/jitter_buffer.cpp
+    net/jitter_histogram.cpp
     net/net_codec.cpp
     app/audio_center.cpp
     app/audio_plugins.cpp
