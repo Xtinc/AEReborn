@@ -241,7 +241,7 @@ def views():
     status, nodes, graph, backends = render(json.loads(fixture.read_text()), "status", "nodes", "graph", "backends")
     assert b"[DIRTY]" in status and b"notice.wav" in status, status
     assert b"NetTx" in nodes and b"PAUSED" in nodes, nodes
-    assert b"Nodes in plan 3/4" in status and b"Routes in plan 2/3" in status
+    assert b"nodes=3/4" in status and b"conns=2/3" in status
     assert re.search(rb"Playback +IN-PLAN +.*waiting", nodes) and b"[----------]" not in status
     assert b"removed" in graph.lower(), graph
     assert b"archive.wav" in backends, backends
@@ -310,15 +310,15 @@ def views():
         doc, "st", "ls", "n 3", "n 4", "n 5", "n 6", "n 2", "n 10", "n 16", "b", "g")
     for report in (status, nodes, mixer, matrix, player_view, playback, capture, convert_view, passthrough, backends, graph):
         assert max(map(len, report.splitlines())) <= 105, report
-    for marker in (b"Cost 142 us / 10 ms (1.4%)  Tick #12840  Plan #4  [MISSED 2]\nDraft   [DIRTY]",
-                   b"Alerts (", b"Changes pending commit", b"Underrun 480 frames", b"Overflow 256 frames", b"Mic\\x1B\\xE4\\xBD\\xA0",
+    for marker in (b"10ms  plan=#4  tick=#12840  cost=142us (1.4%)  [MISSED=2]  [DIRTY]",
+                   b"Alerts (", b"underrun=480f", b"ovf=256f", b"Mic\\x1B\\xE4\\xBD\\xA0",
                    b"waiting (DEVLOST)", b"(failed)", b"[#####-----]  50%", b"Endpoints & Devices (6)",
                    b"BACKEND", b"TARGET", b"INFO", b"Players (3 active / 9 slots)", b"#5:0", b"#5:1", b"#8:0"):
         assert marker in status, (marker, status)
     assert b"EOS" not in status and b"uncommitted changes" not in status and b"Network" not in status
     assert status.count(b"\nPlayers") == 1
     assert re.search(rb"WASAPI +" + re.escape(short_guid) + rb" +\-8\.1ppm", status), status
-    assert b'"' + short_guid + b'"' in status
+    assert b'dev="' + short_guid + b'"' in status
 
     heading, *rows = nodes.splitlines()
     assert heading.split() == [b"ID", b"TYPE", b"STATE", b"IO", b"SPEC", b"SUMMARY"], nodes
@@ -335,29 +335,29 @@ def views():
     assert re.match(rb"10 +Convert", convert_row), convert_row
     assert rows[-1].startswith(b"16"), rows
 
-    assert b"Routing (4/8 inputs connected)" in mixer and b"In[5..7]" in mixer and b"(3 unconnected)" in mixer
-    assert re.search(rb"In\[3\] *<- +\(unconnected\) +\[MUTE\]", mixer), mixer
+    assert b"Routing (4/8 I connected)" in mixer and b"I[5..7]" in mixer and b"(3 unconnected)" in mixer
+    assert re.search(rb"I\[3\] *<- +\(unconnected\) +\[MUTE\]", mixer), mixer
     assert b"[SUPP]  [off-plan]" in mixer and b"[HIGH]" in mixer
-    assert re.search(rb"Out\[0\] *-> +#4:0 Matrix", mixer), mixer
+    assert re.search(rb"O\[0\] *-> +#4:0 Matrix", mixer), mixer
     assert re.search(rb"^ +-> +#7:0 Playback +\[off-plan\]", mixer, re.M), mixer
     assert b"F32P" in mixer.splitlines()[0] and b"F32P" not in b"\n".join(mixer.splitlines()[1:])
     assert b"gain=0.00 [MUTE]" in matrix.splitlines()[0] and matrix.count(b"gain=") == 1, matrix
     assert b"\nState\n" not in matrix and b"\nRouting\n" in matrix, matrix
 
-    assert b"[PAUSE-PENDING]  44.1k/2ch F32P" in player_view and b"Voices (2/8 active, cap=1920f)" in player_view
+    assert b"[PAUSE*]  44.1k/2ch F32P" in player_view and b"Voices (2/8 active, cap=1920f)" in player_view
     assert b"[######----]  60% (1152)" in player_view and b"playing [OFFLINE]" in player_view
     assert b"alarm.wav" in player_view and b"ding.wav" in player_view
     assert b" idle" not in player_view and b"(normal)" in player_view and b"(high)" in player_view
 
-    assert b'"' + guid.encode() + b'"' in playback and re.search(rb'Configured +"default"', playback)
-    assert b"Capacity 1920 frames  Overflow 256 frames" in playback
-    assert b"44.1k/1ch F32LE  Max batch 480 frames  [FIR]  [MAP]" in playback and b"-8.1ppm" in playback
-    assert b'GetBuffer  HRESULT 0x0000ABCD' in playback
+    assert b'"' + guid.encode() + b'"' in playback and re.search(rb'Cfg +"default"', playback)
+    assert b"cap=1920f  ovf=256f" in playback
+    assert b"44.1k/1ch F32LE  max=480f  [FIR]  [MAP]" in playback and b"-8.1ppm" in playback
+    assert b'op=GetBuffer  hresult=0x0000ABCD' in playback
     assert b'[IOFAILED]  "GetBuffer\\x0Afailed \\"again\\""' in playback
-    assert b'(no backend) [failed]' in capture and re.search(rb'Configured +"USB Input"', capture) and b"[OFFLINE]" in capture
+    assert b'(no backend) [failed]' in capture and re.search(rb'Cfg +"USB Input"', capture) and b"[OFFLINE]" in capture
     assert b"44.1k/2ch F32P -> 11.025k/2ch S16LE" in convert_view
-    assert re.search(rb"In\[0\] +44\.1k/2ch F32P +<-", convert_view), convert_view
-    assert re.search(rb"Out\[0\] +11\.025k/2ch S16LE +->", convert_view), convert_view
+    assert re.search(rb"I\[0\] +44\.1k/2ch F32P +<-", convert_view), convert_view
+    assert re.search(rb"O\[0\] +11\.025k/2ch S16LE +->", convert_view), convert_view
     assert b"[OFF-PLAN]  passthrough" in passthrough
     for card, headings in ((mixer, (b"Routing",)), (player_view, (b"Routing", b"Voices")),
                            (playback, (b"Routing", b"Queue", b"Backend")),
@@ -368,7 +368,7 @@ def views():
         check_sections(sections, *headings)
 
     summary, sections = status.split(b"\n\n", 1)
-    assert len(summary.splitlines()) == 3 and summary.splitlines()[2].startswith(b"Graph"), status
+    assert len(summary.splitlines()) == 2 and summary.splitlines()[1].startswith(b"Graph"), status
     check_sections(sections, b"Alerts", b"Endpoints & Devices", b"Players")
 
     assert b"WasapiPlayback" in backends, backends
@@ -383,7 +383,7 @@ def views():
     assert guid.encode() not in backends and short_guid in backends and b"USB Input" in backends
 
     assert re.search(rb"#1:0 Capture +#3:0 Mixer +44\.1k/2ch +no +SUPP, from PAUSED, src OFFLINE", graph), graph
-    assert b"from PAUSE-PENDING" in graph and b"to PAUSED" in graph
+    assert b"from PAUSE*" in graph and b"to PAUSED" in graph
     assert b"Pending remove (in plan until commit): #9" in graph and b"Off-Plan Nodes (7)" in graph, graph
     assert re.search(rb"#7 +Playback +PAUSED +\(1I, 0O\)", graph), graph
     assert re.search(rb"#11 +Capture +OFF-PLAN +\(no active sink\)", graph), graph
@@ -422,7 +422,7 @@ def views():
     assert b"\n\nVoices (0/2 active, cap=1920f)\n  (idle)" in idle_player
     assert b"[OFFLINE]" in idle_player and b"[----------]   0% (0/1920)  [PREFILL]" in capture
     assert b"ALSA" in status and b"AlsaCapture" in capture
-    assert all(marker not in capture for marker in (b"Configured", b"Error", b"[FIR]", b"[MAP]"))
+    assert all(marker not in capture for marker in (b"Cfg", b"Error", b"[FIR]", b"[MAP]"))
 
     input_guid = guid.replace("{0.0.0.", "{0.0.1.")
     capture_id = b"{0.0.1...a7a14a2f}"
@@ -452,8 +452,8 @@ def views():
             dict(node=6, type="AlsaCapture", state="Running", active=True, **{"async": True},
                  device=dict(spec, format="F32LE"), max_frames=441, drift_ppm=1499.9, error="OK")])
     status, nodes, backends, hardware, wav = render(drift_fixture, "st", "ls", "b", "n 6", "n 3")
-    assert b"Alerts (2)" in status and b'#2 Playback  Drift -1500.0ppm  "' + short_guid + b'"' in status
-    assert b'"' + capture_id + b'"' in status
+    assert b"Alerts (2)" in status and b'#2 Playback  drift=-1500.0ppm  dev="' + short_guid + b'"' in status
+    assert b'dev="' + capture_id + b'"' in status
     for overview in (status, nodes, backends):
         assert all(target in overview for target in (short_guid, capture_id, short_file, wav_file, b"Studio Input")), overview
         assert b"...." not in overview and long_file.encode() not in overview and guid.encode() not in overview
@@ -465,7 +465,7 @@ def views():
         b"[----------]   0%", b"-".ljust(17), b"[#####-----]  48%"], status
     assert b"WAV(Stopped)" in nodes and b"q:100%  WAV" in nodes and b"q:   -  Callback" in nodes
     assert b"[Stopped]" in status and b"WasapiPlayback" in backends and b"UsrCapture" in backends
-    assert re.search(rb'Device +"hw:0"\n  Configured +"Studio Input"', hardware)
+    assert re.search(rb'Device +"hw:0"\n  Cfg +"Studio Input"', hardware)
     assert re.search(rb'File +"' + re.escape(long_file.encode()) + b'"', wav)
 
     # Long file names wrap under their label without losing the tail of the path.
@@ -505,9 +505,9 @@ def views():
     assert b'z_mode="on\\x1B"  b_count=3  a_missing=-' in nodes and b"extra=" not in nodes
     assert b"level=0.30" in source.splitlines()[0] and b"\nSignal\n  reference=1  level=0.3\n" in source
     assert b"peak=-12.0dB" in meter.splitlines()[0] and b"\nLevel\n" in meter
-    assert b"[##########|-]  Peak -12.0 dBFS  RMS -15.1 dBFS  Hold -6.0 dBFS" in meter, meter
+    assert b"[##########|-]  peak=-12.0dB  rms=-15.1dB  hold=-6.0dB" in meter, meter
     assert b"[!] clip=4  nonfinite=1" in meter and b"peak=0.2500  rms=0.1768  hold=0.5000" in meter, meter
-    assert b"Clip 4 samples" in meter and b"Non-finite 1 samples" in meter, meter
+    assert b"clip=4  nonfinite=1" in meter, meter
     assert b"gain=0.3" in legacy_matrix.splitlines()[0] and legacy_matrix.count(b"gain=") == 1, legacy_matrix
     assert b"\nState\n" not in legacy_matrix
     assert b"\n\nLevels live\n  z_first=1  a_second=-\n\nState\n" in custom
@@ -679,19 +679,25 @@ def terminal_modes():
             os.close(slave)
             slave = -1
 
+            pending = bytearray()
+
             def read_until(marker, timeout=5.0):
-                buf = bytearray()
                 end = time.monotonic() + timeout
-                while marker not in buf:
+                while True:
+                    idx = pending.find(marker)
+                    if idx >= 0:
+                        split = idx + len(marker)
+                        result = bytes(pending[:split])
+                        del pending[:split]
+                        return result
                     rem = end - time.monotonic()
-                    assert rem > 0, f"Timed out waiting for {marker!r}, got {buf!r}"
+                    assert rem > 0, f"Timed out waiting for {marker!r}, got {bytes(pending)!r}"
                     ready, _, _ = select.select([master], [], [], rem)
                     if not ready:
                         continue
                     chunk = os.read(master, 4096)
-                    assert chunk, buf
-                    buf.extend(chunk)
-                return bytes(buf)
+                    assert chunk, bytes(pending)
+                    pending.extend(chunk)
 
             pty_rule = ("─" * 80).encode("utf-8") + b"\x1b[0m\r\n"
             next_prompt = pty_rule + f"\x1b[1;36mae:{port}>\x1b[0m ".encode()
@@ -713,12 +719,29 @@ def terminal_modes():
             os.write(master, b"badcmd\x03")
             ctrl_c = read_until(b"^C\r\n" + f"\x1b[1;36mae:{port}>\x1b[0m ".encode())
             assert b"^C" in ctrl_c and b"Unknown command" not in ctrl_c, ctrl_c
-            # Live watch stopped by pressing 'q'
+            # Live watch uses alt-screen, synchronized output, line-level diff, Space pause, and clean restore on 'q'
             os.write(master, b"w 100 st\r")
-            watch_frame = read_until(b"Endpoints & Devices")
-            assert b"Watching" in watch_frame, watch_frame
+            frame1 = read_until(b"\x1b[?2026l")
+            assert b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2026h" in frame1, frame1
+            assert b"\x1b[2J" not in frame1, frame1
+            assert b"Watching" in frame1 and b"#1" in frame1 and b"Endpoints & Devices" in frame1, frame1
+            frame2 = read_until(b"\x1b[?2026l")
+            assert b"\x1b[?2026h" in frame2 and b"#2" in frame2 and b"\x1b[2J" not in frame2, frame2
+            assert b"Endpoints & Devices" not in frame2, frame2
+            os.write(master, b" ")
+            paused_frame = read_until(b"\x1b[?2026l")
+            assert b"[PAUSED]" in paused_frame and b"Endpoints & Devices" not in paused_frame, paused_frame
+            assert not pending and not select.select([master], [], [], 0.2)[0], pending
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 96, 0, 0))
+            resized = read_until(b"\x1b[?2026l")
+            assert b"\x1b[2J" in resized and b"#2" in resized and b"[PAUSED]" in resized, resized
+            assert b"Endpoints & Devices" in resized, resized
+            os.write(master, b" ")
+            resumed_frame = read_until(b"\x1b[?2026l")
+            assert b"#3" in resumed_frame and b"[PAUSED]" not in resumed_frame, resumed_frame
             os.write(master, b"q")
-            read_until(next_prompt)
+            stopped = read_until(next_prompt)
+            assert b"\x1b[?7h\x1b[?25h\x1b[?1049l" in stopped and b"Stopped watching st" in stopped, stopped
             # Quit cleanly
             os.write(master, b"quit\r")
             assert proc.wait(timeout=5) == 0
@@ -786,55 +809,55 @@ def network_views():
     second_rx = dict(rx, id=12, net_rx=dict(recv_token=1, listen_port=9000, receive_errors=6, sources=[]))
 
     view, = render(dict(snapshot(), nodes=[tx]), "net")
-    assert b"UDP port 9000  Session 192.168.1.20" in view and b"Socket receive errors" not in view
+    assert b"udp=:9000  session=192.168.1.20" in view and b"rx_err=" not in view
     assert b"Senders (1)" in view and b"Receivers (" not in view and b"192.168.1.11" not in view
     view, = render(dict(snapshot(), nodes=[rx]), "net")
-    assert view.startswith(b"Network UDP port 9000\n") and b"Socket receive errors 5" in view and b"Senders (" not in view
+    assert view.startswith(b"Network udp=:9000\n") and b"rx_err=5" in view and b"Senders (" not in view
 
     doc = dict(snapshot(), nodes=[tx, pcm_tx, rx, second_rx])
     view, status, nodes, senders, receivers, tx_node, pcm_node, rx_node, help_text = render(
         doc, "net", "status", "nodes net", "nodes nettx", "nodes netrx", "node 9", "node 10", "node 11", "help")
     alerts = view.split(b"\n\n")[1]
     assert alerts.startswith(b"Alerts (5)") and alerts in status
-    assert b"Socket receive errors 6" in alerts and alerts.count(b"Socket receive errors") == 1
-    assert b"Send errors 3  Overflow 480 frames" in alerts and b"Invalid packets 2" in alerts
-    assert b"Token 3  192.168.100.124 via 10.0.0.1" in alerts and b"Clock -1500.0ppm" in alerts
-    assert all(part in alerts for part in (b"Overflow drops 2", b"Underrun 48 frames", b"Rebuffers 1"))
+    assert b"rx_err=6" in alerts and alerts.count(b"rx_err=") == 1
+    assert b"send_err=3  ovf=480f" in alerts and b"drop(codec/inv/src)=0/2/0" in alerts
+    assert b"tok=3  session=192.168.100.124  gw=10.0.0.1" in alerts and b"clk=-1500.0ppm" in alerts
+    assert all(part in alerts for part in (b"ovf=2", b"underrun=48f", b"rebuf=1"))
     # Long warnings continue under the message, leaving the node column empty.
     first, last = alerts.splitlines()[-2:]
-    assert first.index(b"Token 3") == last.index(last.lstrip()), alerts
+    assert first.index(b"tok=3") == last.index(last.lstrip()), alerts
     assert b"Endpoints & Devices" not in status
     assert b"Active Sources (2)" in view and b"standby" not in view
-    assert b"192.168.100.124 via 10.0.0.1" in view and b"192.168.100.123" in view
+    assert b"session=192.168.100.124 gw=10.0.0.1" in view and b"from=192.168.100.123" in view
     assert b"opus/10ms" in view and b"pcm/5ms" in view
     assert b"16k/1ch opus" in view and b"48k/2ch pcm" in view
-    assert b"[HIGH, MUTE]" in view and b"Jitter 4.1 ms P50 / 11.2 ms P99" in view and b"Clock -1500.0ppm" in view
-    assert view.count(b"SPEC") == 2 and b"PRIORITY" in view and b"F32P" not in view
+    assert b"[HIGH, MUTE]" in view and b"jit(p50/p99)=4.1/11.2ms" in view and b"clk=-1500.0ppm" in view
+    assert view.count(b"SPEC") == 2 and b"PRIO" in view and b"F32P" not in view
     assert re.search(rb"12 +IN-PLAN +1 +48k/2ch +0 +0\n", view), view
-    assert b"Network UDP port 9000  Session 192.168.1.20" in status and b"Max jitter 11.2 ms" in status
-    assert b"Token 255  opus  10ms" in status and b"Token 254  pcm  5ms" in status
-    assert b"NetTx" in nodes and b"NetRx" in nodes and b"q: 20%  Token 255 opus 10ms" in nodes and b"Token 0  Sources 3" in nodes
+    assert b"Network udp=:9000  session=192.168.1.20" in status and b"jit_p99=11.2ms" in status
+    assert b"tok=255  opus  10ms" in status and b"tok=254  pcm  5ms" in status
+    assert b"NetTx" in nodes and b"NetRx" in nodes and b"q: 20%  tok=255 opus 10ms" in nodes and b"tok=0  src=3" in nodes
     assert b"(1 draining, 1 muted)" in nodes and b"draining" in view and b"draining" in rx_node
     assert b"NetTx" in senders and b"NetRx" not in senders and b"NetRx" in receivers and b"NetTx" not in receivers
-    assert b"[IN-PLAN]  48k/2ch F32P  Token 255  opus  10ms  [HIGH]" in tx_node and b"Destinations (2)" in tx_node
-    assert b"Token 254  pcm  5ms" in pcm_node
+    assert b"[IN-PLAN]  48k/2ch F32P  tok=255  opus  10ms  [HIGH]" in tx_node and b"Destinations (2)" in tx_node
+    assert b"tok=254  pcm  5ms" in pcm_node
     assert b"[##--------]  20% (192/960)" in tx_node
     assert re.search(rb"192\.168\.1\.12\s+9001\s+1", tx_node), tx_node
     assert b"Mute Rules (1)" in rx_node and re.search(rb"\*\s+10\.0\.0\.1\s+3", rx_node), rx_node
-    assert b"Sources (3)" in rx_node and b"0.0.0.0" in rx_node
+    assert b"Sources (3)" in rx_node and b"from=0.0.0.0" in rx_node
     assert b"16k/1ch opus" in rx_node and b"48k/2ch pcm" in rx_node
-    assert b"Buffer 15.0 ms  Target 22.0 ms  Jitter buffer 15.0 ms  Playout 0.0 ms" in rx_node
-    assert b"WSOLA Expand 5  Compress 8" in rx_node
-    assert b"Drift -1800.0ppm" in rx_node and b"Rebuffers 1  Underrun 48 frames  Overflow drops 2  Concealed 3 packets" in rx_node
-    assert b"192.168.100.124 via 10.0.0.1" in rx_node
-    assert b"-ppm" not in rx_node and b"Underrun 0" not in rx_node
+    assert b"buf=15.0/22.0ms (jb=15.0 po=0.0)  clk=-1500.0ppm  drift=-1800.0ppm" in rx_node
+    assert b"jit(p50/p99)=4.1/11.2ms  wsola(exp/cmp)=5/8" in rx_node
+    assert b"rebuf=1  underrun=48f  ovf=2  conceal=3" in rx_node
+    assert b"session=192.168.100.124  gw=10.0.0.1" in rx_node
+    assert b"-ppm" not in rx_node and b"underrun=0" not in rx_node
     _, tx_sections = tx_node.split(b"\n\n", 1)
-    check_sections(tx_sections, b"Routing", b"Transmit", b"Destinations")
+    check_sections(tx_sections, b"Routing", b"Tx", b"Destinations")
     _, rx_sections = rx_node.split(b"\n\n", 1)
     check_sections(rx_sections, b"Routing", b"Drops", b"Mute Rules", b"Sources (3)", b"  [1]", b"  [2]")
     assert re.search(rb"\n\nSenders .*\n  ID", view), view
     assert re.search(rb"\n\nReceivers .*\n  ID", view), view
-    assert re.search(rb"\n\nActive Sources .*\n  #11 .*\n +Buffer .*\n\n  #11 ", view), view
+    assert re.search(rb"\n\nActive Sources .*\n  #11 .*\n +buf=.*\n\n  #11 ", view), view
     assert re.search(rb"^  net +Show network audio", help_text, re.M), help_text
     assert max(len(line) for report in (view, status, nodes, tx_node, rx_node) for line in report.splitlines()) <= 105
 
@@ -843,7 +866,7 @@ def network_views():
     rx = dict(rx, net_rx=dict(rx["net_rx"], dropped_invalid_packets=0, sources=[drift_only, below_threshold]))
     overflow_tx = dict(tx, net_tx=dict(tx["net_tx"], send_errors=0))
     status, alert_nodes = render(dict(snapshot(), nodes=[overflow_tx, rx, second_rx]), "status", "nodes alerts")
-    assert b"Token 3  10.0.0.1" in status and b"Token 8" not in status
+    assert b"tok=3  from=10.0.0.1" in status and b"tok=8" not in status
     assert re.findall(rb"^ *(\d+) +Net[TR]x", alert_nodes, re.M) == [b"9", b"11"], alert_nodes
 
     healthy_tx = dict(tx, queue=dict(capacity=960, frames=0, overflow=0),
@@ -852,19 +875,19 @@ def network_views():
     healthy = dict(snapshot(), nodes=[healthy_tx, healthy_rx])
     healthy["engine"].update(dirty=False, missed_periods=0)
     view, status, tx_node, rx_node = render(healthy, "net", "status", "n 9", "n 11")
-    assert all(marker not in view for marker in (b"Socket receive errors", b"Active Sources", b"Standby Sources"))
+    assert all(marker not in view for marker in (b"rx_err=", b"Active Sources", b"Standby Sources"))
     assert re.search(rb"\[----------\]   0% +18420 +-", view), view
-    assert all(marker not in status for marker in (b"Alerts", b"Send errors"))
+    assert all(marker not in status for marker in (b"Alerts", b"send_err="))
     assert b"[HIGH]" not in tx_node
     assert b"Drops" not in rx_node and b"Mute Rules" not in rx_node
-    assert b"Overflow" not in tx_node and b"Errors" not in tx_node
+    assert b"ovf=" not in tx_node and b"err=" not in tx_node
     # A partial report should only show metrics actually present in the snapshot.
     sparse = dict(send_token=7, session_ip="10.0.0.5", phase="playing", jitter_max_ms=4.5)
     healthy_rx["net_rx"]["sources"] = [sparse]
     net, rx_node = render(healthy, "net", "n 11")
     for report in (net, rx_node):
-        assert b"Jitter 4.5 ms P99" in report and b"10.0.0.5" in report
-        assert not any(key in report for key in (b"Clock ", b"Buffer ", b"Drift ", b"- ms", b"-ppm"))
+        assert b"jit_p99=4.5ms" in report and b"from=10.0.0.5" in report
+        assert not any(key in report for key in (b"clk=", b"buf=", b"drift=", b"-ms", b"-ppm"))
 
 
 def network_loopback():
@@ -884,12 +907,12 @@ def network_loopback():
             out = result.stdout
             assert result.returncode == 0 and not result.stderr, result
             udp = send_port if port == send_diag else receive_port
-            assert f"UDP port {udp}".encode() in out and node_marker in out, out
+            assert f"udp=:{udp}".encode() in out and node_marker in out, out
             if port == send_diag:
-                assert b"Session 127.0.0.2" in out and b"Token 9" in out and b"Socket receive errors" not in out, out
+                assert b"session=127.0.0.2" in out and b"tok=9" in out and b"rx_err=" not in out, out
             else:
-                assert b"127.0.0.2 via 127.0.0.1" in out and b"Token 7" in out, out
-                assert b"Jitter buffer " in out and b"Playout " in out and b"Network UDP port " + str(udp).encode() + b"  Session " not in out, out
+                assert b"session=127.0.0.2  gw=127.0.0.1" in out and b"tok=7" in out, out
+                assert b"(jb=" in out and b" po=" in out and b"Network udp=:" + str(udp).encode() + b"  session=" not in out, out
         host.finish()
 
 

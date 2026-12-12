@@ -21,19 +21,20 @@ void DiagView::render_summary(UiWriter &ui) const
     const auto period = number(engine, "period_ms");
     const auto cost = number(engine, "tick_us");
     auto line = StyledText("Engine  ", Style::Bold) + styled_engine_state(text(engine, "state")) +
-        "  Cost " + std::to_string(cost) + " us / " + std::to_string(period) + " ms";
+        "  " + std::to_string(period) + "ms  plan=#" + std::to_string(number(engine, "plan")) +
+        "  tick=#" + std::to_string(number(engine, "tick")) +
+        "  cost=" + std::to_string(cost) + "us";
     if (period)
     {
         const double pct = static_cast<double>(cost) / (10.0 * period);
         const Style cost_style = pct >= 100.0 ? Style::Error : pct >= 80.0 ? Style::Warn : Style::Plain;
         line += " " + StyledText("(" + fixed(pct, 1) + "%)", cost_style);
     }
-    line += "  Tick #" + std::to_string(number(engine, "tick")) + "  Plan #" + std::to_string(number(engine, "plan"));
     if (const auto missed = number(engine, "missed_periods"))
-        line += "  " + styled_badge("MISSED " + std::to_string(missed), Style::Error);
-    ui.wrapped(line, 8);
+        line += "  " + styled_badge("MISSED=" + std::to_string(missed), Style::Error);
     if (flag(engine, "dirty"))
-        ui.line(StyledText("Draft   ", Style::Bold) + styled_badge("DIRTY", Style::Warn) + "  Changes pending commit");
+        line += "  " + styled_badge("DIRTY", Style::Warn);
+    ui.wrapped(line, 8);
 }
 
 static std::string endpoint_alert(const Json &value, const Json &driver)
@@ -44,14 +45,14 @@ static std::string endpoint_alert(const Json &value, const Json &driver)
     if (alert_error(device))
         append(alert, '(' + text(device, "error") + ')', " ");
     if (alert_error(driver) && distinct_backend_error(device, driver))
-        append(alert, "Backend " + backend_error(driver), "  ");
+        append(alert, "backend_err=" + backend_error(driver), "  ");
     if (const auto underrun = number(queue, "underrun"))
-        append(alert, "Underrun " + std::to_string(underrun) + " frames", "  ");
+        append(alert, "underrun=" + std::to_string(underrun) + "f", "  ");
     if (const auto overflow = number(queue, "overflow"))
-        append(alert, "Overflow " + std::to_string(overflow) + " frames", "  ");
+        append(alert, "ovf=" + std::to_string(overflow) + "f", "  ");
     const auto &drift = backend_drift(driver);
     if (drift.is_number() && hardware_drift_alert(drift, fmt_backend_family(text(driver, "type"))))
-        append(alert, "Drift " + fmt_drift(drift), "  ");
+        append(alert, "drift=" + fmt_drift(drift), "  ");
     return alert;
 }
 
@@ -137,7 +138,7 @@ void DiagView::render_status(UiWriter &ui, bool detailed) const
         if (!alert.empty())
         {
             if (!target.empty())
-                append(alert, quote_terminal(target), "  ");
+                append(alert, (field(driver, "file").is_string() ? "file=" : "dev=") + quote_terminal(target), "  ");
             add_alert(alerts, '#' + id + ' ' + text(value, "type"), alert);
         }
         if (detailed)
@@ -155,7 +156,7 @@ void DiagView::render_status(UiWriter &ui, bool detailed) const
         if (failed)
             alert = backend_error(*driver);
         if (drifting)
-            append(alert, "Drift " + fmt_drift(drift), "  ");
+            append(alert, "drift=" + fmt_drift(drift), "  ");
         add_alert(alerts, type + " (detached)", alert);
     }
 
@@ -169,13 +170,13 @@ void DiagView::render_status(UiWriter &ui, bool detailed) const
         return;
     }
 
-    auto graph = StyledText("Graph   ", Style::Bold) + "Nodes in plan " + std::to_string(planned_nodes) + "/" +
-        std::to_string(snapshot_.nodes.size()) + "  Routes in plan " + std::to_string(snapshot_.planned_connections) +
+    auto graph = StyledText("Graph   ", Style::Bold) + "nodes=" + std::to_string(planned_nodes) + "/" +
+        std::to_string(snapshot_.nodes.size()) + "  conns=" + std::to_string(snapshot_.planned_connections) +
         "/" + std::to_string(snapshot_.doc["connections"].size());
     if (paused_nodes)
-        graph += "  Paused " + std::to_string(paused_nodes);
+        graph += "  paused=" + std::to_string(paused_nodes);
     if (!snapshot_.doc["backends"].empty())
-        graph += "  Backends " + std::to_string(snapshot_.backends.size()) + " bound";
+        graph += "  backends=" + std::to_string(snapshot_.backends.size()) + " bound";
     if (!snapshot_.detached_backends.empty())
         graph += ", " + std::to_string(snapshot_.detached_backends.size()) + " detached";
     ui.wrapped(graph, 8);

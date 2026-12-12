@@ -434,7 +434,7 @@ void DiagView::render_node_routing(UiWriter &ui, std::uint64_t id, const Json &v
     const bool mixer = type == "Mixer";
     const bool show_spec = type == "Matrix" || type == "Convert";
     ui.section("Routing", mixer ? '(' + std::to_string(links.inputs.size()) + '/' +
-        std::to_string(count(field(value, "inputs"))) + " inputs connected)" : "");
+        std::to_string(count(field(value, "inputs"))) + " I connected)" : "");
     auto table = show_spec ? Table({Table::Text, Table::Text, Table::Text, Table::WrapFirst, Table::Text})
                            : Table({Table::Text, Table::Text, Table::WrapFirst, Table::Text});
     const auto add = [&](const std::string &port, const Json &spec, bool input,
@@ -451,7 +451,7 @@ void DiagView::render_node_routing(UiWriter &ui, std::uint64_t id, const Json &v
     {
         const auto &ports = array_field(value, input ? "inputs" : "outputs");
         const auto &port_routes = input ? links.inputs : links.outputs;
-        const auto direction = input ? "In[" : "Out[";
+        const auto direction = input ? "I[" : "O[";
         for (std::size_t i = 0; i < ports.size(); ++i)
         {
             auto port = direction + std::to_string(i) + ']';
@@ -519,9 +519,9 @@ static void render_endpoint_node(UiWriter &ui, const Json &value, const Json &dr
         ui.section("Queue");
         auto line = "  " + styled_queue_bar(ui.glyphs(), queue, QueueLabel::WithCapacity);
         if (const auto lost = number(queue, "underrun"))
-            line += styled_error_count("  Underrun ", lost, " frames");
+            line += styled_error_count("  underrun=", lost, "f");
         if (const auto lost = number(queue, "overflow"))
-            line += styled_error_count("  Overflow ", lost, " frames");
+            line += styled_error_count("  ovf=", lost, "f");
         if (field(queue, "bound") == false)
             line += "  " + styled_badge("UNBOUND", Style::Dim);
         else if (field(queue, "online") == false)
@@ -545,7 +545,7 @@ static void render_endpoint_node(UiWriter &ui, const Json &value, const Json &dr
     detail("Driver", name);
 
     if (has_error(device) && distinct_backend_error(device, driver))
-        detail("Device error", styled_error(device));
+        detail("Dev err", styled_error(device));
     if (has_error(driver))
     {
         auto error = styled_badge(text(driver, "error"), alert_error(driver) ? Style::Error : Style::Dim);
@@ -556,7 +556,7 @@ static void render_endpoint_node(UiWriter &ui, const Json &value, const Json &dr
     }
     const auto native = hresult(driver);
     if (!native.empty())
-        detail("Native", text(driver, "operation") + "  HRESULT " + native);
+        detail("Native", "op=" + text(driver, "operation") + "  hresult=" + native);
 
     const auto file = text(driver, "file", "");
     const auto actual = text(device, "device", "");
@@ -566,12 +566,12 @@ static void render_endpoint_node(UiWriter &ui, const Json &value, const Json &dr
     if (!actual.empty())
         detail("Device", quote_terminal(actual));
     if (!configured.empty() && configured != actual)
-        detail("Configured", quote_terminal(configured));
+        detail("Cfg", quote_terminal(configured));
     if (driver.is_object())
     {
         auto format = fmt_spec(field(driver, "device"));
         if (const auto frames = number(driver, "max_frames"))
-            format += "  Max batch " + std::to_string(frames) + " frames";
+            format += "  max=" + std::to_string(frames) + "f";
         format += backend_features(driver, true);
         detail("Format", format);
         const auto &drift = backend_drift(driver);
@@ -592,16 +592,16 @@ static void render_meter_node(UiWriter &ui, const Json &value)
     auto bar_line = "  " + styled_meter_bar(ui.glyphs(), meter);
     if (active)
     {
-        bar_line += "  Peak " + styled_meter_dbfs(field(meter, "peak_dbfs"), " dBFS");
-        bar_line += "  RMS " + fmt_dbfs(field(meter, "rms_dbfs"), " dBFS");
-        bar_line += "  Hold " + styled_meter_dbfs(field(meter, "hold_dbfs"), " dBFS");
+        bar_line += "  peak=" + styled_meter_dbfs(field(meter, "peak_dbfs"), "dB");
+        bar_line += "  rms=" + fmt_dbfs(field(meter, "rms_dbfs"), "dB");
+        bar_line += "  hold=" + styled_meter_dbfs(field(meter, "hold_dbfs"), "dB");
     }
     else
     {
         bar_line += "  " + StyledText("inactive", Style::Dim);
         const auto &hold_db = field(meter, "hold_dbfs");
         if (hold_db.is_number())
-            bar_line += "  Hold " + fmt_dbfs(hold_db, " dBFS");
+            bar_line += "  hold=" + fmt_dbfs(hold_db, "dB");
     }
     ui.wrapped(bar_line, 2);
 
@@ -625,9 +625,9 @@ static void render_meter_node(UiWriter &ui, const Json &value)
     {
         StyledText anomalies;
         if (clips)
-            append(anomalies, styled_error_count("Clip ", clips, " samples"), "  ");
+            append(anomalies, styled_error_count("clip=", clips), "  ");
         if (nonfinite)
-            append(anomalies, styled_error_count("Non-finite ", nonfinite, " samples"), "  ");
+            append(anomalies, styled_error_count("nonfinite=", nonfinite), "  ");
         detail("Anomalies", anomalies);
     }
     details.render(ui, 2);

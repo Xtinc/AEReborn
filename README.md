@@ -166,9 +166,9 @@ ae:12345> quit
 
 `status` 显示引擎耗时、告警、设备与已挂载探针概况。`DIRTY` 表示草稿有待提交的修改。`IN-PLAN` 表示节点在当前执行计划中，设备是否在线需看后端状态。队列为 `-` 表示没有可用读数，`0%` 表示队列为空或占用率四舍五入为零。
 
-从 `status` 的 `Alerts` 找到节点编号后，输入 `node <id>` 查看路由和具体读数。例如，`#6 Playback` 的设备报错可用 `node 6` 查看实际设备、配置名称和驱动错误。`nodes [filter]` 列出节点，支持按类型名（或前缀）、`net`、`in-plan`、`off-plan`、`paused` 和 `alerts` 过滤；`backends` 列出后端，`graph` 查看执行顺序与路由，`watch [ms] <cmd>`（简写 `w`）按间隔持续刷新只读视图（按 `q` 或 `Ctrl-C` 停止）。
+从 `status` 的 `Alerts` 找到节点编号后，输入 `node <id>` 查看路由和具体读数。例如，`#6 Playback` 的设备报错可用 `node 6` 查看实际设备、配置名称和驱动错误。`nodes [filter]` 列出节点，支持按类型名（或前缀）、`net`、`in-plan`、`off-plan`、`paused` 和 `alerts` 过滤；`backends` 列出后端，`graph` 查看执行顺序与路由，`watch [ms] <cmd>`（简写 `w`）按间隔持续刷新只读视图（按 `Space` 暂停/继续，`q` 或 `Ctrl-C` 停止；Rich 交互终端下使用备用屏幕、同步输出与行级差分避免闪烁）。
 
-`net` 只列出网络相关的告警、收发节点和活跃来源。`Buffer` 与 `Target` 分别表示当前和目标缓冲时长，`Jitter` 同时显示中位数和 P99。对接收节点使用 `node <id>` 可查看全部来源、缓冲明细、WSOLA 实际伸缩次数和静音规则。
+`net` 只列出网络相关的告警、收发节点和活跃来源。`buf` 表示当前/目标缓冲时长，`jit(p50/p99)` 同时显示中位数和 P99。对接收节点使用 `node <id>` 可查看全部来源、缓冲明细（`jb`/`po`）、`wsola(exp/cmp)` 实际伸缩次数和静音规则。
 
 手动添加的 `meter` 探针会在断开后继续测量，可用 `meters`（简写 `ms`）汇总查看全部探针的电平条与读数，或用 `node <id>` 查看电平与异常详情。用 `unmeter <id>` 移除指定探针，或用 `unmeter all` 移除该宿主的全部诊断探针。
 

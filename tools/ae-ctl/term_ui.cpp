@@ -369,15 +369,13 @@ UiWriter::UiWriter(std::ostream &out, UiMode mode, std::size_t width)
     refresh_width();
 }
 
-void UiWriter::refresh_width() noexcept
+TerminalSize UiWriter::refresh_width() noexcept
 {
     if (fixed_width_)
-    {
-        width_ = fixed_width_;
-        return;
-    }
-    const auto detected = terminal_columns();
-    width_ = detected ? std::max<std::size_t>(detected, 60) : terminal_width;
+        return {fixed_width_, 0};
+    const auto size = terminal_size();
+    width_ = size.columns ? std::max<std::size_t>(size.columns, 60) : terminal_width;
+    return size;
 }
 
 const Glyphs &UiWriter::glyphs() const
@@ -445,7 +443,7 @@ void UiWriter::rule(std::size_t width)
 {
     if (width == 0)
     {
-        const auto detected = terminal_columns();
+        const auto detected = terminal_size().columns;
         width = detected ? std::min<std::size_t>(width_, 96) : 72;
     }
     line(StyledText().repeat(glyphs().rule, width, Style::Dim));
@@ -671,6 +669,96 @@ void Table::render_row(UiWriter &ui, const Row &row, const std::vector<std::size
         line.trim_right();
         ui.line(line);
     } while (remaining);
+}
+
+WatchScreen::WatchScreen(std::ostream &out) noexcept : out_(out) {}
+
+WatchScreen::~WatchScreen() noexcept
+{
+    leave();
+}
+
+void WatchScreen::present(const std::string &frame, TerminalSize size)
+{
+    const auto rows = size.rows;
+    std::vector<std::string> lines;
+    std::size_t pos = 0;
+    while (pos < frame.size())
+    {
+        const auto nl = frame.find('\n', pos);
+        if (nl == std::string::npos)
+        {
+            lines.push_back(frame.substr(pos));
+            break;
+        }
+        lines.push_back(frame.substr(pos, nl - pos));
+        pos = nl + 1;
+    }
+
+    if (rows > 0 && lines.size() > rows)
+    {
+        if (rows >= 2)
+        {
+            const auto hidden = lines.size() - (rows - 1);
+            lines.resize(rows);
+            lines.back() = "\x1b[2m... (+" + std::to_string(hidden) + " more line" +
+                           (hidden == 1 ? "" : "s") + ")\x1b[0m";
+        }
+        else
+            lines.resize(1);
+    }
+
+    const bool entering = !active_;
+    const bool full_redraw = entering || resized(size);
+
+    std::string out;
+    out.reserve(frame.size() + lines.size() * 16 + 64);
+    if (entering)
+        out += "\x1b[?1049h\x1b[?25l\x1b[?7l";
+    out += "\x1b[?2026h";
+    if (!entering && full_redraw)
+        out += "\x1b[2J";
+
+    const auto prefix_size = out.size();
+    for (std::size_t i = 0; i < lines.size(); ++i)
+    {
+        if (full_redraw || i >= prev_lines_.size() || lines[i] != prev_lines_[i])
+        {
+            out += "\x1b[" + std::to_string(i + 1) + ";1H";
+            out += lines[i];
+            out += "\x1b[K";
+        }
+    }
+    if ((full_redraw || lines.size() < prev_lines_.size()) && (!rows || lines.size() < rows))
+        out += "\x1b[" + std::to_string(lines.size() + 1) + ";1H\x1b[J";
+    if (!full_redraw && out.size() == prefix_size)
+        return;
+    out += "\x1b[?2026l";
+
+    out_.write(out.data(), static_cast<std::streamsize>(out.size()));
+    out_.flush();
+
+    active_ = true;
+    size_ = size;
+    prev_lines_ = std::move(lines);
+}
+
+void WatchScreen::leave() noexcept
+{
+    if (!active_)
+        return;
+    try
+    {
+        static constexpr char reset[] = "\x1b[?7h\x1b[?25h\x1b[?1049l";
+        out_.write(reset, sizeof(reset) - 1);
+        out_.flush();
+    }
+    catch (...)
+    {
+    }
+    active_ = false;
+    size_ = {};
+    prev_lines_.clear();
 }
 
 } // namespace aereborn

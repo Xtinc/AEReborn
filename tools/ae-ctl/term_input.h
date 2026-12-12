@@ -21,8 +21,11 @@ bool stdin_is_tty() noexcept;
 /// @brief Return whether standard output is connected to an interactive terminal.
 bool stdout_is_tty() noexcept;
 
-/// @brief Query the current terminal width in columns, or 0 when unavailable.
-std::size_t terminal_columns() noexcept;
+/// @brief Query both terminal dimensions, with zero for unavailable values.
+TerminalSize terminal_size() noexcept;
+
+/// @brief Outcome of waiting between watch frames.
+enum class WatchAction { Continue, TogglePause, Stop };
 
 /// @brief Scoped terminal and Ctrl-C guard for live watch polling.
 class WatchSession
@@ -34,9 +37,8 @@ class WatchSession
     WatchSession(const WatchSession &) = delete;
     WatchSession &operator=(const WatchSession &) = delete;
 
-    /// @brief Wait up to interval_ms for a stop key, Ctrl-C, or queued piped input.
-    /// @return True when watching should stop, false when the interval elapsed.
-    bool wait_stop(int interval_ms, std::istream &input) noexcept;
+    /// @brief Wait up to interval_ms for a control key, Ctrl-C, or queued piped input.
+    WatchAction wait(int interval_ms, std::istream &input) noexcept;
 
   private:
     struct Impl;

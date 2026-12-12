@@ -46,7 +46,7 @@ Style state_style(const std::string &state)
         return Style::Ok;
     if (name == "ready")
         return Style::Accent;
-    if (name == "paused" || name == "waiting" || name == "priming" || name == "prefill")
+    if (name == "paused" || name == "pause*" || name == "waiting" || name == "priming" || name == "prefill")
         return Style::Warn;
     if (name == "failed" || name == "devlost" || name == "fault")
         return Style::Error;
@@ -69,7 +69,7 @@ StyledText styled_node_state(const Json &node, bool bracketed)
 {
     const bool paused = flag(node, "paused");
     const bool in_plan = flag(node, "in_plan");
-    const auto *label = paused ? (in_plan ? "PAUSE-PENDING" : "PAUSED") : (in_plan ? "IN-PLAN" : "OFF-PLAN");
+    const auto *label = paused ? (in_plan ? "PAUSE*" : "PAUSED") : (in_plan ? "IN-PLAN" : "OFF-PLAN");
     const auto style = paused ? Style::Warn : in_plan ? Style::Ok : Style::Dim;
     return bracketed ? styled_badge(label, style) : StyledText(label, style);
 }
@@ -129,7 +129,7 @@ StyledText styled_queue_bar(const Glyphs &glyphs, const Json &frames, std::uint6
 {
     const auto percent = queue_percent(frames, capacity);
     if (percent < 0)
-        return StyledText(label == QueueLabel::WithCapacity && capacity ? "Capacity " + std::to_string(capacity) + " frames" : "-",
+        return StyledText(label == QueueLabel::WithCapacity && capacity ? "cap=" + std::to_string(capacity) + "f" : "-",
                           Style::Dim);
     const auto filled = (percent + 5) / 10;
     const bool boundary = percent <= 10 || percent >= 90;

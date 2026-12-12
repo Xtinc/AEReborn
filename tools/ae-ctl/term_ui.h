@@ -14,6 +14,12 @@ enum class UiMode { Plain, Rich };
 enum class Style { Plain, Bold, Header, Dim, Accent, Ok, Warn, Error };
 constexpr std::size_t terminal_width = 105;
 
+struct TerminalSize
+{
+    std::size_t columns = 0;
+    std::size_t rows = 0;
+};
+
 struct Glyphs
 {
     const char *rule;
@@ -95,7 +101,7 @@ class UiWriter
 
     UiMode mode() const noexcept { return mode_; }
     std::size_t width() const noexcept { return width_; }
-    void refresh_width() noexcept;
+    TerminalSize refresh_width() noexcept;
     const Glyphs &glyphs() const;
     void begin_page() { has_content_ = line_open_ = false; }
     bool has_content() const { return has_content_; }
@@ -151,6 +157,30 @@ class Table
     std::vector<Column> layout_;
     Row header_;
     std::vector<Row> rows_;
+};
+
+/// @brief Flicker-free alternate-screen presenter with line-level diff and DEC Mode 2026 sync output.
+class WatchScreen
+{
+  public:
+    explicit WatchScreen(std::ostream &out) noexcept;
+    ~WatchScreen() noexcept;
+
+    WatchScreen(const WatchScreen &) = delete;
+    WatchScreen &operator=(const WatchScreen &) = delete;
+
+    bool resized(TerminalSize size) const noexcept
+    {
+        return size.columns != size_.columns || size.rows != size_.rows;
+    }
+    void present(const std::string &frame, TerminalSize size);
+    void leave() noexcept;
+
+  private:
+    std::ostream &out_;
+    bool active_ = false;
+    TerminalSize size_;
+    std::vector<std::string> prev_lines_;
 };
 
 } // namespace aereborn

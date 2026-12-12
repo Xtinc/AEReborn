@@ -61,21 +61,25 @@ class AeCtl
         std::string label;
         int interval_ms;
         std::uint64_t number = 0;
+        bool paused = false;
     };
     static const CommandSpec commands_[];
 
     static const CommandSpec *find_command(const std::string &name);
     static LineEditor::Completion complete(const std::string &prefix);
     bool dispatch(const std::string &line, bool allow_empty = true);
-    bool request(std::string &reply, const std::string &control = {});
+    bool request(std::string &reply, const std::string &control = {}, std::string *err_out = nullptr);
     void meter_command(Command command, std::istream &input);
     void meter_attach(const std::string &arg, bool has_extra);
     void meter_detach(const std::string &arg, bool has_extra);
     void meter_reset(const std::string &arg, bool has_extra);
     void watch_command(std::istream &input);
-    void begin_watch_frame(WatchFrame &frame);
-    bool render_view(const DiagView &view, Command command, const std::string &filter = {}, std::uint64_t id = 0);
-    bool render(Command command, const std::string &filter = {}, std::uint64_t id = 0, WatchFrame *frame = nullptr);
+    static void write_watch_header(UiWriter &target, const WatchFrame &frame);
+    static bool render_view(UiWriter &target, const DiagView &view, Command command, const std::string &filter = {},
+                            std::uint64_t id = 0);
+    bool render_to(UiWriter &target, Command command, const std::string &filter, std::uint64_t id,
+                   std::string &err_out);
+    void render(Command command, const std::string &filter = {}, std::uint64_t id = 0);
     bool connect(std::uint16_t port, bool quiet = false);
     void dump(const std::string &path);
     void error(const std::string &message);
@@ -157,7 +161,7 @@ void AeCtl::error(const std::string &message)
     err_ui_.flush();
 }
 
-bool AeCtl::request(std::string &reply, const std::string &control)
+bool AeCtl::request(std::string &reply, const std::string &control, std::string *err_out)
 {
     const auto port = client_.port();
     std::string detail;
@@ -165,7 +169,11 @@ bool AeCtl::request(std::string &reply, const std::string &control)
     if (result)
         return true;
     const auto disconnected = port && !client_.port() ? "Disconnected from 127.0.0.1:" + std::to_string(port) + ". " : "";
-    error(disconnected + (detail.empty() ? "diagnostics request failed" : terminal_text(detail)));
+    const auto msg = disconnected + (detail.empty() ? "diagnostics request failed" : terminal_text(detail));
+    if (err_out)
+        *err_out = msg;
+    else
+        error(msg);
     return false;
 }
 
@@ -187,76 +195,77 @@ bool AeCtl::connect(std::uint16_t port, bool quiet)
 
 static void render_devices(UiWriter &ui, const std::vector<DeviceInfo> &devices);
 
-bool AeCtl::render_view(const DiagView &view, Command command, const std::string &filter, std::uint64_t id)
+bool AeCtl::render_view(UiWriter &target, const DiagView &view, Command command, const std::string &filter,
+                        std::uint64_t id)
 {
     switch (command)
     {
     case Command::Connect:
-        view.render_status(ui_, false);
-        ui_.line(StyledText("Try status, nodes, node <id>, graph or help.", Style::Dim));
+        view.render_status(target, false);
+        target.line(StyledText("Try status, nodes, node <id>, graph or help.", Style::Dim));
         return true;
-    case Command::Status:   view.render_status(ui_); return true;
-    case Command::Net:      view.render_net(ui_); return true;
-    case Command::Nodes:    view.render_nodes(ui_, filter); return true;
-    case Command::Backends: view.render_backends(ui_); return true;
-    case Command::Graph:    view.render_graph(ui_); return true;
-    case Command::Meters:   view.render_meters(ui_); return true;
-    case Command::Node:
-        if (!view.render_node(ui_, id))
-        {
-            error("No node #" + std::to_string(id));
-            return false;
-        }
-        return true;
+    case Command::Status:   view.render_status(target); return true;
+    case Command::Net:      view.render_net(target); return true;
+    case Command::Nodes:    view.render_nodes(target, filter); return true;
+    case Command::Backends: view.render_backends(target); return true;
+    case Command::Graph:    view.render_graph(target); return true;
+    case Command::Meters:   view.render_meters(target); return true;
+    case Command::Node:     return view.render_node(target, id);
     default:
         return false;
     }
 }
 
-bool AeCtl::render(Command command, const std::string &filter, std::uint64_t id, WatchFrame *frame)
+bool AeCtl::render_to(UiWriter &target, Command command, const std::string &filter, std::uint64_t id,
+                      std::string &err_out)
 {
     try
     {
         if (command == Command::Devices)
         {
-            const auto devices = enumerate_devices();
-            if (frame)
-                begin_watch_frame(*frame);
-            render_devices(ui_, devices);
+            render_devices(target, enumerate_devices());
             return true;
         }
 
         std::string raw;
-        if (!request(raw))
+        if (!request(raw, {}, &err_out))
             return false;
         const DiagView view(raw);
-        if (frame)
-            begin_watch_frame(*frame);
-        return render_view(view, command, filter, id);
+        if (!render_view(target, view, command, filter, id))
+        {
+            err_out = "No node #" + std::to_string(id);
+            return false;
+        }
+        return true;
     }
     catch (const Error &failure)
     {
         const auto *prefix = command == Command::Devices ? "Could not list hardware audio devices: " : "";
-        error(prefix + terminal_text(failure.what()));
+        err_out = prefix + terminal_text(failure.what());
         return false;
     }
 }
 
-void AeCtl::begin_watch_frame(WatchFrame &frame)
+void AeCtl::render(Command command, const std::string &filter, std::uint64_t id)
 {
-    ++frame.number;
-    if (ui_.mode() == UiMode::Rich)
-        ui_.clear();
-    else if (frame.number > 1)
-    {
-        ui_.blank();
-        ui_.rule();
-    }
-    ui_.line(StyledText("Watching  ", Style::Bold) + StyledText(frame.label, Style::Accent) +
-             StyledText("  every " + std::to_string(frame.interval_ms) + " ms  #" +
-                            std::to_string(frame.number) + "  (q or Ctrl-C to stop)",
-                        Style::Dim));
-    ui_.blank();
+    std::string err;
+    if (!render_to(ui_, command, filter, id, err))
+        error(err);
+}
+
+void AeCtl::write_watch_header(UiWriter &target, const WatchFrame &frame)
+{
+    auto heading = StyledText("Watching  ", Style::Bold) + StyledText(frame.label, Style::Accent) +
+                   StyledText("  every " + std::to_string(frame.interval_ms) + " ms  #" +
+                                  std::to_string(frame.number),
+                              Style::Dim);
+    if (frame.paused)
+        heading += "  " + StyledText("[PAUSED]", Style::Warn) +
+                   StyledText("  (Space resume, q/Ctrl-C stop)", Style::Dim);
+    else
+        heading += StyledText("  (Space pause, q/Ctrl-C stop)", Style::Dim);
+    target.line(heading);
+    target.blank();
 }
 
 void AeCtl::dump(const std::string &path)
@@ -385,7 +394,7 @@ const AeCtl::CommandSpec AeCtl::commands_[] = {
     {Command::Node, {"node", "n"}, "<id>", "Inspect one node", nullptr, true},
     {Command::Backends, {"backends", "b"}, "", "List bound and detached backends", nullptr, true},
     {Command::Graph, {"graph", "g"}, "", "Show execution order and routes", nullptr, true},
-    {Command::Watch, {"watch", "w"}, "[ms] <cmd>", "Refresh a view periodically (q or Ctrl-C to stop)"},
+    {Command::Watch, {"watch", "w"}, "[ms] <cmd>", "Refresh a view periodically (Space pause, q/Ctrl-C stop)"},
     {Command::Dump, {"dump"}, "[file_path]", "Print or save the original JSON"},
     {Command::Meters, {"meters", "ms"}, "", "List attached meters and live levels", "Meters", true},
     {Command::Meter, {"meter", "m"}, "<id>[:port]", "Attach to an active F32P output"},
@@ -459,14 +468,69 @@ void AeCtl::watch_command(std::istream &input)
     else if (command == Command::Nodes && !arg.empty())
         frame.label += ' ' + terminal_text(arg);
 
+    const bool fullscreen = ui_.mode() == UiMode::Rich && stdout_is_tty();
     WatchSession session;
-    do
+    WatchScreen screen(std::cout);
+    std::string last_body;
+    bool pause_changed = false;
+    for (;;)
     {
-        ui_.refresh_width();
-        if (!render(command, arg, id, &frame))
-            return;
+        const auto size = ui_.refresh_width();
+        if (!frame.paused)
+        {
+            std::ostringstream body_buf;
+            UiWriter body_ui(body_buf, ui_.mode(), ui_.width());
+            std::string err;
+            if (!render_to(body_ui, command, arg, id, err))
+            {
+                screen.leave();
+                error(err);
+                return;
+            }
+            ++frame.number;
+            last_body = body_buf.str();
+        }
+
+        if (fullscreen)
+        {
+            if (!frame.paused || pause_changed || screen.resized(size))
+            {
+                std::ostringstream header;
+                UiWriter writer(header, ui_.mode(), ui_.width());
+                write_watch_header(writer, frame);
+                screen.present(header.str() + last_body, size);
+            }
+        }
+        else if (!frame.paused)
+        {
+            if (ui_.mode() == UiMode::Rich)
+                ui_.clear();
+            else if (frame.number > 1)
+            {
+                ui_.blank();
+                ui_.rule();
+            }
+            write_watch_header(ui_, frame);
+            ui_.raw(last_body);
+            ui_.flush();
+        }
+
+        const auto action = session.wait(frame.paused ? 100 : interval_ms, std::cin);
+        if (action == WatchAction::Stop)
+            break;
+        pause_changed = action == WatchAction::TogglePause;
+        if (pause_changed)
+            frame.paused = !frame.paused;
+    }
+
+    if (fullscreen)
+    {
+        screen.leave();
+        ui_.line(StyledText("Stopped watching " + frame.label + " (" + std::to_string(frame.number) +
+                                (frame.number == 1 ? " frame)." : " frames)."),
+                            Style::Dim));
         ui_.flush();
-    } while (!session.wait_stop(interval_ms, std::cin));
+    }
 }
 
 void AeCtl::help()

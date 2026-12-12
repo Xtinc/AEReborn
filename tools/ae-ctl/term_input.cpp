@@ -300,24 +300,25 @@ bool stdout_is_tty() noexcept
 #endif
 }
 
-std::size_t terminal_columns() noexcept
+TerminalSize terminal_size() noexcept
 {
     if (!stdout_is_tty())
-        return 0;
+        return {};
 #ifdef _WIN32
     CONSOLE_SCREEN_BUFFER_INFO info{};
     if (::GetConsoleScreenBufferInfo(::GetStdHandle(STD_OUTPUT_HANDLE), &info))
     {
         const auto width = info.srWindow.Right - info.srWindow.Left + 1;
-        return width > 0 ? static_cast<std::size_t>(width) : 0;
+        const auto height = info.srWindow.Bottom - info.srWindow.Top + 1;
+        return {width > 0 ? static_cast<std::size_t>(width) : 0,
+                height > 0 ? static_cast<std::size_t>(height) : 0};
     }
-    return 0;
 #else
     struct winsize ws{};
-    if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0)
-        return static_cast<std::size_t>(ws.ws_col);
-    return 0;
+    if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0)
+        return {ws.ws_col, ws.ws_row};
 #endif
+    return {};
 }
 
 struct WatchSession::Impl
@@ -360,20 +361,29 @@ WatchSession::~WatchSession() noexcept
     delete impl_;
 }
 
-bool WatchSession::wait_stop(int interval_ms, std::istream &input) noexcept
+static WatchAction watch_key(int ch) noexcept
+{
+    if (ch == 'q' || ch == 'Q' || ch == 27 || ch == 3 || ch == 4)
+        return WatchAction::Stop;
+    if (ch == ' ' || ch == 'p' || ch == 'P')
+        return WatchAction::TogglePause;
+    return WatchAction::Continue;
+}
+
+WatchAction WatchSession::wait(int interval_ms, std::istream &input) noexcept
 {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(interval_ms);
     const bool tty = impl_ && impl_->tty;
     for (;;)
     {
         if (watch_interrupted.load(std::memory_order_acquire))
-            return true;
+            return WatchAction::Stop;
         if (!tty && (input.eof() || (input.rdbuf() && input.rdbuf()->in_avail() > 0)))
-            return true;
+            return WatchAction::Stop;
 
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline)
-            return false;
+            return WatchAction::Continue;
         const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
         const int slice = static_cast<int>(remaining > 50 ? 50 : remaining);
 
@@ -385,9 +395,9 @@ bool WatchSession::wait_stop(int interval_ms, std::istream &input) noexcept
             {
                 while (::_kbhit())
                 {
-                    const int ch = ::_getch();
-                    if (ch == 'q' || ch == 'Q' || ch == 27 || ch == 3 || ch == 4)
-                        return true;
+                    const auto action = watch_key(::_getch());
+                    if (action != WatchAction::Continue)
+                        return action;
                 }
             }
         }
@@ -401,21 +411,22 @@ bool WatchSession::wait_stop(int interval_ms, std::istream &input) noexcept
         if (ready < 0)
         {
             if (watch_interrupted.load(std::memory_order_acquire))
-                return true;
+                return WatchAction::Stop;
             continue;
         }
         if (ready > 0)
         {
             if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))
-                return true;
+                return WatchAction::Stop;
             if (!tty)
-                return true;
+                return WatchAction::Stop;
             if (pfd.revents & POLLIN)
             {
                 unsigned char ch = 0;
                 const auto got = ::read(STDIN_FILENO, &ch, 1);
-                if (got <= 0 || ch == 'q' || ch == 'Q' || ch == 27 || ch == 3 || ch == 4)
-                    return true;
+                const auto action = got <= 0 ? WatchAction::Stop : watch_key(ch);
+                if (action != WatchAction::Continue)
+                    return action;
             }
         }
 #endif
