@@ -88,9 +88,11 @@ aereborn_test_group(io network_tests.cpp "aereborn::aereborn;asio"
     network_jitter_reordering network_jitter_decay
     network_clock_drift network_loopback network_shared_rx_scratch
     network_tx_periods network_tx_pacing network_tx_grid_lock network_tx_eos network_rx_eos network_eos_priority
-    network_rx_periodic_refill network_rx_po_watermark network_rx_priority_change
+    network_rx_periodic_refill network_rx_rate_recovery network_rx_po_watermark network_rx_priority_change
     network_rx_deadline network_rx_gap_early_plc network_rx_low_latency_steady network_rx_pending_fade
-    network_rx_steady_jitter network_rx_window_recovery network_rx_overflow network_mute_window
+    network_rx_steady_jitter network_rx_window_recovery network_rx_overflow
+    network_wsola_time_scaler network_rx_wsola_burst_recovery network_rx_delay_step_no_starvation
+    network_mute_window
     network_standby_lru network_legacy_receive)
 if(AEREBORN_ENABLE_OPUS)
     target_compile_definitions(aereborn_io_network_tests PRIVATE AEREBORN_TEST_OPUS=1)

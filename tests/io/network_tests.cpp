@@ -4,6 +4,7 @@
 #include "net/jitter.h"
 #include "net/net_policy.h"
 #include "net/net_codec.h"
+#include "net/rx_session.h"
 #include "core/sinc_resampler.h"
 #include "plugins/dsp_nodes.h"
 #include "net/net_nodes.h"
@@ -181,17 +182,17 @@ void network_jitter()
     {
         for (const auto engine_ms : {5.0, 10.0, 20.0})
         {
-            close_to(net_max_target_ms(packet_ms, engine_ms), 150.0);
-            close_to(net_max_buffer_ms(packet_ms, engine_ms), 310.0);
-            close_to(net_rebuffer_delay_ms(packet_ms, engine_ms), 170.0);
-            close_to(net_standby_delay_ms(packet_ms, engine_ms), 480.0);
+            close_to(net_max_target_ms(packet_ms, engine_ms), 400.0);
+            close_to(net_max_buffer_ms(packet_ms, engine_ms), 800.0);
+            close_to(net_rebuffer_delay_ms(packet_ms, engine_ms), 300.0);
+            close_to(net_standby_delay_ms(packet_ms, engine_ms), 850.0);
         }
     }
-    close_to(net_max_target_ms(40, 40), 200.0);
-    close_to(net_max_buffer_ms(2, 5), 124.0);
-    close_to(net_max_buffer_ms(40, 40), 400.0);
-    close_to(net_rebuffer_delay_ms(40, 40), 280.0);
-    close_to(net_standby_delay_ms(40, 40), 630.0);
+    close_to(net_max_target_ms(100, 100), 440.0);
+    close_to(net_max_buffer_ms(2, 5), 508.0);
+    close_to(net_max_buffer_ms(100, 100), 880.0);
+    close_to(net_rebuffer_delay_ms(100, 100), 640.0);
+    close_to(net_standby_delay_ms(100, 100), 1230.0);
     close_to(net_media_packet_ms(BandWidth::CDQuality, 220), 5.0);
     close_to(net_media_packet_ms(BandWidth::CDQuality, 221), 5.0);
     close_to(net_media_packet_ms(BandWidth::Full, 72), 1.5);
@@ -277,7 +278,7 @@ void network_jitter_histogram()
     ramp.advance_target(last_arrival, 5, 5);
     close_to(ramp.target_ms(), floor + 20.0);
     ramp.advance_target(last_arrival + 1s, 5, 5);
-    close_to(ramp.target_ms(), floor + 19.0);
+    close_to(ramp.target_ms(), floor + 18.75);
 
     const auto delayed = warmup + 1;
     const auto spike_at = start + delayed * 10ms + 80ms;
@@ -288,7 +289,7 @@ void network_jitter_histogram()
     recovering.observe(spike_at, delayed, 0, 10, 10, Histogram::Arrival::Recovery);
     close_to(recovering.target_ms(), floor + 80.0);
     recovering.advance_target(spike_at + 1s, 10, 10);
-    close_to(recovering.target_ms(), floor + 79.0);
+    close_to(recovering.target_ms(), floor + 76.0);
     close_to(recovering.tail_ms(), 1.0);
     // Resume at the first on-time packet after the spike has arrived.
     const auto resumed = delayed + 9;
@@ -299,15 +300,20 @@ void network_jitter_histogram()
         spike.observe(start + seq * 10ms, seq, 0, 10, 10);
     close_to(spike.quantile_ms(1.0), 0.0);
 
+    Histogram coarse;
+    coarse.observe(start, 0, 0, 10, 10);
+    coarse.observe(start + 91ms, 1, 0, 10, 10);
+    close_to(coarse.tail_ms(), 84.0);
+
     Histogram capped;
     capped.observe(start, 0, 0, 10, 10);
-    capped.observe(start + 165ms, 1, 0, 10, 10);
-    close_to(capped.tail_ms(), 155.0);
-    close_to(capped.target_ms(), 150.0);
-    capped.observe(start + 200ms, 2, 0, 10, 10);
-    close_to(capped.quantile_ms(0.0), 155.0);
-    close_to(capped.tail_ms(), 159.0);
-    close_to(capped.target_ms(), 150.0);
+    capped.observe(start + 455ms, 1, 0, 10, 10);
+    close_to(capped.tail_ms(), 400.0);
+    close_to(capped.target_ms(), 400.0);
+    capped.observe(start + 490ms, 2, 0, 10, 10);
+    close_to(capped.quantile_ms(0.0), 400.0);
+    close_to(capped.tail_ms(), 400.0);
+    close_to(capped.target_ms(), 400.0);
     capped.reset();
     close_to(capped.quantile_ms(0.0), 0.0);
     close_to(capped.tail_ms(), 0.0);
@@ -352,10 +358,16 @@ void network_jitter_skew_and_discontinuities()
     close_to(timing.quantile_ms(0.25), 3.0); // Accept a fractional packet length change and a fresh baseline.
 
     timing.observe(start + 640ms, 3, send_after_dtx + 30, 20, 10);
-    timing.observe(start + 2140ms, 68, send_after_dtx + 1330, 20, 10);
-    timing.observe(start + 2160ms, 69, send_after_dtx + 1350, 20, 10);
+    timing.observe(start + 5940ms, 260, send_after_dtx + 5170, 20, 10);
+    timing.observe(start + 5960ms, 261, send_after_dtx + 5190, 20, 10);
     close_to(timing.tail_ms(), 6.0); // Packet length and large sequence changes start new segments.
     close_to(timing.quantile_ms(0.25), 0.0);
+
+    Histogram reordered;
+    reordered.observe(start, 0, 0, 5, 10);
+    reordered.observe(start + 350ms, 70, 0, 5, 10);
+    reordered.observe(start + 353ms, 1, 0, 5, 10);
+    close_to(reordered.quantile_ms(1.0), 348.0);
 
     Histogram trimmed;
     trimmed.observe(start, 40, 0, 10, 10);
@@ -608,6 +620,27 @@ void network_clock_drift()
     constexpr auto rate = BandWidth::Full;
     constexpr std::size_t batch = 240;
     constexpr std::size_t target = 480;
+    for (const auto sign : {-1, 1})
+    {
+        AsrcController network(0.8, 0.05, net_asrc_max_ppm);
+        AsrcController device;
+        AsrcController narrow(0.5, 0.06, 750);
+        const std::size_t level = sign > 0 ? 2 * target : 0;
+        for (unsigned i = 0; i < 1000; ++i)
+        {
+            network.update(level, level, target, rate, batch, rate);
+            device.update(level, level, target, rate, batch, rate);
+            narrow.update(level, level, target, rate, batch, rate);
+        }
+        close_to(network.drift_ppm(), sign * 6000.0);
+        close_to(device.drift_ppm(), sign * 2000.0);
+        close_to(narrow.drift_ppm(), sign * 750.0);
+        close_to(narrow.max_correction(), 0.00075);
+        network.reset_filter();
+        device.reset_filter();
+        check(std::abs(network.drift_ppm()) <= 2000.0 && std::abs(device.drift_ppm()) <= 2000.0,
+              "Both controllers retain only the bounded clock estimate after reset");
+    }
     for (const auto drift : {-500.0, 500.0})
     {
         AsrcController control;
@@ -1408,24 +1441,28 @@ void network_rx_window_recovery()
         const auto start = snapshot.find("\"send_token\":6,");
         return start == std::string::npos ? std::string{} : snapshot.substr(start);
     };
-    const auto send_second = [&](std::uint32_t seq) { send(seq, 1000 + 2 * seq, BandWidth::Full, second_source); };
-    for (std::uint32_t seq = 0; seq < 5; ++seq)
+    std::array<std::uint8_t, net_header_size + 96> one_ms_bytes{};
+    const auto send_second = [&](std::uint32_t seq) {
+        encode_net_header(one_ms_bytes.data(), {second_source, 7, 1, BandWidth::Full, seq, 0, 1000 + seq, false});
+        check(socket.send_to(asio::buffer(one_ms_bytes), destination) == one_ms_bytes.size(), "Send 1 ms PCM");
+    };
+    for (std::uint32_t seq = 0; seq < 10; ++seq)
         send_second(seq);
     wait_for([&] { return second_snapshot().find("\"phase\":\"playing\"") != std::string::npos; },
-             "Start a second 2 ms source before reprime");
+             "Start a second 1 ms source before reprime");
     const NetSourceId source{"", "", second_source};
     check_status(set_net_muted(center, rx, source, true));
 
-    // Build a target above the window's 128 ms capacity with a late arrival, then fill the window out of order.
-    std::this_thread::sleep_for(140ms);
-    const auto window_end = 5 + static_cast<std::uint32_t>(JitterBuffer::slots);
-    send_second(5);
+    // Build a target above the window's 256 ms capacity with a late arrival, then fill the window out of order.
+    std::this_thread::sleep_for(280ms);
+    const auto window_end = 10 + static_cast<std::uint32_t>(JitterBuffer::slots);
+    send_second(10);
     send_second(window_end - 1);
-    for (std::uint32_t seq = 6; seq < window_end - 1; ++seq)
+    for (std::uint32_t seq = 11; seq < window_end - 1; ++seq)
         send_second(seq);
-    wait_for([&] { return snapshot_number(second_snapshot(), "buffered_ms") == 128.0; },
-             "Fill all 64 reorder slots while muted");
-    check(snapshot_number(second_snapshot(), "target_ms") > 128.0, "Target exceeds the full reorder window");
+    wait_for([&] { return snapshot_number(second_snapshot(), "buffered_ms") == 256.0; },
+             "Fill all 256 reorder slots while muted");
+    check(snapshot_number(second_snapshot(), "target_ms") > 256.0, "Target exceeds the full reorder window");
     check_status(set_net_muted(center, rx, source, false));
     check(second_snapshot().find("\"phase\":\"playing\"") != std::string::npos,
           "Play immediately when a full contiguous window cannot reach the target");
@@ -1460,6 +1497,307 @@ void network_rx_overflow()
               "Trimming returns total buffering near target plus the rest of the burst");
         return true;
     }, "Trim queued PCM after receiving more than the buffer limit");
+}
+
+void network_wsola_time_scaler()
+{
+    constexpr auto rate = BandWidth::Full;
+    constexpr std::size_t channels = 2;
+    constexpr std::size_t packet = 480; // 10 ms at 48 kHz
+    constexpr double freq_hz = 200.0;   // Exact period = 240 samples (5 ms)
+
+    WsolaTimeScaler scaler;
+    scaler.prepare(channels, rate);
+    Buffer input;
+    input.resize(channels, packet);
+    const auto fill_tone = [&](std::size_t offset) {
+        const auto block = input.block(packet);
+        for (std::size_t ch = 0; ch < channels; ++ch)
+            for (std::size_t i = 0; i < packet; ++i)
+                block.channel(ch)[i] = static_cast<float>(
+                    std::sin(two_pi * freq_hz * static_cast<double>(offset + i) / 48000.0 + 0.3 * ch));
+        return block;
+    };
+
+    // Check both channels across every splice and across partial output reads.
+    const auto check_tone = [&](WsolaTimeScaler::Mode mode, std::size_t packets) {
+        scaler.reset();
+        std::size_t produced = 0;
+        const auto read = [&](std::size_t count) {
+            const auto chunk = scaler.take(count);
+            for (std::size_t ch = 0; ch < channels; ++ch)
+                for (std::size_t i = 0; i < chunk.frames(); ++i)
+                {
+                    const auto expected = std::sin(two_pi * freq_hz * (produced + i) / 48000.0 + 0.3 * ch);
+                    check(std::abs(chunk.channel(ch)[i] - expected) < 1e-4,
+                          "Time scaling preserves phase on both channels");
+                }
+            produced += chunk.frames();
+        };
+        for (std::size_t p = 0; p < packets; ++p)
+        {
+            scaler.push(fill_tone(p * packet), mode);
+            if (p == 0 && mode == WsolaTimeScaler::Mode::Expand)
+                read(127); // Leave an unaligned tail for the next append.
+        }
+        while (scaler.has_output())
+            read(packet);
+        return produced;
+    };
+    const auto compressed = check_tone(WsolaTimeScaler::Mode::Compress, 3);
+    check(compressed > 0 && compressed < 3 * packet && (3 * packet - compressed) % 240 == 0,
+          "Compress removes an integer multiple of the 200 Hz pitch period");
+    const auto expanded = check_tone(WsolaTimeScaler::Mode::Expand, 2);
+    check(expanded > 2 * packet && (expanded - 2 * packet) % 240 == 0,
+          "Expand inserts an integer multiple of the 200 Hz pitch period");
+
+    // Four short packets must be released on arrival, even when L + R cancels exactly.
+    scaler.reset();
+    for (std::size_t p = 0; p < 4; ++p)
+    {
+        auto block = fill_tone(p * 240).subblock(0, 240);
+        for (std::size_t i = 0; i < block.frames(); ++i)
+            block.channel(1)[i] = -block.channel(0)[i];
+        scaler.push(block, WsolaTimeScaler::Mode::Expand);
+        const auto chunk = scaler.take(960);
+        check(chunk.frames() == (p == 3 ? 480 : 240), "Use history without withholding short packets");
+        for (std::size_t i = 0; i < chunk.frames(); ++i)
+        {
+            const auto expected = std::sin(two_pi * i / 240.0);
+            check(std::abs(chunk.channel(0)[i] - expected) < 1e-4 &&
+                  std::abs(chunk.channel(1)[i] + expected) < 1e-4, "Keep anti-phase channels continuous");
+        }
+    }
+
+    // A quiet step selects the 8 ms fallback lag, so a 5 ms packet blends entirely into silence.
+    scaler.reset();
+    const auto short_block = input.block(240);
+    short_block.clear();
+    for (int i = 0; i < 3; ++i)
+    {
+        scaler.push(short_block, WsolaTimeScaler::Mode::Expand);
+        scaler.take(240);
+    }
+    constexpr float step = 1e-5f;
+    std::fill_n(short_block.channel(0), 240, step);
+    scaler.push(short_block, WsolaTimeScaler::Mode::Expand);
+    const auto faded = scaler.take(960);
+    check(faded.frames() == 240 + 384, "Expand the quiet step by 8 ms");
+    check(std::abs(faded.channel(0)[0] + faded.channel(0)[239] - step) < step * 1e-6f,
+          "Short overlap uses complementary endpoint weights");
+    const auto legacy = short_block.subblock(0, 191);
+    scaler.push(legacy, WsolaTimeScaler::Mode::Expand);
+    const auto unchanged = scaler.take(960);
+    check(unchanged.frames() == 191 && std::equal(legacy.channel(0), legacy.channel(0) + 191, unchanged.channel(0)),
+          "Pass packets shorter than 4 ms through even with a full history");
+
+    // Silence and residual flush stay finite and exact.
+    scaler.reset();
+    input.block(packet).clear();
+    scaler.push(input.block(packet), WsolaTimeScaler::Mode::Compress);
+    check(!scaler.has_output() && scaler.pending_input() == packet, "Buffer input until compress window fills");
+    scaler.flush();
+    check(scaler.pending_input() == 0 && scaler.pending_output() == packet, "Flush emits residual audio unmodified");
+    const auto flushed = scaler.take(packet);
+    check(flushed.frames() == packet && flushed.channel(0)[0] == 0.0f && !scaler.buffered_frames(),
+          "Taking flushed silence drains WSOLA completely");
+}
+
+void network_rx_wsola_burst_recovery()
+{
+    asio::io_context io;
+    udp::socket socket(io, udp::endpoint(udp::v4(), 0));
+    AudioCenter center(BlockPeriod::INR_10MS);
+    const auto destination = configure_loopback(center);
+    const auto rx = create_inet(center, 7, BandWidth::Full, 1);
+    const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
+    center.connect(rx, sink);
+    center.start();
+
+    std::array<std::uint8_t, net_header_size + 960> bytes{};
+    for (std::size_t i = 0; i < 480; ++i)
+    {
+        const auto sample = static_cast<std::int16_t>(16000.0 * std::sin(two_pi * 200.0 * i / 48000.0));
+        write_le(bytes.data() + net_header_size + 2 * i, static_cast<std::uint16_t>(sample));
+    }
+    std::uint32_t seq = 0;
+    const auto send_packet = [&] {
+        encode_net_header(bytes.data(), {5, 7, 1, BandWidth::Full, seq, 0, 1000u + 10u * seq, false});
+        check(socket.send_to(asio::buffer(bytes), destination) == bytes.size(), "Send 10 ms PCM");
+        ++seq;
+    };
+
+    const auto start = NetClock::now();
+    for (int i = 0; i < 8; ++i)
+    {
+        if (i >= 2)
+            std::this_thread::sleep_until(start + 10ms * (i - 1));
+        send_packet();
+    }
+    wait_for([&] { return center_snapshot(center).find("\"phase\":\"playing\"") != std::string::npos; },
+             "Start steady 10 ms stream");
+
+    // 240 ms stall + burst raises adaptive target above 200 ms without rebuffering or overflowing.
+    std::this_thread::sleep_for(240ms);
+    for (int i = 0; i < 24; ++i)
+        send_packet();
+    wait_for([&] { return snapshot_number(center_snapshot(center), "target_ms") > 200.0; },
+             "Adapt target above 200 ms after a 240 ms stall");
+    const auto after_first = center_snapshot(center);
+    check(snapshot_number(after_first, "rebuffer_count") == 0 &&
+              snapshot_number(after_first, "overflow_drops") == 0,
+          "Absorb 240 ms burst without rebuffering or overflow drops");
+    const auto concealed_after_first = snapshot_number(after_first, "concealed_packets");
+
+    // Second 180 ms stall is fully absorbed by the adapted target.
+    std::this_thread::sleep_for(180ms);
+    for (int i = 0; i < 18; ++i)
+        send_packet();
+    std::this_thread::sleep_for(30ms);
+    const auto after_second = center_snapshot(center);
+    check(snapshot_number(after_second, "concealed_packets") == concealed_after_first &&
+              snapshot_number(after_second, "rebuffer_count") == 0 &&
+              snapshot_number(after_second, "overflow_drops") == 0,
+          "Second 180 ms burst causes zero new concealment, rebuffer, or overflow");
+
+    // Push +120 ms of excess buffer (well below cap_ms), then resume steady 10 ms pacing.
+    // WSOLA Compress must drain the excess back near target within ~1.5 s (vs ~20 s with ASRC alone).
+    for (int i = 0; i < 12; ++i)
+        send_packet();
+    const auto paced_start = NetClock::now();
+    bool converged = false;
+    for (int i = 1; i <= 150; ++i)
+    {
+        std::this_thread::sleep_until(paced_start + 10ms * i);
+        send_packet();
+        std::array<std::uint8_t, 4096> drain{};
+        pull(center, sink, drain.data(), drain.size() / 2);
+        if (i >= 30 && i % 10 == 0)
+        {
+            const auto state = center_snapshot(center);
+            if (snapshot_number(state, "wsola_compressions") > 0 &&
+                std::abs(snapshot_number(state, "buffered_ms") - snapshot_number(state, "target_ms")) <= 30.0)
+            {
+                converged = true;
+                break;
+            }
+        }
+    }
+    const auto final_state = center_snapshot(center);
+    check(converged, "WSOLA Compress drains +120 ms excess buffer rapidly without waiting on ASRC");
+    check(snapshot_number(final_state, "rebuffer_count") == 0 &&
+              snapshot_number(final_state, "overflow_drops") == 0 &&
+              snapshot_number(final_state, "underrun_frames") == 0,
+          "WSOLA drains excess buffer cleanly with zero drops, rebuffers, or underruns");
+}
+
+void network_rx_delay_step_no_starvation()
+{
+    asio::io_context io;
+    udp::socket socket(io, udp::endpoint(udp::v4(), 0));
+    AudioCenter center(BlockPeriod::INR_10MS);
+    const auto destination = configure_loopback(center);
+    const auto rx = create_inet(center, 7, BandWidth::Full, 1);
+    const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
+    center.connect(rx, sink);
+    center.start();
+
+    std::array<std::uint8_t, net_header_size + 960> bytes{};
+    for (std::size_t i = net_header_size + 1; i < bytes.size(); i += 2)
+        bytes[i] = 32;
+    std::uint32_t seq = 0;
+    const auto send_packet = [&] {
+        encode_net_header(bytes.data(), {5, 7, 1, BandWidth::Full, seq, 0, 1000u + 10u * seq, false});
+        check(socket.send_to(asio::buffer(bytes), destination) == bytes.size(), "Send 10 ms PCM");
+        ++seq;
+    };
+
+    for (int i = 0; i < 5; ++i)
+        send_packet();
+    wait_for([&] { return center_snapshot(center).find("\"phase\":\"playing\"") != std::string::npos; },
+             "Start playing before delay step");
+
+    // Simulate a +200 ms sustained delay step: use Pending concealment, then resume
+    // steady 10 ms packets without a burst. Audio must resume immediately instead of starving.
+    std::this_thread::sleep_for(200ms);
+    wait_for([&] {
+        std::array<std::uint8_t, 4096> drain{};
+        pull(center, sink, drain.data(), drain.size() / 2);
+        return snapshot_number(center_snapshot(center), "concealed_packets") >= 5;
+    }, "Accumulate pending concealment during delay step");
+
+    const auto resumed_at = NetClock::now();
+    bool audible = false;
+    for (int i = 0; i < 20; ++i)
+    {
+        std::this_thread::sleep_until(resumed_at + 10ms * i);
+        send_packet();
+        audible |= saw_signal(center, sink, 1, false);
+    }
+    check(audible, "Steady packets after a sustained delay step resume audible output immediately");
+    const auto state = center_snapshot(center);
+    check(snapshot_number(state, "rebuffer_count") == 0 && snapshot_number(state, "overflow_drops") == 0,
+          "Sustained delay step recovers without rebuffering or overflowing");
+}
+
+void network_rx_rate_recovery()
+{
+    // Drive the real graph reader and service deadlines with one virtual millisecond clock.
+    const PortSpec spec{BandWidth::Full, 1, SampleFormat::F32P};
+    const auto simulate = [&](unsigned packet_ms, unsigned engine_ms)
+    {
+        const auto period = static_cast<BlockPeriod>(engine_ms);
+        NetRx rx(spec);
+        rx.prepare(period);
+        RxScratch scratch;
+        scratch.prepare(rx.packet_capacity());
+        SourceSession session({}, rx, scratch, 0, period, false);
+        std::array<float, 960> normal{}, high{};
+        const OBBlock outputs[]{{reinterpret_cast<std::uint8_t *>(normal.data()), spec, 48 * engine_ms},
+                                {reinterpret_cast<std::uint8_t *>(high.data()), spec, 48 * engine_ms}};
+        std::array<std::uint8_t, 1920> pcm{};
+        for (unsigned i = 0; i < 48 * packet_ms; ++i)
+        {
+            const auto sample = static_cast<std::int16_t>(16000 * std::sin(two_pi * i / 240.0));
+            write_le(pcm.data() + 2 * i, static_cast<std::uint16_t>(sample));
+        }
+        std::uint32_t seq = 0;
+        std::uint64_t concealed = 0;
+        for (unsigned t = 0; t <= 5200; ++t)
+        {
+            const auto now = NetTimePoint{} + 10s + t * 1ms;
+            if (t % engine_ms == 3)
+                rx.process({period, t / engine_ms, {}, {outputs, 2}, {}, {}, now});
+            // First a permanent +200 ms step, then a 100 ms stall with catch-up.
+            if (t % packet_ms == 0 && (t < 1000 || t >= 1200) && (t < 5000 || t >= 5100))
+            {
+                const auto count = t == 5100 ? 1 + 100 / packet_ms : 1;
+                for (unsigned i = 0; i < count; ++i, ++seq)
+                {
+                    const AudioPacket packet{{5, 7, 1, BandWidth::Full, seq, 0, 1000 + seq * packet_ms, false},
+                                             48 * packet_ms, {pcm.data(), 96 * packet_ms}};
+                    check(session.receive(packet, now), "Accept each paced packet");
+                }
+            }
+            if (t % net_poll_interval(period).count() == 0 || session.wakeup().deadline <= now)
+                session.pump(now);
+            if (t == 1500)
+                concealed = session.snapshot().stats.concealed;
+            if (t >= 4500 && t < 5000)
+            {
+                const auto state = session.snapshot();
+                check(state.stats.expansions && state.target >= 200 &&
+                      std::abs(state.jitter_buffer + state.playout_buffer - state.target) <= 30,
+                      "Refill to within 30 ms of target and stay there before the next stall");
+            }
+        }
+        const auto state = session.snapshot();
+        check(concealed && state.stats.concealed == concealed && !state.underruns &&
+              !state.stats.rebuffers && !state.stats.overflow, "Absorb the second stall without additional PLC");
+    };
+    for (const auto packet_ms : {5u, 10u, 20u})
+        for (const auto engine_ms : {5u, 10u, 20u})
+            simulate(packet_ms, engine_ms);
 }
 
 void network_rx_po_watermark()
@@ -2265,6 +2603,7 @@ int main(int argc, char **argv)
                                   {"network_rx_eos", network_rx_eos},
                                   {"network_eos_priority", network_eos_priority},
                                   {"network_rx_periodic_refill", network_rx_periodic_refill},
+                                  {"network_rx_rate_recovery", network_rx_rate_recovery},
                                   {"network_rx_po_watermark", network_rx_po_watermark},
                                   {"network_rx_priority_change", network_rx_priority_change},
                                   {"network_rx_deadline", network_rx_deadline},
@@ -2274,6 +2613,9 @@ int main(int argc, char **argv)
                                   {"network_rx_steady_jitter", network_rx_steady_jitter},
                                   {"network_rx_window_recovery", network_rx_window_recovery},
                                   {"network_rx_overflow", network_rx_overflow},
+                                  {"network_wsola_time_scaler", network_wsola_time_scaler},
+                                  {"network_rx_wsola_burst_recovery", network_rx_wsola_burst_recovery},
+                                  {"network_rx_delay_step_no_starvation", network_rx_delay_step_no_starvation},
                                   {"network_mute_window", network_mute_window},
                                   {"network_standby_lru", network_standby_lru},
                                   {"network_legacy_receive", network_legacy_receive},

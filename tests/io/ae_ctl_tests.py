@@ -773,7 +773,7 @@ def network_views():
     source = dict(session_ip="192.168.100.124", gateway_ip="10.0.0.1", send_token=3, phase="priming",
                   high=True, muted=True, rate=16000, channels=1, codec="opus", target_ms=22.0, buffered_ms=15.0,
                   jitter_buffer_ms=15.0, playout_buffer_ms=0.0, clock_ppm=-1500.0, drift_ppm=-1800.0,
-                  jitter_avg_ms=4.1, jitter_max_ms=11.2, overflow_drops=2,
+                  jitter_avg_ms=4.1, jitter_max_ms=11.2, overflow_drops=2, wsola_expansions=5, wsola_compressions=8,
                   concealed_packets=3, rebuffer_count=1, underrun_frames=48)
     standby = dict(session_ip="0.0.0.0", gateway_ip="0.0.0.0", send_token=4, phase="standby", rate=48000, channels=2,
                    buffered_ms=0, target_ms=8.5, drift_ppm=0, jitter_avg_ms=0, jitter_max_ms=0)
@@ -808,7 +808,7 @@ def network_views():
     assert b"192.168.100.124 via 10.0.0.1" in view and b"192.168.100.123" in view
     assert b"opus/10ms" in view and b"pcm/5ms" in view
     assert b"16k/1ch opus" in view and b"48k/2ch pcm" in view
-    assert b"[HIGH, MUTE]" in view and b"Jitter 4.1 ms avg / 11.2 ms max" in view and b"Clock -1500.0ppm" in view
+    assert b"[HIGH, MUTE]" in view and b"Jitter 4.1 ms P50 / 11.2 ms P99" in view and b"Clock -1500.0ppm" in view
     assert view.count(b"SPEC") == 2 and b"PRIORITY" in view and b"F32P" not in view
     assert re.search(rb"12 +IN-PLAN +1 +48k/2ch +0 +0\n", view), view
     assert b"Network UDP port 9000  Session 192.168.1.20" in status and b"Max jitter 11.2 ms" in status
@@ -824,6 +824,7 @@ def network_views():
     assert b"Sources (3)" in rx_node and b"0.0.0.0" in rx_node
     assert b"16k/1ch opus" in rx_node and b"48k/2ch pcm" in rx_node
     assert b"Buffer 15.0 ms  Target 22.0 ms  Jitter buffer 15.0 ms  Playout 0.0 ms" in rx_node
+    assert b"WSOLA Expand 5  Compress 8" in rx_node
     assert b"Drift -1800.0ppm" in rx_node and b"Rebuffers 1  Underrun 48 frames  Overflow drops 2  Concealed 3 packets" in rx_node
     assert b"192.168.100.124 via 10.0.0.1" in rx_node
     assert b"-ppm" not in rx_node and b"Underrun 0" not in rx_node
@@ -862,7 +863,7 @@ def network_views():
     healthy_rx["net_rx"]["sources"] = [sparse]
     net, rx_node = render(healthy, "net", "n 11")
     for report in (net, rx_node):
-        assert b"Jitter 4.5 ms max" in report and b"10.0.0.5" in report
+        assert b"Jitter 4.5 ms P99" in report and b"10.0.0.5" in report
         assert not any(key in report for key in (b"Clock ", b"Buffer ", b"Drift ", b"- ms", b"-ppm"))
 
 

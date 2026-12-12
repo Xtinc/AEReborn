@@ -5,6 +5,7 @@
 #include "net_codec.h"
 #include "core/sinc_resampler.h"
 #include "net_nodes.h"
+#include "wsola.h"
 
 namespace aereborn
 {
@@ -25,6 +26,8 @@ struct RxStats
     std::uint64_t overflow = 0;
     std::uint64_t concealed = 0;
     std::uint64_t rebuffers = 0;
+    std::uint64_t expansions = 0;
+    std::uint64_t compressions = 0;
 };
 
 struct SourceSnapshot
@@ -86,11 +89,11 @@ class SourceSession
     Admission admit_packet(std::uint32_t sequence, NetTimePoint now, bool sequence_restart) const noexcept;
     void configure_format(const AudioPacket &packet);
     void update_asrc(const AudioPacket &packet, NetTimePoint now) noexcept;
-    void reset_decoder() noexcept;
+    void reset_processing() noexcept;
     void enter_standby() noexcept;
     void restart_playout(NetTimePoint now) noexcept;
     void rebuffer(NetTimePoint now) noexcept;
-    void trim(NetTimePoint now) noexcept;
+    void trim() noexcept;
     bool advance_draining(NetTimePoint now) noexcept;
     bool try_start_playing(NetTimePoint now) noexcept;
     bool handle_missing_or_empty(JitterBuffer::Next next, NetTimePoint now) noexcept;
@@ -104,8 +107,10 @@ class SourceSession
     {
         return scratch_.decoded.block(frames).first_channels(decoder_.spec().channels);
     }
+    IFBlock map_channels(IFBlock samples) noexcept;
+    void apply_fade_and_resample(IFBlock samples) noexcept;
+    void update_wsola_mode() noexcept;
     void emit_decoded(IFBlock samples) noexcept;
-    void emit_unplayed(OFBlock samples) noexcept;
     void conceal(std::size_t frames, View<const std::uint8_t> lookahead = {},
                  NetDecoder::Loss loss = NetDecoder::Loss::Confirmed) noexcept;
     void resample(IFBlock input) noexcept;
@@ -116,12 +121,21 @@ class SourceSession
     }
     bool reached_eos() const noexcept { return end_.received && end_.sequence == jitter_.next_sequence(); }
     double jitter_buffer_ms() const noexcept { return frame_duration(rate(), jitter_.buffered_frames()).count(); }
-    double playout_buffer_ms(std::size_t frames) const noexcept { return frame_duration(output_.bandwidth, frames).count(); }
-    double buffered_ms(std::size_t playout_frames) const noexcept { return jitter_buffer_ms() + playout_buffer_ms(playout_frames); }
-    double queue_adjusted_level_ms() const noexcept { return buffered_ms(slot_.available()) + histogram_.queue_delay_ms(); }
-    std::size_t priming_frames(double target) const noexcept
+    double queued_ms() const noexcept
     {
-        return std::max(frames_ceil_from_ms(rate(), std::max(target, static_cast<double>(engine_duration_.count()))),
+        return frame_duration(rate(), jitter_.buffered_frames() + wsola_.buffered_frames()).count();
+    }
+    double playout_buffer_ms(std::size_t frames) const noexcept { return frame_duration(output_.bandwidth, frames).count(); }
+    double buffered_ms(std::size_t playout_frames) const noexcept
+    {
+        return queued_ms() + playout_buffer_ms(playout_frames);
+    }
+    std::size_t priming_frames() const noexcept
+    {
+        // Muted sources keep the adaptive target ready even before first playout.
+        const double engine_ms = engine_duration_.count();
+        const double target = initial_ && !muted_ ? Histogram::floor_ms(packet_ms_, engine_ms) : histogram_.target_ms();
+        return std::max(frames_ceil_from_ms(rate(), std::max(target, engine_ms)),
                         resampler_.required_input(block_frames_, asrc_.scale()));
     }
 
@@ -134,13 +148,16 @@ class SourceSession
     JitterBuffer jitter_;
     Histogram histogram_;
     // A whole network packet can overshoot the startup target by tens of milliseconds.
-    AsrcController asrc_{0.8, 0.05};
+    AsrcController asrc_{0.8, 0.05, net_asrc_max_ppm};
+    WsolaTimeScaler wsola_;
+    WsolaTimeScaler::Mode wsola_mode_ = WsolaTimeScaler::Mode::Bypass;
     SincResampler resampler_;
     NetDecoder decoder_;
     RxStats stats_;
     std::size_t packet_frames_ = 0;
     std::size_t playout_packet_frames_ = 0;
-    std::size_t conceal_debt_ = 0;
+    std::size_t stretch_wait_ = 0;
+    std::size_t pending_plc_frames_ = 0;
     std::size_t fade_in_pos_ = 0;
     std::size_t fade_in_total_ = 0;
     double packet_ms_ = 0.0;
@@ -152,6 +169,7 @@ class SourceSession
     bool initial_ = true;
     bool muted_ = false;
     bool high_ = false;
+    bool recovery_pending_ = false;
     Phase phase_ = Phase::Standby;
 };
 

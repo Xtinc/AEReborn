@@ -55,7 +55,8 @@ void NetRx::prepare(BlockPeriod period)
     const auto engine_duration = std::chrono::milliseconds(static_cast<unsigned>(period));
     const auto max_input = net_max_frames(BandWidth::Narrow) + SincResampler::max_tail_frames();
     const auto largest_packet_with_tail =
-        SincResampler::max_output_frames(BandWidth::Narrow, spec().bandwidth, max_input, max_asrc_correction);
+        SincResampler::max_output_frames(BandWidth::Narrow, spec().bandwidth, max_input,
+                                         net_asrc_max_ppm / ppm_per_unit);
     const auto margin = frames_ceil_from_ms(spec().bandwidth, net_floor_margin_ms);
     // Allow a read at either end of the longest budgeted interval between refills.
     const auto reads = (net_poll_interval(period) + net_refill_slack) / engine_duration + 1;

@@ -628,6 +628,8 @@ void NetService::RxBinding::inspect(DiagWriter &out) const
         out.field_uint("overflow_drops", source.stats.overflow);
         out.field_uint("concealed_packets", source.stats.concealed);
         out.field_uint("rebuffer_count", source.stats.rebuffers);
+        out.field_uint("wsola_expansions", source.stats.expansions);
+        out.field_uint("wsola_compressions", source.stats.compressions);
         out.field_uint("underrun_frames", source.underruns);
         out.end_object();
     }

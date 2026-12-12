@@ -168,7 +168,7 @@ ae:12345> quit
 
 从 `status` 的 `Alerts` 找到节点编号后，输入 `node <id>` 查看路由和具体读数。例如，`#6 Playback` 的设备报错可用 `node 6` 查看实际设备、配置名称和驱动错误。`nodes [filter]` 列出节点，支持按类型名（或前缀）、`net`、`in-plan`、`off-plan`、`paused` 和 `alerts` 过滤；`backends` 列出后端，`graph` 查看执行顺序与路由，`watch [ms] <cmd>`（简写 `w`）按间隔持续刷新只读视图（按 `q` 或 `Ctrl-C` 停止）。
 
-`net` 只列出网络相关的告警、收发节点和活跃来源。`Buffer` 与 `Target` 分别表示当前和目标缓冲时长，`Jitter` 同时显示平均值和最大值。对接收节点使用 `node <id>` 可查看全部来源、缓冲明细和静音规则。
+`net` 只列出网络相关的告警、收发节点和活跃来源。`Buffer` 与 `Target` 分别表示当前和目标缓冲时长，`Jitter` 同时显示中位数和 P99。对接收节点使用 `node <id>` 可查看全部来源、缓冲明细、WSOLA 实际伸缩次数和静音规则。
 
 手动添加的 `meter` 探针会在断开后继续测量，可用 `meters`（简写 `ms`）汇总查看全部探针的电平条与读数，或用 `node <id>` 查看电平与异常详情。用 `unmeter <id>` 移除指定探针，或用 `unmeter all` 移除该宿主的全部诊断探针。
 
@@ -198,6 +198,8 @@ cmake --build build --target render_graph
 两个工具共用 [混合场景快照](tests/data/mixed_snapshot.json) 做回归测试。
 
 ## 音频图与运行约定
+
+网络接收的数据流、播放状态机和调速参数见[网络音频接收与自适应缓冲](docs/network-receive.md)。
 
 - **节点与端口**。用 `NodeId` 标识节点，端口下标从零开始。`connect(source, mix[1])` 将第一个输出接到第二个混音输入，`disconnect(mix[1])` 断开该输入。每个输入只接一条线，缺少输入时补静音。连接双方的采样率、声道数和格式必须一致。公开 DSP 节点使用 F32P。`Convert` 转换采样率，`Matrix` 应用声道映射和增益，`Mixer` 对多路输入求和。
 - **草稿与提交**。图编辑写入草稿，`commit()` 校验并发布执行计划。`start()` 提交待处理的草稿并启动图。运行中的计划在音频块边界切换，准备失败时保留当前计划。公开控制接口串行派发到控制线程，可以阻塞。建图和启动错误通过 `Error::code()` 查询，析构前应结束对实例的外部调用。

@@ -57,7 +57,7 @@ void ActiveBackend::bind(Endpoint &endpoint, View<const float> coefficients)
     if (frames > limit)
         throw Error(RetCode::TOOLARGE);
 
-    prepare(device, frames, async_ ? max_asrc_correction : 0.0, coefficients);
+    prepare(device, frames, async_ ? asrc_.max_correction() : 0.0, coefficients);
     const auto width = sample_bytes(device.format);
     if (frames > device_bytes_.max_size() / device.channels / width)
         throw Error(RetCode::TOOLARGE);

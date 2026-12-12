@@ -342,9 +342,8 @@ void SincResampler::prepare(std::size_t channels, BandWidth src_fs, BandWidth ds
 
 void AsrcController::reset() noexcept
 {
-    filtered_error_ = 0;
     integral_ = 0;
-    correction_.store(0.0, std::memory_order_relaxed);
+    reset_filter();
 }
 
 void AsrcController::update(std::size_t queued_before, std::size_t queued_after, std::size_t target_frames,
@@ -360,9 +359,12 @@ void AsrcController::update(std::size_t queued_before, std::size_t queued_after,
     const auto proportional = proportional_gain_ * filtered_error_;
     const auto next_integral = integral_ + integral_gain_ * filtered_error_ * batch_seconds;
     const auto requested_correction = proportional + next_integral;
-    if (std::abs(requested_correction) <= max_asrc_correction || requested_correction * filtered_error_ < 0)
-        integral_ = next_integral;
-    const auto bounded = std::max(-max_asrc_correction, std::min(max_asrc_correction, proportional + integral_));
+    if (std::abs(requested_correction) <= limit_ || requested_correction * filtered_error_ < 0)
+    {
+        const auto clock_limit = std::min(limit_, max_clock_drift);
+        integral_ = std::max(-clock_limit, std::min(clock_limit, next_integral));
+    }
+    const auto bounded = std::max(-limit_, std::min(limit_, proportional + integral_));
     correction_.store(bounded, std::memory_order_relaxed);
 }
 

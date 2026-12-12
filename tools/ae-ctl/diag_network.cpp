@@ -106,8 +106,8 @@ static void render_source(UiWriter &ui, const std::string &label, const Json &so
         append(buffer, ms("playout_buffer_ms", "Playout "), "  ");
     }
 
-    auto jitter = ms("jitter_avg_ms", "", " avg");
-    append(jitter, ms("jitter_max_ms", "", " max"), " / ");
+    auto jitter = ms("jitter_avg_ms", "", " P50");
+    append(jitter, ms("jitter_max_ms", "", " P99"), " / ");
     StyledText metrics;
     if (!jitter.empty())
         metrics += "Jitter " + jitter;
@@ -130,6 +130,11 @@ static void render_source(UiWriter &ui, const std::string &label, const Json &so
     if (drift.is_number())
         append(metrics, "Drift " + fmt_drift(drift), "  ");
     show(metrics);
+    std::string scaling;
+    add_count(scaling, "Expand ", number(source, "wsola_expansions"));
+    add_count(scaling, "Compress ", number(source, "wsola_compressions"));
+    if (!scaling.empty())
+        show("WSOLA " + scaling);
     auto losses = source_losses(source);
     add_count(losses, "Concealed ", number(source, "concealed_packets"), " packets");
     show(StyledText(losses, Style::Warn));

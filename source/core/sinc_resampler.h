@@ -3,6 +3,7 @@
 
 #include "audio_primitives.h"
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -10,20 +11,26 @@
 namespace aereborn
 {
 
-constexpr std::uint64_t max_clock_drift_ppm = 2000;
-
 constexpr double ppm_per_unit = 1000000.0;
-constexpr double max_asrc_correction = max_clock_drift_ppm / ppm_per_unit;
+/// Bound the long-term clock estimate independently of transient queue corrections.
+constexpr std::uint64_t max_clock_drift_ppm = 2000;
+constexpr double max_clock_drift = max_clock_drift_ppm / ppm_per_unit;
 
 /// @brief Adjust a resampler's input step based on the mean fill of a queue.
 /// @note Updates and resets belong to one worker. The published correction can be read concurrently.
 class AsrcController
 {
   public:
-    explicit AsrcController(double proportional_gain = 0.5, double integral_gain = 0.06) noexcept
-        : proportional_gain_(proportional_gain), integral_gain_(integral_gain)
+    /// @param max_ppm Symmetric total correction limit in ppm, below 500000 as required by SincResampler.
+    explicit AsrcController(double proportional_gain = 0.5, double integral_gain = 0.06,
+                            std::uint64_t max_ppm = max_clock_drift_ppm) noexcept
+        : proportional_gain_(proportional_gain), integral_gain_(integral_gain), limit_(max_ppm / ppm_per_unit)
     {
+        assert(limit_ < 0.5);
     }
+
+    /// @brief Fractional rate offset for sizing and preparing the associated resampler.
+    double max_correction() const noexcept { return limit_; }
 
     double scale() const noexcept { return 1.0 + correction_.load(std::memory_order_relaxed); }
     double drift_ppm() const noexcept { return correction_.load(std::memory_order_relaxed) * ppm_per_unit; }
@@ -42,6 +49,7 @@ class AsrcController
   private:
     const double proportional_gain_;
     const double integral_gain_;
+    const double limit_;
     double filtered_error_ = 0.0;
     double integral_ = 0.0;
     std::atomic<double> correction_{0.0};

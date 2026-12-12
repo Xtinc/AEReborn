@@ -4,7 +4,6 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
-#include <limits>
 
 using namespace aereborn;
 
@@ -109,7 +108,7 @@ void JitterBuffer::skip_gap() noexcept
 namespace
 {
 
-constexpr auto max_seq_step = std::numeric_limits<std::uint64_t>::digits;
+constexpr auto max_seq_step = static_cast<std::int32_t>(net_jitter_slots);
 constexpr double packet_duration_tolerance_ms = 0.2;
 constexpr double dtx_gap_min_ms = 100.0;
 
@@ -119,12 +118,10 @@ constexpr std::size_t skew_gate_anchors = 4;
 constexpr double skew_gate_ms = 5.0;
 
 constexpr double baseline_tau_ms = 12000.0;
-constexpr double bin_width_ms = 1.0;
 constexpr double histogram_tau_ms = 15000.0;
 constexpr double max_histogram_step_ms = 1000.0;
 constexpr double min_bin_weight = 1e-12;
 constexpr double target_quantile = 0.99;
-constexpr double max_target_fall_ms_per_second = 1.0;
 
 bool sender_paused(std::uint64_t previous_ms, std::uint64_t send_ms, double media_step_ms, double packet_ms) noexcept
 {
@@ -145,7 +142,7 @@ void Histogram::reset() noexcept
 void Histogram::break_timing() noexcept
 {
     has_previous_ = false;
-    missing_sequences_ = 0;
+    missing_sequences_.reset();
     skew_.break_segment();
     queue_delay_ms_ = 0.0;
 }
@@ -179,10 +176,10 @@ void Histogram::observe(NetTimePoint arrival, std::uint32_t sequence, std::uint6
             const auto arrival_step_ms = FractionalMilliseconds(arrival - previous_arrival_).count();
             if (seq_step < 0)
             {
-                const auto gap = std::uint64_t{1} << (-seq_step - 1);
-                if (!(missing_sequences_ & gap))
+                const auto gap = static_cast<std::size_t>(-seq_step - 1);
+                if (!missing_sequences_[gap])
                     return;
-                missing_sequences_ &= ~gap;
+                missing_sequences_.reset(gap);
                 const auto delay_ms = std::max(0.0, queue_delay_ms_ + arrival_step_ms - media_step_ms / (1.0 + skew_.value()));
                 add_sample(delay_ms, packet_ms, 0.0);
                 advance_target(arrival, previous_packet_ms_, engine_ms);
@@ -193,8 +190,9 @@ void Histogram::observe(NetTimePoint arrival, std::uint32_t sequence, std::uint6
             const auto delay_step_ms = arrival_step_ms - media_step_ms / (1.0 + skew_.value());
             queue_delay_ms_ = std::max(0.0, std::exp(-media_step_ms / baseline_tau_ms) * queue_delay_ms_ + delay_step_ms);
             add_sample(queue_delay_ms_, packet_ms, media_step_ms);
-            const auto gaps = (std::uint64_t{1} << (seq_step - 1)) - 1;
-            missing_sequences_ = (seq_step == max_seq_step ? 0 : missing_sequences_ << seq_step) | gaps;
+            missing_sequences_ <<= seq_step;
+            for (int gap = 0; gap < seq_step - 1; ++gap)
+                missing_sequences_[gap] = true;
         }
     }
     else if (kind == Arrival::Late)
@@ -337,7 +335,7 @@ void Histogram::SkewEstimator::fit() noexcept
         return;
 
     const auto measured = -slope / (1.0 + slope);
-    skew_ = std::max(-max_asrc_correction, std::min(max_asrc_correction, measured));
+    skew_ = std::max(-max_clock_drift, std::min(max_clock_drift, measured));
     history.mean_media_ms = mean_media_ms;
     history.mean_offset_ms = mean_offset_ms;
     history.fitted = true;
@@ -345,7 +343,8 @@ void Histogram::SkewEstimator::fit() noexcept
 
 void Histogram::add_sample(double delay_ms, double packet_ms, double media_step_ms) noexcept
 {
-    const auto rounded = delay_ms / bin_width_ms + 0.5;
+    const double rounded = delay_ms <= fine_bins ? delay_ms + 0.5
+                                                 : fine_bins + std::ceil((delay_ms - fine_bins) / coarse_width);
     const auto index = static_cast<std::size_t>(std::min(rounded, static_cast<double>(bin_count - 1)));
     auto &bin = bins_[index];
     const auto packet_decay = std::exp(-std::min(max_histogram_step_ms, packet_ms) / histogram_tau_ms);
@@ -382,13 +381,13 @@ double Histogram::quantile_ms(double q) const noexcept
         {
             cumulative += bins_[bin];
             if (cumulative >= threshold && cumulative > 0.0)
-                return bin * bin_width_ms;
+                return bin_ms(bin);
         }
     }
     // P100 and any threshold missed due to rounding use the highest occupied bin.
     for (auto count = bins_.size(); count > 0; --count)
         if (bins_[count - 1] > 0.0f)
-            return (count - 1) * bin_width_ms;
+            return bin_ms(count - 1);
     return 0.0;
 }
 
@@ -402,9 +401,14 @@ void Histogram::advance_target(NetTimePoint now, double packet_ms, double engine
     const auto maximum = net_max_target_ms(packet_ms, engine_ms);
     // An arrival after concealment can raise the target before its delay moves the percentile.
     const auto jitter = recovering ? std::max(tail_ms(), queue_delay_ms_) : tail_ms();
-    const auto raw = std::min(maximum, floor_ms(packet_ms, engine_ms) + jitter);
+    const auto floor = floor_ms(packet_ms, engine_ms);
+    const auto raw = std::min(maximum, floor + jitter);
     const auto elapsed = std::chrono::duration<double>(now - target_at_).count();
-    const auto fall = max_target_fall_ms_per_second * std::max(0.0, elapsed);
+    // Release at 1..4 ms/s, reserving 2 ms/s of ASRC range for clock skew.
+    const double excess = smoothed_target_ms_ - floor;
+    constexpr double max_fall = (net_asrc_max_ppm / ppm_per_unit - max_clock_drift) * 1000.0;
+    const double speed = std::max(1.0, std::min(max_fall, excess / 20.0));
+    const auto fall = speed * std::max(0.0, elapsed);
     const auto falling_target = std::min(maximum, smoothed_target_ms_) - fall;
     smoothed_target_ms_ = std::max(raw, falling_target);
     target_at_ = now;

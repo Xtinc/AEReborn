@@ -4,6 +4,7 @@
 #include "net_policy.h"
 #include "net_protocol.h"
 #include <array>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -88,7 +89,19 @@ class Histogram
     static double floor_ms(double packet_ms, double engine_ms) noexcept;
 
   private:
-    static constexpr std::size_t bin_count = 160;
+    // 1 ms resolution through 80 ms, then 4 ms through the target ceiling.
+    static constexpr std::size_t fine_bins = 80;
+    static constexpr std::size_t coarse_width = 4;
+    static_assert(net_target_ceiling_ms >= fine_bins, "The histogram must cover the fine bins");
+    static constexpr std::size_t coarse_span = static_cast<std::size_t>(net_target_ceiling_ms) - fine_bins;
+    static constexpr std::size_t bin_count = fine_bins + (coarse_span + coarse_width - 1) / coarse_width + 1;
+    static double bin_ms(std::size_t bin) noexcept
+    {
+        // A partial final bucket saturates at the configured ceiling.
+        if (bin == bin_count - 1)
+            return net_target_ceiling_ms;
+        return bin <= fine_bins ? bin : fine_bins + coarse_width * (bin - fine_bins);
+    }
     class SkewEstimator
     {
       public:
@@ -141,7 +154,7 @@ class Histogram
     std::uint32_t previous_sequence_ = 0;
     std::uint64_t previous_send_ms_ = 0;
     // Bit zero is the gap one sequence behind the latest forward packet.
-    std::uint64_t missing_sequences_ = 0;
+    std::bitset<net_jitter_slots> missing_sequences_;
     double previous_packet_ms_ = 0.0;
     bool has_previous_ = false;
 

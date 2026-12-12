@@ -19,6 +19,7 @@ add_library(aereborn STATIC
     net/net_nodes.cpp
     net/rx_session.cpp
     net/tx_session.cpp
+    net/wsola.cpp
     app/audio_center.cpp
     app/c_api.cpp
     app/audio_plugins.cpp
