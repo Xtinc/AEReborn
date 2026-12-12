@@ -1,9 +1,12 @@
 #include "diag/diag_commands.h"
 #include "aereborn_cpp.h"
 #include "diag_client.h"
+#include "diag_format.h"
 #include "diag_view.h"
+#include "term_input.h"
 #include "term_ui.h"
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <fstream>
 #include <initializer_list>
@@ -11,29 +14,12 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <utility>
 
 #ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <cstdio>
 #include <fcntl.h>
 #include <io.h>
-#include <windows.h>
-
-static void configure_output(aereborn::UiMode mode)
-{
-    if (mode != aereborn::UiMode::Rich)
-        return;
-    for (const auto target : {STD_OUTPUT_HANDLE, STD_ERROR_HANDLE})
-    {
-        const auto handle = ::GetStdHandle(target);
-        DWORD flags = 0;
-        if (::GetConsoleMode(handle, &flags))
-            ::SetConsoleMode(handle, flags | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
-    }
-    ::SetConsoleOutputCP(CP_UTF8);
-}
 #endif
 
 using namespace aereborn;
@@ -46,15 +32,19 @@ namespace
 class AeCtl
 {
   public:
-    explicit AeCtl(UiMode mode) : ui_(std::cout, mode), err_ui_(std::cerr, mode) {}
+    explicit AeCtl(UiMode mode) : ui_(std::cout, mode), err_ui_(std::cerr, mode)
+    {
+        set_terminal_utf8(mode == UiMode::Rich);
+    }
     void run(std::uint16_t initial_port);
+    int run_once(std::uint16_t initial_port, const std::string &command);
     void help();
 
   private:
     enum class Command
     {
-        Unknown, Connect, Disconnect, Help, Quit, Dump, Status, Net, Nodes, Node,
-        Backends, Graph, Devices, Meter, Unmeter, MeterReset, Clear
+        Connect, Disconnect, Help, Quit, Dump, Status, Net, Nodes, Node,
+        Backends, Graph, Devices, Watch, Meters, Meter, Unmeter, MeterReset, Clear
     };
 
     struct CommandSpec
@@ -64,31 +54,52 @@ class AeCtl
         const char *arguments;
         const char *description;
         const char *section = nullptr;
+        bool watchable = false;
+    };
+    struct WatchFrame
+    {
+        std::string label;
+        int interval_ms;
+        std::uint64_t number = 0;
     };
     static const CommandSpec commands_[];
 
-    static Command parse_command(const std::string &name);
-    void list_devices();
-    bool dispatch(const std::string &line);
+    static const CommandSpec *find_command(const std::string &name);
+    static LineEditor::Completion complete(const std::string &prefix);
+    bool dispatch(const std::string &line, bool allow_empty = true);
     bool request(std::string &reply, const std::string &control = {});
     void meter_command(Command command, std::istream &input);
     void meter_attach(const std::string &arg, bool has_extra);
     void meter_detach(const std::string &arg, bool has_extra);
     void meter_reset(const std::string &arg, bool has_extra);
-    void render(Command command, const std::string &filter = {}, std::uint64_t id = 0);
-    void connect(std::uint16_t port);
+    void watch_command(std::istream &input);
+    void begin_watch_frame(WatchFrame &frame);
+    bool render_view(const DiagView &view, Command command, const std::string &filter = {}, std::uint64_t id = 0);
+    bool render(Command command, const std::string &filter = {}, std::uint64_t id = 0, WatchFrame *frame = nullptr);
+    bool connect(std::uint16_t port, bool quiet = false);
     void dump(const std::string &path);
     void error(const std::string &message);
 
     UiWriter ui_;
     UiWriter err_ui_;
     DiagClient client_;
+    bool failed_ = false;
 };
+
+std::string strip_hash_prefix(const std::string &text)
+{
+    return !text.empty() && text.front() == '#' ? text.substr(1) : text;
+}
 
 std::uint64_t parse_id(const std::string &text)
 {
     std::uint64_t value = 0;
     return parse_diag_decimal(text, value) ? value : 0;
+}
+
+std::uint64_t parse_node_arg(const std::string &text)
+{
+    return parse_id(strip_hash_prefix(text));
 }
 
 std::uint16_t parse_port(const std::string &text)
@@ -106,9 +117,11 @@ void AeCtl::run(std::uint16_t initial_port)
         ui_.line(StyledText("AEReborn diagnostics", Style::Bold));
         ui_.line("Use connect <port> to inspect an engine, devices to list local audio devices, or help.");
     }
+    LineEditor editor(&AeCtl::complete);
     std::string line;
     for (;;)
     {
+        ui_.refresh_width();
         if (ui_.has_content() || err_ui_.has_content())
         {
             ui_.blank();
@@ -118,17 +131,28 @@ void AeCtl::run(std::uint16_t initial_port)
         auto prompt = port ? StyledText("ae:" + std::to_string(port) + '>', Style::Accent)
                            : StyledText("ae>", Style::Dim);
         prompt += " ";
-        ui_.write_inline(prompt);
-        ui_.flush();
+        if (!editor.read_line(ui_, prompt, line))
+            return;
         ui_.begin_page();
         err_ui_.begin_page();
-        if (!std::getline(std::cin, line) || !dispatch(line))
+        if (!dispatch(line))
             return;
     }
 }
 
+int AeCtl::run_once(std::uint16_t initial_port, const std::string &command)
+{
+    failed_ = false;
+    if (initial_port && !connect(initial_port, true))
+        return 1;
+    dispatch(command, false);
+    ui_.flush();
+    return failed_ ? 1 : 0;
+}
+
 void AeCtl::error(const std::string &message)
 {
+    failed_ = true;
     err_ui_.line(StyledText(message, Style::Error));
     err_ui_.flush();
 }
@@ -145,48 +169,94 @@ bool AeCtl::request(std::string &reply, const std::string &control)
     return false;
 }
 
-void AeCtl::connect(std::uint16_t port)
+bool AeCtl::connect(std::uint16_t port, bool quiet)
 {
     std::string detail;
     if (!client_.connect(port, detail))
     {
         error("Connect to 127.0.0.1:" + std::to_string(port) + " failed: " + terminal_text(detail));
-        return;
+        return false;
     }
-    ui_.line("Connected 127.0.0.1:" + std::to_string(port));
-    render(Command::Connect);
+    if (!quiet)
+    {
+        ui_.line("Connected 127.0.0.1:" + std::to_string(port));
+        render(Command::Connect);
+    }
+    return true;
 }
 
-void AeCtl::render(Command command, const std::string &filter, std::uint64_t id)
+static void render_devices(UiWriter &ui, const std::vector<DeviceInfo> &devices);
+
+bool AeCtl::render_view(const DiagView &view, Command command, const std::string &filter, std::uint64_t id)
 {
-    std::string raw;
-    if (!request(raw))
-        return;
+    switch (command)
+    {
+    case Command::Connect:
+        view.render_status(ui_, false);
+        ui_.line(StyledText("Try status, nodes, node <id>, graph or help.", Style::Dim));
+        return true;
+    case Command::Status:   view.render_status(ui_); return true;
+    case Command::Net:      view.render_net(ui_); return true;
+    case Command::Nodes:    view.render_nodes(ui_, filter); return true;
+    case Command::Backends: view.render_backends(ui_); return true;
+    case Command::Graph:    view.render_graph(ui_); return true;
+    case Command::Meters:   view.render_meters(ui_); return true;
+    case Command::Node:
+        if (!view.render_node(ui_, id))
+        {
+            error("No node #" + std::to_string(id));
+            return false;
+        }
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool AeCtl::render(Command command, const std::string &filter, std::uint64_t id, WatchFrame *frame)
+{
     try
     {
-        const DiagView view(raw);
-        switch (command)
+        if (command == Command::Devices)
         {
-        case Command::Connect:
-            view.render_summary(ui_);
-            ui_.line(StyledText("Try status, nodes, node <id>, graph or help.", Style::Dim));
-            break;
-        case Command::Status:   view.render_status(ui_); break;
-        case Command::Net:      view.render_net(ui_); break;
-        case Command::Nodes:    view.render_nodes(ui_, filter); break;
-        case Command::Backends: view.render_backends(ui_); break;
-        case Command::Graph:    view.render_graph(ui_); break;
-        case Command::Node:
-            if (!view.render_node(ui_, id))
-                error("No node #" + std::to_string(id));
-            break;
-        default: break;
+            const auto devices = enumerate_devices();
+            if (frame)
+                begin_watch_frame(*frame);
+            render_devices(ui_, devices);
+            return true;
         }
+
+        std::string raw;
+        if (!request(raw))
+            return false;
+        const DiagView view(raw);
+        if (frame)
+            begin_watch_frame(*frame);
+        return render_view(view, command, filter, id);
     }
     catch (const Error &failure)
     {
-        error(terminal_text(failure.what()));
+        const auto *prefix = command == Command::Devices ? "Could not list hardware audio devices: " : "";
+        error(prefix + terminal_text(failure.what()));
+        return false;
     }
+}
+
+void AeCtl::begin_watch_frame(WatchFrame &frame)
+{
+    ++frame.number;
+    if (ui_.mode() == UiMode::Rich)
+        ui_.clear();
+    else if (frame.number > 1)
+    {
+        ui_.blank();
+        ui_.rule();
+    }
+    ui_.line(StyledText("Watching  ", Style::Bold) + StyledText(frame.label, Style::Accent) +
+             StyledText("  every " + std::to_string(frame.interval_ms) + " ms  #" +
+                            std::to_string(frame.number) + "  (q or Ctrl-C to stop)",
+                        Style::Dim));
+    ui_.blank();
 }
 
 void AeCtl::dump(const std::string &path)
@@ -208,40 +278,32 @@ void AeCtl::dump(const std::string &path)
         ui_.line("Wrote " + std::to_string(raw.size()) + " bytes to " + terminal_text(path));
 }
 
-void render_devices(UiWriter &ui, const std::vector<DeviceInfo> &devices)
+static void render_devices(UiWriter &ui, const std::vector<DeviceInfo> &devices)
 {
     Table table({"DIRECTION", "DEVICE", "SELECTOR"});
     for (const auto &device : devices)
     {
         const auto *direction = device.capture && device.playback ? "Capture / Playback"
                               : device.capture ? "Capture" : "Playback";
-        table.add_row({direction, device.description.empty() ? "-" : terminal_text(device.description),
-                              terminal_text(device.name)});
+        const auto dir_style = device.capture && device.playback ? Style::Accent
+                             : device.capture ? Style::Warn : Style::Ok;
+        table.add_row({StyledText(direction, dir_style),
+                       device.description.empty() ? "-" : terminal_text(device.description),
+                       terminal_text(device.name)});
     }
     table.render(ui, 0, false);
     if (devices.empty())
         ui.line("No hardware audio devices found.");
 }
 
-void AeCtl::list_devices()
-{
-    try
-    {
-        render_devices(ui_, enumerate_devices());
-    }
-    catch (const Error &failure)
-    {
-        error("Could not list hardware audio devices: " + terminal_text(failure.what()));
-    }
-}
-
 void AeCtl::meter_command(Command command, std::istream &input)
 {
     std::string arg, extra;
     input >> arg;
-    if (command == Command::Meter && arg == "reset")
+    if (command == Command::Meter && lower(arg) == "reset")
     {
         command = Command::MeterReset;
+        arg.clear();
         input >> arg;
     }
     const bool has_extra = static_cast<bool>(input >> extra);
@@ -258,7 +320,7 @@ void AeCtl::meter_attach(const std::string &arg, bool has_extra)
 {
     std::string reply;
     const auto colon = arg.find(':');
-    const auto from = parse_diag_node_id(arg.substr(0, colon));
+    const auto from = parse_diag_node_id(strip_hash_prefix(arg.substr(0, colon)));
     std::size_t port = 0;
     if (has_extra || !from ||
         (colon != std::string::npos && !parse_diag_output_port(arg.substr(colon + 1), port)))
@@ -279,8 +341,9 @@ void AeCtl::meter_attach(const std::string &arg, bool has_extra)
 
 void AeCtl::meter_detach(const std::string &arg, bool has_extra)
 {
-    const auto id = parse_diag_node_id(arg);
-    if (has_extra || (!id && arg != meter::all))
+    const auto lowered = lower(arg);
+    const auto id = parse_diag_node_id(strip_hash_prefix(arg));
+    if (has_extra || (!id && lowered != meter::all))
     {
         error("Usage: unmeter <meter_id>|all");
         return;
@@ -297,7 +360,7 @@ void AeCtl::meter_detach(const std::string &arg, bool has_extra)
 
 void AeCtl::meter_reset(const std::string &arg, bool has_extra)
 {
-    const auto id = parse_diag_node_id(arg);
+    const auto id = parse_diag_node_id(strip_hash_prefix(arg));
     if (has_extra || !id)
     {
         error("Usage: meter reset <meter_id>");
@@ -315,21 +378,96 @@ void AeCtl::meter_reset(const std::string &arg, bool has_extra)
 const AeCtl::CommandSpec AeCtl::commands_[] = {
     {Command::Connect, {"connect", "c"}, "<port>", "Connect to a local diagnostics port", "Session"},
     {Command::Disconnect, {"disconnect", "dc"}, "", "Disconnect"},
-    {Command::Devices, {"devices", "dev"}, "", "List local audio devices, even when disconnected"},
-    {Command::Status, {"status", "st"}, "", "Show engine health, alerts and active voices", "Inspect"},
-    {Command::Net, {"net"}, "", "Show network audio and receive buffers"},
-    {Command::Nodes, {"nodes", "ls"}, "[type]", "List nodes, optionally filtered by type"},
-    {Command::Node, {"node", "n"}, "<id>", "Inspect one node"},
-    {Command::Backends, {"backends", "b"}, "", "List bound and detached backends"},
-    {Command::Graph, {"graph", "g"}, "", "Show execution order and routes"},
+    {Command::Devices, {"devices", "dev"}, "", "List local audio devices, even when disconnected", nullptr, true},
+    {Command::Status, {"status", "st"}, "", "Show engine health, alerts and active voices", "Inspect", true},
+    {Command::Net, {"net"}, "", "Show network audio and receive buffers", nullptr, true},
+    {Command::Nodes, {"nodes", "ls"}, "[filter]", "List nodes (by type, net, in-plan, off-plan, paused, alerts)", nullptr, true},
+    {Command::Node, {"node", "n"}, "<id>", "Inspect one node", nullptr, true},
+    {Command::Backends, {"backends", "b"}, "", "List bound and detached backends", nullptr, true},
+    {Command::Graph, {"graph", "g"}, "", "Show execution order and routes", nullptr, true},
+    {Command::Watch, {"watch", "w"}, "[ms] <cmd>", "Refresh a view periodically (q or Ctrl-C to stop)"},
     {Command::Dump, {"dump"}, "[file_path]", "Print or save the original JSON"},
-    {Command::Meter, {"meter", "m"}, "<id>[:port]", "Attach to an active F32P output", "Meters"},
+    {Command::Meters, {"meters", "ms"}, "", "List attached meters and live levels", "Meters", true},
+    {Command::Meter, {"meter", "m"}, "<id>[:port]", "Attach to an active F32P output"},
     {Command::Unmeter, {"unmeter", "um"}, "<id>|all", "Remove diagnostic meters"},
     {Command::MeterReset, {"meter reset", "mr"}, "<id>", "Clear peak hold and anomaly counters"},
     {Command::Clear, {"clear", "cls"}, "", "Clear the terminal in rich mode", "Shell"},
     {Command::Help, {"help", "?"}, "", "Show commands"},
     {Command::Quit, {"quit", "q", "exit"}, "", "Exit"}
 };
+
+void AeCtl::watch_command(std::istream &input)
+{
+    constexpr auto usage = "Usage: watch [interval_ms (100-60000)] <command>";
+    std::string token;
+    if (!(input >> token))
+    {
+        error(usage);
+        return;
+    }
+    int interval_ms = 1000;
+    std::uint64_t parsed_ms = 0;
+    if (parse_diag_decimal(token, parsed_ms))
+    {
+        if (parsed_ms < 100 || parsed_ms > 60000 || !(input >> token))
+        {
+            error(usage);
+            return;
+        }
+        interval_ms = static_cast<int>(parsed_ms);
+    }
+
+    const auto *spec = find_command(token);
+    if (!spec || !spec->watchable)
+    {
+        std::string supported;
+        for (const auto &entry : commands_)
+        {
+            if (!entry.watchable)
+                continue;
+            std::string name = *entry.names.begin();
+            if (entry.command == Command::Node)
+                name += ' ' + std::string(entry.arguments);
+            append(supported, name, ", ");
+        }
+        error("Watch supports: " + supported);
+        return;
+    }
+
+    const auto command = spec->command;
+    std::string arg, extra;
+    input >> arg >> extra;
+    std::uint64_t id = 0;
+    if (command == Command::Node)
+    {
+        id = parse_node_arg(arg);
+        if (!id || !extra.empty())
+        {
+            error("Usage: watch [interval_ms] node <id>");
+            return;
+        }
+    }
+    else if (command == Command::Nodes ? !extra.empty() : !arg.empty())
+    {
+        error("Unexpected arguments for watch " + token);
+        return;
+    }
+
+    WatchFrame frame{lower(token), interval_ms};
+    if (command == Command::Node)
+        frame.label += " #" + std::to_string(id);
+    else if (command == Command::Nodes && !arg.empty())
+        frame.label += ' ' + terminal_text(arg);
+
+    WatchSession session;
+    do
+    {
+        ui_.refresh_width();
+        if (!render(command, arg, id, &frame))
+            return;
+        ui_.flush();
+    } while (!session.wait_stop(interval_ms, std::cin));
+}
 
 void AeCtl::help()
 {
@@ -361,28 +499,86 @@ void AeCtl::help()
     table.render(ui_, 2);
 }
 
-AeCtl::Command AeCtl::parse_command(const std::string &name)
+const AeCtl::CommandSpec *AeCtl::find_command(const std::string &name)
 {
+    const auto lowered = lower(name);
     for (const auto &entry : commands_)
         for (const auto *spelling : entry.names)
-            if (name == spelling)
-                return entry.command;
-    return Command::Unknown;
+            if (lowered == spelling)
+                return &entry;
+    return nullptr;
 }
 
-bool AeCtl::dispatch(const std::string &line)
+LineEditor::Completion AeCtl::complete(const std::string &prefix)
+{
+    LineEditor::Completion result;
+    const auto first = prefix.find_first_not_of(" \t");
+    const auto space = first == std::string::npos ? first : prefix.find_first_of(" \t", first);
+    if (space == std::string::npos)
+    {
+        result.replace_from = first == std::string::npos ? prefix.size() : first;
+        const auto token = lower(prefix.substr(result.replace_from));
+        for (const auto &entry : commands_)
+        {
+            const std::string primary = *entry.names.begin();
+            if (primary.find(' ') == std::string::npos && primary.compare(0, token.size(), token) == 0)
+                result.candidates.push_back(primary);
+        }
+        return result;
+    }
+
+    const auto *spec = find_command(prefix.substr(first, space - first));
+    if (!spec)
+        return result;
+    const auto cmd = spec->command;
+    const auto arg_start = prefix.find_first_not_of(" \t", space);
+    const std::string arg = arg_start == std::string::npos ? std::string{} : prefix.substr(arg_start);
+    if (arg.find_first_of(" \t") != std::string::npos)
+        return result;
+    result.replace_from = arg_start == std::string::npos ? prefix.size() : arg_start;
+    const auto needle = lower(arg);
+
+    const auto add_match = [&](const char *option) {
+        if (lower(option).compare(0, needle.size(), needle) == 0)
+            result.candidates.emplace_back(option);
+    };
+    if (cmd == Command::Nodes)
+    {
+        for (const auto *option : {"net", "in-plan", "off-plan", "paused", "alerts", "Capture", "Playback", "Mixer",
+                                   "Matrix", "Convert", "Player", "NetTx", "NetRx", "Meter"})
+            add_match(option);
+    }
+    else if (cmd == Command::Meter)
+        add_match("reset");
+    else if (cmd == Command::Unmeter)
+        add_match("all");
+    else if (cmd == Command::Watch)
+    {
+        for (const auto &entry : commands_)
+            if (entry.watchable)
+                add_match(*entry.names.begin());
+    }
+    return result;
+}
+
+bool AeCtl::dispatch(const std::string &line, bool allow_empty)
 {
     std::istringstream input(line);
     std::string name, arg, extra;
     if (!(input >> name))
+    {
+        if (!allow_empty)
+            error("Command must not be empty.");
         return true;
+    }
 
-    const auto command = parse_command(name);
-    if (command == Command::Unknown)
+    const auto *spec = find_command(name);
+    if (!spec)
     {
         error("Unknown command: " + terminal_text(name) + ". Type help for commands.");
         return true;
     }
+    const auto command = spec->command;
     if (command == Command::Dump)
     {
         std::getline(input >> std::ws, arg);
@@ -398,6 +594,11 @@ bool AeCtl::dispatch(const std::string &line)
             }
         }
         dump(arg);
+        return true;
+    }
+    if (command == Command::Watch)
+    {
+        watch_command(input);
         return true;
     }
     if (command == Command::Meter || command == Command::Unmeter || command == Command::MeterReset)
@@ -419,7 +620,7 @@ bool AeCtl::dispatch(const std::string &line)
 
     if (command == Command::Node)
     {
-        const auto id = parse_id(arg);
+        const auto id = parse_node_arg(arg);
         if (id && extra.empty())
             render(command, {}, id);
         else
@@ -434,13 +635,16 @@ bool AeCtl::dispatch(const std::string &line)
         help();
     else if (command == Command::Disconnect)
     {
-        client_.disconnect();
-        ui_.line("Disconnected.");
+        if (client_.port())
+        {
+            client_.disconnect();
+            ui_.line("Disconnected.");
+        }
+        else
+            ui_.line(StyledText("Not connected.", Style::Dim));
     }
     else if (command == Command::Clear)
         ui_.clear();
-    else if (command == Command::Devices)
-        list_devices();
     else
         render(command, arg);
     return true;
@@ -452,19 +656,36 @@ int main(int argc, char **argv)
 {
     try
     {
-        constexpr auto usage = "Usage: ae-ctl [-r|--rich] [port]\n";
+        constexpr auto usage = "Usage: ae-ctl [-r|--rich|--color=auto|always|never] [-c|--cmd <command>] [port]\n";
         UiMode mode = UiMode::Plain;
         std::uint16_t port = 0;
+        bool show_help = false;
+        bool has_cmd = false;
+        std::string one_shot;
         for (int i = 1; i < argc; ++i)
         {
             const std::string arg = argv[i];
-            if (arg == "-r" || arg == "--rich")
+            if (arg == "-r" || arg == "--rich" || arg == "--color=always")
                 mode = UiMode::Rich;
-            else if (arg == "--help" && argc == 2)
+            else if (arg == "--color=never")
+                mode = UiMode::Plain;
+            else if (arg == "--color=auto")
             {
-                std::cout << usage;
-                AeCtl(mode).help();
-                return 0;
+                const char *no_color = std::getenv("NO_COLOR");
+                const bool disable = no_color && *no_color;
+                mode = stdout_is_tty() && !disable ? UiMode::Rich : UiMode::Plain;
+            }
+            else if (arg == "-h" || arg == "--help")
+                show_help = true;
+            else if (arg == "-c" || arg == "--cmd")
+            {
+                if (has_cmd || i + 1 >= argc)
+                {
+                    std::cerr << usage;
+                    return 1;
+                }
+                has_cmd = true;
+                one_shot = argv[++i];
             }
             else
             {
@@ -478,6 +699,16 @@ int main(int argc, char **argv)
             }
         }
 #ifdef _WIN32
+        if (mode == UiMode::Rich)
+            configure_rich_console();
+#endif
+        if (show_help)
+        {
+            std::cout << usage;
+            AeCtl(mode).help();
+            return 0;
+        }
+#ifdef _WIN32
         // Preserve raw dump bytes when stdout goes to a pipe or file.
         const auto output = ::_fileno(stdout);
         if (output >= 0 && !::_isatty(output) && ::_setmode(output, _O_BINARY) == -1)
@@ -485,9 +716,11 @@ int main(int argc, char **argv)
             std::cerr << "ae-ctl: could not configure standard output\n";
             return 1;
         }
-        configure_output(mode);
 #endif
-        AeCtl(mode).run(port);
+        AeCtl app(mode);
+        if (has_cmd)
+            return app.run_once(port, one_shot);
+        app.run(port);
         return 0;
     }
     catch (const std::exception &error)

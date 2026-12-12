@@ -135,15 +135,44 @@ static void render_source(UiWriter &ui, const std::string &label, const Json &so
     show(StyledText(losses, Style::Warn));
 }
 
+static std::string tx_alert(const Json &tx, const Json &queue)
+{
+    std::string alert;
+    add_count(alert, "Send errors ", number(tx, "send_errors"));
+    add_count(alert, "Overflow ", number(queue, "overflow"), " frames");
+    return alert;
+}
+
+static std::string source_alert(const Json &source)
+{
+    auto alert = source_losses(source);
+    const auto &clock = field(source, "clock_ppm");
+    if (large_drift(clock))
+        append(alert, "Clock " + fmt_drift(clock), "  ");
+    return alert;
+}
+
+bool network_node_has_alert(const Json &node)
+{
+    const auto &tx = field(node, "net_tx");
+    if (tx.is_object())
+        return !tx_alert(tx, field(node, "queue")).empty();
+    const auto &rx = field(node, "net_rx");
+    if (!receive_drops(rx).empty())
+        return true;
+    const auto &sources = array_field(rx, "sources");
+    return std::any_of(sources.begin(), sources.end(), [](const Json &source) {
+        return !source_alert(source).empty();
+    });
+}
+
 void append_network_alerts(Table &alerts, const NetworkView &net)
 {
     if (net.receive_errors)
         add_alert(alerts, "Network", "Socket receive errors " + std::to_string(net.receive_errors));
     for (const auto &sender : net.senders)
     {
-        std::string alert;
-        add_count(alert, "Send errors ", number(sender.data, "send_errors"));
-        add_count(alert, "Overflow ", number(field(sender.node, "queue"), "overflow"), " frames");
+        const auto alert = tx_alert(sender.data, field(sender.node, "queue"));
         if (!alert.empty())
             add_alert(alerts, '#' + std::to_string(sender.id) + " NetTx", alert);
     }
@@ -155,10 +184,7 @@ void append_network_alerts(Table &alerts, const NetworkView &net)
             add_alert(alerts, label, drops);
         for (const auto &source : array_field(receiver.data, "sources"))
         {
-            auto alert = source_losses(source);
-            const auto &clock = field(source, "clock_ppm");
-            if (large_drift(clock))
-                append(alert, "Clock " + fmt_drift(clock), "  ");
+            const auto alert = source_alert(source);
             if (!alert.empty())
                 add_alert(alerts, label, token_text(source, "send_token") + "  " + source_address(source) + "  " + alert);
         }

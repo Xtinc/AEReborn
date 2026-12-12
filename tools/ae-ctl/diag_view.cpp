@@ -23,7 +23,11 @@ void DiagView::render_summary(UiWriter &ui) const
     auto line = StyledText("Engine  ", Style::Bold) + styled_engine_state(text(engine, "state")) +
         "  Cost " + std::to_string(cost) + " us / " + std::to_string(period) + " ms";
     if (period)
-        line += " (" + fixed(static_cast<double>(cost) / (10.0 * period), 1) + "%)";
+    {
+        const double pct = static_cast<double>(cost) / (10.0 * period);
+        const Style cost_style = pct >= 100.0 ? Style::Error : pct >= 80.0 ? Style::Warn : Style::Plain;
+        line += " " + StyledText("(" + fixed(pct, 1) + "%)", cost_style);
+    }
     line += "  Tick #" + std::to_string(number(engine, "tick")) + "  Plan #" + std::to_string(number(engine, "plan"));
     if (const auto missed = number(engine, "missed_periods"))
         line += "  " + styled_badge("MISSED " + std::to_string(missed), Style::Error);
@@ -32,52 +36,57 @@ void DiagView::render_summary(UiWriter &ui) const
         ui.line(StyledText("Draft   ", Style::Bold) + styled_badge("DIRTY", Style::Warn) + "  Changes pending commit");
 }
 
-static void append_endpoint_status(Table &endpoints, Table &alerts, const Glyphs &glyphs,
-                                   const std::string &id, const Json &value, const Json &driver)
+static std::string endpoint_alert(const Json &value, const Json &driver)
 {
-    const auto label = text(value, "type");
     const auto &queue = field(value, "queue");
     const auto &device = field(value, "device_status");
-    if (node_view(field(value, "type")) != NodeView::Endpoint && !queue.is_object() &&
-        !device.is_object() && driver.is_null())
-        return;
-    const auto unavailable = unavailable_device_state(device);
-    const auto underrun = number(queue, "underrun");
-    const auto overflow = number(queue, "overflow");
-    auto target = backend_target(value, driver);
-    auto family = endpoint_backend(driver, unavailable, false);
-    const auto &drift = backend_drift(driver);
-    const auto drift_info = fmt_drift(drift, "");
-    const bool drifting = hardware_drift_alert(drift, family);
-    auto alert = unavailable;
+    auto alert = unavailable_device_state(device);
     if (alert_error(device))
         append(alert, '(' + text(device, "error") + ')', " ");
     if (alert_error(driver) && distinct_backend_error(device, driver))
         append(alert, "Backend " + backend_error(driver), "  ");
-    if (underrun)
+    if (const auto underrun = number(queue, "underrun"))
         append(alert, "Underrun " + std::to_string(underrun) + " frames", "  ");
-    if (overflow)
+    if (const auto overflow = number(queue, "overflow"))
         append(alert, "Overflow " + std::to_string(overflow) + " frames", "  ");
-    if (drifting)
-        append(alert, "Drift " + drift_info, "  ");
-    if (!alert.empty())
-    {
-        if (!target.empty())
-            append(alert, quote_terminal(target), "  ");
-        add_alert(alerts, '#' + id + ' ' + label, alert);
-    }
+    const auto &drift = backend_drift(driver);
+    if (drift.is_number() && hardware_drift_alert(drift, fmt_backend_family(text(driver, "type"))))
+        append(alert, "Drift " + fmt_drift(drift), "  ");
+    return alert;
+}
+
+bool node_has_alert(const Json &value, const Json &driver)
+{
+    if (!format_node_alerts(value, false).empty())
+        return true;
+    if (field(value, "net_tx").is_object() || field(value, "net_rx").is_object())
+        return network_node_has_alert(value);
+    const auto view = node_view(field(value, "type"));
+    return view != NodeView::Player && view != NodeView::Meter && !endpoint_alert(value, driver).empty();
+}
+
+static void append_endpoint_status(Table &endpoints, const Glyphs &glyphs, const std::string &id,
+                                   const Json &value, const Json &driver, std::string target)
+{
+    const auto &queue = field(value, "queue");
+    const auto &device = field(value, "device_status");
+    const auto unavailable = unavailable_device_state(device);
+    auto family = endpoint_backend(driver, unavailable, false);
+    const auto &drift = backend_drift(driver);
+    const auto drift_info = fmt_drift(drift, "");
+    const bool drifting = hardware_drift_alert(drift, family);
     StyledText info(drift_info, drifting ? Style::Warn : Style::Plain);
     if (field(driver, "state").is_string() && field(driver, "state") != "Running")
     {
         const auto state = text(driver, "state");
         append(info, styled_badge(state, state_style(state)), " ");
     }
-    endpoints.add_row({id, label, styled_node_state(value), styled_queue_bar(glyphs, queue),
+    endpoints.add_row({id, text(value, "type"), styled_node_state(value), styled_queue_bar(glyphs, queue),
         StyledText(std::move(family), state_style(unavailable)), target.empty() ? "-" : std::move(target),
         info.empty() ? "-" : info});
 }
 
-void DiagView::render_status(UiWriter &ui) const
+void DiagView::render_status(UiWriter &ui, bool detailed) const
 {
     render_summary(ui);
     NetworkView net;
@@ -86,6 +95,7 @@ void DiagView::render_status(UiWriter &ui) const
                      {"BACKEND", Table::Fixed}, {"TARGET", Table::Fixed}, "INFO"});
     Table players({{"NODE", Table::Numeric}, "PHASE", "PRIO", {"GAIN", Table::Numeric}, {"QUEUE", Table::Fixed},
                    {"FILE", Table::Fixed}});
+    Table meters = make_meters_table();
     std::size_t planned_nodes = 0, paused_nodes = 0, player_slots = 0;
     bool has_players = false;
     for (const auto &entry : snapshot_.nodes)
@@ -102,14 +112,36 @@ void DiagView::render_status(UiWriter &ui) const
         const auto view = node_view(field(value, "type"));
         if (view == NodeView::Player)
         {
-            has_players = true;
-            const PlayerView player(value);
-            player_slots += player.total;
-            append_voice_rows(players, player, ui.glyphs(), '#' + id + ':');
+            if (detailed)
+            {
+                has_players = true;
+                const PlayerView player(value);
+                player_slots += player.total;
+                append_voice_rows(players, player, ui.glyphs(), '#' + id + ':');
+            }
+            continue;
+        }
+        if (view == NodeView::Meter)
+        {
+            if (detailed)
+                append_meter(meters, ui.glyphs(), entry.first, value);
             continue;
         }
 
-        append_endpoint_status(endpoints, alerts, ui.glyphs(), id, value, snapshot_.backend(entry.first));
+        const auto &driver = snapshot_.backend(entry.first);
+        if (view != NodeView::Endpoint && !field(value, "queue").is_object() &&
+            !field(value, "device_status").is_object() && driver.is_null())
+            continue;
+        auto alert = endpoint_alert(value, driver);
+        auto target = detailed ? backend_target(value, driver) : std::string{};
+        if (!alert.empty())
+        {
+            if (!target.empty())
+                append(alert, quote_terminal(target), "  ");
+            add_alert(alerts, '#' + id + ' ' + text(value, "type"), alert);
+        }
+        if (detailed)
+            append_endpoint_status(endpoints, ui.glyphs(), id, value, driver, std::move(target));
     }
     for (const auto *driver : snapshot_.detached_backends)
     {
@@ -127,6 +159,16 @@ void DiagView::render_status(UiWriter &ui) const
         add_alert(alerts, type + " (detached)", alert);
     }
 
+    append_network_alerts(alerts, net);
+    if (!detailed)
+    {
+        if (alerts.size())
+            ui.line(StyledText("Alerts  ", Style::Bold) +
+                    styled_badge(std::to_string(alerts.size()) + " ACTIVE", Style::Error) +
+                    "  Run status to inspect");
+        return;
+    }
+
     auto graph = StyledText("Graph   ", Style::Bold) + "Nodes in plan " + std::to_string(planned_nodes) + "/" +
         std::to_string(snapshot_.nodes.size()) + "  Routes in plan " + std::to_string(snapshot_.planned_connections) +
         "/" + std::to_string(snapshot_.doc["connections"].size());
@@ -138,7 +180,6 @@ void DiagView::render_status(UiWriter &ui) const
         graph += ", " + std::to_string(snapshot_.detached_backends.size()) + " detached";
     ui.wrapped(graph, 8);
 
-    append_network_alerts(alerts, net);
     render_alerts(ui, alerts);
     if (endpoints.size())
     {
@@ -156,6 +197,8 @@ void DiagView::render_status(UiWriter &ui) const
     }
     if (!net.empty())
         render_network_summary(ui, net);
+    if (meters.size())
+        render_meter_table(ui, meters);
 }
 
 static std::vector<StyledText> backend_columns(const Json &value, const Json &driver)
@@ -228,33 +271,38 @@ void DiagView::render_plan_order(UiWriter &ui) const
     const auto &plan = snapshot_.doc["plan_order"];
     ui.section("Plan Order", "(plan=#" + std::to_string(number(engine, "plan")) + ", " +
         std::to_string(plan.size()) + " nodes)");
-    std::string line = "  ";
+    StyledText line("  ");
     if (plan.empty())
-        line += "(empty)";
+        line += StyledText("(empty)", Style::Dim);
     std::string pending_removed;
+    const auto plan_width = std::min<std::size_t>(90, ui.width());
     for (const auto &id_value : plan)
     {
         const auto id = number(id_value);
         const auto &value = snapshot_.node(id);
         const auto label = '#' + std::to_string(id);
-        if (value.is_null())
+        const bool removed = value.is_null();
+        if (removed)
             append(pending_removed, label, " ");
-        const auto step = label + ' ' + text(value, "type", "(removed)");
-        if (line.size() > 2)
+        auto step = StyledText(label, removed ? Style::Error : Style::Accent) + " " +
+                    StyledText(text(value, "type", "(removed)"), removed ? Style::Error : Style::Plain);
+        if (line.width() > 2)
         {
-            if (line.size() + 4 + step.size() <= 90)
-                line += " -> ";
+            if (line.width() + 4 + step.width() <= plan_width)
+                line += StyledText(" -> ", Style::Dim);
             else
             {
                 ui.line(line);
-                line = "  -> ";
+                line = StyledText("  ") + StyledText("-> ", Style::Dim);
             }
         }
         line += step;
     }
     ui.line(line);
     if (!pending_removed.empty())
-        ui.wrapped("  Pending remove (in plan until commit): " + pending_removed, 2);
+        ui.wrapped(StyledText("  Pending remove (in plan until commit): ", Style::Warn) +
+                       StyledText(pending_removed, Style::Error),
+                   2);
 }
 
 void DiagView::render_connections(UiWriter &ui) const
@@ -282,7 +330,8 @@ void DiagView::render_connections(UiWriter &ui) const
             append(note, StyledText("src OFFLINE", Style::Dim), ", ");
         const bool in_plan = flag(route, "in_plan");
         table.add_row({std::to_string(number(route, "id")), endpoint(from), endpoint(to), std::move(port),
-                              in_plan ? "yes" : "no", note.empty() ? "-" : note});
+                              in_plan ? StyledText("yes", Style::Ok) : StyledText("no", Style::Dim),
+                              note.empty() ? "-" : note});
     }
     ui.section("Connections", '(' + std::to_string(connections.size()) + " total, " +
         std::to_string(snapshot_.planned_connections) + " in plan)");

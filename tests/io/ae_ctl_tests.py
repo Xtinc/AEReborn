@@ -77,23 +77,35 @@ def prompt(port):
 
 
 def live():
-    result = subprocess.run([CLI, "--help"], capture_output=True, timeout=5, check=True)
-    assert b"Usage:" in result.stdout and b"dump" in result.stdout and b"ae>" not in result.stdout
+    for help_args in (("--help",), ("-h",), ("-r", "--help"), ("--color=never", "--help")):
+        result = subprocess.run([CLI, *help_args], capture_output=True, timeout=5, check=True)
+        assert b"Usage:" in result.stdout and b"dump" in result.stdout and b"watch" in result.stdout and b"meters" in result.stdout
+        assert b"ae>" not in result.stdout
     for args in (("0",), ("70000",), ("example.com",), ("-1",), ("123x",), ("dev",), ("devices",),
-                 ("12345", "status"), ("12345", "dump", "graph.json"), ("12345", "12345")):
+                 ("12345", "status"), ("12345", "dump", "graph.json"), ("12345", "12345"),
+                 ("-c",), ("--cmd",), ("--color=invalid",)):
         result = subprocess.run([CLI, *args], input=b"", capture_output=True, timeout=5)
         assert result.returncode == 1 and b"Usage:" in result.stderr, result
+    res = subprocess.run([CLI, "-c", "status"], capture_output=True, timeout=5)
+    assert res.returncode == 1 and b"not connected" in res.stderr, res
+    res = subprocess.run([CLI, "-c", "   "], capture_output=True, timeout=5)
+    assert res.returncode == 1 and b"Command must not be empty" in res.stderr, res
     with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
         path = pathlib.Path(directory)
         original = path / "original.json"
         first = stack.enter_context(Process(HOST, str(original)))
         port = host_port(first)
         original_bytes = original.read_bytes()
+        # One-shot mode: raw dump without prompt/rule, and case-insensitive command execution.
+        one_dump = subprocess.run([CLI, str(port), "-c", "dump"], capture_output=True, timeout=5, check=True)
+        assert one_dump.stdout == original_bytes and not one_dump.stderr, one_dump
+        one_status = subprocess.run([CLI, "--cmd", "STATUS", str(port)], capture_output=True, timeout=5, check=True)
+        assert b"Engine  [READY]" in one_status.stdout and b"ae:" not in one_status.stdout and not one_status.stderr
         saved = path / "snapshot with spaces.json"
         cli = stack.enter_context(Process(CLI, str(port)))
         report = cli.until(prompt(port))
         assert report.startswith(f"Connected 127.0.0.1:{port}\nEngine  [READY]".encode()), report
-        cli.send("ls MATRIX")
+        cli.send("LS MATRIX")
         report = cli.until(prompt(port))
         assert b"Matrix" in report and b"Mixer" not in report and b"gain=0.50" in report, report
         for empty_path in ('""', "''"):
@@ -104,15 +116,22 @@ def live():
         assert b"Wrote" in cli.until(prompt(port))
         assert saved.read_bytes() == original_bytes
         matrix = next(node["id"] for node in json.loads(original_bytes)["nodes"] if node["type"] == "Matrix")
-        cli.send(f"m {matrix}")
+        cli.send(f"m #{matrix}")
         report = cli.until(prompt(port))
         meter = re.search(rb"Meter #(\d+) attached to #" + str(matrix).encode() + rb":0", report)
         assert meter, report
-        cli.send(f"n {meter[1].decode()}")
+        cli.send(f"n #{meter[1].decode()}")
         report = cli.until(prompt(port))
-        assert b"Meter  [IN-PLAN]" in report and b"Matrix" in report, report
+        assert b"Meter  [IN-PLAN]" in report and b"Matrix" in report and b"\nLevel\n" in report, report
+        cli.send("meters")
+        report = cli.until(prompt(port))
+        assert b"Meters (1)" in report and b"Matrix" in report, report
+        cli.send(f"mr #{meter[1].decode()}")
+        assert b"ok\n" in cli.until(prompt(port))
         cli.send("um all")
         assert b"Removed 1 meter(s)" in cli.until(prompt(port))
+        cli.send("ms")
+        assert b"No meters attached." in cli.until(prompt(port))
         first.send("change")
         first.until(b"CHANGED")
         cli.send("ls matrix")
@@ -120,6 +139,8 @@ def live():
         first.finish()
         cli.send("st")
         assert b"Disconnected" in cli.until(b"ae> ")
+        cli.send("dc")
+        assert b"Not connected." in cli.until(b"ae> ")
         cli.send("graph")
         assert b"not connected" in cli.until(b"ae> ")
         cli.send("c 70000")
@@ -468,16 +489,25 @@ def views():
         node(17, "Meter", [spec], [], in_plan=False, paused=True, alerts=["", None, 5, "clip=2"]),
         node(18, "Matrix", [spec], [spec], in_plan=False, gain=0.300000012)],
         connections=[route(1, [12, 0], [13, 0])], plan_order=[12, 13])
-    status, nodes, source, meter, custom, legacy_matrix, graph = render(plugins, "st", "ls", "n 12", "n 13", "n 14", "n 18", "g")
+    status, nodes, source, meter, custom, legacy_matrix, graph, meters_view, off_plan_nodes, alert_nodes, play_nodes, empty_nodes = render(
+        plugins, "st", "ls", "n 12", "n 13", "n 14", "n 18", "g", "meters", "ls off-plan", "ls alerts", "ls play", "ls nonexistent")
     assert re.search(rb"\[!\] #13 Meter +clip=4  nonfinite=1", status) and b"[!] #14 ExampleEQ  first\\x0Aline  second" in status
+    assert b"Meters (3)" in status and b"#12:0 ExampleSource" in status
+    assert b"Meters (3)" in meters_view and b"#12:0 ExampleSource" in meters_view and b"-12.0dB" in meters_view
+    assert b"Playback" in off_plan_nodes and b"ExampleSource" not in off_plan_nodes
+    assert b"ExampleEQ" in alert_nodes and b"Meter" in alert_nodes and b"ExampleSource" not in alert_nodes
+    assert b"Playback" in play_nodes and b"ExampleSource" not in play_nodes
+    assert empty_nodes == b"No matching nodes.\n", empty_nodes
     assert b"level=0.30" in nodes and b"peak=-12.0dB rms=-15.1dB hold=-6.0dB" in nodes
     assert re.search(rb"\[clip=4\]\s+\[nonfinite=1\]", nodes), nodes
     assert re.search(rb"\[first\\x0Aline\]\s+\[second\]", nodes), nodes
     assert re.search(rb"^17 +Meter +PAUSED +1->0 +44\.1k/2ch +\[clip=2\]$", nodes, re.M), nodes
     assert b'z_mode="on\\x1B"  b_count=3  a_missing=-' in nodes and b"extra=" not in nodes
     assert b"level=0.30" in source.splitlines()[0] and b"\nSignal\n  reference=1  level=0.3\n" in source
-    assert b"peak=-12.0dB" in meter.splitlines()[0] and b"\nMeter\n  active=true  peak_dbfs=-12.0412  rms_dbfs=-15.05" in meter
-    assert b"[!] clip=4  nonfinite=1" in meter and b"rms=0.176777 " in meter
+    assert b"peak=-12.0dB" in meter.splitlines()[0] and b"\nLevel\n" in meter
+    assert b"[##########|-]  Peak -12.0 dBFS  RMS -15.1 dBFS  Hold -6.0 dBFS" in meter, meter
+    assert b"[!] clip=4  nonfinite=1" in meter and b"peak=0.2500  rms=0.1768  hold=0.5000" in meter, meter
+    assert b"Clip 4 samples" in meter and b"Non-finite 1 samples" in meter, meter
     assert b"gain=0.3" in legacy_matrix.splitlines()[0] and legacy_matrix.count(b"gain=") == 1, legacy_matrix
     assert b"\nState\n" not in legacy_matrix
     assert b"\n\nLevels live\n  z_first=1  a_second=-\n\nState\n" in custom
@@ -564,9 +594,139 @@ def terminal_modes():
                 assert b"\x1b[36mSTATE\x1b[0m" in net and b"\x1b[2m-\x1b[0m" in net
                 assert b"\x1b[32m" + ("█" * 5).encode() + b"\x1b[0m\x1b[2m" + ("░" * 5).encode() in net
                 assert sum(b"\x1b[1;31m" in line for line in nodes.splitlines()) >= 2, nodes
+                # Rich mode preserves valid printable UTF-8 while still escaping control bytes.
+                assert "你好\\x1B".encode("utf-8") in status, status
+                assert b"\x1b[1mAlerts  \x1b[0m\x1b[1;31m[2 ACTIVE]\x1b[0m" in start, start
             else:
                 out.replace(raw, b"", 1).decode("ascii")
                 assert b"\x1b" not in out.replace(raw, b"", 1) + err, (out, err)
+                assert b"\\xE4\\xBD\\xA0\\xE5\\xA5\\xBD\\x1B" in status, status
+                assert b"Alerts  [2 ACTIVE]" in start, start
+
+    # Verify cost warning/error colors, boundary queue bar warning colors, watch command, and UTF-8 column alignment.
+    rich_doc = dict(snapshot(), engine=dict(state="Running", period_ms=10, plan=1, tick=10,
+                                            tick_us=10500, missed_periods=0, dirty=False),
+                    nodes=[
+                        dict(id=1, type="Capture", in_plan=True, paused=False, inputs=[], outputs=[spec],
+                             name="麦克风", queue=dict(capacity=100, frames=100),
+                             device_status=dict(state="online", error="OK", device="麦克风")),
+                        dict(id=2, type="Playback", in_plan=True, paused=False, inputs=[spec], outputs=[],
+                             name="Speaker", queue=dict(capacity=100, frames=50),
+                             device_status=dict(state="online", error="OK", device="Speaker")),
+                    ],
+                    connections=[dict(id=1, **{"from": [1, 0], "to": [2, 0]}, in_plan=True)],
+                    plan_order=[1, 99, 2],
+                    backends=[])
+    raw_rich = frame(json.dumps(rich_doc, ensure_ascii=False).encode("utf-8"))
+    out, err = run_peer([raw_rich] * 4, b"st\ng\nw 100 st\nw 50 st\nw quit\nq\n", before_port=("--color=always",))
+    assert b"\x1b[1;31m(105.0%)\x1b[0m" in out, out
+    assert b"\x1b[33m" + ("█" * 10).encode() + b"\x1b[0m" in out, out
+    assert "麦克风".encode("utf-8") in out, out
+    assert b"\x1b[1;31m#99\x1b[0m" in out and b"\x1b[32myes\x1b[0m" in out, out
+    assert b"Watching  " in out and b"every 100 ms  #1" in out, out
+    assert b"Usage: watch [interval_ms" in err and b"Watch supports:" in err, err
+
+    # Verify CJK display width alignment in Rich table columns.
+    clean_out = SGR.sub(b"", out).decode("utf-8")
+    ep_block = clean_out.split("Endpoints & Devices (2)\n", 1)[1].splitlines()
+    row_cn = ep_block[1]
+    row_en = ep_block[2]
+    def disp_width(s):
+        return sum(2 if ord(ch) >= 0x2E80 else 1 for ch in s)
+    assert disp_width(row_cn[:row_cn.rindex("-")]) == disp_width(row_en[:row_en.rindex("-")]), (row_cn, row_en)
+
+    # Verify --color=auto disables rich styling when stdout is piped (non-TTY).
+    out_auto, err_auto = run_peer([raw_rich, raw_rich], b"st\nq\n", before_port=("--color=auto",))
+    assert not err_auto and b"\x1b[" not in out_auto, out_auto
+
+    # Verify interactive TTY features (tab completion, history, cursor edit, Ctrl-C, watch stop) via pty on POSIX.
+    try:
+        import fcntl
+        import os
+        import pty
+        import select
+        import termios
+    except ImportError:
+        return
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(10)
+        port = listener.getsockname()[1]
+
+        def pty_peer():
+            with listener.accept()[0] as conn:
+                conn.settimeout(10)
+                while True:
+                    try:
+                        hdr = recv_exact(conn, 8)
+                    except (AssertionError, OSError):
+                        return
+                    if not hdr:
+                        return
+                    try:
+                        conn.sendall(raw_rich)
+                    except OSError:
+                        return
+
+        peer_thread = threading.Thread(target=pty_peer, daemon=True)
+        peer_thread.start()
+        master, slave = pty.openpty()
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+            proc = subprocess.Popen([CLI, "-r", str(port)], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+            os.close(slave)
+            slave = -1
+
+            def read_until(marker, timeout=5.0):
+                buf = bytearray()
+                end = time.monotonic() + timeout
+                while marker not in buf:
+                    rem = end - time.monotonic()
+                    assert rem > 0, f"Timed out waiting for {marker!r}, got {buf!r}"
+                    ready, _, _ = select.select([master], [], [], rem)
+                    if not ready:
+                        continue
+                    chunk = os.read(master, 4096)
+                    assert chunk, buf
+                    buf.extend(chunk)
+                return bytes(buf)
+
+            pty_rule = ("─" * 80).encode("utf-8") + b"\x1b[0m\r\n"
+            next_prompt = pty_rule + f"\x1b[1;36mae:{port}>\x1b[0m ".encode()
+            first_screen = read_until(next_prompt)
+            assert b"Engine" in first_screen, first_screen
+            # Tab completion: "sta<TAB>" -> "status "
+            os.write(master, b"sta\t\r")
+            st_page = read_until(next_prompt)
+            assert b"status " in st_page and b"Endpoints & Devices" in st_page, st_page
+            # Up arrow repeats "status "
+            os.write(master, b"\x1b[A\r")
+            st_again = read_until(next_prompt)
+            assert b"Endpoints & Devices" in st_again, st_again
+            # Cursor left edit: type "node 2", move left onto '2', Delete, type "1" -> "node 1"
+            os.write(master, b"node 2\x1b[D\x1b[3~1\r")
+            node1_page = read_until(next_prompt)
+            assert b"Node #1" in node1_page and "麦克风".encode("utf-8") in node1_page, node1_page
+            # Ctrl-C clears line without exiting
+            os.write(master, b"badcmd\x03")
+            ctrl_c = read_until(b"^C\r\n" + f"\x1b[1;36mae:{port}>\x1b[0m ".encode())
+            assert b"^C" in ctrl_c and b"Unknown command" not in ctrl_c, ctrl_c
+            # Live watch stopped by pressing 'q'
+            os.write(master, b"w 100 st\r")
+            watch_frame = read_until(b"Endpoints & Devices")
+            assert b"Watching" in watch_frame, watch_frame
+            os.write(master, b"q")
+            read_until(next_prompt)
+            # Quit cleanly
+            os.write(master, b"quit\r")
+            assert proc.wait(timeout=5) == 0
+        finally:
+            if slave >= 0:
+                os.close(slave)
+            os.close(master)
+        peer_thread.join(timeout=5)
 
 
 def meter_commands():
@@ -679,9 +839,11 @@ def network_views():
 
     drift_only = dict(source, overflow_drops=0, rebuffer_count=0, underrun_frames=0, session_ip="10.0.0.1")
     below_threshold = dict(drift_only, send_token=8, clock_ppm=1499.9)
-    rx = dict(rx, net_rx=dict(rx["net_rx"], sources=[drift_only, below_threshold]))
-    status, = render(dict(snapshot(), nodes=[rx]), "status")
+    rx = dict(rx, net_rx=dict(rx["net_rx"], dropped_invalid_packets=0, sources=[drift_only, below_threshold]))
+    overflow_tx = dict(tx, net_tx=dict(tx["net_tx"], send_errors=0))
+    status, alert_nodes = render(dict(snapshot(), nodes=[overflow_tx, rx, second_rx]), "status", "nodes alerts")
     assert b"Token 3  10.0.0.1" in status and b"Token 8" not in status
+    assert re.findall(rb"^ *(\d+) +Net[TR]x", alert_nodes, re.M) == [b"9", b"11"], alert_nodes
 
     healthy_tx = dict(tx, queue=dict(capacity=960, frames=0, overflow=0),
                       net_tx=dict(tx["net_tx"], high_priority=False, send_errors=0))
@@ -739,19 +901,21 @@ def devices():
     heading = rb"DIRECTION +DEVICE +SELECTOR"
     unavailable = b"Hardware audio enumeration is unavailable in this build"
     for flags in ([], ["--rich"]):
-        shell = subprocess.run([CLI, *flags], input=b"help\ndev extra\ndevices\ndev\nq\n",
+        shell = subprocess.run([CLI, *flags], input=b"help\ndev extra\ndevices\ndev\nwatch 100 dev\nq\n",
                                capture_output=True, timeout=5, check=True)
         out = SGR.sub(b"", shell.stdout)
-        intro, help_text, _, full, short, _ = out.split(b"ae> ")
+        intro, help_text, _, full, short, watched, _ = out.split(b"ae> ")
         assert b"connect <port>" in intro and b"devices (dev)" in help_text
         check_sections(help_text.rsplit(b"\n\n", 1)[0],
                        b"Session", b"Inspect", b"Meters", b"Shell")
         assert b"Unexpected arguments for dev" in shell.stderr and b"not connected" not in shell.stderr
         if unavailable in shell.stderr:
-            assert shell.stderr.count(unavailable) == 2
+            assert shell.stderr.count(unavailable) == 3 and b"Watching" not in watched
             continue
         assert (b"\x1b[36mDIRECTION" in shell.stdout) == bool(flags)
-        for page in (full, short):
+        watch_heading, watch_page = watched.split(b"\n\n", 1)
+        assert b"Watching  dev  every 100 ms  #1" in watch_heading, watched
+        for page in (full, short, watch_page):
             header, *rows = page.split(b"\n\n", 1)[0].splitlines()
             assert re.fullmatch(heading, header) and rows, page
             if rows == [b"No hardware audio devices found."]:

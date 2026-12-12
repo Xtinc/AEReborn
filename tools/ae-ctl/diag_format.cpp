@@ -133,8 +133,9 @@ StyledText styled_queue_bar(const Glyphs &glyphs, const Json &frames, std::uint6
                           Style::Dim);
     const auto filled = (percent + 5) / 10;
     const bool boundary = percent <= 10 || percent >= 90;
+    const auto fill_style = boundary ? Style::Warn : Style::Ok;
     auto result = StyledText(glyphs.bar_open);
-    result.repeat(glyphs.bar_fill, filled, Style::Ok).repeat(glyphs.bar_empty, 10 - filled, Style::Dim);
+    result.repeat(glyphs.bar_fill, filled, fill_style).repeat(glyphs.bar_empty, 10 - filled, Style::Dim);
     result += std::string(glyphs.bar_close) + ' ';
     result += StyledText(fmt_pct(percent), boundary ? Style::Warn : Style::Plain);
     if (label != QueueLabel::Percent)
@@ -150,6 +151,57 @@ StyledText styled_queue_bar(const Glyphs &glyphs, const Json &frames, std::uint6
 StyledText styled_queue_bar(const Glyphs &glyphs, const Json &queue, QueueLabel label)
 {
     return styled_queue_bar(glyphs, field(queue, "frames"), number(queue, "capacity"), label);
+}
+
+static int meter_level_cells(const Json &dbfs)
+{
+    if (!dbfs.is_number())
+        return 0;
+    const double db = dbfs.get<double>();
+    if (db <= -60.0)
+        return 0;
+    if (db >= 0.0)
+        return 12;
+    return static_cast<int>((db + 60.0) / 5.0 + 0.5);
+}
+
+static Style meter_cell_style(int cell)
+{
+    if (cell >= 11)
+        return Style::Error;
+    if (cell >= 8)
+        return Style::Warn;
+    return Style::Ok;
+}
+
+std::string fmt_dbfs(const Json &value, const char *unit)
+{
+    if (!value.is_number())
+        return "-inf" + std::string(unit);
+    return fixed(value.get<double>(), 1) + unit;
+}
+
+StyledText styled_meter_bar(const Glyphs &glyphs, const Json &meter)
+{
+    if (!meter.is_object())
+        return StyledText("-", Style::Dim);
+    const bool active = flag(meter, "active");
+    const int peak = active ? meter_level_cells(field(meter, "peak_dbfs")) : 0;
+    const int hold = meter_level_cells(field(meter, "hold_dbfs"));
+    const int hold_cell = hold > peak && hold > 0 ? hold - 1 : -1;
+
+    auto result = StyledText(glyphs.bar_open);
+    for (int i = 0; i < 12; ++i)
+    {
+        if (i < peak)
+            result.repeat(glyphs.bar_fill, 1, meter_cell_style(i));
+        else if (i == hold_cell)
+            result.repeat(glyphs.bar_hold, 1, meter_cell_style(i));
+        else
+            result.repeat(glyphs.bar_empty, 1, Style::Dim);
+    }
+    result += glyphs.bar_close;
+    return result;
 }
 
 StyledText styled_xruns(std::uint64_t underrun, std::uint64_t overflow)
@@ -249,15 +301,7 @@ std::string fmt_target(const std::string &value)
     if (is_wasapi_id(value))
         return value.substr(0, 6) + "..." + value.substr(value.size() - 9);
     constexpr std::size_t width = 26;
-    if (value.size() <= width)
-        return value;
-    auto left = (width - 3) / 2;
-    while (left && value[left - 1] == '.')
-        --left;
-    auto right = value.size() - (width - 3 - left);
-    while (right < value.size() && value[right] == '.')
-        ++right;
-    return value.substr(0, left) + "..." + value.substr(right);
+    return utf8_truncate_middle(value, width);
 }
 
 std::string quote_terminal(const std::string &value)
@@ -314,6 +358,8 @@ NodeView node_view(const Json &type)
         return NodeView::NetTx;
     if (type == "NetRx")
         return NodeView::NetRx;
+    if (type == "Meter")
+        return NodeView::Meter;
     return NodeView::Generic;
 }
 

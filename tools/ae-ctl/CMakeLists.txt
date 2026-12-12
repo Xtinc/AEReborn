@@ -6,6 +6,7 @@ add_executable(ae-ctl
     diag_network.cpp
     diag_nodes.cpp
     diag_view.cpp
+    term_input.cpp
     term_ui.cpp
 )
 target_include_directories(ae-ctl PRIVATE "${PROJECT_SOURCE_DIR}/source")

@@ -22,7 +22,7 @@ void append(Text &result, const std::common_type_t<Text> &value, const char *sep
 
 enum class QueueLabel { Percent, WithFrames, WithCapacity };
 
-enum class NodeView { Generic, Endpoint, Matrix, Mixer, Player, NetTx, NetRx };
+enum class NodeView { Generic, Endpoint, Matrix, Mixer, Player, NetTx, NetRx, Meter };
 
 std::string text(const Json &object, const char *key, const char *fallback = "-");
 std::string fixed(double value, int digits, bool sign = false);
@@ -38,6 +38,8 @@ StyledText styled_error_count(const std::string &label, std::uint64_t count, con
 StyledText styled_queue_bar(const Glyphs &glyphs, const Json &frames, std::uint64_t capacity,
                                    QueueLabel label = QueueLabel::Percent);
 StyledText styled_queue_bar(const Glyphs &glyphs, const Json &queue, QueueLabel label = QueueLabel::Percent);
+StyledText styled_meter_bar(const Glyphs &glyphs, const Json &meter);
+std::string fmt_dbfs(const Json &value, const char *unit = "dB");
 StyledText styled_xruns(std::uint64_t underrun, std::uint64_t overflow);
 bool active_voice(const Json &voice);
 std::string hresult(const Json &backend);
@@ -134,8 +136,12 @@ struct NetworkView
 
 void append_voice_rows(Table &table, const PlayerView &player, const Glyphs &glyphs,
                               const std::string &node_prefix = "");
+bool network_node_has_alert(const Json &node);
 void append_network_alerts(Table &alerts, const NetworkView &net);
 void render_network_summary(UiWriter &ui, const NetworkView &net);
+bool node_has_alert(const Json &value, const Json &driver);
+Table make_meters_table();
+void render_meter_table(UiWriter &ui, const Table &table);
 
 } // namespace aereborn
 

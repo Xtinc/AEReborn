@@ -163,6 +163,7 @@ static bool render_object_array(UiWriter &ui, const Json &array)
 
 static void render_generic_node(UiWriter &ui, const Json &node)
 {
+    const auto wrap_width = std::min<std::size_t>(88, ui.width());
     bool wrote_state = false;
     for (auto it = node.begin(); it != node.end(); ++it)
     {
@@ -173,7 +174,7 @@ static void render_generic_node(UiWriter &ui, const Json &node)
             if (!wrote_state)
             {
                 ui.section("State");
-                ui.wrapped("  " + diagnostic_fields(node, true, node.size()), 2, 88);
+                ui.wrapped("  " + diagnostic_fields(node, true, node.size()), 2, wrap_width);
                 wrote_state = true;
             }
             continue;
@@ -183,10 +184,10 @@ static void render_generic_node(UiWriter &ui, const Json &node)
         if (it->is_object())
         {
             const auto fields = diagnostic_fields(*it, false, it->size());
-            ui.wrapped(fields.empty() ? "  -" : "  " + fields, 2, 88);
+            ui.wrapped(fields.empty() ? "  -" : "  " + fields, 2, wrap_width);
         }
         else if (!render_object_array(ui, *it))
-            ui.wrapped("  " + diagnostic_value(*it), 2, 88);
+            ui.wrapped("  " + diagnostic_value(*it), 2, wrap_width);
     }
 }
 
@@ -243,6 +244,7 @@ static StyledText node_summary(const Json &value, const Json &driver, std::size_
     {
     case NodeView::Generic:
     case NodeView::Matrix:
+    case NodeView::Meter:
         append(summary, StyledText(format_node_alerts(value, true), Style::Error), "  ");
         return summary.empty() ? "-" : summary;
     case NodeView::Mixer:
@@ -264,24 +266,126 @@ static StyledText node_summary(const Json &value, const Json &driver, std::size_
     return endpoint_summary(value, driver);
 }
 
+Table make_meters_table()
+{
+    return Table({{"ID", Table::Numeric}, "STATE", {"SOURCE", Table::WrapFirst}, {"LEVEL", Table::Fixed},
+                  {"PEAK", Table::Numeric}, {"RMS", Table::Numeric}, {"HOLD", Table::Numeric}, "ALERTS"});
+}
+
+void render_meter_table(UiWriter &ui, const Table &table)
+{
+    ui.section("Meters", section_count(table.size()));
+    table.render(ui, 2);
+}
+
+static StyledText styled_meter_dbfs(const Json &value, const char *unit = "dB")
+{
+    const auto db = value.is_number() ? value.get<double>() : -60.0;
+    const auto style = db >= -1.0 ? Style::Error : db >= -6.0 ? Style::Warn : Style::Plain;
+    return StyledText(fmt_dbfs(value, unit), style);
+}
+
+void DiagView::append_meter(Table &table, const Glyphs &glyphs, std::uint64_t id, const Json &value) const
+{
+    const auto &inputs = snapshot_.routes(id).inputs;
+    const auto source = inputs.empty() ? std::string{} : endpoint((*inputs.begin()->second)["from"]);
+    const auto &meter = field(value, "meter");
+    const bool has_meter = meter.is_object();
+    const bool active = has_meter && flag(meter, "active");
+    const auto alerts = format_node_alerts(value, false);
+
+    StyledText peak_col = StyledText("-", Style::Dim);
+    StyledText rms_col = StyledText("-", Style::Dim);
+    StyledText hold_col = StyledText("-", Style::Dim);
+    if (has_meter)
+    {
+        if (active)
+        {
+            peak_col = styled_meter_dbfs(field(meter, "peak_dbfs"));
+            rms_col = fmt_dbfs(field(meter, "rms_dbfs"));
+        }
+        else
+            peak_col = StyledText("inactive", Style::Dim);
+        const auto &hold_db = field(meter, "hold_dbfs");
+        if (active || hold_db.is_number())
+            hold_col = styled_meter_dbfs(hold_db);
+    }
+    table.add_row({std::to_string(id), styled_node_state(value), source.empty() ? "-" : source,
+                   styled_meter_bar(glyphs, meter), std::move(peak_col), std::move(rms_col), std::move(hold_col),
+                   alerts.empty() ? StyledText("-", Style::Dim) : StyledText(alerts, Style::Error)});
+}
+
 void DiagView::render_nodes(UiWriter &ui, const std::string &type_filter) const
 {
     Table table({{"ID", Table::Numeric}, "TYPE", "STATE", "IO", "SPEC", "SUMMARY"});
     const auto filter = lower(type_filter);
+    const bool status_filter = filter == "in-plan" || filter == "inplan" || filter == "off-plan" ||
+                               filter == "offplan" || filter == "paused" || filter == "alerts" || filter == "alert";
+    bool exact_type = false;
+    if (!filter.empty() && filter != "net" && !status_filter)
+    {
+        for (const auto &entry : snapshot_.nodes)
+        {
+            if (lower(text(*entry.second, "type")) == filter)
+            {
+                exact_type = true;
+                break;
+            }
+        }
+    }
     for (const auto &entry : snapshot_.nodes)
     {
         const auto &value = *entry.second;
         const auto type = text(value, "type");
-        if (!filter.empty() && !(filter == "net" && (type == "NetTx" || type == "NetRx")) && lower(type) != filter)
-            continue;
+        const auto &driver = snapshot_.backend(entry.first);
+        if (!filter.empty())
+        {
+            bool match = false;
+            if (filter == "net")
+                match = type == "NetTx" || type == "NetRx";
+            else if (filter == "in-plan" || filter == "inplan")
+                match = flag(value, "in_plan");
+            else if (filter == "off-plan" || filter == "offplan")
+                match = !flag(value, "in_plan");
+            else if (filter == "paused")
+                match = flag(value, "paused");
+            else if (filter == "alerts" || filter == "alert")
+                match = node_has_alert(value, driver);
+            else
+            {
+                const auto lowered = lower(type);
+                match = exact_type ? lowered == filter : lowered.compare(0, filter.size(), filter) == 0;
+            }
+            if (!match)
+                continue;
+        }
         const auto io = std::to_string(count(field(value, "inputs"))) + "->" +
                         std::to_string(count(field(value, "outputs")));
         table.add_row({std::to_string(entry.first), type, styled_node_state(value), io, node_spec(value, false),
-                              node_summary(value, snapshot_.backend(entry.first), snapshot_.routes(entry.first).inputs.size())});
+                              node_summary(value, driver, snapshot_.routes(entry.first).inputs.size())});
     }
-    table.render(ui);
     if (table.size() == 0)
-        ui.line("No matching nodes.");
+        ui.line(StyledText("No matching nodes.", Style::Dim));
+    else
+        table.render(ui);
+}
+
+void DiagView::render_meters(UiWriter &ui) const
+{
+    auto table = make_meters_table();
+    for (const auto &entry : snapshot_.nodes)
+    {
+        const auto &value = *entry.second;
+        if (node_view(field(value, "type")) != NodeView::Meter)
+            continue;
+        append_meter(table, ui.glyphs(), entry.first, value);
+    }
+    if (table.size() == 0)
+    {
+        ui.line(StyledText("No meters attached. Use meter <id>[:port] to attach one.", Style::Dim));
+        return;
+    }
+    render_meter_table(ui, table);
 }
 
 static void render_node_header(UiWriter &ui, std::uint64_t id, const Json &value, NodeView view)
@@ -478,6 +582,57 @@ static void render_endpoint_node(UiWriter &ui, const Json &value, const Json &dr
     details.render(ui, 2);
 }
 
+static void render_meter_node(UiWriter &ui, const Json &value)
+{
+    const auto &meter = field(value, "meter");
+    if (!meter.is_object())
+        return;
+    const bool active = flag(meter, "active");
+    ui.section("Level");
+    auto bar_line = "  " + styled_meter_bar(ui.glyphs(), meter);
+    if (active)
+    {
+        bar_line += "  Peak " + styled_meter_dbfs(field(meter, "peak_dbfs"), " dBFS");
+        bar_line += "  RMS " + fmt_dbfs(field(meter, "rms_dbfs"), " dBFS");
+        bar_line += "  Hold " + styled_meter_dbfs(field(meter, "hold_dbfs"), " dBFS");
+    }
+    else
+    {
+        bar_line += "  " + StyledText("inactive", Style::Dim);
+        const auto &hold_db = field(meter, "hold_dbfs");
+        if (hold_db.is_number())
+            bar_line += "  Hold " + fmt_dbfs(hold_db, " dBFS");
+    }
+    ui.wrapped(bar_line, 2);
+
+    Table details(2);
+    const auto detail = [&](const char *label, const StyledText &content) {
+        details.add_row({StyledText(label, Style::Header), content});
+    };
+    detail("Status", active ? StyledText("active", Style::Ok) : StyledText("inactive", Style::Dim));
+    std::string linear;
+    if (field(meter, "peak").is_number())
+        append(linear, "peak=" + decimal(meter, "peak", 4), "  ");
+    if (field(meter, "rms").is_number())
+        append(linear, "rms=" + decimal(meter, "rms", 4), "  ");
+    if (field(meter, "hold").is_number())
+        append(linear, "hold=" + decimal(meter, "hold", 4), "  ");
+    if (!linear.empty())
+        detail("Linear", linear);
+    const auto clips = number(meter, "clip_samples");
+    const auto nonfinite = number(meter, "nonfinite_samples");
+    if (clips || nonfinite)
+    {
+        StyledText anomalies;
+        if (clips)
+            append(anomalies, styled_error_count("Clip ", clips, " samples"), "  ");
+        if (nonfinite)
+            append(anomalies, styled_error_count("Non-finite ", nonfinite, " samples"), "  ");
+        detail("Anomalies", anomalies);
+    }
+    details.render(ui, 2);
+}
+
 static void render_node_runtime(UiWriter &ui, const Json &value, NodeView view, const Json &driver)
 {
     switch (view)
@@ -493,6 +648,9 @@ static void render_node_runtime(UiWriter &ui, const Json &value, NodeView view, 
         break;
     case NodeView::Endpoint:
         render_endpoint_node(ui, value, driver);
+        break;
+    case NodeView::Meter:
+        render_meter_node(ui, value);
         break;
     case NodeView::Generic:
         render_generic_node(ui, value);

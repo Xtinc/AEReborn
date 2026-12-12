@@ -21,10 +21,33 @@ struct Glyphs
     const char *bar_close;
     const char *bar_fill;
     const char *bar_empty;
+    const char *bar_hold;
 };
 
-// Display untrusted snapshot fields and command arguments without emitting control bytes.
+/// @brief Configure whether terminal_text preserves valid printable UTF-8 by default.
+void set_terminal_utf8(bool enabled) noexcept;
+
+/// @brief Display untrusted snapshot fields and command arguments without emitting control bytes.
 std::string terminal_text(const std::string &text);
+
+constexpr std::size_t utf8_sequence_length(unsigned char lead) noexcept
+{
+    if (lead < 0x80)
+        return 1;
+    if (lead >= 0xC2 && lead <= 0xDF)
+        return 2;
+    if (lead >= 0xE0 && lead <= 0xEF)
+        return 3;
+    if (lead >= 0xF0 && lead <= 0xF4)
+        return 4;
+    return 0;
+}
+
+/// @brief Return the terminal display column width of a UTF-8 string.
+std::size_t utf8_display_width(const std::string &text) noexcept;
+
+/// @brief Truncate a UTF-8 string in the middle to fit max_columns without splitting code points.
+std::string utf8_truncate_middle(const std::string &value, std::size_t max_columns);
 
 class StyledText
 {
@@ -50,7 +73,8 @@ class StyledText
     };
 
     StyledText &add(std::string text, Style style, std::size_t width);
-    // One byte per display column for finding ASCII separators. Explicit glyphs stay intact.
+    // One byte per display column: ASCII bytes stay literal, non-ASCII cells use '*',
+    // and the trailing cell of a 2-column wide character uses '\x01'.
     std::string columns() const;
     void append_slice(const StyledText &source, std::size_t first, std::size_t last);
     void trim_right();
@@ -67,16 +91,19 @@ inline StyledText operator+(StyledText left, const StyledText &right)
 class UiWriter
 {
   public:
-    explicit UiWriter(std::ostream &out, UiMode mode = UiMode::Plain) : out_(out), mode_(mode) {}
+    explicit UiWriter(std::ostream &out, UiMode mode = UiMode::Plain, std::size_t width = 0);
 
+    UiMode mode() const noexcept { return mode_; }
+    std::size_t width() const noexcept { return width_; }
+    void refresh_width() noexcept;
     const Glyphs &glyphs() const;
     void begin_page() { has_content_ = line_open_ = false; }
     bool has_content() const { return has_content_; }
     void section(const std::string &title, const std::string &meta = {});
     void line(const StyledText &text);
     void blank();
-    void rule(std::size_t width = 72);
-    void wrapped(const StyledText &text, std::size_t continuation = 6, std::size_t width = terminal_width);
+    void rule(std::size_t width = 0);
+    void wrapped(const StyledText &text, std::size_t continuation = 6, std::size_t width = 0);
     void write_inline(const StyledText &text);
     void raw(const std::string &bytes);
     void flush();
@@ -86,6 +113,8 @@ class UiWriter
     void newline();
     std::ostream &out_;
     UiMode mode_;
+    std::size_t fixed_width_ = 0;
+    std::size_t width_ = terminal_width;
     bool has_content_ = false;
     bool line_open_ = false;
 };
@@ -115,7 +144,7 @@ class Table
                 const std::string &empty_label = {}) const;
 
   private:
-    std::vector<std::size_t> compute_widths(std::size_t indent, bool limit_width) const;
+    std::vector<std::size_t> compute_widths(std::size_t indent, bool limit_width, std::size_t max_width) const;
     void render_row(UiWriter &ui, const Row &row, const std::vector<std::size_t> &widths,
                     std::vector<std::size_t> &starts, std::size_t indent) const;
 

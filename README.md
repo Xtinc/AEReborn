@@ -162,17 +162,17 @@ ae:12345> quit
 
 ### ae-ctl
 
-用 `cmake --build build --config Release --target ae-ctl` 构建。启动时只需指定可选的端口和显示模式。也可以直接启动 `ae-ctl`，再输入 `connect <port>`。输入 `help` 或在启动时用 `ae-ctl --help` 查看命令和简写。
+用 `cmake --build build --config Release --target ae-ctl` 构建。启动时只需指定可选的端口、显示模式或单次执行命令（`-c`/`--cmd`），例如 `ae-ctl 12345 -c "dump graph.json"`。也可以直接启动 `ae-ctl`，再输入 `connect <port>`。输入 `help` 或用 `ae-ctl -h` / `--help` 查看命令和简写。交互终端下支持命令历史（上下键）、行内光标编辑与 `Tab` 补全，命令名不区分大小写，节点编号支持可选 `#` 前缀（如 `node #6`）。
 
-`status` 显示引擎耗时、告警和设备概况。`DIRTY` 表示草稿有待提交的修改。`IN-PLAN` 表示节点在当前执行计划中，设备是否在线需看后端状态。队列为 `-` 表示没有可用读数，`0%` 表示队列为空或占用率四舍五入为零。
+`status` 显示引擎耗时、告警、设备与已挂载探针概况。`DIRTY` 表示草稿有待提交的修改。`IN-PLAN` 表示节点在当前执行计划中，设备是否在线需看后端状态。队列为 `-` 表示没有可用读数，`0%` 表示队列为空或占用率四舍五入为零。
 
-从 `status` 的 `Alerts` 找到节点编号后，输入 `node <id>` 查看路由和具体读数。例如，`#6 Playback` 的设备报错可用 `node 6` 查看实际设备、配置名称和驱动错误。`nodes` 列出节点，`backends` 列出后端，`graph` 查看执行顺序与路由。
+从 `status` 的 `Alerts` 找到节点编号后，输入 `node <id>` 查看路由和具体读数。例如，`#6 Playback` 的设备报错可用 `node 6` 查看实际设备、配置名称和驱动错误。`nodes [filter]` 列出节点，支持按类型名（或前缀）、`net`、`in-plan`、`off-plan`、`paused` 和 `alerts` 过滤；`backends` 列出后端，`graph` 查看执行顺序与路由，`watch [ms] <cmd>`（简写 `w`）按间隔持续刷新只读视图（按 `q` 或 `Ctrl-C` 停止）。
 
 `net` 只列出网络相关的告警、收发节点和活跃来源。`Buffer` 与 `Target` 分别表示当前和目标缓冲时长，`Jitter` 同时显示平均值和最大值。对接收节点使用 `node <id>` 可查看全部来源、缓冲明细和静音规则。
 
-手动添加的 `meter` 探针会在断开后继续测量。用 `unmeter <id>` 移除指定探针，或用 `unmeter all` 移除该宿主的全部诊断探针。
+手动添加的 `meter` 探针会在断开后继续测量，可用 `meters`（简写 `ms`）汇总查看全部探针的电平条与读数，或用 `node <id>` 查看电平与异常详情。用 `unmeter <id>` 移除指定探针，或用 `unmeter all` 移除该宿主的全部诊断探针。
 
-默认使用 ASCII 界面。加上 `-r` 或 `--rich` 可启用 ANSI 高亮与 UTF-8 分隔线和进度条，例如 `ae-ctl --rich <port>`。此模式下可用 `clear`（简写 `cls`）清屏。两种模式均保留 `dump` 的原始 JSON 字节。
+默认使用 ASCII 界面。加上 `-r`/`--rich` 或 `--color=always` 可启用 ANSI 高亮、UTF-8 分隔线、进度条以及中文等可打印 UTF-8 文本显示，`--color=auto` 会在交互终端自动启用（遵循 `NO_COLOR`）。Rich 模式下可用 `clear`（简写 `cls`）清屏，交互终端下会自动适配当前窗口宽度。所有模式均保留 `dump` 的原始 JSON 字节。
 
 在交互界面输入 `devices`（简写 `dev`），可直接列出本机的 ALSA 硬件 PCM 或 WASAPI 活动端点，无需连接诊断服务。按 `DIRECTION` 列选中所需设备后，将 `SELECTOR` 列的值填入 `DevConfig::name`。应用也可以直接调用 `enumerate_devices()` 获取这份列表。
 
