@@ -1,7 +1,7 @@
 #ifndef AEREBORN_CORE_ERROR_HANDLING_H
 #define AEREBORN_CORE_ERROR_HANDLING_H
 
-#include "audio_types.h"
+#include "aereborn_cpp.h"
 #include <cassert>
 #include <type_traits>
 #include <utility>

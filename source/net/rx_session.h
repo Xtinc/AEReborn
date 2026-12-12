@@ -4,22 +4,10 @@
 #include "jitter.h"
 #include "net_codec.h"
 #include "core/sinc_resampler.h"
-#include "plugins/stream_nodes.h"
+#include "net_nodes.h"
 
 namespace aereborn
 {
-
-struct Wakeup
-{
-    void include(Wakeup other) noexcept
-    {
-        deadline = std::min(deadline, other.deadline);
-        periodic = periodic || other.periodic;
-    }
-
-    NetTimePoint deadline = NetTimePoint::max();
-    bool periodic = false;
-};
 
 // Only the NetIO worker borrows these blocks. Sessions own their queues and resampling state.
 struct RxScratch

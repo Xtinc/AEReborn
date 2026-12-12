@@ -80,6 +80,7 @@ aereborn_test_group(io backend_tests.cpp aereborn::aereborn
     sample_clock_drift sample_clock_drift_long_periods)
 aereborn_test_group(io diagnostics_tests.cpp aereborn::aereborn
     diagnostic_reports mixer_priority_diagnostics endpoint_diagnostics)
+aereborn_test_group(io tx_session_tests.cpp aereborn::aereborn tx_split_deadlines)
 aereborn_test_group(io network_tests.cpp "aereborn::aereborn;asio"
     network_protocol network_jitter network_jitter_histogram network_jitter_skew_and_discontinuities
     network_jitter_ols_accuracy network_jitter_ols_route_steps network_jitter_ols_timing_break
@@ -137,8 +138,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Windows" OR
 endif()
 aereborn_test_group(regression allocation_tests.cpp aereborn::aereborn
     commit_allocation_rollback backend_allocation_rollback
-    channel_map_allocation_failure passive_registry_allocation_rollback graph_service_binding_rollback
+    channel_map_allocation_failure passive_registry_allocation_rollback binding_transitions meter_edit_rollback graph_service_binding_rollback
     graph_service_allocation_rollback graph_service_live_commit_failure
     command_queue_sync_without_heap audio_center_stop_without_heap audio_center_destroy_without_heap
     audio_center_diag_startup_rollback
     render_and_passive_io_without_heap active_workers_without_heap player_render_without_heap)
+
+add_executable(aereborn_c_api_tests public/c_api_tests.c)
+set_target_properties(aereborn_c_api_tests PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS OFF)
+target_link_libraries(aereborn_c_api_tests PRIVATE aereborn::aereborn)
+add_test(NAME public.c_api COMMAND aereborn_c_api_tests "${CMAKE_CURRENT_SOURCE_DIR}/data/dukou_excerpt.wav")
+set_tests_properties(public.c_api PROPERTIES LABELS public TIMEOUT 20)

@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "engine": {"state":"Running","plan":4,"tick":320,"period_ms":10,"tick_us":120,"missed_periods":0,"dirty":true},
+  "plan_order": [1,2,4,9],
+  "nodes": [
+    {"id":1,"type":"Player","in_plan":true,"paused":false,"inputs":[],
+     "outputs":[{"rate":48000,"channels":1,"format":"F32P"},{"rate":48000,"channels":1,"format":"F32P"}],
+     "player_status":{"online":true,"voices":[{"file":"notice.wav","phase":"playing","high":false,"gain":1}]}},
+    {"id":2,"type":"NetTx","in_plan":true,"paused":false,
+     "inputs":[{"rate":48000,"channels":1,"format":"F32P"}],"outputs":[],
+     "net_tx":{"send_token":13,"codec":"pcm","packet_period_ms":10,"destinations":[]},
+     "queue":{"capacity":1920,"frames":0}},
+    {"id":3,"type":"Matrix","in_plan":false,"paused":true,"gain":1,
+     "inputs":[{"rate":48000,"channels":1,"format":"F32P"}],"outputs":[{"rate":48000,"channels":1,"format":"F32P"}]},
+    {"id":4,"type":"Playback","in_plan":true,"paused":false,
+     "inputs":[{"rate":48000,"channels":1,"format":"F32P"}],"outputs":[],
+     "device_status":{"state":"waiting","error":"DEVLOST"}}
+  ],
+  "connections": [
+    {"id":1,"from":[1,0],"to":[2,0],"in_plan":true},
+    {"id":2,"from":[1,0],"to":[4,0],"in_plan":true},
+    {"id":3,"from":[1,1],"to":[3,0],"in_plan":false}
+  ],
+  "backends":[{"node":null,"type":"WavPlayback","file":"archive.wav","state":"Stopped","error":"OK"}]
+}

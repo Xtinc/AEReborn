@@ -1,0 +1,219 @@
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include "aereborn.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+
+#define CHECK(condition) do { if (!(condition)) { \
+    fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); exit(1); \
+} } while (0)
+
+static void wait_ms(unsigned ms)
+{
+#ifdef _WIN32
+    Sleep(ms);
+#else
+    const struct timespec duration = {0, (long)ms * 1000000};
+    nanosleep(&duration, NULL);
+#endif
+}
+
+static const ae_spec mono = {48000, 1, AE_S16LE};
+static const ae_spec stereo = {48000, 2, AE_S16LE};
+
+static void graph_test(void)
+{
+    ae_center *audio = NULL;
+    ae_node source, mixer, matrix, sink, other = 0;
+    ae_spec spec;
+    float weights[] = {0.0f, 1.0f};
+    const ae_map right = {2, 1, weights};
+    unsigned char input[1920 * 4] = {0};
+    unsigned char output[480 * 2];
+    bool heard = false;
+
+    CHECK(ae_create(3, &audio) == AE_EPARAM && !audio);
+    CHECK(ae_create(0, NULL) == AE_EPARAM);
+    CHECK(ae_start(NULL) == AE_EPARAM);
+    CHECK(strcmp(ae_strerror(AE_EPARAM), "Invalid argument") == 0);
+    CHECK(ae_create(0, &audio) == AE_OK);
+    CHECK(ae_create_ipush(audio, stereo, &source) == AE_OK);
+    CHECK(ae_create_mixer(audio, 48000, 2, 2, &mixer) == AE_OK);
+    CHECK(ae_create_matrix(audio, 48000, right, 1.0f, &matrix) == AE_OK);
+    weights[1] = 0.0f; /* The matrix must own its weights. */
+    CHECK(ae_create_opull(audio, mono, &sink) == AE_OK);
+    CHECK(ae_create_opull(audio, mono, NULL) == AE_EPARAM);
+    CHECK(ae_create_ipush(audio, (ae_spec){48000, 2, AE_F32P}, &other) == AE_EPARAM && !other);
+    CHECK(ae_create_convert(audio, 48000, 44100, 1, &other) == AE_OK);
+    CHECK(ae_output_spec(audio, other, &spec) == AE_OK && spec.rate == 44100);
+    CHECK(ae_remove(audio, other) == AE_OK);
+    CHECK(ae_output_spec(audio, other, &spec) == AE_ENODE && spec.rate == 44100);
+    CHECK(ae_output_spec(audio, matrix, &spec) == AE_OK);
+    CHECK(spec.rate == 48000 && spec.channels == 1 && spec.format == AE_F32P);
+    CHECK(ae_port(0, 1) == 0 && ae_port(ae_port(mixer, 1), 0) == mixer);
+    CHECK(ae_connect(audio, source, sink) == AE_INVFMT);
+    CHECK(ae_connect(audio, source, ae_port(mixer, SIZE_MAX)) == AE_EPORT);
+    CHECK(ae_connect(audio, source, ae_port(mixer, 1)) == AE_OK);
+    CHECK(ae_connect(audio, mixer, matrix) == AE_OK);
+    CHECK(ae_connect(audio, matrix, sink) == AE_OK);
+    CHECK(ae_set_muted(audio, ae_port(mixer, 2), true) == AE_EPORT);
+    CHECK(ae_set_gain(audio, mixer, 1.0f) == AE_ETYPE);
+    CHECK(ae_set_high_priority(audio, ae_port(mixer, 1), true) == AE_OK);
+    CHECK(ae_set_muted(audio, mixer, true) == AE_OK);
+    CHECK(ae_push(audio, source, input, 1) == 0);
+    CHECK(ae_start(audio) == AE_OK);
+    CHECK(ae_set_gain(audio, matrix, 1.0f) == AE_OK);
+    for (size_t i = 3; i < sizeof input; i += 4)
+        input[i] = 32;
+    for (int i = 0; i < 200 && !heard; ++i)
+    {
+        CHECK(ae_push(audio, source, input, 1920) <= 1920);
+        wait_ms(5);
+        const size_t frames = ae_pull(audio, sink, output, 480);
+        CHECK(frames <= 480);
+        for (size_t j = 0; j < frames; ++j)
+            if (output[2 * j] == 0 && output[2 * j + 1] == 32)
+                heard = true;
+    }
+    CHECK(heard);
+    CHECK(ae_set_paused(audio, source, true) == AE_OK);
+    CHECK(ae_commit(audio) == AE_OK);
+    CHECK(ae_push(audio, source, input, 1) == 0);
+    CHECK(ae_disconnect(audio, sink) == AE_OK);
+    ae_stop(audio);
+    CHECK(ae_pull(audio, sink, output, 1) == 0);
+    ae_destroy(audio);
+    ae_destroy(NULL);
+}
+
+static void supply(void *data, size_t frames, ae_spec spec, void *user)
+{
+    CHECK(spec.rate == 48000 && spec.channels == 1 && spec.format == AE_S16LE && frames == 240);
+    memset(data, 10, frames * 2);
+    ++*(unsigned *)user;
+}
+
+static void consume(const void *data, size_t frames, ae_spec spec, void *user)
+{
+    CHECK(spec.rate == 48000 && spec.channels == 1 && spec.format == AE_S16LE && frames <= 480);
+    if (memchr(data, 10, frames * 2))
+        ++*(unsigned *)user;
+}
+
+static void callback_test(void)
+{
+    ae_center *audio;
+    ae_node input, output;
+    unsigned read = 0, written = 0;
+    CHECK(ae_create(10, &audio) == AE_OK);
+    CHECK(ae_create_icallback(audio, mono, NULL, NULL, 0, &input) == AE_EPARAM);
+    CHECK(ae_create_icallback(audio, mono, supply, &read, 240, &input) == AE_OK);
+    CHECK(ae_create_ocallback(audio, mono, consume, &written, 0, &output) == AE_OK);
+    CHECK(ae_connect(audio, input, output) == AE_OK);
+    CHECK(ae_start(audio) == AE_OK);
+    wait_ms(200);
+    ae_stop(audio);
+    CHECK(read && written);
+    CHECK(ae_remove(audio, input) == AE_OK);
+    ae_destroy(audio);
+}
+
+static void file_test(const char *path)
+{
+    ae_center *audio;
+    ae_node player, sink, wav;
+    ae_spec spec;
+    CHECK(ae_create(5, &audio) == AE_OK);
+    CHECK(ae_create_iwav(audio, NULL, 0, &wav) == AE_EPARAM);
+    CHECK(ae_create_owav(audio, NULL, stereo, 0, &wav) == AE_EPARAM);
+    CHECK(ae_create_iwav(audio, path, 0, &wav) == AE_OK);
+    CHECK(ae_output_spec(audio, wav, &spec) == AE_OK && spec.rate == 48000 && spec.channels == 2);
+    CHECK(ae_create_player(audio, spec.rate, spec.channels, &player) == AE_OK);
+    CHECK(ae_create_opull(audio, stereo, &sink) == AE_OK);
+    CHECK(ae_connect(audio, ae_port(player, 1), sink) == AE_OK);
+    CHECK(ae_play(audio, player, path, 0, true, 1) == AE_ESTATE);
+    CHECK(ae_start(audio) == AE_OK);
+    CHECK(ae_play(audio, player, NULL, 0, true, 1) == AE_EPARAM);
+    CHECK(ae_play(audio, player, path, -1, true, 0.5f) == AE_OK);
+    CHECK(ae_stop_play(audio, player, NULL) == AE_OK);
+    ae_destroy(audio);
+}
+
+static void device_event(ae_node node, const char *name, bool online, ae_status status, void *user)
+{
+    CHECK(node && name && !online && status != AE_OK);
+    ++*(int *)user;
+}
+
+static void device_test(void)
+{
+    ae_center *audio;
+    ae_node input, output;
+    int events = 0;
+    const ae_map identity = {2, 2, NULL};
+    ae_dev_config device = {0};
+    device.name = "aereborn_missing:offline";
+    device.primary_map = &identity;
+    device.flags = AE_RECOVERHARD | AE_RECOVERSOFT;
+
+    CHECK(ae_create(0, &audio) == AE_OK);
+    CHECK(ae_enumerate_devices(NULL, NULL) == AE_EPARAM);
+    CHECK(ae_set_device_callback(audio, device_event, &events) == AE_OK);
+    CHECK(ae_create_idev(audio, &device, &input) == AE_EPARAM);
+    device.flags = AE_MEMCPY;
+    const ae_status result = ae_create_idev(audio, &device, &input);
+    if (result == AE_IOFAILED)
+        CHECK(ae_create_odev(audio, &device, &output) == AE_IOFAILED);
+    else
+    {
+        CHECK(result == AE_OK);
+        CHECK(ae_create_odev(audio, &device, &output) == AE_OK);
+        CHECK(ae_connect(audio, input, output) == AE_OK);
+        CHECK(ae_start(audio) == AE_OK);
+        ae_stop(audio);
+        CHECK(events == 2);
+        CHECK(ae_set_device_callback(audio, NULL, NULL) == AE_OK);
+        CHECK(ae_start(audio) == AE_OK);
+        ae_stop(audio);
+        CHECK(events == 2);
+    }
+    ae_destroy(audio);
+}
+
+static void network_test(void)
+{
+    ae_center *audio;
+    ae_node tx, rx;
+    uint16_t port = 0;
+    CHECK(ae_create(0, &audio) == AE_OK);
+    CHECK(ae_create_inet(audio, 2, 48000, 2, &rx) == AE_ESTATE);
+    CHECK(ae_configure_network(audio, 0, NULL, &port) == AE_EPARAM && !port);
+    CHECK(ae_configure_network(audio, 0, "127.0.0.1", &port) == AE_OK && port);
+    CHECK(ae_configure_network(audio, port, "127.0.0.1", NULL) == AE_OK);
+    CHECK(ae_create_inet(audio, 2, 48000, 2, &rx) == AE_OK);
+    CHECK(ae_create_onet(audio, 1, 48000, 2, AE_PCM, &tx) == AE_OK);
+    CHECK(ae_set_net_priority(audio, tx, true) == AE_OK);
+    CHECK(ae_add_net_destination(audio, tx, "127.0.0.1", port, 2) == AE_OK);
+    CHECK(ae_remove_net_destination(audio, tx, "127.0.0.1", port, 2) == AE_OK);
+    CHECK(ae_clear_net_destinations(audio, tx) == AE_OK);
+    CHECK(ae_set_net_muted(audio, rx, NULL, NULL, 1, true) == AE_OK);
+    ae_destroy(audio);
+}
+
+int main(int argc, char **argv)
+{
+    CHECK(argc == 2);
+    graph_test();
+    callback_test();
+    file_test(argv[1]);
+    device_test();
+    network_test();
+    return 0;
+}

@@ -1,0 +1,62 @@
+#include "net/tx_session.h"
+#include "tests/support/test_common.h"
+#include <array>
+
+namespace
+{
+using namespace aereborn;
+using namespace aereborn::test;
+using namespace std::chrono_literals;
+
+void tx_split_deadlines()
+{
+    struct Output final : TxSession::Output
+    {
+        void send(NetTimePoint, std::size_t bytes) noexcept override
+        {
+            ++packets;
+            last_size = bytes;
+        }
+
+        unsigned packets = 0;
+        std::size_t last_size = 0;
+    } output;
+
+    const PortSpec spec{BandWidth::CDQuality, 2, SampleFormat::F32P};
+    constexpr auto period = BlockPeriod::INR_10MS;
+    NetTx sender(spec, BlockPeriod::INR_05MS);
+    sender.prepare(period);
+    sender.open();
+    TxScratch scratch;
+    TxSession session(sender, NetEncoder(NetCodec::Pcm, spec), period, scratch);
+    std::array<float, 2 * 441> samples{};
+    const IBBlock input{reinterpret_cast<const std::uint8_t *>(samples.data()), spec, 441};
+    const auto tick = NetClock::now() + 1s;
+    sender.process({period, 0, {&input, 1}, {}, {}, {}, tick});
+
+    // Advance the session explicitly, without a socket, sleeps or a scheduler tolerance.
+    session.pump(tick, true, 1, output);
+    check(output.packets == 1 && output.last_size == 221 * 4, "First packet rounds up to 221 stereo PCM frames");
+    check(session.wakeup().deadline == tick + 5ms, "Split packet is due half a block later");
+    session.pump(tick + 4ms, true, 1, output);
+    check(output.packets == 1, "Polling cannot send a split packet early");
+    session.pump(tick + 5ms, false, 1, output);
+    check(output.packets == 2 && output.last_size == 220 * 4 && !sender.available(),
+          "Deadline alone sends the remaining 220 frames");
+    const auto next = session.wakeup().deadline;
+    check(next >= tick + 10ms && next < tick + 15ms, "Next wakeup follows the graph clock");
+
+    const std::uint8_t inactive = 0;
+    sender.process({period, 1, {&input, 1}, {}, {&inactive, 1}, {}, tick + 10ms});
+    session.pump(next, false, 1, output);
+    session.pump(next + 10ms, true, 1, output);
+    check(output.packets == 3 && output.last_size == 0 && !session.streaming(),
+          "An inactive input sends exactly one end-of-stream packet");
+    sender.close();
+}
+} // namespace
+
+int main(int argc, char **argv)
+{
+    return aereborn::test::run_tests(argc, argv, {{"tx_split_deadlines", tx_split_deadlines}});
+}

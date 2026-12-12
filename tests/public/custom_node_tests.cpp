@@ -1,4 +1,4 @@
-#include "audio_plugins.h"
+#include "aereborn_cpp.h"
 #include "plugins/dsp_nodes.h"
 #include "tests/support/test_center.h"
 #include "tests/support/test_common.h"

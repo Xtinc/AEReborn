@@ -12,7 +12,7 @@ namespace aereborn
 
 inline std::string center_snapshot(AudioCenter &center)
 {
-    return CenterAccess::sync(center, [&] { return CenterAccess::graph(center).dump_json(); });
+    return CenterAccess::sync(center, [&](auto &state) { return state.graph->dump_json(); });
 }
 
 /// @brief Construct and register a test node on AudioCenter's control thread.
@@ -20,8 +20,8 @@ template <class T, class... Args>
 NodeId add_test_node(AudioCenter &center, Args &&...args)
 {
     static_assert(std::is_base_of<Node, T>::value, "Test plugin must derive from Node");
-    return CenterAccess::sync(center, [&] {
-        return CenterAccess::graph(center).add_node(std::make_unique<T>(std::forward<Args>(args)...));
+    return CenterAccess::sync(center, [&](auto &state) {
+        return state.graph->add_node(std::make_unique<T>(std::forward<Args>(args)...));
     });
 }
 
@@ -31,7 +31,7 @@ NodeId add_test_node(AudioCenter &center, Args &&...args)
 template <class T, class Fn>
 auto with_test_node(AudioCenter &center, NodeId id, Fn &&fn) -> decltype(fn(std::declval<T &>()))
 {
-    return CenterAccess::sync(center, [&] { return fn(CenterAccess::graph(center).node<T>(id)); });
+    return CenterAccess::sync(center, [&](CenterAccess::State &state) { return fn(state.graph->node<T>(id)); });
 }
 
 } // namespace aereborn

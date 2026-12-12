@@ -1,5 +1,5 @@
 #include "app/center_access.h"
-#include "audio_plugins.h"
+#include "aereborn_cpp.h"
 #include "diag/diag_protocol.h"
 #include "plugins/dsp_nodes.h"
 #include "tests/support/audio_fixture.h"
@@ -244,8 +244,8 @@ void diag_meters()
     const auto player = create_player(center, BandWidth::Full, 1);
     const auto idle = create_matrix(center, BandWidth::Full, mono);
     const auto paused = create_matrix(center, BandWidth::Full, mono);
-    const auto converter = CenterAccess::sync(center, [&] {
-        auto &graph = CenterAccess::graph(center);
+    const auto converter = CenterAccess::sync(center, [&](auto &state) {
+        auto &graph = *state.graph;
         const auto id = graph.add_node(std::make_unique<Convert>(f32, s16));
         graph.connect(id, graph.add_node(std::make_unique<PcmSink>(s16)));
         return id;
@@ -326,8 +326,8 @@ void diag_meters()
     check(execute(client, "unmeter " + node_text(meter)) == "removed=1", "A diagnostic Meter can be removed");
     expect_error(RetCode::ENODE, [&] { read_meter(meter); });
     check_plan(4, false);
-    check(CenterAccess::sync(center, [&] {
-        auto &graph = CenterAccess::graph(center);
+    check(CenterAccess::sync(center, [&](auto &state) {
+        auto &graph = *state.graph;
         return graph.in_plan(source) && graph.in_plan(pull_sink) && graph.in_plan(business);
     }), "Removing a diagnostic Meter leaves the original graph running");
 
@@ -384,11 +384,37 @@ void diag_invalid_frames()
     check_snapshot(healthy, *server.center);
 }
 
+class InspectNode final : public NodeT<0, 1>
+{
+  public:
+    enum class Mode { Normal, Error, Exception, Large };
+
+    InspectNode() : NodeT({}, {PortSpec(BandWidth::CDQuality, 1, SampleFormat::F32P)}) {}
+    void process(const ProcessContext &) noexcept override {}
+    void inspect(DiagWriter &out) const override
+    {
+        ++inspections;
+        if (mode == Mode::Error)
+            throw Error(RetCode::EPARAM, large.empty() ? RetCode(RetCode::EPARAM).what() : large.c_str());
+        if (mode == Mode::Exception)
+            throw std::runtime_error("inspection failed");
+        if (mode == Mode::Large)
+            out.field_string("large", large.c_str());
+    }
+
+    mutable unsigned inspections = 0;
+    Mode mode = Mode::Normal;
+    std::string large;
+};
+
 void diag_frame_timeouts()
 {
     TestCenter server;
+    const auto node = add_test_node<InspectNode>(*server.center);
+    const auto inspections = [&] {
+        return with_test_node<InspectNode>(*server.center, node, [](const InspectNode &n) { return n.inspections; });
+    };
     Client idle(server.port);
-    check_snapshot(idle, *server.center);
 
     // Keep both partial requests and an idle connection open over the same timeout window.
     Client partial_header(server.port);
@@ -399,7 +425,10 @@ void diag_frame_timeouts()
     partial_payload.send("ab", 2);
     partial_header.expect_closed(8s);
     partial_payload.expect_closed();
-    check_snapshot(idle, *server.center);
+    check(inspections() == 0, "Idle connections and partial requests must not inspect the graph");
+    idle.request();
+    check(idle.response().opcode == DiagOpcode::RESP_OK && inspections() == 1,
+          "The first command after a long idle wait gathers exactly one snapshot");
 
     // Fragment a valid frame to exercise exact-length reads.
     const std::array<std::uint8_t, 8> dump{{'A', 'E', 1, 1, 0, 0, 0, 0}};
@@ -435,38 +464,15 @@ void diag_session_limit()
     check_snapshot(*clients[0], center);
 }
 
-class InspectNode final : public NodeT<0, 1>
-{
-  public:
-    enum class Mode { Normal, Error, Exception, Large };
-
-    InspectNode() : NodeT({}, {PortSpec(BandWidth::CDQuality, 1, SampleFormat::F32P)}) {}
-    void process(const ProcessContext &) noexcept override {}
-    void inspect(DiagWriter &out) const override
-    {
-        if (mode == Mode::Error)
-            throw Error(RetCode::EPARAM, large.empty() ? RetCode(RetCode::EPARAM).what() : large.c_str());
-        if (mode == Mode::Exception)
-            throw std::runtime_error("inspection failed");
-        if (mode == Mode::Large)
-            out.field_string("large", large.c_str());
-    }
-
-    Mode mode = Mode::Normal;
-    std::string large;
-};
-
 void diag_dump_failures()
 {
     TestCenter server;
     auto &center = *server.center;
-    const auto node = CenterAccess::sync(center, [&] {
-        return CenterAccess::graph(center).add_node(std::make_unique<InspectNode>());
-    });
+    const auto node = add_test_node<InspectNode>(center);
     center.commit();
     Client client(server.port);
     const auto set_mode = [&](InspectNode::Mode mode) {
-        CenterAccess::sync(center, [&] { CenterAccess::graph(center).node<InspectNode>(node).mode = mode; });
+        CenterAccess::sync(center, [&](CenterAccess::State &state) { state.graph->node<InspectNode>(node).mode = mode; });
     };
     set_mode(InspectNode::Mode::Error);
     client.request();
@@ -478,8 +484,8 @@ void diag_dump_failures()
     result = client.response();
     check(result.opcode == DiagOpcode::RESP_ERR && result.body == "FAILED dump failed",
           "Unexpected inspection exceptions must become protocol errors");
-    CenterAccess::sync(center, [&] {
-        auto &inspect = CenterAccess::graph(center).node<InspectNode>(node);
+    CenterAccess::sync(center, [&](CenterAccess::State &state) {
+        auto &inspect = state.graph->node<InspectNode>(node);
         inspect.large.assign(diag_max_response_bytes, 'x');
         inspect.mode = InspectNode::Mode::Error;
     });
@@ -487,8 +493,8 @@ void diag_dump_failures()
     result = client.response();
     check(result.opcode == DiagOpcode::RESP_ERR && result.body == "TOOLARGE response exceeds protocol limit",
           "Custom exception messages must obey the response limit too");
-    CenterAccess::sync(center, [&] {
-        auto &inspect = CenterAccess::graph(center).node<InspectNode>(node);
+    CenterAccess::sync(center, [&](CenterAccess::State &state) {
+        auto &inspect = state.graph->node<InspectNode>(node);
         inspect.mode = InspectNode::Mode::Large;
     });
     client.request();
@@ -503,11 +509,11 @@ void diag_write_timeout()
 {
     TestCenter server;
     auto &center = *server.center;
-    CenterAccess::sync(center, [&] {
+    CenterAccess::sync(center, [&](auto &state) {
         auto node = std::make_unique<InspectNode>();
         node->mode = InspectNode::Mode::Large;
         node->large.assign(4 * 1024 * 1024, 'x');
-        CenterAccess::graph(center).add_node(std::move(node));
+        state.graph->add_node(std::move(node));
     });
     center.commit();
     Client stalled(server.port, 1024);
@@ -549,8 +555,8 @@ void diag_inflight_shutdown()
     auto released = release.get_future().share();
     TestCenter server;
     auto &center = *server.center;
-    CenterAccess::sync(center, [&] {
-        CenterAccess::graph(center).add_node(std::make_unique<BlockingNode>(entered, released));
+    CenterAccess::sync(center, [&](auto &state) {
+        state.graph->add_node(std::make_unique<BlockingNode>(entered, released));
     });
     center.commit();
     Client client(server.port);

@@ -1,6 +1,7 @@
+#include "app/diag_meters.h"
 #include "app/graph_service.h"
 #include "tests/support/test_center.h"
-#include "audio_plugins.h"
+#include "aereborn_cpp.h"
 #include "backend/pcm_backend.h"
 #include "backend/wav_backend.h"
 #include "core/command_queue.h"
@@ -198,16 +199,18 @@ void passive_registry_allocation_rollback()
     queue.sync([&] {
         bool bound, unbound;
         GraphService graph(queue, period);
+        graph.commit();
         bool failed_registration = false;
         for (int at = 0; at < 128; ++at)
         {
             bound = unbound = false;
-            auto binding = std::make_shared<Binding>(bound, unbound);
+            auto binding = std::make_unique<Binding>(bound, unbound);
             const auto *expected = binding.get();
             auto endpoint = std::make_unique<Sink>();
             NodeId sink;
             if (allocation_fails(at, [&] { sink = graph.add_transfer_endpoint(std::move(endpoint), std::move(binding)); }))
             {
+                check(!graph.dirty(), "Failed registrations must not dirty a clean draft");
                 if (bound)
                 {
                     check(unbound, "A transfer registration failure unbinds the passive endpoint");
@@ -236,7 +239,7 @@ void audio_center_stop_without_heap()
 
     AudioCenter audio;
     const auto source = create_ipush(audio, pcm);
-    const auto sink = create_ocallback(audio, pcm, [](const void *, void *, std::size_t, PortSpec, void *) {});
+    const auto sink = create_ocallback(audio, pcm, [](const void *, std::size_t, PortSpec, void *) {});
     audio.connect(source, sink);
     audio.start();
     float frame = 0.5f;
@@ -270,6 +273,15 @@ void audio_center_destroy_without_heap()
     std::unique_ptr<AudioCenter> audio;
     const auto port = capture_diag_port([&] { audio = std::make_unique<AudioCenter>(); });
     check(port != 0, "Exercise shutdown with a running diagnostics worker");
+    configure_network(*audio, 0, "127.0.0.1");
+    const auto source = create_ipush(*audio);
+    const auto sink = create_opull(*audio);
+    const auto player = create_player(*audio);
+    const auto sender = create_onet(*audio, 1);
+    audio->connect(source, sink);
+    audio->connect(player, sender);
+    audio->start();
+
     const auto restore = []() noexcept { heap::fail_all_threads = false; };
     ScopeExit<decltype(restore)> reset(restore);
     heap::fail_all_threads = true;
@@ -333,12 +345,89 @@ NodeId add_wav_output(GraphService &graph, const std::string &path, PortSpec spe
     return graph.add_endpoint(std::move(endpoint), std::move(binding));
 }
 
+void binding_transitions()
+{
+    struct Probe final : NodeBinding
+    {
+        Probe(std::string &events, char name) : events(events), name(name) {}
+        void bind(NodeId, Node &) override {}
+        void start() override { events += name; }
+        void on_started() noexcept override { events += static_cast<char>(name - 'a' + 'A'); }
+        void stop() noexcept override { events += '-'; events += name; }
+        void unbind() noexcept override { events += '!'; events += name; }
+        std::string &events;
+        char name;
+    };
+
+    CommandQueue queue;
+    queue.sync([&] {
+        std::string events;
+        events.reserve(64);
+        GraphService graph(queue, period);
+        const auto sink = graph.add_endpoint(std::make_unique<PacketSink>(planar), std::make_unique<Probe>(events, 'b'));
+        const auto source = graph.add_endpoint(std::make_unique<Matrix>(rate, 1), std::make_unique<Probe>(events, 'a'));
+        graph.connect(source, sink);
+        graph.commit();
+        check(events.empty(), "Publishing a stopped plan does not start endpoints");
+        graph.start();
+        check(events == "abBA", "Start in plan order and notify in node ID order");
+        events.clear();
+        graph.commit();
+        graph.set_paused(source, true);
+        graph.commit();
+        check(events == "-a", "Keep unchanged endpoints running");
+        graph.set_paused(source, false);
+        graph.commit();
+        check(events == "-aaA", "Only rejoining endpoints start and receive a notification");
+        events.clear();
+        graph.set_paused(sink, true);
+        graph.commit();
+        check(events == "-b-a", "Stop departed endpoints in reverse plan order");
+        graph.remove(source);
+        graph.commit();
+        check(events == "-b-a!a", "Unbind once without another stop on commit");
+    });
+}
+
+void meter_edit_rollback()
+{
+    CommandQueue queue;
+    queue.sync([&] {
+        GraphService graph(queue, period);
+        DiagMeters meters(graph);
+        const auto source = graph.add_node(std::make_unique<Matrix>(rate, 1));
+        graph.connect(source, graph.add_node(std::make_unique<PacketSink>(planar)));
+        graph.commit();
+
+        const auto retry = [&](const std::string &command) {
+            const auto before = graph.dump_json();
+            for (int at = 0; at < 128; ++at)
+            {
+                std::string reply;
+                if (!allocation_fails(at, [&] { reply = meters.execute(command); }))
+                {
+                    check(at > 0 && !graph.dirty(), "The retried edit publishes a clean draft");
+                    return reply;
+                }
+                check(graph.dump_json() == before, "A failed meter edit must restore the plan and draft");
+            }
+            throw std::runtime_error("Meter edit could not be retried");
+        };
+
+        const auto attached = retry("meter " + std::to_string(source.node()) + " 0");
+        check(attached.find("id=") == 0, "A probe is attached after allocation failures");
+        check(retry("unmeter all") == "removed=1", "Rollback keeps ownership of the original probe");
+        check(meters.execute("unmeter all") == "removed=0", "The probe is removed once");
+    });
+}
+
 void graph_service_binding_rollback()
 {
     TempWave files("graph-binding-rollback");
     CommandQueue queue;
     queue.sync([&] {
         GraphService graph(queue, period);
+        graph.commit();
         const auto path = files.path();
         const auto make_binding = [&] { return std::make_unique<WavOutputBinding>(path, pcm.format); };
         const auto make_endpoint = [] { return std::make_unique<Playback>(pcm.bandwidth, pcm.channels, 10ms); };
@@ -355,9 +444,16 @@ void graph_service_binding_rollback()
         binding->fail_after_bind = true;
         binding->unbound = &unbound;
         expect_error(RetCode::FAILED, [&] { graph.add_endpoint(make_endpoint(), std::move(binding)); });
+        check(!graph.dirty(), "Failed bindings must not dirty a clean draft");
         check(unbound, "Rollback explicitly unbinds the backend before destroying it");
         check(graph.dump_json().find("\"type\":\"Playback\"") == std::string::npos,
               "The failed endpoint is removed from the graph");
+
+        const auto pending = graph.add_node(std::make_unique<Matrix>(rate, 1));
+        expect_error(RetCode::ETYPE, [&] {
+            graph.add_endpoint(std::make_unique<Capture>(pcm.bandwidth, pcm.channels, 10ms), make_binding());
+        });
+        check(graph.dirty() && graph.find_node<Matrix>(pending), "Rollback preserves pending user edits");
     });
 }
 
@@ -686,6 +782,8 @@ int main(int argc, char **argv)
          {"backend_allocation_rollback", backend_allocation_rollback},
          {"channel_map_allocation_failure", channel_map_allocation_failure},
          {"passive_registry_allocation_rollback", passive_registry_allocation_rollback},
+         {"binding_transitions", binding_transitions},
+         {"meter_edit_rollback", meter_edit_rollback},
          {"graph_service_binding_rollback", graph_service_binding_rollback},
          {"graph_service_allocation_rollback", graph_service_allocation_rollback},
          {"graph_service_live_commit_failure", graph_service_live_commit_failure},

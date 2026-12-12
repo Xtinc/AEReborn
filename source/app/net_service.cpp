@@ -1,5 +1,5 @@
 #include "net_service.h"
-#include "audio_plugins.h"
+#include "aereborn_cpp.h"
 #include "graph_service.h"
 
 #include <asio/bind_allocator.hpp>
@@ -10,7 +10,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <condition_variable>
 #include <exception>
 #include <memory>
@@ -20,16 +19,11 @@
 
 using namespace aereborn;
 
-
 namespace
 {
 
 using asio::ip::udp;
 using std::chrono::milliseconds;
-
-constexpr double tx_slack_base_ms = AEREBORN_OS_WINDOWS ? 1.0 : 0.4;
-constexpr double tx_slack_max_ms = AEREBORN_OS_WINDOWS ? 4.0 : 2.5;
-constexpr double tx_peak_tau_ms = 8000.0;
 
 asio::ip::address_v4 parse_ipv4(const std::string &ip)
 {
@@ -217,13 +211,11 @@ class NetService::EndpointBinding : public NetBinding
     virtual void release_token() noexcept = 0;
 };
 
-class NetService::TxBinding final : public EndpointBinding<NetTx>
+class NetService::TxBinding final : public EndpointBinding<NetTx>, private TxSession::Output
 {
   public:
-    TxBinding(NetService &service, std::uint8_t token, NetEncoder encoder, BandWidth rate, BlockPeriod packet_period)
-        : EndpointBinding(service, token), encoder_(std::move(encoder)),
-          engine_duration_(static_cast<unsigned>(service.period_)),
-          packet_duration_(static_cast<unsigned>(packet_period)), engine_frames_(max_block_frames(rate, service.period_))
+    TxBinding(NetService &service, std::uint8_t token, NetTx &node, NetEncoder encoder)
+        : EndpointBinding(service, token), session_(node, std::move(encoder), service.period_, service.tx_scratch_)
     {
     }
 
@@ -267,14 +259,13 @@ class NetService::TxBinding final : public EndpointBinding<NetTx>
             }
         });
     }
-    void remove(const NetDestination &destination)
+    void remove(const Target *target)
     {
-        const auto all = destination.ip.empty() && destination.port == 0 && destination.recv_token == 0;
-        const auto target = all ? Target{} : destination_target(destination);
+        const bool all = !target;
         service_.sync([&] {
             const auto now = NetClock::now();
             const auto entry = all ? destinations_.end() :
-                                     std::find(destinations_.begin(), destinations_.end(), target);
+                                     std::find(destinations_.begin(), destinations_.end(), *target);
             if (!all && entry == destinations_.end())
                 throw Error(RetCode::ECONN);
             if (all || destinations_.size() == 1)
@@ -285,18 +276,19 @@ class NetService::TxBinding final : public EndpointBinding<NetTx>
                 service_.sync_timer();
                 return;
             }
-            if (streaming_)
+            if (session_.streaming())
                 send_datagram(now, 0, {&*entry, 1});
             destinations_.erase(entry);
         });
     }
     void set_high(bool high) noexcept { high_.store(high, std::memory_order_release); }
 
-    void service(NetTimePoint now, bool poll_due) noexcept override;
-    Wakeup wakeup() const noexcept override
+    void service(NetTimePoint now, bool poll_due) noexcept override
     {
-        return {paced_packet_at_, active() && paced_packet_at_ == NetTimePoint::max()};
+        if (active())
+            session_.pump(now, poll_due, destinations_.size(), *this);
     }
+    Wakeup wakeup() const noexcept override { return active() ? session_.wakeup() : Wakeup{}; }
     void inspect(DiagWriter &out) const override;
 
   private:
@@ -316,60 +308,29 @@ class NetService::TxBinding final : public EndpointBinding<NetTx>
     }
     void deactivate(NetTimePoint now) noexcept
     {
-        end_stream(now);
+        session_.end_stream(now, *this);
         endpoint_->close();
     }
     void close_endpoint() noexcept override
     {
         if (active())
             deactivate(NetClock::now());
-        jitter_peak_ms_ = 0.0;
-        jitter_at_ = {};
+        session_.reset_jitter();
         started_ = false;
     }
 
     void send_datagram(NetTimePoint now, std::size_t payload_bytes, View<const Target> targets) noexcept;
-    void send_audio(NetTimePoint now, std::size_t frames) noexcept;
-    void end_stream(NetTimePoint now) noexcept
+    void send(NetTimePoint now, std::size_t payload_bytes) noexcept override
     {
-        paced_packet_at_ = NetTimePoint::max();
-        if (!streaming_)
-            return;
-        send_datagram(now, 0, {destinations_.data(), destinations_.size()});
-        encoder_.reset();
-        streaming_ = false;
-    }
-    double decay_jitter(NetTimePoint now) const noexcept
-    {
-        if (jitter_peak_ms_ == 0.0 || now <= jitter_at_)
-            return jitter_peak_ms_;
-        const auto elapsed = FractionalMilliseconds(now - jitter_at_).count();
-        return jitter_peak_ms_ * std::exp(-elapsed / tx_peak_tau_ms);
-    }
-    void update_jitter(NetTimePoint now) noexcept
-    {
-        const auto lateness_ms = FractionalMilliseconds(endpoint_->take_max_lateness()).count();
-        if (lateness_ms <= 0.0)
-            return;
-        constexpr double max_peak = tx_slack_max_ms - tx_slack_base_ms;
-        jitter_peak_ms_ = std::min(max_peak, std::max(decay_jitter(now), lateness_ms));
-        jitter_at_ = now;
+        send_datagram(now, payload_bytes, {destinations_.data(), destinations_.size()});
     }
 
-    NetEncoder encoder_;
-    const milliseconds engine_duration_;
-    const milliseconds packet_duration_;
-    const std::size_t engine_frames_;
+    TxSession session_;
     std::vector<Target> destinations_;
-    NetTimePoint paced_packet_at_ = NetTimePoint::max();
-    NetTimePoint jitter_at_{};
-    double jitter_peak_ms_ = 0.0;
-    std::uint64_t packet_index_ = 0;
     std::uint64_t packets_sent_ = 0;
     std::uint64_t send_errors_ = 0;
     std::atomic<bool> high_{false};
     bool started_ = false;
-    bool streaming_ = false;
 };
 
 void NetService::TxBinding::send_datagram(NetTimePoint now, std::size_t payload_bytes,
@@ -378,10 +339,10 @@ void NetService::TxBinding::send_datagram(NetTimePoint now, std::size_t payload_
     const auto timestamp = std::chrono::duration_cast<milliseconds>(now.time_since_epoch()).count();
     const auto high = high_.load(std::memory_order_acquire);
     const auto spec = endpoint_->spec();
-    auto *packet = service_.tx_buffer_.data();
+    auto *packet = service_.tx_scratch_.packet.data();
     encode_net_header(packet, {token_, 0, static_cast<std::uint8_t>(spec.channels), spec.bandwidth,
-                               static_cast<std::uint32_t>(packet_index_), service_.session_ip_,
-                               static_cast<std::uint64_t>(timestamp), high, encoder_.codec()});
+                               session_.sequence(), service_.session_ip_,
+                               static_cast<std::uint64_t>(timestamp), high, session_.codec()});
     const auto size = net_header_size + payload_bytes;
     for (const auto &destination : targets)
     {
@@ -395,75 +356,6 @@ void NetService::TxBinding::send_datagram(NetTimePoint now, std::size_t payload_
     }
 }
 
-void NetService::TxBinding::send_audio(NetTimePoint now, std::size_t frames) noexcept
-{
-    const OFBlock samples{service_.tx_samples_.data(), endpoint_->spec().channels, frames, net_max_packet_frames};
-    const auto read = endpoint_->read(samples);
-    samples.subblock(read, frames - read).clear();
-    const auto payload_bytes = encoder_.encode(samples, {service_.tx_buffer_.data() + net_header_size,
-                                                           service_.tx_buffer_.size() - net_header_size});
-    if (payload_bytes)
-    {
-        send_datagram(now, payload_bytes, {destinations_.data(), destinations_.size()});
-        streaming_ = true;
-    }
-    else
-        ++send_errors_;
-}
-
-void NetService::TxBinding::service(NetTimePoint now, bool poll_due) noexcept
-{
-    const auto never = NetTimePoint::max();
-    if (!active() || (paced_packet_at_ == never ? !poll_due : now < paced_packet_at_))
-        return;
-
-    update_jitter(now);
-    const auto rate = endpoint_->spec().bandwidth;
-    const auto packet_period = endpoint_->packet_period();
-    const bool split = packet_period < service_.period_;
-    // Yield after a batch of datagrams. Finish each packet's fanout before starting the next.
-    constexpr std::size_t max_datagrams = 16;
-    const auto fanout = destinations_.size();
-    for (std::size_t sent_datagrams = 0;; sent_datagrams += fanout)
-    {
-        const auto frames = block_frames(rate, packet_period, packet_index_);
-        const auto last_tick = endpoint_->last_tick();
-        const auto available = endpoint_->available();
-        const bool input_active = endpoint_->input_active();
-        const bool tail = available < frames;
-        if (!available || (tail && input_active))
-        {
-            paced_packet_at_ = never;
-            if (input_active && last_tick != NetTimePoint{})
-            {
-                const auto ticks_needed = (frames - available + engine_frames_ - 1) / engine_frames_;
-                const auto slack = net_duration_from_ms(tx_slack_base_ms + decay_jitter(now));
-                const auto next = last_tick + static_cast<NetClock::rep>(ticks_needed) * engine_duration_ + slack;
-                if (next > now)
-                    paced_packet_at_ = next;
-            }
-            break;
-        }
-        if (sent_datagrams >= max_datagrams)
-            break;
-
-        send_audio(now, frames);
-        ++packet_index_;
-
-        if (tail)
-            break;
-        if (split && available > frames)
-        {
-            const auto base = paced_packet_at_ == never ? now : paced_packet_at_;
-            paced_packet_at_ = base + packet_duration_;
-            if (paced_packet_at_ > now)
-                break;
-        }
-    }
-    if (streaming_ && !endpoint_->input_active() && !endpoint_->available())
-        end_stream(now);
-}
-
 void NetService::TxBinding::inspect(DiagWriter &out) const
 {
     const auto high = high_.load(std::memory_order_acquire);
@@ -474,7 +366,7 @@ void NetService::TxBinding::inspect(DiagWriter &out) const
     service_.sync([&] {
         queued = endpoint_->available();
         sent = packets_sent_;
-        errors = send_errors_;
+        errors = send_errors_ + session_.encode_errors();
         destinations = destinations_;
     });
     out.begin_object("queue");
@@ -488,7 +380,7 @@ void NetService::TxBinding::inspect(DiagWriter &out) const
     out.field_uint("listen_port", service_.listen_port_);
     out.field_string("session_ip", format_source_address(service_.session_ip_).c_str());
     out.field_uint("packet_period_ms", static_cast<std::uint32_t>(endpoint_->packet_period()));
-    out.field_string("codec", net_codec_name(encoder_.codec()));
+    out.field_string("codec", net_codec_name(session_.codec()));
     out.field_uint("packets_sent", sent);
     out.field_uint("send_errors", errors);
     out.begin_array("destinations");
@@ -889,8 +781,9 @@ NodeId NetService::create_tx(GraphService &graph, std::uint8_t token, PortSpec s
 {
     NetEncoder encoder(codec, spec);
     const auto packet_period = net_packet_period(codec, spec, period_);
-    auto binding = std::make_unique<TxBinding>(*this, token, std::move(encoder), spec.bandwidth, packet_period);
-    return graph.add_endpoint(std::make_unique<NetTx>(spec, packet_period), std::move(binding));
+    auto node = std::make_unique<NetTx>(spec, packet_period);
+    auto binding = std::make_unique<TxBinding>(*this, token, *node, std::move(encoder));
+    return graph.add_endpoint(std::move(node), std::move(binding));
 }
 
 NodeId NetService::create_rx(GraphService &graph, std::uint8_t token, PortSpec spec)
@@ -906,7 +799,14 @@ void NetService::add_destination(GraphService &graph, NodeId sender, const NetDe
 
 void NetService::remove_destination(GraphService &graph, NodeId sender, const NetDestination &destination)
 {
-    graph.binding<TxBinding>(sender).remove(destination);
+    auto &binding = graph.binding<TxBinding>(sender);
+    const auto target = destination_target(destination);
+    binding.remove(&target);
+}
+
+void NetService::clear_destinations(GraphService &graph, NodeId sender)
+{
+    graph.binding<TxBinding>(sender).remove(nullptr);
 }
 
 void NetService::set_high_priority(GraphService &graph, NodeId sender, bool high)

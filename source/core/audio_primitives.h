@@ -2,7 +2,7 @@
 #define AEREBORN_CORE_AUDIO_PRIMITIVES_H
 
 #include "audio_block.h"
-#include "audio_types.h"
+#include "aereborn_cpp.h"
 #include "platform.h"
 #include <chrono>
 #include <cmath>

@@ -20,7 +20,7 @@ function ribbonWidth(channels) {
 }
 const inactive = node => !node.in_plan;
 
-function cardBox(node, width, minHeight, queueHeight, hub, firstSlot, outgoing, styles) {
+function cardBox({node, width, minHeight, queueHeight, hub, firstSlot, outgoing, styles}) {
     const slotPorts = hub ? (node.inputs.length ? node.inputs : node.outputs) : [];
     const outputs = node.outputs.map((_, port) => ({port, span: 0, branches: []}));
     for (const edge of outgoing) {

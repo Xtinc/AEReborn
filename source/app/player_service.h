@@ -1,7 +1,7 @@
 #ifndef AEREBORN_APP_PLAYER_SERVICE_H
 #define AEREBORN_APP_PLAYER_SERVICE_H
 
-#include "audio_types.h"
+#include "aereborn_cpp.h"
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -27,8 +27,6 @@ class PlayerService
     struct PlayerBinding;
     struct Voice;
 
-    Voice &find_free_voice(PlayerBinding &binding, const std::string &path);
-    void reclaim_voice(std::unique_lock<std::mutex> &lock, Voice &voice) noexcept;
     void read_loop() noexcept;
 
     std::mutex reader_mutex_;

@@ -1,17 +1,11 @@
 #include "graph_service.h"
 #include "core/command_queue.h"
 #include "diag/graph_diagnostics.h"
-#include <algorithm>
 #include <cassert>
 #include <utility>
 #include <vector>
 
 using namespace aereborn;
-
-static bool contains_node(View<const NodeId> nodes, NodeId id) noexcept
-{
-    return std::find(nodes.begin(), nodes.end(), id) != nodes.end();
-}
 
 GraphService::GraphService(CommandQueue &commands, BlockPeriod period)
     : commands_(commands), engine_(period)
@@ -20,7 +14,7 @@ GraphService::GraphService(CommandQueue &commands, BlockPeriod period)
 
 GraphService::~GraphService()
 {
-    assert(commands_.on_thread());
+    assert_on_thread();
     // External calls have already returned, so teardown can unbind directly.
     for (auto it = bindings_.rbegin(); it != bindings_.rend(); ++it)
         it->second.get()->unbind();
@@ -29,46 +23,48 @@ GraphService::~GraphService()
 
 NodeId GraphService::add_node(std::unique_ptr<Node> node)
 {
-    assert(commands_.on_thread());
+    assert_on_thread();
     return engine_.add_node(std::move(node));
 }
 
 NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding)
 {
-    return add_endpoint(std::move(endpoint), std::move(binding), {});
+    return bind_endpoint(std::move(endpoint), std::move(binding), false);
 }
 
-NodeId GraphService::add_transfer_endpoint(std::unique_ptr<Node> endpoint, std::shared_ptr<NodeBinding> binding)
+NodeId GraphService::add_transfer_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding)
 {
-    return add_endpoint(std::move(endpoint), {}, std::move(binding));
+    return bind_endpoint(std::move(endpoint), std::move(binding), true);
 }
 
-NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> owned,
-                                  std::shared_ptr<NodeBinding> transfer)
+NodeId GraphService::bind_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding, bool transfer)
 {
-    assert(commands_.on_thread());
-    auto *binding = owned ? owned.get() : transfer.get();
+    assert_on_thread();
     if (!binding)
         throw Error(RetCode::EPARAM);
     auto *node = endpoint.get();
+    const bool dirty = engine_.dirty();
     const auto id = engine_.add_prepared_node(std::move(endpoint));
-    auto remove_node = make_scope_exit([&]() noexcept { engine_.remove_node(id); });
-    // Reserve the binding entry before bind() can create a file.
+    auto remove_node = make_scope_exit([&]() noexcept { engine_.discard_new_node(id, dirty); });
+
+    // Reserve the entry before bind() can create a file. A transfer becomes visible only after bind().
+    std::unique_lock<std::mutex> lock(bindings_mutex_);
     const auto entry = bindings_.emplace(id, BindingEntry{}).first;
-    auto unbind = make_scope_exit([&]() noexcept {
+    lock.unlock();
+    auto rollback = make_scope_exit([&]() noexcept {
         binding->unbind();
+        const std::lock_guard<std::mutex> guard(bindings_mutex_);
         bindings_.erase(entry);
     });
     binding->bind(id, *node);
     if (transfer)
     {
-        const std::lock_guard<std::mutex> lock(transfers_mutex_);
-        transfers_.emplace(id, transfer);
-        entry->second.transfer = binding;
+        const std::lock_guard<std::mutex> guard(bindings_mutex_);
+        entry->second.transfer = std::move(binding);
     }
     else
-        entry->second.owned = std::move(owned);
-    unbind.dismiss();
+        entry->second.owned = std::move(binding);
+    rollback.dismiss();
     remove_node.dismiss();
     return id;
 }
@@ -80,7 +76,7 @@ void GraphService::assert_on_thread() const noexcept
 
 PortSpec GraphService::output_spec(NodeId port)
 {
-    assert(commands_.on_thread());
+    assert_on_thread();
     return engine_.output_spec(port);
 }
 
@@ -93,38 +89,32 @@ bool GraphService::dirty() const
 bool GraphService::in_plan(NodeId node) const
 {
     assert_on_thread();
-    return contains_node(engine_.plan_nodes(), node.base());
+    return engine_.in_plan(node);
 }
 
 void GraphService::connect(NodeId from, NodeId to)
 {
-    assert(commands_.on_thread());
+    assert_on_thread();
     engine_.connect(from, to);
 }
 
 void GraphService::disconnect(NodeId to)
 {
-    assert(commands_.on_thread());
+    assert_on_thread();
     engine_.disconnect(to);
 }
 
 void GraphService::remove(NodeId node)
 {
-    assert(commands_.on_thread());
+    assert_on_thread();
     const auto entry = bindings_.find(node);
     if (entry != bindings_.end())
     {
-        auto endpoint = std::move(entry->second);
+        std::unique_lock<std::mutex> lock(bindings_mutex_);
+        auto binding = std::move(entry->second);
         bindings_.erase(entry);
-        std::shared_ptr<NodeBinding> transfer;
-        if (endpoint.transfer)
-        {
-            const std::lock_guard<std::mutex> lock(transfers_mutex_);
-            const auto published = transfers_.find(node);
-            transfer = std::move(published->second);
-            transfers_.erase(published);
-        }
-        endpoint.get()->unbind();
+        lock.unlock();
+        binding.get()->unbind();
     }
     engine_.remove_node(node);
 }
@@ -137,61 +127,53 @@ NodeBinding *GraphService::find_binding(NodeId node) const noexcept
 
 void GraphService::commit()
 {
-    assert(commands_.on_thread());
+    assert_on_thread();
     if (engine_.state() != Engine::State::Running)
-    {
         engine_.commit();
-        return;
-    }
-    if (!engine_.dirty())
-        return;
-
-    const auto plan = engine_.plan_nodes();
-    std::vector<NodeId> previous;
-    if (!plan.empty())
-        previous.assign(plan.begin(), plan.end());
-
-    engine_.commit();
-    const auto current = engine_.plan_nodes();
-    const View<const NodeId> old_plan{previous.data(), previous.size()};
-    auto rollback = make_scope_exit([this]() noexcept { stop(); });
-    for (auto it = previous.rbegin(); it != previous.rend(); ++it)
-        if (auto *endpoint = find_binding(*it))
-            if (!contains_node(current, *it))
-                endpoint->stop();
-    for (const auto id : current)
-        if (auto *endpoint = find_binding(id))
-            if (!contains_node(old_plan, id))
-                endpoint->start();
-    rollback.dismiss();
-    notify_started(current, old_plan);
+    else
+        apply_plan(false);
 }
 
 void GraphService::start()
 {
-    assert(commands_.on_thread());
+    assert_on_thread();
     if (engine_.state() == Engine::State::Running)
         throw Error(RetCode::BUSY);
-    engine_.commit();
-    auto rollback = make_scope_exit([this]() noexcept { stop(); });
-    for (const auto id : engine_.plan_nodes())
-        if (auto *endpoint = find_binding(id))
-            endpoint->start();
-    engine_.start();
-    rollback.dismiss();
-    notify_started(engine_.plan_nodes(), {});
+    apply_plan(true);
 }
 
-void GraphService::notify_started(View<const NodeId> current, View<const NodeId> previous) noexcept
+void GraphService::apply_plan(bool start_clock)
 {
+    // Preparation may fail without changing either the clock or the running bindings.
+    PlanOrder previous;
+    const bool published = engine_.commit(start_clock ? nullptr : &previous);
+    if (!start_clock && !published)
+        return;
+
+    // After publication a failed start must stop the entire new plan.
+    auto rollback = make_scope_exit([this]() noexcept { stop(); });
+    for (auto it = previous.ids.rbegin(); it != previous.ids.rend(); ++it)
+        if (!engine_.in_plan(*it))
+            if (auto *binding = find_binding(*it))
+                binding->stop();
+
+    for (const auto id : engine_.plan_nodes())
+        if (!previous.contains(id))
+            if (auto *binding = find_binding(id))
+                binding->start();
+    if (start_clock)
+        engine_.start();
+    rollback.dismiss();
+
+    // Publish notifications in stable node ID order only after every start succeeded.
     for (const auto &entry : bindings_)
-        if (contains_node(current, entry.first) && !contains_node(previous, entry.first))
+        if (!previous.contains(entry.first) && engine_.in_plan(entry.first))
             entry.second.get()->on_started();
 }
 
 void GraphService::stop() noexcept
 {
-    assert(commands_.on_thread());
+    assert_on_thread();
     for (auto it = bindings_.rbegin(); it != bindings_.rend(); ++it)
         it->second.get()->stop();
     engine_.stop();
@@ -199,13 +181,13 @@ void GraphService::stop() noexcept
 
 void GraphService::set_paused(NodeId node, bool paused)
 {
-    assert(commands_.on_thread());
+    assert_on_thread();
     engine_.set_paused(node, paused);
 }
 
 std::string GraphService::dump_json()
 {
-    assert(commands_.on_thread());
+    assert_on_thread();
     std::vector<const Backend *> drivers;
     drivers.reserve(bindings_.size());
     for (const auto &entry : bindings_)

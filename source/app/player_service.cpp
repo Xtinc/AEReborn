@@ -184,7 +184,6 @@ struct PlayerService::PlayerBinding final : NodeBinding
         player = &endpoint;
     }
 
-
     void inspect(DiagWriter &out) const override
     {
         constexpr const char *phases[] = {"idle", "priming", "playing", "draining"};
@@ -258,6 +257,9 @@ struct PlayerService::PlayerBinding final : NodeBinding
         player = nullptr;
     }
 
+    Voice &find_free_voice(const std::string &path);
+    void reclaim_voice(std::unique_lock<std::mutex> &lock, Voice &voice) noexcept;
+
     Voice *next_readable(std::chrono::milliseconds &wait) noexcept
     {
         if (!online)
@@ -304,7 +306,7 @@ void PlayerService::play(GraphService &graph, NodeId player, const std::string &
     if (!binding.online)
         throw Error(RetCode::ESTATE);
 
-    auto &voice = find_free_voice(binding, path);
+    auto &voice = binding.find_free_voice(path);
     throw_if_error(voice.file.open_read(path));
     auto rollback = make_scope_exit([&voice]() noexcept {
         voice.file.close();
@@ -333,13 +335,13 @@ void PlayerService::play(GraphService &graph, NodeId player, const std::string &
     reader_cv_.notify_one();
 }
 
-PlayerService::Voice &PlayerService::find_free_voice(PlayerBinding &binding, const std::string &path)
+PlayerService::Voice &PlayerService::PlayerBinding::find_free_voice(const std::string &path)
 {
     using Phase = Voice::Phase;
-    std::unique_lock<std::mutex> lock(reader_mutex_);
+    std::unique_lock<std::mutex> lock(service.reader_mutex_);
     Voice *free = nullptr;
     Voice *drained = nullptr;
-    for (auto &voice : binding.voices)
+    for (auto &voice : voices)
     {
         if (voice.phase == Phase::Idle)
         {
@@ -347,7 +349,7 @@ PlayerService::Voice &PlayerService::find_free_voice(PlayerBinding &binding, con
                 free = &voice;
             continue;
         }
-        const auto ready = voice.phase == Phase::Draining && (reading_ == &voice || !voice.slot.available());
+        const auto ready = voice.phase == Phase::Draining && (service.reading_ == &voice || !voice.slot.available());
         if (voice.path == path)
         {
             if (!ready)
@@ -368,6 +370,16 @@ PlayerService::Voice &PlayerService::find_free_voice(PlayerBinding &binding, con
     return *drained;
 }
 
+void PlayerService::PlayerBinding::reclaim_voice(std::unique_lock<std::mutex> &lock, Voice &voice) noexcept
+{
+    voice.phase = Voice::Phase::Idle;
+    service.reader_cv_.wait(lock, [&] { return service.reading_ != &voice; });
+    if (voice.path.empty())
+        return;
+    lock.unlock();
+    voice.reset_stream();
+}
+
 void PlayerService::stop_play(GraphService &graph, NodeId player, const std::string &path)
 {
     auto &binding = graph.binding<PlayerBinding>(player);
@@ -383,17 +395,7 @@ void PlayerService::stop_play(GraphService &graph, NodeId player, const std::str
     if (found == voices.end())
         return;
 
-    reclaim_voice(lock, *found);
-}
-
-void PlayerService::reclaim_voice(std::unique_lock<std::mutex> &lock, Voice &voice) noexcept
-{
-    voice.phase = Voice::Phase::Idle;
-    reader_cv_.wait(lock, [&] { return reading_ != &voice; });
-    if (voice.path.empty())
-        return;
-    lock.unlock();
-    voice.reset_stream();
+    binding.reclaim_voice(lock, *found);
 }
 
 PlayerService::~PlayerService()

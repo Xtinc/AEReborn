@@ -1,7 +1,7 @@
 #ifndef AEREBORN_TESTS_TEST_COMMON_H
 #define AEREBORN_TESTS_TEST_COMMON_H
 
-#include "audio_types.h"
+#include "aereborn_cpp.h"
 #include <chrono>
 #include <cstdio>
 #include <cstring>

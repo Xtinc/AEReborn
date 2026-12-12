@@ -1,18 +1,16 @@
 #ifndef AEREBORN_APP_CENTER_ACCESS_H
 #define AEREBORN_APP_CENTER_ACCESS_H
 
-#include "audio_center.h"
+#include "aereborn_cpp.h"
 #include "core/command_queue.h"
+#include "device_service.h"
 #include "graph_service.h"
 #include "player_service.h"
-#include <cassert>
 #include <memory>
-#include <utility>
 
 namespace aereborn
 {
 
-class DeviceService;
 class DiagService;
 class NetService;
 
@@ -21,55 +19,50 @@ struct AudioCenter::State
     explicit State(BlockPeriod period);
     ~State() noexcept;
 
-    CommandQueue commands_;
-    PlayerService player_; // The graph releases the player bindings before the reader is joined.
-    std::unique_ptr<DeviceService> devices_;
-    std::unique_ptr<GraphService> graph_;
+    NetService &net();
+    std::uint16_t configure_net(std::uint16_t port, const std::string &session_ip);
+
+    CommandQueue commands;
+    PlayerService player;
+    // Device callbacks and graph bindings must be installed and removed on the command worker.
+    std::unique_ptr<DeviceService> devices;
+    std::unique_ptr<GraphService> graph;
+
+  private:
+    std::unique_ptr<NetService> network_;
     std::unique_ptr<DiagService> diag_;
-    std::unique_ptr<NetService> net_;
 };
 
-/// @brief Give library plugins access to AudioCenter's internal services.
+/// @brief Borrow the control services for a single synchronous call.
 struct CenterAccess
 {
-    /// @brief Execute fn synchronously on the control thread.
-    template <class Fn>
-    static auto sync(const AudioCenter &center, Fn &&fn) -> decltype(fn())
+    using State = AudioCenter::State;
+
+    template <class Fn> static decltype(auto) sync(const AudioCenter &center, Fn &&fn)
     {
-        return center.state_->commands_.sync(std::forward<Fn>(fn));
+        auto &state = *center.state_;
+        return state.commands.sync([&]() -> decltype(auto) { return fn(state); });
     }
 
-    /// @brief Borrow the graph service on the control thread.
-    static GraphService &graph(AudioCenter &center) noexcept
+    template <class Fn> static RetCode status(AudioCenter &center, Fn &&fn)
     {
-        assert(center.state_->commands_.on_thread());
-        return *center.state_->graph_;
+        return sync(center, [&](State &state) -> RetCode {
+            try
+            {
+                fn(state);
+                return RetCode::OK;
+            }
+            catch (const Error &error)
+            {
+                return error.code();
+            }
+        });
     }
-
-    /// @brief Borrow the device service on the control thread.
-    static DeviceService &devices(AudioCenter &center) noexcept
-    {
-        assert(center.state_->commands_.on_thread());
-        return *center.state_->devices_;
-    }
-
-    /// @brief Borrow the player service on the control thread.
-    static PlayerService &player(AudioCenter &center) noexcept
-    {
-        assert(center.state_->commands_.on_thread());
-        return center.state_->player_;
-    }
-
-    /// @brief Borrow the configured network service on the control thread, or throw ESTATE.
-    static NetService &net(AudioCenter &center);
-
-    /// @brief Configure the network service on the control thread and return the bound port.
-    static std::uint16_t configure_net(AudioCenter &center, std::uint16_t port, const std::string &session_ip);
 
     /// @brief Retain a caller-driven transfer binding from any application thread.
     template <class T> static std::shared_ptr<T> find_transfer_binding(AudioCenter &center, NodeId node) noexcept
     {
-        return center.state_->graph_->find_transfer_binding<T>(node);
+        return center.state_->graph->find_transfer_binding<T>(node);
     }
 };
 

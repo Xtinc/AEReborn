@@ -1,4 +1,4 @@
-#include "audio_plugins.h"
+#include "aereborn_cpp.h"
 #include "tests/support/test_center.h"
 #include "app/net_service.h"
 #include "net/jitter.h"
@@ -6,7 +6,7 @@
 #include "net/net_codec.h"
 #include "core/sinc_resampler.h"
 #include "plugins/dsp_nodes.h"
-#include "plugins/stream_nodes.h"
+#include "net/net_nodes.h"
 #include "tests/support/audio_fixture.h"
 #include "tests/support/test_harness.h"
 #include <asio/io_context.hpp>
@@ -689,9 +689,9 @@ void network_loopback()
     expect_error(RetCode::BUSY, [&] { create_inet(receive, 9, BandWidth::Full, 2); });
     expect_error(RetCode::EPARAM, [&] { create_onet(send, 8, BandWidth::Full, 3); });
     const auto matrix = create_matrix(send, BandWidth::Full, ChannelMap::identity(1));
-    check_status(set_high_priority(send, tx[1], true), RetCode::EPORT);
-    check_status(set_high_priority(send, matrix[1], true), RetCode::EPORT);
-    check_status(set_high_priority(send, matrix, true), RetCode::ETYPE);
+    check_status(set_net_priority(send, tx[1], true), RetCode::EPORT);
+    check_status(set_net_priority(send, matrix[1], true), RetCode::EPORT);
+    check_status(set_net_priority(send, matrix, true), RetCode::ETYPE);
     check_status(add_net_destination(send, tx, {"239.1.2.3", port, 9}), RetCode::EPARAM);
     check_status(add_net_destination(send, tx, {"127.0.0.1", 0, 9}), RetCode::EPARAM);
     const NetDestination first{"127.0.0.1", port, 9};
@@ -711,11 +711,11 @@ void network_loopback()
     receive.connect(first_rx[1], sink1);
     receive.connect(second_rx[0], sink2);
     receive.connect(second_rx[1], sink3);
-    check_status(set_muted(receive, first_rx, {"not-an-ip", "", 9}, true), RetCode::EPARAM);
-    check_status(set_muted(receive, first_rx, {"", "::1", 9}, true), RetCode::EPARAM);
-    check_status(set_muted(receive, first_rx, {"", "", 9}, true));
-    check_status(set_muted(receive, first_rx, {"127.0.0.1", "127.0.0.2", 10}, true));
-    check_status(set_high_priority(send, tx, true));
+    check_status(set_net_muted(receive, first_rx, {"not-an-ip", "", 9}, true), RetCode::EPARAM);
+    check_status(set_net_muted(receive, first_rx, {"", "::1", 9}, true), RetCode::EPARAM);
+    check_status(set_net_muted(receive, first_rx, {"", "", 9}, true));
+    check_status(set_net_muted(receive, first_rx, {"127.0.0.1", "127.0.0.2", 10}, true));
+    check_status(set_net_priority(send, tx, true));
     receive.start();
     send.start();
     const auto send_json = center_snapshot(send);
@@ -746,12 +746,12 @@ void network_loopback()
     check(json.find("\"sources\":[{\"session_ip\":\"127.0.0.1\",\"gateway_ip\":\"127.0.0.1\"") != std::string::npos,
           "Report source addresses in dotted decimal");
 
-    check_status(set_muted(receive, first_rx, {"", "", 9}, false));
+    check_status(set_net_muted(receive, first_rx, {"", "", 9}, false));
     wait_for([&] {
         feed();
         return saw_signal(receive, sink1, 2, true);
     }, "Clear pre-mute while streaming");
-    check_status(set_high_priority(send, tx, false));
+    check_status(set_net_priority(send, tx, false));
     wait_for([&] {
         feed();
         return saw_signal(receive, sink2, 2, true);
@@ -762,7 +762,8 @@ void network_loopback()
     check_status(add_net_destination(send, tx, first), RetCode::DUPLICATE);
     check_status(remove_net_destination(send, tx, second));
     check_status(remove_net_destination(send, tx, second), RetCode::ECONN);
-    check_status(remove_net_destination(send, tx));
+    check_status(remove_net_destination(send, tx, {}), RetCode::EPARAM);
+    check_status(clear_net_destinations(send, tx));
     check_status(remove_net_destination(send, tx, first), RetCode::ECONN);
     send.remove(tx); // Old running plan still holds the node until its next publication.
     check(static_cast<bool>(create_onet(send, 9, BandWidth::Full, 1)), "Reuse the send token after live remove");
@@ -999,7 +1000,7 @@ void network_tx_grid_lock()
     configure_loopback(center);
     const auto source = create_icallback(
         center, spec,
-        [](const void *, void *out, std::size_t frames, PortSpec format, void *) noexcept {
+        [](void *out, std::size_t frames, PortSpec format, void *) noexcept {
             std::memset(out, 0x10, frames * format.channels * sample_bytes(format.format));
         });
     const auto tx = create_onet(center, 15, spec.bandwidth, spec.channels);
@@ -1413,7 +1414,7 @@ void network_rx_window_recovery()
     wait_for([&] { return second_snapshot().find("\"phase\":\"playing\"") != std::string::npos; },
              "Start a second 2 ms source before reprime");
     const NetSourceId source{"", "", second_source};
-    check_status(set_muted(center, rx, source, true));
+    check_status(set_net_muted(center, rx, source, true));
 
     // Build a target above the window's 128 ms capacity with a late arrival, then fill the window out of order.
     std::this_thread::sleep_for(140ms);
@@ -1425,7 +1426,7 @@ void network_rx_window_recovery()
     wait_for([&] { return snapshot_number(second_snapshot(), "buffered_ms") == 128.0; },
              "Fill all 64 reorder slots while muted");
     check(snapshot_number(second_snapshot(), "target_ms") > 128.0, "Target exceeds the full reorder window");
-    check_status(set_muted(center, rx, source, false));
+    check_status(set_net_muted(center, rx, source, false));
     check(second_snapshot().find("\"phase\":\"playing\"") != std::string::npos,
           "Play immediately when a full contiguous window cannot reach the target");
 }
@@ -1735,7 +1736,7 @@ void network_mute_window()
     send(2);
     wait_for([&] { return center_snapshot(center).find("\"phase\":\"playing\"") != std::string::npos; },
              "Start a live high-priority source");
-    check_status(set_muted(center, rx, source, true));
+    check_status(set_net_muted(center, rx, source, true));
     check(center_snapshot(center).find("\"mute_rules\":[{\"session_ip\":\"0.0.0.0\",\"gateway_ip\":\"127.0.0.1\",\"send_token\":5}]") !=
               std::string::npos,
           "A literal zero address is reported as an exact selector");
@@ -1745,18 +1746,18 @@ void network_mute_window()
     send(3);
     wait_for([&] { return center_snapshot(center).find("\"jitter_buffer_ms\":5,") != std::string::npos; },
              "Receive one packet while muted");
-    check_status(set_muted(center, rx, source, true));
+    check_status(set_net_muted(center, rx, source, true));
     check(center_snapshot(center).find("\"buffered_ms\":5,\"jitter_buffer_ms\":5,\"playout_buffer_ms\":0") != std::string::npos,
           "Repeating the mute rule preserves the buffered packet");
     const NetSourceId wildcard{"", "", 5};
-    check_status(set_muted(center, rx, wildcard, true));
-    check_status(set_muted(center, rx, source, false));
+    check_status(set_net_muted(center, rx, wildcard, true));
+    check_status(set_net_muted(center, rx, source, false));
     check(center_snapshot(center).find("\"muted\":true") != std::string::npos,
           "Removing the exact rule keeps the matching wildcard mute in effect");
-    check_status(set_muted(center, rx, wildcard, false));
+    check_status(set_net_muted(center, rx, wildcard, false));
     check(center_snapshot(center).find("\"phase\":\"priming\"") != std::string::npos,
           "One 5 ms packet is insufficient to unmute a 10 ms graph");
-    check_status(set_muted(center, rx, source, true));
+    check_status(set_net_muted(center, rx, source, true));
 
     for (std::uint32_t seq = 4; seq < 14; ++seq)
         send(seq);
@@ -1768,7 +1769,7 @@ void network_mute_window()
           "Muted trimming leaves the overflow counter clear");
     check(!saw_signal(center, sink, 2, false), "The muted high-priority source stays silent");
 
-    check_status(set_muted(center, rx, source, false));
+    check_status(set_net_muted(center, rx, source, false));
     check(center_snapshot(center).find("\"phase\":\"playing\"") != std::string::npos,
           "Unmute resumes the buffered source inside the control command");
     constexpr std::size_t block_frames = 480;
@@ -2030,7 +2031,7 @@ void network_opus_tx()
         const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
         center.connect(source, tx);
         center.connect(rx[1], sink);
-        check_status(set_high_priority(center, tx, true));
+        check_status(set_net_priority(center, tx, true));
         check_status(add_net_destination(center, tx, {"127.0.0.1", socket.local_endpoint().port(), 21}));
         check_status(add_net_destination(center, tx, {"127.0.0.1", endpoint.port(), 21}));
         center.start();

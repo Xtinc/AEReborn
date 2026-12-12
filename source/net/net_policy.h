@@ -7,6 +7,18 @@
 namespace aereborn
 {
 
+struct Wakeup
+{
+    void include(Wakeup other) noexcept
+    {
+        deadline = std::min(deadline, other.deadline);
+        periodic = periodic || other.periodic;
+    }
+
+    NetTimePoint deadline = NetTimePoint::max();
+    bool periodic = false;
+};
+
 // Receive timing policy. Each source applies these thresholds in SourceSession.
 
 /// Headroom added to half a packet plus half a graph block for the minimum playout target.

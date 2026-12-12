@@ -1,5 +1,5 @@
 #include "wasapi_backend.h"
-#include "audio_plugins.h"
+#include "aereborn_cpp.h"
 #include "core/audio_message.h"
 
 #if !AEREBORN_OS_WINDOWS

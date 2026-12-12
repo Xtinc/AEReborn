@@ -52,7 +52,7 @@ class GraphService
     NodeId add_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding);
 
     /// @brief Publish a transfer binding whose lifecycle calls are serialized with caller-thread I/O.
-    NodeId add_transfer_endpoint(std::unique_ptr<Node> endpoint, std::shared_ptr<NodeBinding> binding);
+    NodeId add_transfer_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding);
 
     /// @brief Add a node to the draft graph.
     /// @pre Call on the control thread.
@@ -108,11 +108,19 @@ class GraphService
     /// @pre T serializes transfers with its lifecycle operations.
     template <class T> std::shared_ptr<T> find_transfer_binding(NodeId node) noexcept
     {
-        const std::lock_guard<std::mutex> lock(transfers_mutex_);
-        const auto entry = transfers_.find(node);
-        if (entry == transfers_.end())
-            return {};
-        return std::dynamic_pointer_cast<T>(entry->second);
+        const std::lock_guard<std::mutex> lock(bindings_mutex_);
+        const auto it = bindings_.find(node);
+        return it == bindings_.end() ? nullptr : std::dynamic_pointer_cast<T>(it->second.transfer);
+    }
+
+    /// @brief Atomically edit unbound diagnostic nodes and publish the resulting plan.
+    template <class Fn> void edit_nodes(Fn edit)
+    {
+        assert_on_thread();
+        engine_.edit_nodes([&] {
+            edit();
+            commit();
+        });
     }
 
     std::string dump_json();
@@ -121,21 +129,21 @@ class GraphService
     struct BindingEntry
     {
         std::unique_ptr<NodeBinding> owned;
-        NodeBinding *transfer = nullptr; // Owned by transfers_.
-        NodeBinding *get() const noexcept { return owned ? owned.get() : transfer; }
+        std::shared_ptr<NodeBinding> transfer;
+        NodeBinding *get() const noexcept { return owned ? owned.get() : transfer.get(); }
     };
 
-    NodeId add_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> owned,
-                        std::shared_ptr<NodeBinding> transfer);
+    NodeId bind_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding, bool transfer);
     void assert_on_thread() const noexcept;
     NodeBinding *find_binding(NodeId node) const noexcept;
-    void notify_started(View<const NodeId> current, View<const NodeId> previous) noexcept;
+    void apply_plan(bool start_clock);
 
     CommandQueue &commands_;
     Engine engine_;
+    // Only the control worker mutates the map. Lock writes and caller-thread lookups,
+    // never driver operations, which may block on application I/O.
+    std::mutex bindings_mutex_;
     std::map<NodeId, BindingEntry> bindings_;
-    std::mutex transfers_mutex_;
-    std::map<NodeId, std::shared_ptr<NodeBinding>> transfers_;
 };
 
 } // namespace aereborn

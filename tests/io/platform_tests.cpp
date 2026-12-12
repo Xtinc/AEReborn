@@ -1,6 +1,6 @@
 #include "tests/support/io_fixture.h"
 #include "tests/support/test_center.h"
-#include "audio_plugins.h"
+#include "aereborn_cpp.h"
 #include "backend/alsa_backend.h"
 #include "backend/pcm_backend.h"
 #include "backend/wasapi_backend.h"

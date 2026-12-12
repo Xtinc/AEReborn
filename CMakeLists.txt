@@ -70,6 +70,10 @@ include(CTest)
 option(BUILD_EXAMPLES "Build AEReborn examples" ON)
 option(BUILD_TOOLS "Enable AEReborn CLI tool targets" ON)
 
+if(BUILD_TESTING OR BUILD_EXAMPLES)
+    enable_language(C)
+endif()
+
 if(BUILD_TOOLS)
     add_subdirectory(tools)
 endif()

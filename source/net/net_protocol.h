@@ -1,7 +1,7 @@
 #ifndef AEREBORN_NET_NET_PROTOCOL_H
 #define AEREBORN_NET_NET_PROTOCOL_H
 
-#include "audio_plugins.h"
+#include "aereborn_cpp.h"
 #include "core/audio_primitives.h"
 #include <chrono>
 #include <tuple>

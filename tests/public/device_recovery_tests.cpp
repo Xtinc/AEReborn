@@ -1,4 +1,4 @@
-#include "audio_plugins.h"
+#include "aereborn_cpp.h"
 #include "tests/support/test_center.h"
 #include "core/platform.h"
 #include "tests/support/io_fixture.h"

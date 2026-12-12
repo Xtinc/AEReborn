@@ -378,7 +378,10 @@ void Table::render_row(UiWriter &ui, const Row &row, const std::vector<std::size
             if (end - start > widths[i])
             {
                 const auto limit = start + widths[i];
-                end = cell.rfind(' ', limit);
+                // Prefer a complete field when values are separated by two spaces.
+                end = cell.rfind("  ", limit);
+                if (end == std::string::npos || end <= start + widths[i] / 2)
+                    end = cell.rfind(' ', limit);
                 if (end == std::string::npos || end <= start)
                 {
                     const auto comma = cell.rfind(',', limit - 1);

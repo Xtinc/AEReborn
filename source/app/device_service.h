@@ -1,7 +1,7 @@
 #ifndef AEREBORN_APP_DEVICE_SERVICE_H
 #define AEREBORN_APP_DEVICE_SERVICE_H
 
-#include "audio_plugins.h"
+#include "aereborn_cpp.h"
 #include "core/command_queue.h"
 #include "device_monitor.h"
 #include <memory>
@@ -41,8 +41,12 @@ class DeviceService
 
     CommandQueue &commands_;
     std::vector<DeviceBinding *> bindings_;
-    DeviceBinding *hotplug_slots_[2]{};
-    std::string hotplug_targets_[2];
+    struct HotplugSlot
+    {
+        DeviceBinding *binding = nullptr;
+        std::string target;
+    };
+    HotplugSlot hotplug_[2]; // playback, capture
     std::unique_ptr<DeviceMonitor> monitor_;
     bool monitor_attempted_ = false;
     DeviceNotifyCallback notify_cb_ = nullptr;

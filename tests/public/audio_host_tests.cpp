@@ -1,4 +1,4 @@
-#include "audio_center.h"
+#include "aereborn_cpp.h"
 
 #if defined(AEREBORN_AUDIO_PLUGINS_H) || defined(AEREBORN_APP_CENTER_ACCESS_H) || \
     defined(AEREBORN_CORE_GRAPH_NODE_H) || defined(AEREBORN_CORE_COMMAND_QUEUE_H)

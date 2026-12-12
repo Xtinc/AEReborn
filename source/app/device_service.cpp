@@ -42,11 +42,56 @@ std::unique_ptr<ActiveBackend> make_driver(const std::string &name, DevFlags fla
 #endif
 }
 
-bool valid_device_map(const ChannelMap &map, std::size_t channels, bool capture) noexcept
+DevFlags device_mode(const DevConfig &config)
 {
-    if (map.empty())
-        return true;
-    return (capture ? map.output_channels() : map.input_channels()) == channels;
+    constexpr auto known_flags = managed_flags | DevFlags::MEMCPY;
+    if ((config.flags & known_flags) != config.flags)
+        throw Error(RetCode::EPARAM, "DevConfig.flags contains unknown bits");
+
+    const auto mode = config.flags & managed_flags;
+    switch (mode)
+    {
+    case DevFlags::HOTPLUG:
+        if (!config.name.empty())
+            throw Error(RetCode::EPARAM, "DevConfig.name must be empty when HOTPLUG is set");
+        break;
+    case DevFlags::NONE:
+    case DevFlags::RECOVERSOFT:
+    case DevFlags::RECOVERHARD:
+        if (config.name.find('\0') != std::string::npos)
+            throw Error(RetCode::EPARAM, "DevConfig.name contains NUL");
+        break;
+    default:
+        throw Error(RetCode::EPARAM, "RECOVERSOFT, RECOVERHARD, and HOTPLUG are mutually exclusive");
+    }
+    return mode;
+}
+
+std::size_t device_channels(const DevConfig &config, bool capture)
+{
+    const auto graph_side = [capture](const ChannelMap &map) {
+        return capture ? map.output_channels() : map.input_channels();
+    };
+    const auto hardware_side = [capture](const ChannelMap &map) {
+        return capture ? map.input_channels() : map.output_channels();
+    };
+
+    const auto &primary = config.primary_map;
+    auto channels = config.channels;
+    if (!channels)
+        channels = primary.empty() ? 2 : graph_side(primary);
+    else if (!primary.empty() && graph_side(primary) != channels)
+        throw Error(RetCode::EPARAM, "DevConfig.primary_map has invalid dimensions for the graph channel count");
+
+    const auto &secondary = config.secondary_map;
+    if (!secondary.empty())
+    {
+        if (graph_side(secondary) != channels)
+            throw Error(RetCode::EPARAM, "DevConfig.secondary_map has invalid dimensions for the graph channel count");
+        if (hardware_side(secondary) == (primary.empty() ? channels : hardware_side(primary)))
+            throw Error(RetCode::EPARAM, "DevConfig.secondary_map must request a different hardware channel count");
+    }
+    return channels;
 }
 
 bool matches_name(const std::string &name, const std::string &id) noexcept
@@ -128,7 +173,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
         bind_initial();
         service_.bindings_.push_back(this);
         if (hotplug())
-            service_.hotplug_slots_[is_capture()] = this;
+            service_.hotplug_[is_capture()].binding = this;
     }
 
     const Backend *backend() const noexcept override { return driver_.get(); }
@@ -207,8 +252,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
             if (hotplug())
             {
                 const auto capture = is_capture();
-                service_.hotplug_slots_[capture] = nullptr;
-                service_.hotplug_targets_[capture].clear();
+                service_.hotplug_[capture] = {};
             }
         }
         endpoint_ = nullptr;
@@ -268,8 +312,8 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     void removed(const std::string &id) noexcept
     {
-        if (hotplug() && service_.hotplug_targets_[is_capture()] == id)
-            service_.hotplug_targets_[is_capture()].clear();
+        if (hotplug() && service_.hotplug_[is_capture()].target == id)
+            service_.hotplug_[is_capture()].target.clear();
         if (holds(id))
             go_offline(RetCode::DEVLOST);
     }
@@ -279,7 +323,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
         if (event.action == RawDeviceAction::Changed)
             return status_ == Status::Waiting;
         if (status_ == Status::Stopped)
-            return service_.hotplug_targets_[is_capture()] != event.device_id;
+            return service_.hotplug_[is_capture()].target != event.device_id;
         return !online() || device_ != event.device_id || !driver_->running();
     }
 
@@ -287,7 +331,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
     {
         if (status_ == Status::Stopped)
         {
-            service_.hotplug_targets_[is_capture()] = id;
+            service_.hotplug_[is_capture()].target = id;
             return;
         }
 
@@ -329,7 +373,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
     void start_hotplug()
     {
         last_error_ = {};
-        auto &target = service_.hotplug_targets_[is_capture()];
+        auto &target = service_.hotplug_[is_capture()].target;
         if (!target.empty() && try_start_usb(target))
             return;
         const auto tried = std::exchange(target, std::string{});
@@ -373,7 +417,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
             driver->start();
         if (hotplug())
         {
-            auto &target = service_.hotplug_targets_[is_capture()];
+            auto &target = service_.hotplug_[is_capture()].target;
             if (target != name)
                 target = name;
         }
@@ -495,43 +539,14 @@ void DeviceService::ensure_monitor()
 template <class Endpoint> NodeId DeviceService::create_device(GraphService &graph, const DevConfig &config)
 {
     assert(commands_.on_thread());
-    const auto flags = config.flags;
-    constexpr auto known_flags = managed_flags | DevFlags::MEMCPY;
-    const auto mode = flags & managed_flags;
-    const auto hotplug = mode == DevFlags::HOTPLUG;
-    if (hotplug)
-    {
-        if (!config.name.empty())
-            throw Error(RetCode::EPARAM, "DevConfig.name must be empty when HOTPLUG is set");
-    }
-    else if (config.name.find('\0') != std::string::npos)
-        throw Error(RetCode::EPARAM, "DevConfig.name contains NUL");
-    if ((flags & known_flags) != flags)
-        throw Error(RetCode::EPARAM, "DevConfig.flags contains unknown bits");
-    if (mode != DevFlags::NONE && mode != DevFlags::RECOVERSOFT && mode != DevFlags::RECOVERHARD && !hotplug)
-        throw Error(RetCode::EPARAM, "RECOVERSOFT, RECOVERHARD, and HOTPLUG are mutually exclusive");
-
     constexpr auto capture = std::is_same<Endpoint, Capture>::value;
-    const auto &primary = config.primary_map;
-    const auto &secondary = config.secondary_map;
-    auto graph_channels = config.channels;
-    if (graph_channels == 0)
-        graph_channels = primary.empty() ? 2 : (capture ? primary.output_channels() : primary.input_channels());
-    const auto hardware_channels = [capture](const ChannelMap &map) {
-        return capture ? map.input_channels() : map.output_channels();
-    };
-    const auto primary_channels = primary.empty() ? graph_channels : hardware_channels(primary);
-    if (!valid_device_map(primary, graph_channels, capture))
-        throw Error(RetCode::EPARAM, "DevConfig.primary_map has invalid dimensions for the graph channel count");
-    if (!valid_device_map(secondary, graph_channels, capture))
-        throw Error(RetCode::EPARAM, "DevConfig.secondary_map has invalid dimensions for the graph channel count");
-    if (!secondary.empty() && hardware_channels(secondary) == primary_channels)
-        throw Error(RetCode::EPARAM, "DevConfig.secondary_map must request a different hardware channel count");
-
+    const auto mode = device_mode(config);
+    const auto graph_channels = device_channels(config, capture);
+    const bool hotplug = mode == DevFlags::HOTPLUG;
     auto device_config = config;
     const auto io_period = device_io_period(device_config, graph.block_duration(), hotplug);
     auto endpoint = std::make_unique<Endpoint>(config.bandwidth, graph_channels, io_period);
-    if (hotplug && hotplug_slots_[capture])
+    if (hotplug && hotplug_[capture].binding)
         throw Error(RetCode::BUSY, capture ? "A HOTPLUG capture endpoint already exists"
                                           : "A HOTPLUG playback endpoint already exists");
 
@@ -585,9 +600,12 @@ void DeviceService::route_event(const RawDeviceEvent &event) noexcept
 
     DeviceBinding *candidates[2]{};
     if (event.is_usb)
-        for (auto *device : hotplug_slots_)
+        for (const auto &slot : hotplug_)
+        {
+            auto *device = slot.binding;
             if (device && matches_direction(*device) && device->wants_usb(event))
                 candidates[device->is_capture()] = device;
+        }
 
     for (auto *device : bindings_)
     {

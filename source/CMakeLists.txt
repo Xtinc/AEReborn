@@ -1,25 +1,34 @@
 add_library(aereborn STATIC
     core/command_queue.cpp
     core/audio_engine.cpp
+    core/draft_graph.cpp
+    core/render_plan.cpp
     core/sinc_resampler.cpp
     core/audio_primitives.cpp
     plugins/dsp_nodes.cpp
     plugins/endpoint.cpp
     plugins/stream_nodes.cpp
     backend/backend.cpp
+    backend/active_backend.cpp
     backend/pcm_backend.cpp
     backend/wav_backend.cpp
     backend/wav_file.cpp
     diag/graph_diagnostics.cpp
     net/jitter.cpp
     net/net_codec.cpp
+    net/net_nodes.cpp
     net/rx_session.cpp
+    net/tx_session.cpp
     app/audio_center.cpp
+    app/c_api.cpp
     app/audio_plugins.cpp
+    app/audio_io.cpp
+    app/audio_net.cpp
     app/channel_map.cpp
     app/device_monitor.cpp
     app/device_service.cpp
     app/diag_service.cpp
+    app/diag_meters.cpp
     app/graph_service.cpp
     app/net_service.cpp
     app/player_service.cpp

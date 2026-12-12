@@ -1,11 +1,14 @@
 #ifndef AEREBORN_CORE_AUDIO_ENGINE_H
 #define AEREBORN_CORE_AUDIO_ENGINE_H
 
-#include "graph_node.h"
+#include "draft_graph.h"
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -61,7 +64,7 @@ class Engine
     template <class T, class... Args> NodeId emplace_node(Args &&...args)
     {
         require_control_thread();
-        return insert_node(std::make_unique<T>(std::forward<Args>(args)...));
+        return graph_.add_node(std::make_unique<T>(std::forward<Args>(args)...));
     }
 
     /// @brief Remove a node and its connections from the draft graph.
@@ -148,7 +151,32 @@ class Engine
     /// @note Skips an unchanged draft. Validation or preparation failure leaves the current plan in place.
     /// @note While running, wait for block-boundary takeover and release the previous
     ///       plan on the calling thread.
-    void commit();
+    /// @param previous Optionally receive the outgoing order on publication.
+    /// @return True if a new plan was published.
+    bool commit(PlanOrder *previous = nullptr);
+    bool in_plan(NodeId node) const;
+
+    /// @brief Undo insertion of a new, still disconnected endpoint.
+    void discard_new_node(NodeId id, bool previously_dirty) noexcept;
+
+    /// @brief Restore topology if a control-only edit fails before publication.
+    /// @pre The edit may only add or remove unbound nodes and their connections.
+    template <class Fn> void edit_nodes(Fn edit)
+    {
+        require_control_thread();
+        auto saved = graph_;
+        const auto generation = plan_generation_;
+        try
+        {
+            edit();
+        }
+        catch (...)
+        {
+            if (generation == plan_generation_)
+                graph_ = std::move(saved);
+            throw;
+        }
+    }
 
     /// @brief Start the software clock with the current plan and tick position.
     /// @throws Error RetCode::ESTATE before the first successful commit, or RetCode::BUSY if already running.
@@ -204,12 +232,54 @@ class Engine
     View<const Connection> plan_connections() const;
 
   private:
-    class Graph;
-    class Runner;
-    class Clock;
-    struct Impl;
+    class Clock
+    {
+      public:
+        ~Clock() { stop(); }
+        void start(Engine &engine);
+        void stop() noexcept;
+
+        /// @brief Publish a plan under the clock mutex and wait for takeover.
+        /// @tparam Plan Type of the render plan exchanged with the clock.
+        /// @param submitted Slot that the clock clears after taking the plan.
+        /// @param plan New plan. The caller keeps ownership throughout the wait.
+        /// @pre The clock is running and the control side is the sole submitter.
+        template <class Plan> void submit_and_wait(std::atomic<Plan *> &submitted, Plan *plan)
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            submitted.store(plan, std::memory_order_release);
+            applied_.wait(lock, [&submitted]() noexcept { return submitted.load(std::memory_order_acquire) == nullptr; });
+        }
+
+      private:
+        std::mutex mutex_;
+        std::condition_variable changed_;
+        std::condition_variable applied_;
+        bool stopping_ = false;
+        std::thread thread_;
+    };
+
+    class Runner
+    {
+      public:
+        Runner() noexcept;
+        ~Runner();
+        void commit(Topology topology, BlockPeriod period, Clock *live_clock, PlanOrder *previous);
+        View<const NodeId> nodes() const noexcept;
+        View<const Connection> connections() const noexcept;
+        const Node &node_at(std::size_t index) const noexcept;
+        bool contains(NodeId id) const noexcept;
+        void reset(const DraftGraph &draft) noexcept;
+        bool render(BlockPeriod period, std::uint64_t tick, std::chrono::steady_clock::time_point time) noexcept;
+
+      private:
+        struct RenderPlan;
+        std::unique_ptr<RenderPlan> current_;
+        std::atomic<RenderPlan *> submitted_{nullptr};
+        RenderPlan *rendering_ = nullptr; // Clock thread only while running.
+    };
+
     void require_control_thread() const;
-    NodeId insert_node(std::unique_ptr<Node> instance);
     bool tick(std::chrono::steady_clock::time_point tick_time) noexcept;
 
     const BlockPeriod period_;
@@ -218,7 +288,9 @@ class Engine
     std::uint64_t plan_generation_ = 0;
     std::atomic<std::uint64_t> missed_periods_{0};
     std::atomic<std::uint64_t> last_tick_us_{0};
-    std::unique_ptr<Impl> impl_;
+    DraftGraph graph_;
+    Runner runner_;
+    Clock clock_; // Joins before the runner and draft are destroyed.
 };
 
 } // namespace aereborn

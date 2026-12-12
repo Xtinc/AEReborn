@@ -1,4 +1,4 @@
-#include "audio_plugins.h"
+#include "aereborn_cpp.h"
 
 #if defined(AEREBORN_APP_CENTER_ACCESS_H) || defined(AEREBORN_CORE_GRAPH_NODE_H) || \
     defined(AEREBORN_CORE_AUDIO_BLOCK_H) || defined(AEREBORN_CORE_COMMAND_QUEUE_H) || \
@@ -141,10 +141,10 @@ struct CallbackSource
     std::atomic<std::size_t> calls{0};
     std::atomic<bool> valid{true};
 
-    static void fill(const void *input, void *output, std::size_t frames, PortSpec spec, void *data) noexcept
+    static void fill(void *output, std::size_t frames, PortSpec spec, void *data) noexcept
     {
         auto &self = *static_cast<CallbackSource *>(data);
-        if (input || !output || spec != self.spec || frames != self.batch_frames ||
+        if (!output || spec != self.spec || frames != self.batch_frames ||
             std::this_thread::get_id() == self.control_thread)
         {
             self.valid = false;
@@ -171,12 +171,12 @@ struct CallbackSink
     {
     }
 
-    static void receive(const void *input, void *output, std::size_t frames, PortSpec spec, void *data) noexcept
+    static void receive(const void *input, std::size_t frames, PortSpec spec, void *data) noexcept
     {
         auto &self = *static_cast<CallbackSink *>(data);
         const auto delivered = self.delivered.load();
         const auto frame_bytes = 2 * self.spec.channels;
-        if (!input || output || spec != self.spec || !frames || frames > self.batch_frames ||
+        if (!input || spec != self.spec || !frames || frames > self.batch_frames ||
             frames > self.samples.size() / frame_bytes - delivered ||
             std::this_thread::get_id() == self.control_thread)
         {
@@ -250,10 +250,7 @@ void callback_parameters()
 {
     expect_error(RetCode::EPARAM, [] { AudioCenter invalid(static_cast<BlockPeriod>(3)); });
     AudioCenter audio;
-    const AudioCallback ignore = [](const void *, void *, std::size_t, PortSpec, void *) {};
-    using Factory = NodeId (*)(AudioCenter &, PortSpec, AudioCallback, void *, std::size_t);
-    for (Factory create : {create_icallback, create_ocallback})
-    {
+    const auto verify = [&](auto create, auto ignore, const char *name) {
         audio.commit();
         const auto before = center_snapshot(audio);
         for (const auto spec : {PortSpec{}, stereo_planar, PortSpec{BandWidth::Full, 0, SampleFormat::S16LE},
@@ -262,7 +259,7 @@ void callback_parameters()
             expect_error(RetCode::EPARAM, [&] { create(audio, spec, ignore, nullptr, 0); });
         }
         expect_error(RetCode::EPARAM, [&] { create(audio, stereo_pcm, nullptr, nullptr, 0); },
-                     {create == create_icallback ? "create_icallback" : "create_ocallback", "callback must not be null"});
+                     {name, "callback must not be null"});
 
         expect_error(RetCode::TOOLARGE, [&] {
             create(audio, stereo_pcm, ignore, nullptr, std::numeric_limits<std::size_t>::max());
@@ -275,7 +272,9 @@ void callback_parameters()
             check(static_cast<bool>(id), "Accept each interleaved format with a one-frame callback batch");
             audio.remove(id);
         }
-    }
+    };
+    verify(create_icallback, [](void *, std::size_t, PortSpec, void *) {}, "create_icallback");
+    verify(create_ocallback, [](const void *, std::size_t, PortSpec, void *) {}, "create_ocallback");
 
     const PortSpec cd_pcm{BandWidth::CDQuality, 2, SampleFormat::S16LE};
     for (const auto requested : {std::size_t{0}, std::size_t{1470}})
@@ -427,12 +426,12 @@ void callback_isolation_and_drain()
         std::future<void> ready = release.get_future();
         std::atomic<bool> entered{false};
 
-        static void receive(const void *input, void *output, std::size_t frames, PortSpec spec, void *data)
+        static void receive(const void *input, std::size_t frames, PortSpec spec, void *data)
         {
             auto &self = *static_cast<SlowSink *>(data);
             if (!self.entered.exchange(true) && self.ready.wait_for(5s) != std::future_status::ready)
                 self.sink.valid = false;
-            CallbackSink::receive(input, output, frames, spec, &self.sink);
+            CallbackSink::receive(input, frames, spec, &self.sink);
         }
     };
     CallbackSource source{stereo_pcm, 480, {4096, -4096}};
@@ -777,8 +776,11 @@ void push_pull_concurrency()
     for (int iteration = 0; iteration < 8; ++iteration)
     {
         check_status(set_gain(audio, matrix, iteration % 2 ? 0.5f : 1.0f));
-        const auto unrelated = create_mixer(audio, BandWidth::Full, 1, 1);
-        check(static_cast<bool>(unrelated), "An unrelated node can be created during transfers");
+        // Exercise both kinds of binding while the other threads look up live endpoints.
+        const auto unrelated = iteration % 2 ? create_player(audio) : create_ipush(audio, stereo_pcm);
+        const unsigned char frame[4]{};
+        check(unrelated && aereborn::push(audio, unrelated, frame, 1) == 0,
+              "Uncommitted and non-transfer bindings reject PCM input");
         audio.remove(unrelated);
         audio.disconnect(matrix);
         audio.set_paused(source, true);
@@ -824,7 +826,7 @@ void push_pull_during_control_wait()
         std::future<void> ready = release.get_future();
         std::atomic<bool> entered{false};
 
-        static void wait(const void *, void *, std::size_t, PortSpec, void *data)
+        static void wait(const void *, std::size_t, PortSpec, void *data)
         {
             auto &gate = *static_cast<Gate *>(data);
             if (!gate.entered.exchange(true))

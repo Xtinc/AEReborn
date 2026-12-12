@@ -1,4 +1,4 @@
-#include "audio_plugins.h"
+#include "aereborn_cpp.h"
 #include "tests/support/test_center.h"
 #include "core/platform.h"
 #include "tests/support/test_common.h"
@@ -71,7 +71,7 @@ NodeId start_slot(AudioCenter &audio, DevConfig config, bool capture, double &ph
     }
     else
     {
-        const auto source = create_icallback(audio, pcm, [](const void *, void *output, std::size_t frames, PortSpec spec,
+        const auto source = create_icallback(audio, pcm, [](void *output, std::size_t frames, PortSpec spec,
                                                           void *data) {
             auto &phase = *static_cast<double *>(data);
             auto *samples = static_cast<float *>(output);

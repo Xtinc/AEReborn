@@ -1,7 +1,7 @@
 #ifndef AEREBORN_AE_CTL_DIAG_CLIENT_H
 #define AEREBORN_AE_CTL_DIAG_CLIENT_H
 
-#include "audio_types.h"
+#include "aereborn_cpp.h"
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <chrono>
