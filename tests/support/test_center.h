@@ -12,7 +12,7 @@ namespace aereborn
 
 inline std::string center_snapshot(AudioCenter &center)
 {
-    return CenterAccess::sync(center, [&](auto &state) { return state.graph->dump_json(); });
+    return CenterAccess::sync(center, [&](auto &state) { return state.dump_json(); });
 }
 
 /// @brief Construct and register a test node on AudioCenter's control thread.

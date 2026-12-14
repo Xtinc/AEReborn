@@ -56,7 +56,7 @@ View<T> port_range(T *data, std::size_t first, std::size_t count) noexcept
 } // namespace
 
 /// @brief Own the fixed render steps, block views, buffers and node lifetimes for one plan.
-struct Engine::Runner::RenderPlan
+struct Engine::RenderPlan
 {
     struct Step
     {
@@ -232,9 +232,18 @@ bool Engine::Runner::contains(NodeId id) const noexcept
     return current_ && current_->order.contains(id);
 }
 
-void Engine::Runner::commit(Topology topology, BlockPeriod period, Clock *live_clock, PlanOrder *previous)
+Engine::PreparedPlan::PreparedPlan() noexcept = default;
+Engine::PreparedPlan::PreparedPlan(PreparedPlan &&) noexcept = default;
+Engine::PreparedPlan::~PreparedPlan() = default;
+
+const PlanOrder &Engine::PreparedPlan::order() const noexcept
 {
-    auto plan = std::make_unique<RenderPlan>();
+    return plan_->order;
+}
+
+Engine::PreparedPlan::PreparedPlan(Topology topology, BlockPeriod period)
+    : plan_(std::make_unique<RenderPlan>())
+{
     for (const auto &entry : topology.nodes)
         if (!entry->prepared)
         {
@@ -242,22 +251,35 @@ void Engine::Runner::commit(Topology topology, BlockPeriod period, Clock *live_c
             entry->prepared = true;
         }
 
-    PoolLayout layout{{plan->float_pool.max_size()}, {plan->byte_pool.max_size()}};
-    RenderPlan::measure_layout(*plan, topology, period, layout);
-    RenderPlan::bind_blocks(*plan, topology, period, layout);
+    PoolLayout layout{{plan_->float_pool.max_size()}, {plan_->byte_pool.max_size()}};
+    RenderPlan::measure_layout(*plan_, topology, period, layout);
+    RenderPlan::bind_blocks(*plan_, topology, period, layout);
 
-    plan->order.index.swap(topology.index);
-    plan->order.ids.reserve(topology.nodes.size());
+    plan_->order.index.swap(topology.index);
+    plan_->order.ids.reserve(topology.nodes.size());
     for (const auto &entry : topology.nodes)
-        plan->order.ids.push_back(entry->id);
-    plan->connections = std::move(topology.connections);
-    plan->owners = std::move(topology.nodes);
+        plan_->order.ids.push_back(entry->id);
+    plan_->connections = std::move(topology.connections);
+    plan_->owners = std::move(topology.nodes);
 
     // Build the plan first so an allocation failure leaves the departed nodes' state intact.
     // Previously departed instances are quiescent until the new plan is published.
-    for (const auto &entry : plan->owners)
+    for (const auto &entry : plan_->owners)
         if (entry->reset_on_entry)
             entry->node->reset();
+}
+
+void Engine::publish(PreparedPlan plan) noexcept
+{
+    runner_.publish(std::move(plan.plan_), state_ == State::Running ? &clock_ : nullptr);
+    ++plan_generation_;
+    graph_.mark_clean();
+    if (state_ == State::Unprepared)
+        state_ = State::Ready;
+}
+
+void Engine::Runner::publish(std::unique_ptr<RenderPlan> plan, Clock *live_clock) noexcept
+{
     if (live_clock)
         live_clock->submit_and_wait(submitted_, plan.get());
     else
@@ -268,11 +290,6 @@ void Engine::Runner::commit(Topology topology, BlockPeriod period, Clock *live_c
             entry->reset_on_entry = true;
     for (const auto &entry : plan->owners)
         entry->reset_on_entry = false;
-    if (previous && current_)
-    {
-        previous->ids.swap(current_->order.ids);
-        previous->index.swap(current_->order.index);
-    }
     current_ = std::move(plan);
 }
 

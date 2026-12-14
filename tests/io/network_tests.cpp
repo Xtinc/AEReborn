@@ -1945,7 +1945,7 @@ void network_rx_pending_fade()
     center.start();
 
     constexpr std::size_t cycle = 48;
-    constexpr std::size_t frames = 960;
+    static constexpr std::size_t frames = 960;
     std::array<std::uint8_t, net_header_size + frames * 2> bytes{};
     for (std::size_t frame = 0; frame < frames; ++frame)
     {

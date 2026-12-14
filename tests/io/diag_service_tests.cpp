@@ -480,6 +480,13 @@ void diag_controls()
     execute(client, "stop-play 281474976710655", "ENODE");
     execute(client, "stop-play " + node_text(player) + " ", "EPARAM");
 
+    center.set_name(matrix, "a b");
+    check(execute(client, "find a b") == "id=" + node_text(matrix), "Find a node whose exact name contains a space");
+    client.request(DiagOpcode::REQ_EXEC_NAMED, std::string("\0\3", 2) + "a bgain 0.75");
+    const auto named_gain = client.response();
+    check(named_gain.opcode == DiagOpcode::RESP_OK && named_gain.body == "ok" && read_gain() == 0.75f,
+          "Set the gain of a node whose exact name contains a space");
+
     // Matrix gain changes including zero and negative values.
     check(execute(client, "gain " + node_text(matrix) + " 0.25") == "ok", "Set Matrix gain");
     check(read_gain() == 0.25f && center_snapshot(center).find("\"gain\":0.25") != std::string::npos,
@@ -570,7 +577,13 @@ void diag_invalid_frames()
     const auto port = server.port;
     {
         Client client(port);
-        client.send("GET / HTTP/1.1\r\n", 16);
+        client.send("G", 1);
+        client.expect_closed();
+    }
+    {
+        Client client(port);
+        constexpr char request[] = "GET / HTTP/1.1\r\n\r\n";
+        client.send(request, sizeof(request) - 1);
         client.expect_closed();
     }
     for (int i = 0; i < 4; ++i)

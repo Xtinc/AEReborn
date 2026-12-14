@@ -19,6 +19,7 @@ struct AudioCenter::State
     explicit State(std::uint16_t diag_port, BlockPeriod period);
     ~State() noexcept;
 
+    std::string dump_json();
     NetService &net();
     std::uint16_t configure_net(std::uint16_t port, const std::string &session_ip);
     std::uint16_t diag_port() const noexcept;

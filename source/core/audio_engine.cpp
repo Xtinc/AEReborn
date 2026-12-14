@@ -228,20 +228,16 @@ void Engine::discard_new_node(NodeId id, bool previously_dirty) noexcept
     graph_.discard_new_node(id, previously_dirty);
 }
 
-bool Engine::commit(PlanOrder *previous)
+Engine::PreparedPlan Engine::prepare()
 {
     require_control_thread();
-    if (!graph_.dirty())
-        return false;
+    return graph_.dirty() ? PreparedPlan(graph_.resolve(), period_) : PreparedPlan{};
+}
 
-    runner_.commit(graph_.resolve(), period_, state_ == State::Running ? &clock_ : nullptr, previous);
-    ++plan_generation_;
-    graph_.mark_clean();
-    if (state_ == State::Unprepared)
-        state_ = State::Ready;
-    AUDIO_INFO_PRINT("plan=%llu nodes=%zu conns=%zu", static_cast<unsigned long long>(plan_generation_),
-                     runner_.nodes().size(), runner_.connections().size());
-    return true;
+void Engine::commit()
+{
+    if (auto plan = prepare())
+        publish(std::move(plan));
 }
 
 void Engine::start()

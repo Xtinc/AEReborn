@@ -1,7 +1,6 @@
 #include "diag_service.h"
 
 #include "core/audio_message.h"
-#include "core/command_queue.h"
 #include "diag/diag_commands.h"
 #include "diag/diag_protocol.h"
 #include "graph_service.h"
@@ -112,22 +111,13 @@ struct DiagService::Session : std::enable_shared_from_this<Session>
             case DiagOpcode::REQ_DUMP:
                 if (request_.payload_len)
                     return respond(DiagOpcode::RESP_ERR, "EPARAM REQ_DUMP expects empty payload");
-                reply = server_.commands_.sync([this] { return server_.graph_.dump_json(); });
+                reply = server_.center_.commands.sync([this] { return server_.center_.dump_json(); });
                 break;
             case DiagOpcode::REQ_EXEC:
-                reply = server_.commands_.sync([this] { return server_.execute_control(body_); });
+                reply = server_.center_.commands.sync([this] { return server_.execute_control(body_); });
                 break;
             case DiagOpcode::REQ_EXEC_NAMED:
-                reply = server_.commands_.sync([this] {
-                    if (body_.size() < 2)
-                        throw Error(RetCode::EPARAM, "missing name length");
-                    const auto *bytes = reinterpret_cast<const std::uint8_t *>(body_.data());
-                    const std::size_t offset = 2 + (static_cast<std::size_t>(bytes[0]) << 8) + bytes[1];
-                    if (offset >= body_.size())
-                        throw Error(RetCode::EPARAM, "missing name or command");
-                    const auto id = server_.graph_.lookup(body_.substr(2, offset - 2));
-                    return server_.execute_control(body_.substr(offset), id);
-                });
+                reply = server_.center_.commands.sync([this] { return server_.execute_named_control(body_); });
                 break;
             default:
                 return respond(DiagOpcode::RESP_ERR, "EPARAM unknown opcode");
@@ -176,8 +166,8 @@ struct DiagService::Session : std::enable_shared_from_this<Session>
     std::uint64_t deadline_ = 0;
 };
 
-DiagService::DiagService(CommandQueue &commands, GraphService &graph, std::uint16_t port)
-    : commands_(commands), graph_(graph), meters_(graph), io_(1),
+DiagService::DiagService(CenterAccess::State &center, std::uint16_t port)
+    : center_(center), meters_(*center.graph), io_(1),
       acceptor_(io_, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), port), reuse_address),
       accept_retry_timer_(io_), port_(acceptor_.local_endpoint().port())
 {
@@ -188,7 +178,7 @@ DiagService::DiagService(CommandQueue &commands, GraphService &graph, std::uint1
 
 DiagService::~DiagService() noexcept
 {
-    assert(!commands_.on_thread() && worker_.get_id() != std::this_thread::get_id());
+    assert(!center_.commands.on_thread() && worker_.get_id() != std::this_thread::get_id());
     io_.stop();
     worker_.join();
     // The io_context destructor releases pending handlers and their session references.
@@ -238,12 +228,25 @@ void DiagService::start_accept()
     });
 }
 
+std::string DiagService::execute_named_control(const std::string &payload)
+{
+    if (payload.size() < 2)
+        throw Error(RetCode::EPARAM, "missing name length");
+    const auto *bytes = reinterpret_cast<const std::uint8_t *>(payload.data());
+    const std::size_t offset = 2 + (static_cast<std::size_t>(bytes[0]) << 8) + bytes[1];
+    if (offset >= payload.size())
+        throw Error(RetCode::EPARAM, "missing name or command");
+    const auto id = center_.graph->lookup(payload.substr(2, offset - 2));
+    return execute_control(payload.substr(offset), id);
+}
+
 std::string DiagService::execute_control(const std::string &command, NodeId named)
 {
+    auto &graph = *center_.graph;
     // Everything after the first separator is part of the exact name.
     constexpr auto prefix_size = sizeof(control::find_prefix) - 1;
     if (!named && command.compare(0, prefix_size, control::find_prefix) == 0)
-        return id_reply(graph_.lookup(command.substr(prefix_size)));
+        return id_reply(graph.lookup(command.substr(prefix_size)));
 
     std::istringstream input(command);
     input.imbue(std::locale::classic());
@@ -278,7 +281,7 @@ std::string DiagService::execute_control(const std::string &command, NodeId name
     }
     if (verb == meter::reset)
     {
-        graph_.node<Meter>(checked_target()).reset_hold();
+        graph.node<Meter>(checked_target()).reset_hold();
         return meter::ok;
     }
 
@@ -290,7 +293,7 @@ std::string DiagService::execute_control(const std::string &command, NodeId name
         float gain = 0.0f;
         if (!parse_diag_float(value_text, gain))
             throw Error(RetCode::EPARAM, "invalid gain value");
-        graph_.node<Matrix>(id).set_gain(gain);
+        graph.node<Matrix>(id).set_gain(gain);
         return control::ok;
     }
 
@@ -325,9 +328,9 @@ std::string DiagService::execute_control(const std::string &command, NodeId name
         const auto port = checked_port(port_text, is_input);
         const bool muted = mute_state(state_text);
         if (is_input)
-            graph_.set_imute(port, muted);
+            graph.set_imute(port, muted);
         else
-            graph_.set_omute(port, muted);
+            graph.set_omute(port, muted);
         return control::ok;
     }
 
@@ -342,7 +345,7 @@ std::string DiagService::execute_control(const std::string &command, NodeId name
         const bool muted = mute_state(state_text);
         const NetSourceId source{session == control::wildcard ? std::string{} : session,
                                  gateway == control::wildcard ? std::string{} : gateway, token};
-        NetService::set_muted(graph_, id, source, muted);
+        NetService::set_muted(graph, id, source, muted);
         return control::ok;
     }
 
@@ -359,16 +362,16 @@ std::string DiagService::execute_control(const std::string &command, NodeId name
             throw Error(RetCode::EPARAM, "invalid receive token");
         const NetDestination destination{ip, port, token};
         if (verb == control::net_add)
-            NetService::add_destination(graph_, id, destination);
+            NetService::add_destination(graph, id, destination);
         else
-            NetService::remove_destination(graph_, id, destination);
+            NetService::remove_destination(graph, id, destination);
         return control::ok;
     }
 
     if (verb == control::net_clear)
     {
         const auto id = checked_target();
-        NetService::clear_destinations(graph_, id);
+        NetService::clear_destinations(graph, id);
         return control::ok;
     }
 
@@ -393,9 +396,9 @@ std::string DiagService::execute_control(const std::string &command, NodeId name
             throw Error(RetCode::EPARAM, "invalid path");
         const auto id = checked_target();
         if (play)
-            PlayerService::play(graph_, id, path, repeat, high_priority, gain);
+            PlayerService::play(graph, id, path, repeat, high_priority, gain);
         else
-            PlayerService::stop_play(graph_, id, path);
+            PlayerService::stop_play(graph, id, path);
         return control::ok;
     }
 

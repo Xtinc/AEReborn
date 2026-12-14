@@ -278,8 +278,8 @@ class AudioCenter
 
     /// @brief Publish the draft and reconcile backend starts and stops while running.
     /// @note Graph preparation failure retains the current plan. Unavailable fixed hardware endpoints
-    ///       enter the new plan offline and the graph keeps running. If a backend throws during start
-    ///       after publication, the new plan remains current and the graph stops.
+    ///       enter the new plan offline and the graph keeps running. If a backend throws during live
+    ///       activation, the old plan keeps running and pending edits can be retried.
     void commit();
 
     /// @brief Commit pending edits, start the backends in the plan, and start the clock.

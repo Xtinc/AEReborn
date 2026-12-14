@@ -265,6 +265,10 @@ void audio_center_stop_without_heap()
     static_assert(noexcept(std::declval<AudioCenter &>().stop()), "Stop must be noexcept");
 
     AudioCenter audio(0);
+    // Exercise synchronous dispatch to the live NetIO worker as well as the command queue.
+    configure_network(audio, 0, "127.0.0.1");
+    const auto sender = create_onet(audio, 1);
+    audio.connect(create_player(audio), sender);
     const auto source = create_ipush(audio, pcm);
     const auto sink = create_ocallback(audio, pcm, [](const void *, std::size_t, PortSpec, void *) {});
     audio.connect(source, sink);
@@ -375,12 +379,18 @@ void binding_transitions()
     {
         Probe(std::string &events, char name) : events(events), name(name) {}
         void bind(NodeId, Node &) override {}
-        void start() override { events += name; }
+        void start() override
+        {
+            events += name;
+            if (fail)
+                throw Error(RetCode::FAILED);
+        }
         void on_started() noexcept override { events += static_cast<char>(name - 'a' + 'A'); }
         void stop() noexcept override { events += '-'; events += name; }
         void unbind() noexcept override { events += '!'; events += name; }
         std::string &events;
         char name;
+        bool fail = false;
     };
 
     CommandQueue queue;
@@ -410,6 +420,22 @@ void binding_transitions()
         graph.remove(source);
         graph.commit();
         check(events == "-b-a!a", "Unbind once without another stop on commit");
+
+        graph.set_paused(sink, false);
+        graph.commit();
+        const auto c = graph.add_endpoint(std::make_unique<PacketSink>(planar), std::make_unique<Probe>(events, 'c'));
+        const auto d = graph.add_endpoint(std::make_unique<PacketSink>(planar), std::make_unique<Probe>(events, 'd'));
+        graph.set_paused(sink, true);
+        graph.binding<Probe>(d).fail = true;
+        events.clear();
+        expect_error(RetCode::FAILED, [&] { graph.commit(); });
+        check(events == "cd-d-c" && graph.dirty() && graph.in_plan(sink) && !graph.in_plan(c) && !graph.in_plan(d),
+              "Roll back only attempted starts in reverse order, without notifications or retirement");
+        graph.binding<Probe>(d).fail = false;
+        events.clear();
+        graph.commit();
+        check(events == "cd-bCD" && !graph.dirty() && !graph.in_plan(sink) && graph.in_plan(c) && graph.in_plan(d),
+              "Retry starts additions before retirement and notifies only after success");
     });
 }
 
@@ -533,8 +559,7 @@ void graph_service_allocation_rollback()
 void graph_service_live_commit_failure()
 {
     CommandQueue queue;
-    bool preparation_failed = false;
-    int backend_start_failures = 0;
+    int failures = 0;
     for (int at = 0; at < 128; ++at)
     {
         TempWave files("live-commit");
@@ -556,27 +581,18 @@ void graph_service_live_commit_failure()
                 return false;
             const auto after = graph.dump_json();
             const auto order = std::string("\"plan_order\":[") + std::to_string(first.node());
-            const auto full_order = order + ',' + std::to_string(second.node()) + ',' + std::to_string(third.node()) + ']';
             const auto backend_running = [](const std::string &snapshot, NodeId id) {
                 return snapshot.find("\"node\":" + std::to_string(id.node()) + ",\"state\":\"Running\"") !=
                        std::string::npos;
             };
-            if (after.find("\"dirty\":true") != std::string::npos)
-            {
-                preparation_failed = true;
-                check(after.find("\"engine\":{\"state\":\"Running\"") != std::string::npos &&
-                          after.find(order + ']') != std::string::npos && backend_running(after, first),
-                      "Preparation failure keeps the old plan and its backend running");
-                graph.commit();
-            }
-            else
-            {
-                ++backend_start_failures;
-                check(after.find("\"engine\":{\"state\":\"Ready\"") != std::string::npos &&
-                          after.find(full_order) != std::string::npos && after.find("\"state\":\"Running\"") == std::string::npos,
-                      "Failure after publication stops the clock and all backends and keeps the new plan");
-                graph.start();
-            }
+            ++failures;
+            check(after.find("\"dirty\":true") != std::string::npos &&
+                      after.find("\"engine\":{\"state\":\"Running\"") != std::string::npos &&
+                      after.find("\"plan\":1,") != std::string::npos &&
+                      after.find(order + ']') != std::string::npos && backend_running(after, first) &&
+                      !backend_running(after, second) && !backend_running(after, third),
+                  "Every failure retains the old running plan and rolls back new backends");
+            graph.commit();
             const auto recovered = graph.dump_json();
             check(backend_running(recovered, first) && backend_running(recovered, second) &&
                       backend_running(recovered, third),
@@ -585,8 +601,7 @@ void graph_service_live_commit_failure()
         });
         if (!failed)
         {
-            check(preparation_failed && backend_start_failures >= 2,
-                  "Visit preparation and both new backend starts during a live commit");
+            check(failures > 0, "Exercise live commit allocation failures");
             return;
         }
     }

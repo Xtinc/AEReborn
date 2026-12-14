@@ -139,6 +139,8 @@ template <class Fn> void NetService::sync(Fn &&fn)
         fn(); // The control thread owns the bindings once NetIO has joined.
         return;
     }
+    // io_context releases the posted operation before invoking the handler.
+    // The caller keeps this storage alive through that invocation's final unlock.
     HandlerStorage storage;
     std::mutex mutex;
     std::condition_variable ready;

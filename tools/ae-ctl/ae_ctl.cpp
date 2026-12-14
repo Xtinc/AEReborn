@@ -570,12 +570,22 @@ void AeCtl::net_mute_command(std::istream &input)
              session + ' ' + gateway + " tok=" + std::to_string(token));
 }
 
+// Treat backslashes literally, including the leading pair of a UNC path.
+static bool read_path(std::istream &input, std::string &path)
+{
+    input >> std::ws;
+    if (input.peek() != '"')
+        return static_cast<bool>(input >> path);
+    input.get();
+    return std::getline(input, path, '"') && !input.eof() && !path.empty();
+}
+
 void AeCtl::play_command(std::istream &input)
 {
     constexpr auto usage = "Usage: play <player_id> <path> [repeat=<n>] [high] [gain=<linear|dB>]";
     const auto target = read_target(input);
     std::string path;
-    if (!target || !(input >> std::quoted(path)) || path.empty())
+    if (!target || !read_path(input, path))
     {
         error(usage);
         return;
@@ -630,7 +640,7 @@ void AeCtl::stop_play_command(std::istream &input)
     input >> std::ws;
     if (!input.eof())
     {
-        if (!(input >> std::quoted(path)) || path.empty() || (input >> extra))
+        if (!read_path(input, path) || (input >> extra))
         {
             error(usage);
             return;

@@ -1,6 +1,7 @@
 #include "graph_service.h"
 #include "core/command_queue.h"
 #include "diag/graph_diagnostics.h"
+#include <algorithm>
 #include <cassert>
 #include <utility>
 #include <vector>
@@ -156,31 +157,43 @@ void GraphService::start()
 
 void GraphService::apply_plan(bool start_clock)
 {
-    // Preparation may fail without changing either the clock or the running bindings.
-    PlanOrder previous;
-    const bool published = engine_.commit(start_clock ? nullptr : &previous);
-    if (!start_clock && !published)
+    auto plan = engine_.prepare();
+    if (!plan && !start_clock)
         return;
 
-    // After publication a failed start must stop the entire new plan.
-    auto rollback = make_scope_exit([this]() noexcept { stop(); });
-    for (auto it = previous.ids.rbegin(); it != previous.ids.rend(); ++it)
-        if (!engine_.in_plan(*it))
-            if (auto *binding = find_binding(*it))
-                binding->stop();
+    // Finish all allocations before a backend can start doing I/O.
+    std::vector<NodeId> joining;
+    std::vector<NodeBinding *> leaving;
+    const auto next = plan ? View<const NodeId>{plan.order().ids.data(), plan.order().ids.size()}
+                           : engine_.plan_nodes();
+    for (auto id : next)
+        if ((start_clock || !engine_.in_plan(id)) && find_binding(id))
+            joining.push_back(id);
+    if (!start_clock)
+        for (auto id : engine_.plan_nodes())
+            if (!plan.order().contains(id))
+                if (auto *binding = find_binding(id))
+                    leaving.push_back(binding);
 
-    for (const auto id : engine_.plan_nodes())
-        if (!previous.contains(id))
-            if (auto *binding = find_binding(id))
-                binding->start();
+    std::size_t attempted = 0;
+    auto rollback = make_scope_exit([&]() noexcept {
+        while (attempted)
+            find_binding(joining[--attempted])->stop();
+    });
+    // Include a partially started endpoint in the rollback.
+    while (attempted < joining.size())
+        find_binding(joining[attempted++])->start();
+    if (plan)
+        engine_.publish(std::move(plan));
     if (start_clock)
         engine_.start();
     rollback.dismiss();
 
-    // Publish notifications in stable node ID order only after every start succeeded.
-    for (const auto &entry : bindings_)
-        if (!previous.contains(entry.first) && engine_.in_plan(entry.first))
-            entry.second.get()->on_started();
+    for (auto it = leaving.rbegin(); it != leaving.rend(); ++it)
+        (*it)->stop();
+    std::sort(joining.begin(), joining.end());
+    for (auto id : joining)
+        find_binding(id)->on_started();
 }
 
 void GraphService::stop() noexcept
@@ -222,8 +235,6 @@ std::string GraphService::dump_json()
         if (const auto *binding = static_cast<const GraphService *>(context)->find_binding(id))
             binding->inspect(out);
     };
-    if (prepare_inspect_)
-        prepare_inspect_(inspect_context_);
     return aereborn::dump_json(engine_, {drivers.data(), drivers.size()},
                               DiagScope::Draft, inspect_binding, this);
 }

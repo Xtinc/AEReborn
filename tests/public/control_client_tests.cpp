@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
@@ -403,13 +404,15 @@ void control_request_timeout()
     ControlClient client;
     check_status(client.connect(listener.local_endpoint().port()));
     auto peer = listener.accept();
-    // No response. Read the entire stream after timeout to check both framing and request count.
-    check_status(client.set_gain("a:b", 0.5f), RetCode::TIMEOUT);
+    // Read while the request is outstanding. A TCP reset can discard unread bytes on Windows.
+    auto result = std::async(std::launch::async, [&] { return client.set_gain("a:b", 0.5f); });
     std::array<char, 64> bytes{};
     asio::error_code error;
     const auto size = asio::read(peer, asio::buffer(bytes), error);
     const char expected[] = "AE\x01\x03\0\0\0\x0d" "\0\x03" "a:bgain 0.5";
-    check(error == asio::error::eof && std::string(bytes.data(), size) == std::string(expected, sizeof(expected) - 1),
+    check_status(result.get(), RetCode::TIMEOUT);
+    check((error == asio::error::eof || error == asio::error::connection_reset) &&
+              std::string(bytes.data(), size) == std::string(expected, sizeof(expected) - 1),
           "One named request, no preliminary lookup or retry");
     client.disconnect();
     check_status(client.set_gain("a:b", 1.0f), RetCode::ESTATE);

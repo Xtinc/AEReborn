@@ -851,6 +851,8 @@ def control_commands():
         (b"stop 4", b"stop-play 4", b"ok"),
         (b'stop #4 "/tmp/my sound.wav"', b"stop-play 4 /tmp/my sound.wav", b"ok"),
         (b"stopplay 4", b"stop-play 4", b"ok"),
+        (rb'play 4 "C:\Audio Files\demo.wav"', rb"play 4 0 off 1 C:\Audio Files\demo.wav", b"ok"),
+        (rb'stop 4 "\\host\audio files\demo.wav"', rb"stop-play 4 \\host\audio files\demo.wav", b"ok"),
     ]
     requests = [frame(b"", 0x01)] + [frame(request, 0x02) for _, request, _ in exchanges]
     responses = [raw] + [frame(reply) for _, _, reply in exchanges]

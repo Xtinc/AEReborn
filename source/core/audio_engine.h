@@ -24,6 +24,7 @@ namespace aereborn
 /// @note block_period() and tick_position() may run concurrently while the Engine is alive.
 class Engine
 {
+    struct RenderPlan;
   public:
     /// @brief Lifecycle state, as observed on the control side.
     enum class State
@@ -165,13 +166,30 @@ class Engine
     /// @brief Copy the configured connections in ID order, including those outside the current plan.
     std::vector<Connection> draft_connections() const;
 
-    /// @brief Prepare the draft and make it the current render plan.
-    /// @note Skips an unchanged draft. Validation or preparation failure leaves the current plan in place.
-    /// @note While running, wait for block-boundary takeover and release the previous
-    ///       plan on the calling thread.
-    /// @param previous Optionally receive the outgoing order on publication.
-    /// @return True if a new plan was published.
-    bool commit(PlanOrder *previous = nullptr);
+    /// @brief Discarding a candidate leaves the current plan running.
+    class PreparedPlan
+    {
+      public:
+        PreparedPlan(PreparedPlan &&) noexcept;
+        ~PreparedPlan();
+        explicit operator bool() const noexcept { return static_cast<bool>(plan_); }
+        const PlanOrder &order() const noexcept;
+
+      private:
+        friend class Engine;
+        PreparedPlan() noexcept;
+        PreparedPlan(Topology topology, BlockPeriod period);
+        std::unique_ptr<RenderPlan> plan_;
+    };
+
+    /// @brief Return an empty candidate if the draft has not changed.
+    /// @pre Serialize preparation through publication without editing the draft.
+    PreparedPlan prepare();
+    /// @brief Take over at the next block boundary and retire the old plan on this thread.
+    /// @pre Pass this engine's most recent nonempty candidate on the control thread.
+    void publish(PreparedPlan plan) noexcept;
+    /// @brief Prepare and publish a changed draft, retaining the current plan on failure.
+    void commit();
     bool in_plan(NodeId node) const;
 
     /// @brief Undo insertion of a new, still disconnected endpoint.
@@ -285,7 +303,7 @@ class Engine
       public:
         Runner() noexcept;
         ~Runner();
-        void commit(Topology topology, BlockPeriod period, Clock *live_clock, PlanOrder *previous);
+        void publish(std::unique_ptr<RenderPlan> plan, Clock *live_clock) noexcept;
         View<const NodeId> nodes() const noexcept;
         View<const Connection> connections() const noexcept;
         const NodeEntry &entry_at(std::size_t index) const noexcept;
@@ -294,7 +312,6 @@ class Engine
         bool render(BlockPeriod period, std::uint64_t tick, std::chrono::steady_clock::time_point time) noexcept;
 
       private:
-        struct RenderPlan;
         std::unique_ptr<RenderPlan> current_;
         std::atomic<RenderPlan *> submitted_{nullptr};
         RenderPlan *rendering_ = nullptr; // Clock thread only while running.

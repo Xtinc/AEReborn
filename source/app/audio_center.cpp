@@ -56,7 +56,7 @@ AudioCenter::State::State(std::uint16_t diag_port, BlockPeriod period)
     {
         try
         {
-            diag_ = std::make_unique<DiagService>(commands, *graph, diag_port);
+            diag_ = std::make_unique<DiagService>(*this, diag_port);
         }
         catch (const std::exception &error)
         {
@@ -83,6 +83,13 @@ AudioCenter::State::~State() noexcept
     commands.stop(std::cref(shutdown)); // stop() joins before the borrowed callable goes out of scope.
 }
 
+std::string AudioCenter::State::dump_json()
+{
+    if (network_)
+        network_->capture_snapshot();
+    return graph->dump_json();
+}
+
 NetService &AudioCenter::State::net()
 {
     if (!network_)
@@ -95,11 +102,7 @@ std::uint16_t AudioCenter::State::configure_net(std::uint16_t port, const std::s
     if (network_)
         network_->require_configuration(port, session_ip);
     else
-    {
         network_ = std::make_unique<NetService>(port, session_ip, graph->block_period());
-        graph->set_prepare_inspect([](void *ctx) { static_cast<NetService *>(ctx)->capture_snapshot(); },
-                                   network_.get());
-    }
     return network_->listen_port();
 }
 
