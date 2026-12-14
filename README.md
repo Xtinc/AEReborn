@@ -152,48 +152,45 @@ ctest --test-dir build -C Release --output-on-failure
 
 ### 按名称查找
 
-- `iwav` 和 `owav` 自动取文件名，包含扩展名。例如 `create_iwav(audio, "music/intro.wav")` 可以用 `audio.find_node("intro.wav")` 查找。
-- `idev` 和 `odev` 使用创建时的 `DevConfig::name`，设备重连时保持不变。未填写设备名时用 ID。
-- `mixer`、`matrix` 等其他创建函数可在末尾传入名称，省略或传空字符串表示匿名。显式名称在同一宿主内必须唯一，与已有名称冲突时创建返回 `DUPLICATE`。
+所有节点创建时默认为匿名，创建后可用 `AudioCenter::set_name(node, name)`（C 接口为 `ae_set_name(audio, node, name)`）设置或清除唯一名称（空字符串或 `NULL` 清除名称）。节点名与硬件设备选择器、WAV 路径完全解耦，不会因为同卡全双工或重复打开同一文件而冲突。
 
-同一文件可以打开多次，设备输入和输出也可以同名。按名称命中多个实例时返回 `DUPLICATE`，此时用创建时返回的 ID 区分。名称按 UTF-8 字节精确匹配，区分大小写，保留空格，最长 4091 字节，不接受控制字符、双向嵌入、覆盖或隔离控制符。
-
-创建成功后即可在草稿中查询，无需提交。查询空名称返回 `EPARAM`，找不到返回 `ENODE`。删除后可立即复用名称，重建或服务重启后应重新查找 ID。
+名称在同一宿主内必须唯一（冲突返回 `DUPLICATE`），按 UTF-8 字节精确匹配，区分大小写，保留空格，最长 4091 字节，不接受控制字符、双向嵌入、覆盖或隔离控制符。`set_name()` 不标脏草稿，无需提交即可查询。查询空名称返回 `EPARAM`，找不到返回 `ENODE`。删除或改名后原名称可立即复用。
 
 ```cpp
 using namespace aereborn;
 AudioCenter audio(17900);
-auto mix = create_mixer(audio, BandWidth::Full, 2, 8, "main mix");
-auto master = create_matrix(audio, BandWidth::Full, ChannelMap::identity(2), 1.0f, "master");
+auto mix = create_mixer(audio);
+auto master = create_matrix(audio, BandWidth::Full, ChannelMap::identity(2));
+audio.set_name(mix, "main mix");
+audio.set_name(master, "master");
 audio.connect(mix, master);
 set_gain(audio, audio.find_node("master"), 0.75f);
 ```
 
-C 接口中，设备和 WAV 的创建参数保持不变。其余创建函数在 `ae_node *out` 前新增 `const char *name`，匿名传 `NULL` 或 `""`。例如 `ae_create_mixer(audio, 48000, 2, 8, "main mix", &mix)`。用 `ae_find_node(audio, "main mix", &mix)` 查询。升级时请更新 C 调用参数并重新编译应用和库。C++ 直接调用可继续省略名称，通过函数指针调用时需补齐末尾的名称参数。
+C 接口使用 `ae_set_name(audio, mix, "main mix")` 与 `ae_find_node(audio, "main mix", &mix)`。
 
 ### 控制 SDK（`aereborn::ctl`）
 
-独立进程只需链接静态库 `aereborn::ctl`，包含 [aereborn_ctl_cpp.h](include/aereborn_ctl_cpp.h) 或 [aereborn_ctl.h](include/aereborn_ctl.h)。客户端按名称取得句柄后，直接用它调整增益、端口静音、NetRx 来源静音或 NetTx 网络目标。查询只返回 ID，不传输完整快照。
+独立进程只需链接静态库 `aereborn::ctl`，包含 [aereborn_ctl_cpp.h](include/aereborn_ctl_cpp.h) 或 [aereborn_ctl.h](include/aereborn_ctl.h)。宿主先用 `set_name()` 给需要远程控制的节点命名。SDK 在一次请求中发送名称和控制参数，宿主在同一次控制线程任务中查找节点并执行操作。端口从 0 开始编号。
 
 ```cpp
 #include "aereborn_ctl_cpp.h"
 
-aereborn::RetCode adjust()
+aereborn::RetCode adjust(aereborn::ControlClient &ctl)
 {
-    aereborn::ControlClient ctl;
-    aereborn::NodeId master, mix;
-    auto rc = ctl.connect(17900);
-    if (rc) rc = ctl.find_node("master", master);
-    if (rc) rc = ctl.find_node("main mix", mix);
-    if (rc) rc = ctl.set_gain(master, 0.5f);
-    if (rc) rc = ctl.set_imute(mix[1], true);
+    auto rc = ctl.set_gain("master", 0.5f);
+    if (rc) rc = ctl.set_imute("main mix", 1, true);
     return rc;
 }
 ```
 
-C 客户端连接成功后可用 `ae_ctl_find_node(ctl, "main mix", &mix)` 取得句柄，再用 `ae_ctl_set_imute(ctl, ae_port(mix, 1), true)` 操作端口。两种语言的客户端都只在查找成功后写入输出参数。
+在应用启动时创建并保留 `aereborn::ControlClient ctl`，调用 `ctl.connect(17900)` 连接本机宿主。C 客户端使用 `ae_ctl_connect(ctl, 17900)`，连接后可直接调用 `ae_ctl_set_gain(ctl, "master", 0.5f)` 和 `ae_ctl_set_imute(ctl, "main mix", 1, true)`。
 
-客户端可以在两条命令之间长时间空闲。服务端的 5 秒超时仅用于接收已开始的请求和写回响应。客户端的 I/O 超时默认也是 5 秒，可在连接时设置。
+- 首次连接失败会返回 `IOFAILED` 或 `TIMEOUT`。客户端在后台自动重连，退避间隔从 200 毫秒逐步增加至 2 秒。调用 `disconnect()` 或销毁客户端即可停止重连。
+- 连接可以长期空闲。连接和单次请求的超时均为 5 秒。重连期间的控制调用返回 `IOFAILED`，客户端不会缓存或重放命令。主动断开后调用返回 `ESTATE`。
+- 每次调用都按当前名称匹配。节点删除或改名后，旧名称返回 `ENODE`。同名节点重建后，下一次调用会控制新节点。宿主重启时应为相同用途的节点恢复原名。
+
+**升级提示**　请同时更新宿主、SDK 和 `ae-ctl`，并重新编译调用方。创建函数去掉了名称参数，设备和 WAV 节点也需要显式命名。SDK 已移除按 ID 控制、名称查找、端口查询和最近错误详情接口，连接函数不再接受超时参数。宿主仍可使用 `find_node()` 和节点 ID。
 
 ### 临时查看和导出
 

@@ -218,6 +218,10 @@ void diag_request_errors()
         check_snapshot(client, *server.center);
     };
     expect(DiagOpcode::REQ_DUMP, "x", "EPARAM REQ_DUMP expects empty payload");
+    expect(DiagOpcode::REQ_EXEC_NAMED, "x", "EPARAM missing name length");
+    expect(DiagOpcode::REQ_EXEC_NAMED, std::string("\0\x05" "abc", 5), "EPARAM missing name or command");
+    expect(DiagOpcode::REQ_EXEC_NAMED, std::string("\0\0" "gain 1", 8), "EPARAM invalid node name");
+    expect(DiagOpcode::REQ_EXEC_NAMED, std::string("\0\x01\xff" "gain 1", 9), "EPARAM invalid node name");
     expect(DiagOpcode::REQ_EXEC, "stop", "EPARAM unknown control command");
     expect(DiagOpcode::REQ_EXEC, std::string(diag_max_request_bytes, 'x'),
            "EPARAM unknown control command");

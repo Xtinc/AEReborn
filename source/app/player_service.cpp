@@ -298,11 +298,10 @@ struct PlayerService::PlayerBinding final : NodeBinding
     bool online = false;
 };
 
-NodeId PlayerService::create_player(GraphService &graph, BandWidth bandwidth, std::size_t channels,
-                                    const std::string &name)
+NodeId PlayerService::create_player(GraphService &graph, BandWidth bandwidth, std::size_t channels)
 {
     return graph.add_endpoint(std::make_unique<Player>(bandwidth, channels, Player::default_voices, read_batch_period),
-                              std::make_unique<PlayerBinding>(*this), {name});
+                              std::make_unique<PlayerBinding>(*this));
 }
 
 void PlayerService::play(GraphService &graph, NodeId player, const std::string &path, int repeat, bool high_priority,

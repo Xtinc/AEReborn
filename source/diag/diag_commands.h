@@ -87,7 +87,8 @@ inline bool parse_diag_float(const std::string &text, float &value)
     double parsed = 0.0;
     if (!parse_diag_double(text, parsed) || std::abs(parsed) > static_cast<double>(std::numeric_limits<float>::max()))
         return false;
-    value = static_cast<float>(parsed);
+    const auto result = static_cast<float>(parsed);
+    value = result == 0.0f ? 0.0f : result;
     return true;
 }
 
@@ -112,7 +113,12 @@ inline NodeId parse_id_reply(const std::string &reply)
     return reply.compare(0, 3, "id=") == 0 ? parse_diag_node_id(reply.substr(3)) : NodeId{};
 }
 
-// Text payloads of REQ_EXEC. Keep shell aliases and human-readable output in ae-ctl.
+// Named frames carry the target separately. Legacy commands put the numeric ID after the verb.
+inline std::string diag_verb(const char *verb, NodeId id)
+{
+    return id ? std::string(verb) + ' ' + std::to_string(id.node()) : std::string(verb);
+}
+
 namespace meter_command
 {
 constexpr char attach[] = "meter";
@@ -122,19 +128,9 @@ constexpr char all[] = "all";
 constexpr char count_prefix[] = "removed=";
 constexpr char ok[] = "ok";
 
-inline std::string request(const char *verb, NodeId target)
-{
-    return std::string(verb) + ' ' + std::to_string(target.node());
-}
-
-inline std::string attach_request(NodeId from)
-{
-    return request(attach, from) + ' ' + std::to_string(from.port());
-}
-
 inline std::string detach_request(NodeId id)
 {
-    return id ? request(detach, id) : std::string(detach) + ' ' + all;
+    return id ? diag_verb(detach, id) : std::string(detach) + ' ' + all;
 }
 
 inline bool reply_number(const std::string &reply, const std::string &prefix, std::uint64_t &value)
@@ -172,36 +168,30 @@ inline bool parse_switch(const std::string &text, bool &enabled) noexcept
     return true;
 }
 
-inline std::string gain_request(NodeId target, float value)
+inline std::string gain_request(float value, NodeId id = {})
 {
-    return std::string(gain) + ' ' + std::to_string(target.node()) + ' ' + format_diag_float(value);
+    return diag_verb(gain, id) + ' ' + format_diag_float(value);
 }
 
-inline std::string port_mute_request(const char *verb, NodeId target, bool muted)
+inline std::string port_mute_request(const char *verb, std::size_t port, bool muted, NodeId id = {})
 {
-    return std::string(verb) + ' ' + std::to_string(target.node()) + ' ' + std::to_string(target.port()) + ' ' +
-           (muted ? on : off);
+    return diag_verb(verb, id) + ' ' + std::to_string(port) + ' ' + (muted ? on : off);
 }
 
-inline std::string net_mute_request(NodeId target, const std::string &session_ip, const std::string &gateway_ip,
-                                    std::uint8_t send_token, bool muted)
+inline std::string net_mute_request(const std::string &session_ip, const std::string &gateway_ip,
+                                    std::uint8_t send_token, bool muted, NodeId id = {})
 {
-    return std::string(net_mute) + ' ' + std::to_string(target.node()) + ' ' +
+    return diag_verb(net_mute, id) + ' ' +
            (session_ip.empty() ? std::string(wildcard) : session_ip) + ' ' +
            (gateway_ip.empty() ? std::string(wildcard) : gateway_ip) + ' ' + std::to_string(send_token) + ' ' +
            (muted ? on : off);
 }
 
-inline std::string net_dest_request(const char *verb, NodeId target, const std::string &ip,
+inline std::string net_dest_request(const char *verb, const std::string &ip,
                                     std::uint16_t port, std::uint8_t recv_token)
 {
-    return std::string(verb) + ' ' + std::to_string(target.node()) + ' ' + ip + ' ' +
+    return std::string(verb) + ' ' + ip + ' ' +
            std::to_string(port) + ' ' + std::to_string(recv_token);
-}
-
-inline std::string net_clear_request(NodeId target)
-{
-    return std::string(net_clear) + ' ' + std::to_string(target.node());
 }
 } // namespace control_command
 

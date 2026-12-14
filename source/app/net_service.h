@@ -34,8 +34,8 @@ class NetService
     void shutdown() noexcept;
     void capture_snapshot();
 
-    NodeId create_tx(GraphService &graph, std::uint8_t token, PortSpec spec, NetCodec codec, const std::string &name);
-    NodeId create_rx(GraphService &graph, std::uint8_t token, PortSpec spec, const std::string &name);
+    NodeId create_tx(GraphService &graph, std::uint8_t token, PortSpec spec, NetCodec codec);
+    NodeId create_rx(GraphService &graph, std::uint8_t token, PortSpec spec);
     static void add_destination(GraphService &graph, NodeId sender, const NetDestination &destination);
     static void remove_destination(GraphService &graph, NodeId sender, const NetDestination &destination);
     static void clear_destinations(GraphService &graph, NodeId sender);

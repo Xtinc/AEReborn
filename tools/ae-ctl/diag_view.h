@@ -13,6 +13,14 @@ class DiagView
   public:
     explicit DiagView(const std::string &raw_json) : snapshot_(raw_json) {}
 
+    std::uint64_t find_node(const std::string &name) const
+    {
+        for (const auto &node : snapshot_.nodes)
+            if (field(*node.second, "name") == name)
+                return node.first;
+        return 0;
+    }
+
     void render_status(UiWriter &ui, bool detailed = true) const;
     void render_net(UiWriter &ui) const;
     void render_nodes(UiWriter &ui, const std::string &type_filter = {}) const;

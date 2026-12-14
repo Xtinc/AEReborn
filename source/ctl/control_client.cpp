@@ -3,62 +3,139 @@
 #include "diag/diag_commands.h"
 #include "diag/diag_transport.h"
 #include "net/ip_address.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <mutex>
-#include <string>
-#include <utility>
+#include <thread>
 
 using namespace aereborn;
 namespace control = aereborn::control_command;
 
+namespace
+{
+constexpr auto initial_delay = std::chrono::milliseconds(200);
+constexpr auto max_delay = std::chrono::milliseconds(2000);
+} // namespace
+
 struct ControlClient::State
 {
-    RetCode fail(RetCode code, const char *detail)
+    ~State()
     {
-        last_error = detail;
-        return code;
-    }
-
-    RetCode execute(const std::string &command, NodeId *found = nullptr)
-    {
-        std::string reply;
-        const auto result = transport.exec(command, reply, last_error);
-        if (!result)
-            return result;
-        if (found)
+        if (!worker.joinable())
+            return;
         {
-            if (const auto id = parse_id_reply(reply))
-            {
-                *found = id;
-                return RetCode::OK;
-            }
+            const std::lock_guard<std::mutex> lock(mutex);
+            stopping = true;
+            wake.notify_one();
         }
-        else if (reply == control::ok)
-            return RetCode::OK;
-
-        transport.disconnect();
-        return fail(RetCode::IOFAILED, "invalid control response");
+        worker.join();
     }
 
-    mutable std::mutex mutex;
+    RetCode try_connect() noexcept
+    {
+        try
+        {
+            std::string detail;
+            return transport.connect(target, detail);
+        }
+        catch (...)
+        {
+            transport.disconnect();
+            return RetCode::FAILED;
+        }
+    }
+
+    // Only the caller performs an exchange. The worker never holds a pending request or replays one.
+    void monitor()
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        while (!stopping)
+        {
+            if (!target)
+            {
+                wake.wait(lock);
+                continue;
+            }
+            if (wake.wait_for(lock, delay) != std::cv_status::timeout || stopping || !target)
+                continue;
+            if (transport.port())
+                transport.check_idle();
+            else
+                delay = try_connect() ? initial_delay : std::min(delay * 2, max_delay);
+        }
+    }
+
+    RetCode execute(const std::string &name, const std::string &command)
+    {
+        // Fail immediately even while a background connect holds the transport lock.
+        if (!transport.port())
+            return target ? RetCode::IOFAILED : RetCode::ESTATE;
+        const std::lock_guard<std::mutex> lock(mutex);
+        if (!transport.port())
+            return target ? RetCode::IOFAILED : RetCode::ESTATE;
+        try
+        {
+            std::string reply, detail;
+            const auto result = transport.exec_named(name, command, reply, detail);
+            if (!result || reply == control::ok)
+                return result;
+            transport.disconnect();
+            return RetCode::IOFAILED;
+        }
+        catch (...)
+        {
+            // A partial frame cannot be reused after a failed allocation.
+            transport.disconnect();
+            return RetCode::FAILED;
+        }
+    }
+
+    RetCode set_port_mute(const char *verb, const std::string &name, std::size_t port, bool muted)
+    {
+        if (port >= static_cast<std::size_t>(NodeId::invalid_port))
+            return RetCode::EPORT;
+        return execute(name, control::port_mute_request(verb, port, muted));
+    }
+
+    RetCode update_destination(const char *verb, const std::string &sender, const NetDestination &dest)
+    {
+        asio::ip::address_v4 ip;
+        if (!dest.port || !parse_ipv4(dest.ip, ip) || !is_unicast(ip))
+            return RetCode::EPARAM;
+        return execute(sender, control::net_dest_request(verb, ip.to_string(), dest.port, dest.recv_token));
+    }
+
+    std::mutex mutex;
+    std::condition_variable wake;
     DiagTransport transport;
-    std::string last_error;
+    std::atomic<std::uint16_t> target{0};
+    std::chrono::milliseconds delay = initial_delay;
+    bool stopping = false;
+    std::thread worker;
 };
 
 ControlClient::ControlClient() : state_(std::make_unique<State>()) {}
-
 ControlClient::~ControlClient() noexcept = default;
-
 ControlClient::ControlClient(ControlClient &&other) noexcept = default;
-
 ControlClient &ControlClient::operator=(ControlClient &&other) noexcept = default;
 
-RetCode ControlClient::connect(std::uint16_t port, std::chrono::milliseconds timeout)
+RetCode ControlClient::connect(std::uint16_t port)
 {
     if (!state_)
         return RetCode::ESTATE;
-    const std::lock_guard<std::mutex> lock(state_->mutex);
-    return state_->transport.connect(port, state_->last_error, timeout);
+    if (!port)
+        return RetCode::EPARAM;
+    auto &s = *state_;
+    const std::lock_guard<std::mutex> lock(s.mutex);
+    if (!s.worker.joinable())
+        s.worker = std::thread(&State::monitor, &s);
+    s.target = port;
+    s.delay = initial_delay;
+    s.wake.notify_one();
+    return s.try_connect();
 }
 
 void ControlClient::disconnect() noexcept
@@ -66,107 +143,68 @@ void ControlClient::disconnect() noexcept
     if (!state_)
         return;
     const std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->target = 0;
     state_->transport.disconnect();
-    state_->last_error.clear();
+    state_->wake.notify_one();
 }
 
 bool ControlClient::connected() const noexcept
 {
-    return port() != 0;
+    return state_ && state_->transport.port() != 0;
 }
 
-std::uint16_t ControlClient::port() const noexcept
-{
-    return state_ ? state_->transport.port() : 0;
-}
-
-RetCode ControlClient::find_node(const std::string &name, NodeId &out)
+RetCode ControlClient::set_gain(const std::string &matrix, float gain)
 {
     if (!state_)
         return RetCode::ESTATE;
-    const std::lock_guard<std::mutex> lock(state_->mutex);
-    if (name.empty())
-        return state_->fail(RetCode::EPARAM, "empty node name");
-    return state_->execute(control::find_request(name), &out);
+    if (!std::isfinite(gain))
+        return RetCode::EPARAM;
+    return state_->execute(matrix, control::gain_request(gain));
 }
 
-template <class Fn> RetCode ControlClient::with_target(NodeId target, Fn fn, bool allow_port)
+RetCode ControlClient::set_imute(const std::string &name, std::size_t port, bool muted)
+{
+    return state_ ? state_->set_port_mute(control::imute, name, port, muted) : RetCode::ESTATE;
+}
+
+RetCode ControlClient::set_omute(const std::string &name, std::size_t port, bool muted)
+{
+    return state_ ? state_->set_port_mute(control::omute, name, port, muted) : RetCode::ESTATE;
+}
+
+RetCode ControlClient::set_net_muted(const std::string &receiver, const NetSourceId &source, bool muted)
 {
     if (!state_)
         return RetCode::ESTATE;
-    const std::lock_guard<std::mutex> lock(state_->mutex);
-    if (!target)
-        return state_->fail(RetCode::EPARAM, "invalid node ID");
-    if (allow_port ? target.port() == NodeId::invalid_port : target.port() != 0)
-        return state_->fail(RetCode::EPORT, allow_port ? "port index out of range" : "node handle must select port 0");
-    return fn(*state_);
+    std::string session, gateway;
+    if (!source.session_ip.empty())
+    {
+        asio::ip::address_v4 addr;
+        if (!parse_ipv4(source.session_ip, addr))
+            return RetCode::EPARAM;
+        session = addr.to_string();
+    }
+    if (!source.gateway_ip.empty())
+    {
+        asio::ip::address_v4 addr;
+        if (!parse_ipv4(source.gateway_ip, addr))
+            return RetCode::EPARAM;
+        gateway = addr.to_string();
+    }
+    return state_->execute(receiver, control::net_mute_request(session, gateway, source.send_token, muted));
 }
 
-RetCode ControlClient::set_gain(NodeId matrix, float gain)
+RetCode ControlClient::add_net_destination(const std::string &sender, const NetDestination &dest)
 {
-    return with_target(matrix, [&](State &state) {
-        if (!std::isfinite(gain))
-            return state.fail(RetCode::EPARAM, "gain must be finite");
-        return state.execute(control::gain_request(matrix, gain));
-    });
+    return state_ ? state_->update_destination(control::net_add, sender, dest) : RetCode::ESTATE;
 }
 
-RetCode ControlClient::set_imute(NodeId input, bool muted)
+RetCode ControlClient::remove_net_destination(const std::string &sender, const NetDestination &dest)
 {
-    return set_port_mute(control::imute, input, muted);
+    return state_ ? state_->update_destination(control::net_remove, sender, dest) : RetCode::ESTATE;
 }
 
-RetCode ControlClient::set_omute(NodeId output, bool muted)
+RetCode ControlClient::clear_net_destinations(const std::string &sender)
 {
-    return set_port_mute(control::omute, output, muted);
-}
-
-RetCode ControlClient::set_port_mute(const char *verb, NodeId target, bool muted)
-{
-    return with_target(target, [&](State &state) {
-        return state.execute(control::port_mute_request(verb, target, muted));
-    }, true);
-}
-
-RetCode ControlClient::set_net_muted(NodeId receiver, const NetSourceId &source, bool muted)
-{
-    return with_target(receiver, [&](State &state) {
-        if (!valid_source_ipv4(source.session_ip) || !valid_source_ipv4(source.gateway_ip))
-            return state.fail(RetCode::EPARAM, "invalid IPv4 source address");
-        return state.execute(control::net_mute_request(receiver, source.session_ip, source.gateway_ip,
-                                                       source.send_token, muted));
-    });
-}
-
-RetCode ControlClient::add_net_destination(NodeId sender, const NetDestination &dest)
-{
-    return update_destination(control::net_add, sender, dest);
-}
-
-RetCode ControlClient::remove_net_destination(NodeId sender, const NetDestination &dest)
-{
-    return update_destination(control::net_remove, sender, dest);
-}
-
-RetCode ControlClient::update_destination(const char *verb, NodeId sender, const NetDestination &dest)
-{
-    return with_target(sender, [&](State &state) {
-        asio::ip::address_v4 ip;
-        if (!dest.port || !parse_ipv4(dest.ip, ip) || !is_unicast(ip))
-            return state.fail(RetCode::EPARAM, "invalid destination IPv4 or port");
-        return state.execute(control::net_dest_request(verb, sender, dest.ip, dest.port, dest.recv_token));
-    });
-}
-
-RetCode ControlClient::clear_net_destinations(NodeId sender)
-{
-    return with_target(sender, [&](State &state) { return state.execute(control::net_clear_request(sender)); });
-}
-
-std::string ControlClient::last_error() const
-{
-    if (!state_)
-        return {};
-    const std::lock_guard<std::mutex> lock(state_->mutex);
-    return state_->last_error;
+    return state_ ? state_->execute(sender, control::net_clear) : RetCode::ESTATE;
 }

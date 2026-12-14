@@ -69,8 +69,10 @@ int main(int argc, char **argv)
     using namespace aereborn;
     AudioCenter center(0);
     const auto source = create_ipush(center, {BandWidth::Full, 1, SampleFormat::S16LE});
-    const auto mixer = create_mixer(center, BandWidth::Full, 1, 1, "main mix");
-    const auto matrix = create_matrix(center, BandWidth::Full, ChannelMap::identity(1), 0.5f, "master");
+    const auto mixer = create_mixer(center, BandWidth::Full, 1, 1);
+    const auto matrix = create_matrix(center, BandWidth::Full, ChannelMap::identity(1), 0.5f);
+    center.set_name(mixer, "main mix");
+    center.set_name(matrix, "master");
     const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
     center.connect(source, mixer);
     center.connect(mixer, matrix);

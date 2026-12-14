@@ -139,12 +139,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Windows" OR
     add_test(NAME io.usb_hotplug_hardware COMMAND aereborn_io_usb_hotplug_hardware)
     set_tests_properties(io.usb_hotplug_hardware PROPERTIES LABELS "io;hardware" TIMEOUT 85 SKIP_RETURN_CODE 77)
 endif()
-aereborn_test_group(regression allocation_tests.cpp aereborn::aereborn
+aereborn_test_group(regression allocation_tests.cpp "aereborn::aereborn;aereborn::ctl"
     commit_allocation_rollback backend_allocation_rollback
     channel_map_allocation_failure passive_registry_allocation_rollback binding_transitions meter_edit_rollback graph_service_binding_rollback
     graph_service_allocation_rollback graph_service_live_commit_failure
     command_queue_sync_without_heap audio_center_stop_without_heap audio_center_destroy_without_heap
-    audio_center_diag_startup_rollback
+    audio_center_diag_startup_rollback control_allocation_failure
     render_and_passive_io_without_heap active_workers_without_heap player_render_without_heap)
 
 add_executable(aereborn_c_api_tests public/c_api_tests.c)
@@ -155,10 +155,15 @@ set_tests_properties(public.c_api PROPERTIES LABELS public TIMEOUT 20)
 
 add_executable(aereborn_public_control_client public/control_client_tests.cpp)
 target_compile_definitions(aereborn_public_control_client PRIVATE AEREBORN_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/data")
-target_link_libraries(aereborn_public_control_client PRIVATE aereborn::aereborn aereborn::ctl)
+target_link_libraries(aereborn_public_control_client PRIVATE aereborn::aereborn aereborn::ctl asio)
 target_include_directories(aereborn_public_control_client PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/support"
     "${PROJECT_SOURCE_DIR}/source")
-foreach(case control_node_names control_client_validation_and_controls control_client_live_audio_and_reconnect)
+set(control_tests control_node_names control_client_validation_and_controls control_client_live_audio_and_reconnect
+    control_request_timeout)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND control_tests control_process_restart)
+endif()
+foreach(case IN LISTS control_tests)
     add_test(NAME public.${case} COMMAND aereborn_public_control_client ${case})
     set_tests_properties(public.${case} PROPERTIES LABELS public TIMEOUT 20)
 endforeach()

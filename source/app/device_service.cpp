@@ -558,7 +558,7 @@ NodeId DeviceService::create_device(GraphService &graph, const DevConfig &config
         throw Error(RetCode::IOFAILED, "USB hotplug requires a device event subscription");
 
     auto binding = std::make_unique<DeviceBinding>(*this, std::move(device_config));
-    return graph.add_endpoint(std::move(endpoint), std::move(binding), {config.name, true});
+    return graph.add_endpoint(std::move(endpoint), std::move(binding));
 #endif
 }
 

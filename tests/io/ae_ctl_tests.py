@@ -125,9 +125,9 @@ def live():
         cli.send('node @"main mix"')
         assert b'Mixer @"main mix"' in cli.until(prompt(port))
         cli.send("gain @master 0.6")
-        assert f"Matrix #{matrix} gain=0.6".encode() in cli.until(prompt(port))
+        assert b'Matrix @"master" gain=0.6' in cli.until(prompt(port))
         cli.send('imute @"main mix":0 off')
-        assert f"Node #{mixer} I[0] unmuted".encode() in cli.until(prompt(port))
+        assert b'Node @"main mix" I[0] unmuted' in cli.until(prompt(port))
         cli.send("find missing")
         assert b"ENODE" in cli.until(prompt(port))
         cli.send(f"gain #{matrix} 0.75")
@@ -817,6 +817,15 @@ def meter_commands():
 
 
 def control_commands():
+    # The peer accepts exactly one frame per command, including targets with spaces and colons.
+    raw = frame(json.dumps(snapshot()).encode())
+    name = "主控: A".encode()
+    prefix = struct.pack("!H", len(name)) + name
+    _, err = run_peer([raw, frame(b"ok"), frame(b"ok"), frame(b"id=42")],
+                      'gain @"主控: A" 0.5\nimute @"主控: A":1 on\nmeter @"主控: A":1\nq\n'.encode(),
+                      [frame(b"", 0x01)] + [frame(prefix + cmd, 0x03) for cmd in (b"gain 0.5", b"imute 1 on", b"meter 1")])
+    assert not err, err
+
     exchanges = [
         (b"gain 3 0.5", b"gain 3 0.5", b"ok"),
         (b"gain #3 0", b"gain 3 0", b"ok"),
@@ -832,7 +841,6 @@ def control_commands():
         (b"netmute 11 * 10.0.0.1 3 on", b"net-mute 11 * 10.0.0.1 3 on", b"ok"),
         (b"netmute #11 192.168.1.5 * 255 OFF", b"net-mute 11 192.168.1.5 * 255 off", b"ok"),
     ]
-    raw = frame(json.dumps(snapshot()).encode())
     requests = [frame(b"", 0x01)] + [frame(request, 0x02) for _, request, _ in exchanges]
     responses = [raw] + [frame(reply) for _, _, reply in exchanges]
     requests += [

@@ -2,10 +2,6 @@
 #include "aereborn_ctl_cpp.h"
 #include "core/c_api_guard.h"
 
-#include <algorithm>
-#include <chrono>
-#include <cstring>
-
 using namespace aereborn;
 
 struct ae_ctl
@@ -16,9 +12,9 @@ struct ae_ctl
 namespace
 {
 
-template <class Fn> ae_status call_ctl(ae_ctl *ctl, Fn fn) noexcept
+template <class Fn> ae_status call_ctl(ae_ctl *ctl, const char *name, Fn fn) noexcept
 {
-    if (!ctl)
+    if (!ctl || !name)
         return AE_EPARAM;
     return guarded([&] { return fn(ctl->client); });
 }
@@ -47,11 +43,9 @@ void ae_ctl_destroy(ae_ctl *ctl)
     delete ctl;
 }
 
-ae_status ae_ctl_connect(ae_ctl *ctl, uint16_t port, uint32_t timeout_ms)
+ae_status ae_ctl_connect(ae_ctl *ctl, uint16_t port)
 {
-    return call_ctl(ctl, [&](ControlClient &client) {
-        return timeout_ms ? client.connect(port, std::chrono::milliseconds(timeout_ms)) : client.connect(port);
-    });
+    return ctl ? guarded([&] { return ctl->client.connect(port); }) : AE_EPARAM;
 }
 
 void ae_ctl_disconnect(ae_ctl *ctl)
@@ -65,95 +59,49 @@ bool ae_ctl_connected(const ae_ctl *ctl)
     return ctl && ctl->client.connected();
 }
 
-uint16_t ae_ctl_port(const ae_ctl *ctl)
+ae_status ae_ctl_set_gain(ae_ctl *ctl, const char *matrix, float gain)
 {
-    return ctl ? ctl->client.port() : 0;
+    return call_ctl(ctl, matrix, [&](ControlClient &client) { return client.set_gain(matrix, gain); });
 }
 
-ae_status ae_ctl_find_node(ae_ctl *ctl, const char *name, ae_node *out)
+ae_status ae_ctl_set_imute(ae_ctl *ctl, const char *name, size_t port, bool muted)
 {
-    if (!out)
-        return AE_EPARAM;
-    return call_ctl(ctl, [&](ControlClient &client) {
-        NodeId id;
-        const auto result = client.find_node(name ? name : "", id);
-        if (result)
-            *out = id.raw;
-        return result;
-    });
+    return call_ctl(ctl, name, [&](ControlClient &client) { return client.set_imute(name, port, muted); });
 }
 
-ae_status ae_ctl_set_gain(ae_ctl *ctl, ae_node matrix, float gain)
+ae_status ae_ctl_set_omute(ae_ctl *ctl, const char *name, size_t port, bool muted)
 {
-    return call_ctl(ctl, [&](ControlClient &client) { return client.set_gain({matrix}, gain); });
+    return call_ctl(ctl, name, [&](ControlClient &client) { return client.set_omute(name, port, muted); });
 }
 
-ae_status ae_ctl_set_imute(ae_ctl *ctl, ae_node input, bool muted)
-{
-    return call_ctl(ctl, [&](ControlClient &client) { return client.set_imute({input}, muted); });
-}
-
-ae_status ae_ctl_set_omute(ae_ctl *ctl, ae_node output, bool muted)
-{
-    return call_ctl(ctl, [&](ControlClient &client) { return client.set_omute({output}, muted); });
-}
-
-ae_status ae_ctl_set_net_muted(ae_ctl *ctl, ae_node receiver, const char *session_ip,
+ae_status ae_ctl_set_net_muted(ae_ctl *ctl, const char *receiver, const char *session_ip,
                                const char *gateway_ip, uint8_t send_token, bool muted)
 {
-    return call_ctl(ctl, [&](ControlClient &client) {
-        return client.set_net_muted({receiver}, {session_ip ? session_ip : "", gateway_ip ? gateway_ip : "", send_token},
+    return call_ctl(ctl, receiver, [&](ControlClient &client) {
+        return client.set_net_muted(receiver, {session_ip ? session_ip : "", gateway_ip ? gateway_ip : "", send_token},
                                     muted);
     });
 }
 
-ae_status ae_ctl_add_net_destination(ae_ctl *ctl, ae_node sender, const char *ip,
+ae_status ae_ctl_add_net_destination(ae_ctl *ctl, const char *sender, const char *ip,
                                      uint16_t port, uint8_t recv_token)
 {
-    return call_ctl(ctl, [&](ControlClient &client) {
-        return client.add_net_destination({sender}, {ip ? ip : "", port, recv_token});
+    return call_ctl(ctl, sender, [&](ControlClient &client) {
+        return client.add_net_destination(sender, {ip ? ip : "", port, recv_token});
     });
 }
 
-ae_status ae_ctl_remove_net_destination(ae_ctl *ctl, ae_node sender, const char *ip,
+ae_status ae_ctl_remove_net_destination(ae_ctl *ctl, const char *sender, const char *ip,
                                         uint16_t port, uint8_t recv_token)
 {
-    return call_ctl(ctl, [&](ControlClient &client) {
-        return client.remove_net_destination({sender}, {ip ? ip : "", port, recv_token});
+    return call_ctl(ctl, sender, [&](ControlClient &client) {
+        return client.remove_net_destination(sender, {ip ? ip : "", port, recv_token});
     });
 }
 
-ae_status ae_ctl_clear_net_destinations(ae_ctl *ctl, ae_node sender)
+ae_status ae_ctl_clear_net_destinations(ae_ctl *ctl, const char *sender)
 {
-    return call_ctl(ctl, [&](ControlClient &client) { return client.clear_net_destinations({sender}); });
-}
-
-size_t ae_ctl_last_error(const ae_ctl *ctl, char *buffer, size_t buffer_size)
-{
-    if (!ctl)
-    {
-        if (buffer && buffer_size > 0)
-            buffer[0] = '\0';
-        return 0;
-    }
-    try
-    {
-        const auto message = ctl->client.last_error();
-        if (buffer && buffer_size > 0)
-        {
-            const auto copied = std::min(message.size(), buffer_size - 1);
-            if (copied > 0)
-                std::memcpy(buffer, message.data(), copied);
-            buffer[copied] = '\0';
-        }
-        return message.size();
-    }
-    catch (...)
-    {
-        if (buffer && buffer_size > 0)
-            buffer[0] = '\0';
-        return 0;
-    }
+    return call_ctl(ctl, sender, [&](ControlClient &client) { return client.clear_net_destinations(sender); });
 }
 
 } // extern "C"

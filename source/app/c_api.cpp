@@ -165,6 +165,14 @@ ae_status ae_commit(ae_center *audio)
     });
 }
 
+ae_status ae_set_name(ae_center *audio, ae_node node, const char *name)
+{
+    return control(audio, [&](AudioCenter &a) {
+        a.set_name({node}, optional(name));
+        return RetCode::OK;
+    });
+}
+
 ae_status ae_find_node(const ae_center *audio, const char *name, ae_node *out)
 {
     if (!audio || !name || !out)
@@ -217,34 +225,27 @@ ae_status ae_set_paused(ae_center *audio, ae_node node, bool paused)
     });
 }
 
-ae_status ae_create_mixer(ae_center *audio, uint32_t rate, size_t channels, size_t inputs,
-                          const char *name, ae_node *out)
+ae_status ae_create_mixer(ae_center *audio, uint32_t rate, size_t channels, size_t inputs, ae_node *out)
+{
+    return create_node(audio, out, [&](AudioCenter &a) { return create_mixer(a, BandWidth(rate), channels, inputs); });
+}
+
+ae_status ae_create_matrix(ae_center *audio, uint32_t rate, ae_map map, float gain, ae_node *out)
+{
+    return create_node(audio, out, [&](AudioCenter &a) { return create_matrix(a, BandWidth(rate), channel_map(map), gain); });
+}
+
+ae_status ae_create_convert(ae_center *audio, uint32_t from_rate, uint32_t to_rate, size_t channels, ae_node *out)
 {
     return create_node(audio, out, [&](AudioCenter &a) {
-        return create_mixer(a, BandWidth(rate), channels, inputs, optional(name));
+        return create_convert(a, BandWidth(from_rate), BandWidth(to_rate), channels);
     });
 }
 
-ae_status ae_create_matrix(ae_center *audio, uint32_t rate, ae_map map, float gain, const char *name, ae_node *out)
+ae_status ae_create_nlms(ae_center *audio, uint32_t rate, size_t channels, size_t filter_length, ae_node *out)
 {
     return create_node(audio, out, [&](AudioCenter &a) {
-        return create_matrix(a, BandWidth(rate), channel_map(map), gain, optional(name));
-    });
-}
-
-ae_status ae_create_convert(ae_center *audio, uint32_t from_rate, uint32_t to_rate, size_t channels,
-                            const char *name, ae_node *out)
-{
-    return create_node(audio, out, [&](AudioCenter &a) {
-        return create_convert(a, BandWidth(from_rate), BandWidth(to_rate), channels, optional(name));
-    });
-}
-
-ae_status ae_create_nlms(ae_center *audio, uint32_t rate, size_t channels, size_t filter_length,
-                         const char *name, ae_node *out)
-{
-    return create_node(audio, out, [&](AudioCenter &a) {
-        return create_nlms(a, BandWidth(rate), channels, filter_length, optional(name));
+        return create_nlms(a, BandWidth(rate), channels, filter_length);
     });
 }
 
@@ -305,18 +306,14 @@ ae_status ae_set_device_callback(ae_center *audio, ae_device_callback callback, 
     });
 }
 
-ae_status ae_create_ipush(ae_center *audio, ae_spec spec, const char *name, ae_node *out)
+ae_status ae_create_ipush(ae_center *audio, ae_spec spec, ae_node *out)
 {
-    return create_node(audio, out, [&](AudioCenter &a) {
-        return create_ipush(a, pcm(spec), optional(name));
-    });
+    return create_node(audio, out, [&](AudioCenter &a) { return create_ipush(a, pcm(spec)); });
 }
 
-ae_status ae_create_opull(ae_center *audio, ae_spec spec, const char *name, ae_node *out)
+ae_status ae_create_opull(ae_center *audio, ae_spec spec, ae_node *out)
 {
-    return create_node(audio, out, [&](AudioCenter &a) {
-        return create_opull(a, pcm(spec), optional(name));
-    });
+    return create_node(audio, out, [&](AudioCenter &a) { return create_opull(a, pcm(spec)); });
 }
 
 size_t ae_push(ae_center *audio, ae_node node, const void *data, size_t frames)
@@ -330,18 +327,18 @@ size_t ae_pull(ae_center *audio, ae_node node, void *data, size_t frames)
 }
 
 ae_status ae_create_icallback(ae_center *audio, ae_spec spec, ae_icallback callback, void *user,
-                              size_t batch, const char *name, ae_node *out)
+                              size_t batch, ae_node *out)
 {
     return create_node(audio, out, [&](AudioCenter &a) {
-        return add_icallback(a, pcm(spec), transfer(callback, user), batch, optional(name));
+        return add_icallback(a, pcm(spec), transfer(callback, user), batch);
     });
 }
 
 ae_status ae_create_ocallback(ae_center *audio, ae_spec spec, ae_ocallback callback, void *user,
-                              size_t batch, const char *name, ae_node *out)
+                              size_t batch, ae_node *out)
 {
     return create_node(audio, out, [&](AudioCenter &a) {
-        return add_ocallback(a, pcm(spec), transfer(callback, user), batch, optional(name));
+        return add_ocallback(a, pcm(spec), transfer(callback, user), batch);
     });
 }
 
@@ -359,11 +356,9 @@ ae_status ae_create_owav(ae_center *audio, const char *path, ae_spec spec, uint3
     });
 }
 
-ae_status ae_create_player(ae_center *audio, uint32_t rate, size_t channels, const char *name, ae_node *out)
+ae_status ae_create_player(ae_center *audio, uint32_t rate, size_t channels, ae_node *out)
 {
-    return create_node(audio, out, [&](AudioCenter &a) {
-        return create_player(a, BandWidth(rate), channels, optional(name));
-    });
+    return create_node(audio, out, [&](AudioCenter &a) { return create_player(a, BandWidth(rate), channels); });
 }
 
 ae_status ae_play(ae_center *audio, ae_node player, const char *path, int repeat, bool high, float gain)
@@ -386,20 +381,16 @@ ae_status ae_configure_network(ae_center *audio, uint16_t port, const char *sess
     });
 }
 
-ae_status ae_create_onet(ae_center *audio, uint8_t token, uint32_t rate, size_t channels, uint8_t codec,
-                         const char *name, ae_node *out)
+ae_status ae_create_onet(ae_center *audio, uint8_t token, uint32_t rate, size_t channels, uint8_t codec, ae_node *out)
 {
     return create_node(audio, out, [&](AudioCenter &a) {
-        return create_onet(a, token, BandWidth(rate), channels, NetCodec(codec), optional(name));
+        return create_onet(a, token, BandWidth(rate), channels, NetCodec(codec));
     });
 }
 
-ae_status ae_create_inet(ae_center *audio, uint8_t token, uint32_t rate, size_t channels,
-                         const char *name, ae_node *out)
+ae_status ae_create_inet(ae_center *audio, uint8_t token, uint32_t rate, size_t channels, ae_node *out)
 {
-    return create_node(audio, out, [&](AudioCenter &a) {
-        return create_inet(a, token, BandWidth(rate), channels, optional(name));
-    });
+    return create_node(audio, out, [&](AudioCenter &a) { return create_inet(a, token, BandWidth(rate), channels); });
 }
 
 ae_status ae_add_net_destination(ae_center *audio, ae_node sender, const char *ip, uint16_t port, uint8_t recv_token)

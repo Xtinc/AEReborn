@@ -21,33 +21,30 @@ GraphService::~GraphService()
     engine_.stop();
 }
 
-NodeId GraphService::add_node(std::unique_ptr<Node> node, const std::string &name)
+NodeId GraphService::add_node(std::unique_ptr<Node> node)
 {
     assert_on_thread();
-    return engine_.add_node(std::move(node), name);
+    return engine_.add_node(std::move(node));
 }
 
-NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding,
-                                  NodeName name)
+NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding)
 {
-    return bind_endpoint(std::move(endpoint), std::move(binding), false, std::move(name));
+    return bind_endpoint(std::move(endpoint), std::move(binding), false);
 }
 
-NodeId GraphService::add_transfer_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding,
-                                           const std::string &name)
+NodeId GraphService::add_transfer_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding)
 {
-    return bind_endpoint(std::move(endpoint), std::move(binding), true, {name});
+    return bind_endpoint(std::move(endpoint), std::move(binding), true);
 }
 
-NodeId GraphService::bind_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding,
-                                   bool transfer, NodeName name)
+NodeId GraphService::bind_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding, bool transfer)
 {
     assert_on_thread();
     if (!binding)
         throw Error(RetCode::EPARAM);
     auto *node = endpoint.get();
     const bool dirty = engine_.dirty();
-    const auto id = engine_.add_prepared_node(std::move(endpoint), std::move(name));
+    const auto id = engine_.add_prepared_node(std::move(endpoint));
     auto remove_node = make_scope_exit([&]() noexcept { engine_.discard_new_node(id, dirty); });
 
     // Reserve the entry before bind() can create a file. A transfer becomes visible only after bind().
@@ -70,6 +67,12 @@ NodeId GraphService::bind_endpoint(std::unique_ptr<Node> endpoint, std::unique_p
     rollback.dismiss();
     remove_node.dismiss();
     return id;
+}
+
+void GraphService::set_name(NodeId id, const std::string &name)
+{
+    assert_on_thread();
+    engine_.set_name(id, name);
 }
 
 NodeId GraphService::lookup(const std::string &name) const

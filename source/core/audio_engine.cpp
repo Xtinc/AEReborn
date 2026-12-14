@@ -97,16 +97,22 @@ bool Engine::tick(std::chrono::steady_clock::time_point tick_time) noexcept
     return swapped;
 }
 
-NodeId Engine::add_node(std::unique_ptr<Node> instance, const std::string &name)
+NodeId Engine::add_node(std::unique_ptr<Node> instance)
 {
     require_control_thread();
-    return graph_.add_node(std::move(instance), {}, {name});
+    return graph_.add_node(std::move(instance));
 }
 
-NodeId Engine::add_prepared_node(std::unique_ptr<Node> instance, NodeName name)
+NodeId Engine::add_prepared_node(std::unique_ptr<Node> instance)
 {
     require_control_thread();
-    return graph_.add_node(std::move(instance), period_, std::move(name));
+    return graph_.add_node(std::move(instance), period_);
+}
+
+void Engine::set_name(NodeId id, const std::string &name)
+{
+    require_control_thread();
+    graph_.set_name(id, name);
 }
 
 NodeId Engine::lookup(const std::string &name) const

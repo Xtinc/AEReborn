@@ -246,12 +246,15 @@ class AudioCenter
     /// @brief Return the bound loopback TCP port of the diagnostics server, or zero if unavailable or disabled.
     std::uint16_t diag_port() const noexcept;
 
+    /// @brief Assign or clear a unique case-sensitive UTF-8 name on a draft node (port 0).
+    /// @note Does not modify draft commit state. Names allow up to 4091 UTF-8 bytes without control
+    ///       or bidi override characters. Pass an empty string to make the node anonymous.
+    /// @throws Error EPORT for nonzero port, ENODE if absent, EPARAM for invalid UTF-8/control chars,
+    ///               TOOLARGE for names over 4091 bytes, or DUPLICATE if another node already uses the name.
+    void set_name(NodeId node, const std::string &name);
+
     /// @brief Find a draft node by its exact, case-sensitive UTF-8 name.
-    /// @note Devices use DevConfig::name and WAV endpoints use the filename including its extension.
-    ///       Other factories accept an optional, unique final name. Empty names are anonymous.
-    ///       Names allow up to 4091 UTF-8 bytes without control or bidi override characters.
-    /// @throws Error EPARAM for empty or invalid names, TOOLARGE for long names, ENODE if absent,
-    ///               DUPLICATE if ambiguous (use the ID returned at creation).
+    /// @throws Error EPARAM for empty or invalid names, TOOLARGE for long names, or ENODE if absent.
     NodeId find_node(const std::string &name) const;
 
     /// @brief Read the graph-side specification of an output port.
@@ -381,18 +384,16 @@ class ChannelMap
 /// @param inputs Number of input ports.
 /// @return Handle of the mixer node, also its output port.
 NodeId create_mixer(AudioCenter &center, BandWidth bandwidth = BandWidth::Full,
-                    std::size_t channels = 2, std::size_t inputs = 8, const std::string &name = {});
+                    std::size_t channels = 2, std::size_t inputs = 8);
 
 /// @brief Create a node by copying a channel map and applying the given linear gain.
 /// @param gain Finite linear gain applied to the mapped output.
 /// @note Use ChannelMap::identity(channels) for a gain-only node.
-NodeId create_matrix(AudioCenter &center, BandWidth bandwidth, const ChannelMap &map, float gain = 1.0f,
-                     const std::string &name = {});
+NodeId create_matrix(AudioCenter &center, BandWidth bandwidth, const ChannelMap &map, float gain = 1.0f);
 
 /// @brief Create an F32P sample rate converter.
 /// @note Use create_matrix() to change the channel count.
-NodeId create_convert(AudioCenter &center, BandWidth from, BandWidth to, std::size_t channels = 2,
-                      const std::string &name = {});
+NodeId create_convert(AudioCenter &center, BandWidth from, BandWidth to, std::size_t channels = 2);
 
 /// @brief Create a normalized LMS adaptive filter with primary (port 0) and reference (port 1) F32P inputs.
 /// @param bandwidth Shared input and output sample rate.
@@ -403,7 +404,7 @@ NodeId create_convert(AudioCenter &center, BandWidth from, BandWidth to, std::si
 /// @return Handle of the filter node, also its primary input (port 0) and residual output (port 0).
 ///         Connect the reference signal to node[1].
 NodeId create_nlms(AudioCenter &center, BandWidth bandwidth = BandWidth::Full,
-                   std::size_t channels = 2, std::size_t filter_length = 64, const std::string &name = {});
+                   std::size_t channels = 2, std::size_t filter_length = 64);
 
 /// @brief Set a Matrix node's linear gain target.
 /// @param matrix Matrix handle with port index zero.
@@ -539,23 +540,21 @@ using OCallback = void (*)(const void *input, std::size_t frames, PortSpec spec,
 /// @param user_data Borrowed until the endpoint is removed or the center is destroyed.
 /// @param frames Batch size, or zero for the largest block at the engine period.
 NodeId create_icallback(AudioCenter &center, PortSpec spec, ICallback callback, void *user_data = nullptr,
-                        std::size_t frames = 0, const std::string &name = {});
+                        std::size_t frames = 0);
 
 /// @brief Create a callback sink with an F32P graph input at spec's sample rate and channel count.
 /// @note The arguments follow create_icallback().
 /// @note Stop and committed pause drain buffered audio before returning. The last batch may be shorter.
 NodeId create_ocallback(AudioCenter &center, PortSpec spec, OCallback callback, void *user_data = nullptr,
-                        std::size_t frames = 0, const std::string &name = {});
+                        std::size_t frames = 0);
 
 /// @brief Create a caller-driven PCM source with an F32P graph output.
 /// @param spec Interleaved PCM specification. The graph uses its rate and channel count.
-NodeId create_ipush(AudioCenter &center, PortSpec spec = {BandWidth::Full, 2, SampleFormat::S16LE},
-                    const std::string &name = {});
+NodeId create_ipush(AudioCenter &center, PortSpec spec = {BandWidth::Full, 2, SampleFormat::S16LE});
 
 /// @brief Create a caller-driven PCM sink with an F32P graph input.
 /// @note Stop and committed pause discard buffered frames.
-NodeId create_opull(AudioCenter &center, PortSpec spec = {BandWidth::Full, 2, SampleFormat::S16LE},
-                    const std::string &name = {});
+NodeId create_opull(AudioCenter &center, PortSpec spec = {BandWidth::Full, 2, SampleFormat::S16LE});
 
 /// @brief Offer interleaved PCM to a push source without waiting for queue space.
 /// @param node Handle from create_ipush(), with port index zero.
@@ -594,8 +593,7 @@ NodeId create_owav(AudioCenter &center, const std::string &path, PortSpec spec =
 
 /// @brief Create an independent F32P WAV player with normal (port 0) and high-priority (port 1) outputs.
 /// @note Connect either or both outputs before starting playback.
-NodeId create_player(AudioCenter &center, BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2,
-                     const std::string &name = {});
+NodeId create_player(AudioCenter &center, BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2);
 
 /// @brief Schedule a WAV voice in the running graph without committing draft changes.
 /// @param path Readable WAV file. Mono files are copied to every output channel.
@@ -651,7 +649,7 @@ std::uint16_t configure_network(AudioCenter &center, std::uint16_t listen_port, 
 /// @throws Error RetCode::INVFMT if the codec is unavailable or does not support the sample rate.
 NodeId create_onet(AudioCenter &center, std::uint8_t send_token,
                    BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2,
-                   NetCodec codec = NetCodec::Pcm, const std::string &name = {});
+                   NetCodec codec = NetCodec::Pcm);
 
 /// @brief Add a UDP destination identified by its IPv4 address, port, and receive token.
 RetCode add_net_destination(AudioCenter &center, NodeId sender, const NetDestination &dest);
@@ -670,7 +668,7 @@ RetCode set_net_priority(AudioCenter &center, NodeId sender, bool high);
 /// @throws Error RetCode::ESTATE if the network service has yet to be configured.
 /// @throws Error RetCode::BUSY if the receive token is in use in this center.
 NodeId create_inet(AudioCenter &center, std::uint8_t recv_token,
-                   BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2, const std::string &name = {});
+                   BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2);
 
 /// @brief Add or remove a remote source mute rule. Any matching rule keeps a source muted.
 /// @return OK on success, or EPARAM if either nonempty address is not a valid IPv4 address.

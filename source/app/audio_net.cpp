@@ -24,20 +24,19 @@ std::uint16_t configure_network(AudioCenter &center, std::uint16_t listen_port, 
 }
 
 NodeId create_onet(AudioCenter &center, std::uint8_t send_token, BandWidth bandwidth, std::size_t channels,
-                   NetCodec codec, const std::string &name)
+                   NetCodec codec)
 {
     return CenterAccess::sync(center, [&](auto &state) {
         const auto spec = net_spec(bandwidth, channels);
-        return state.net().create_tx(*state.graph, send_token, spec, codec, name);
+        return state.net().create_tx(*state.graph, send_token, spec, codec);
     });
 }
 
-NodeId create_inet(AudioCenter &center, std::uint8_t recv_token, BandWidth bandwidth, std::size_t channels,
-                   const std::string &name)
+NodeId create_inet(AudioCenter &center, std::uint8_t recv_token, BandWidth bandwidth, std::size_t channels)
 {
     return CenterAccess::sync(center, [&](auto &state) {
         const auto spec = net_spec(bandwidth, channels);
-        return state.net().create_rx(*state.graph, recv_token, spec, name);
+        return state.net().create_rx(*state.graph, recv_token, spec);
     });
 }
 

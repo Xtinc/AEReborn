@@ -1,5 +1,6 @@
 #include "diag_transport.h"
 
+#include "core/node_name.h"
 #include "core/status_name.h"
 #include <asio/read.hpp>
 #include <asio/write.hpp>
@@ -7,8 +8,6 @@
 #include <utility>
 
 using namespace aereborn;
-
-constexpr std::chrono::seconds DiagTransport::default_timeout;
 
 template <class Start> RetCode DiagTransport::transfer(Deadline deadline, Start start, std::string &detail)
 {
@@ -32,26 +31,28 @@ template <class Start> RetCode DiagTransport::transfer(Deadline deadline, Start 
     return RetCode::OK;
 }
 
-RetCode DiagTransport::connect(std::uint16_t port, std::string &detail, std::chrono::milliseconds timeout)
+RetCode DiagTransport::connect(std::uint16_t port, std::string &detail)
 {
     if (port == 0)
     {
         detail = "port must be nonzero";
         return RetCode::EPARAM;
     }
-    if (timeout.count() <= 0)
-    {
-        detail = "timeout must be positive";
-        return RetCode::EPARAM;
-    }
     disconnect();
-    const auto result = transfer(std::chrono::steady_clock::now() + timeout, [&](auto complete) {
+    const auto result = transfer(std::chrono::steady_clock::now() + diag_io_timeout, [&](auto complete) {
         socket_.async_connect({asio::ip::address_v4::loopback(), port}, complete);
     }, detail);
     if (result)
     {
+        asio::error_code error;
+        socket_.non_blocking(true, error);
+        if (error)
+        {
+            disconnect();
+            detail = error.message();
+            return RetCode::IOFAILED;
+        }
         detail.clear();
-        timeout_ = timeout;
         port_ = port;
     }
     return result;
@@ -64,6 +65,34 @@ void DiagTransport::disconnect() noexcept
     port_ = 0;
 }
 
+void DiagTransport::check_idle() noexcept
+{
+    // There are no unsolicited frames. EOF, an error or unexpected data ends this session.
+    char byte;
+    asio::error_code error;
+    socket_.receive(asio::buffer(&byte, 1), asio::socket_base::message_peek, error);
+    if (error != asio::error::would_block && error != asio::error::try_again)
+        disconnect();
+}
+
+RetCode DiagTransport::exec_named(const std::string &name, const std::string &command,
+                                  std::string &reply, std::string &detail)
+{
+    const auto status = validate_node_name(name);
+    if (!status)
+    {
+        detail = "invalid node name";
+        return status;
+    }
+    std::string payload;
+    payload.reserve(2 + name.size() + command.size());
+    payload.push_back(static_cast<char>(name.size() >> 8));
+    payload.push_back(static_cast<char>(name.size() & 0xff));
+    payload += name;
+    payload += command;
+    return exchange(DiagOpcode::REQ_EXEC_NAMED, payload, reply, detail);
+}
+
 RetCode DiagTransport::exchange(DiagOpcode opcode, const std::string &request, std::string &reply, std::string &detail)
 {
     if (port_ == 0)
@@ -71,13 +100,13 @@ RetCode DiagTransport::exchange(DiagOpcode opcode, const std::string &request, s
         detail = "not connected";
         return RetCode::ESTATE;
     }
-    if (request.size() > diag_max_request_bytes)
+    if (request.size() > diag_request_limit(opcode))
     {
-        detail = "request exceeds 4096 bytes";
+        detail = "request exceeds protocol limit";
         return RetCode::TOOLARGE;
     }
 
-    const auto deadline = std::chrono::steady_clock::now() + timeout_;
+    const auto deadline = std::chrono::steady_clock::now() + diag_io_timeout;
     std::array<std::uint8_t, diag_header_size> bytes;
     encode_diag_header(bytes.data(), opcode, static_cast<std::uint32_t>(request.size()));
     const std::array<asio::const_buffer, 2> buffers{{asio::buffer(bytes), asio::buffer(request)}};

@@ -1,5 +1,5 @@
 #include "draft_graph.h"
-#include "utf8.h"
+#include "node_name.h"
 #include <algorithm>
 #include <atomic>
 #include <set>
@@ -71,20 +71,6 @@ template <class Nodes> auto find_node(Nodes &nodes, NodeId id)
     throw Error(RetCode::ENODE, "node #" + std::to_string(id.node()) + " not found");
 }
 
-void validate_name(const std::string &name)
-{
-    if (name.size() > 4091) // Leave room for "find " in a 4096-byte control request.
-        throw Error(RetCode::TOOLARGE, "node name too long");
-    for (std::size_t pos = 0; pos < name.size();)
-    {
-        std::uint32_t cp;
-        std::size_t length;
-        if (!decode_utf8(name, pos, cp, length) || is_unsafe_codepoint(cp))
-            throw Error(RetCode::EPARAM, "invalid node name");
-        pos += length;
-    }
-}
-
 } // namespace
 
 PortSpec DraftGraph::output_spec(NodeId port) const
@@ -94,40 +80,36 @@ PortSpec DraftGraph::output_spec(NodeId port) const
     return ports[checked_port_index(instance, port, "output", ports.size())];
 }
 
-NodeId DraftGraph::lookup(const std::string &name) const
+void DraftGraph::set_name(NodeId id, const std::string &name)
 {
-    if (name.empty())
-        throw Error(RetCode::EPARAM, "empty node name");
-    validate_name(name);
-    NodeId match{};
-    for (const auto &item : nodes_)
-    {
-        const auto &candidate = item.second.entry->name;
-        if (candidate.text != name)
-            continue;
-        if (!candidate.shared)
-            return item.first;
-        if (match)
-            throw Error(RetCode::DUPLICATE, "ambiguous name, use ID");
-        match = item.first;
-    }
-    if (!match)
-        throw Error(RetCode::ENODE, "node name not found");
-    return match;
+    auto &entry = *find_node(nodes_, id)->second.entry;
+    if (entry.name == name)
+        return;
+    if (!name.empty() && find_by_name(name))
+        throw Error(RetCode::DUPLICATE, "duplicate node name");
+    entry.name = name;
 }
 
-NodeId DraftGraph::add_node(std::unique_ptr<Node> instance, BlockPeriod prepare_period, NodeName name)
+NodeId DraftGraph::find_by_name(const std::string &name) const
 {
-    if (!name.text.empty())
-    {
-        validate_name(name.text);
-        for (const auto &item : nodes_)
-        {
-            const auto &other = item.second.entry->name;
-            if (other.text == name.text && !(name.shared && other.shared))
-                throw Error(RetCode::DUPLICATE, "duplicate node name");
-        }
-    }
+    const auto result = validate_node_name(name);
+    if (!result)
+        throw Error(result, "invalid node name");
+    for (const auto &item : nodes_)
+        if (item.second.entry->name == name)
+            return item.first;
+    return {};
+}
+
+NodeId DraftGraph::lookup(const std::string &name) const
+{
+    if (const auto id = find_by_name(name))
+        return id;
+    throw Error(RetCode::ENODE, "node name not found");
+}
+
+NodeId DraftGraph::add_node(std::unique_ptr<Node> instance, BlockPeriod prepare_period)
+{
     if (!instance)
         throw Error(RetCode::EPARAM);
     const auto inputs = instance->inputs();
@@ -149,7 +131,7 @@ NodeId DraftGraph::add_node(std::unique_ptr<Node> instance, BlockPeriod prepare_
 
     std::vector<ConnId> links(inputs.size());
     const auto id = NodeId::make(next_identifier());
-    auto entry = std::make_shared<NodeEntry>(id, std::move(instance), inputs, outputs, prepare_now, std::move(name));
+    auto entry = std::make_shared<NodeEntry>(id, std::move(instance), inputs, outputs, prepare_now);
     nodes_.emplace(id, DraftNode{std::move(entry), std::move(links)});
     dirty_ = true;
     return id;

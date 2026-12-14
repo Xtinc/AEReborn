@@ -39,7 +39,7 @@ class DiagService
 
     void run() noexcept;
     void start_accept();
-    std::string execute_control(const std::string &command);
+    std::string execute_control(const std::string &command, NodeId named = {});
     CommandQueue &commands_;
     GraphService &graph_;
     DiagMeters meters_;

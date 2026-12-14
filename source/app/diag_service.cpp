@@ -31,7 +31,6 @@ constexpr bool reuse_address = false;
 #endif
 
 constexpr std::size_t max_sessions = 8;
-constexpr auto io_timeout = std::chrono::seconds(5);
 constexpr auto accept_retry_delay = std::chrono::milliseconds(100);
 
 struct DiagService::Session : std::enable_shared_from_this<Session>
@@ -62,7 +61,7 @@ struct DiagService::Session : std::enable_shared_from_this<Session>
 
     void start_deadline()
     {
-        timer_.expires_after(io_timeout);
+        timer_.expires_after(diag_io_timeout);
         std::weak_ptr<Session> session = shared_from_this();
         timer_.async_wait([session, deadline = deadline_](const asio::error_code &error) {
             if (error)
@@ -93,7 +92,7 @@ struct DiagService::Session : std::enable_shared_from_this<Session>
 
     void read_payload()
     {
-        if (!decode_diag_header(header_.data(), request_) || request_.payload_len > diag_max_request_bytes)
+        if (!decode_diag_header(header_.data(), request_) || request_.payload_len > diag_request_limit(request_.opcode))
             return;
         if (!request_.payload_len)
             return process_request();
@@ -116,6 +115,18 @@ struct DiagService::Session : std::enable_shared_from_this<Session>
                 break;
             case DiagOpcode::REQ_EXEC:
                 reply = server_.commands_.sync([this] { return server_.execute_control(body_); });
+                break;
+            case DiagOpcode::REQ_EXEC_NAMED:
+                reply = server_.commands_.sync([this] {
+                    if (body_.size() < 2)
+                        throw Error(RetCode::EPARAM, "missing name length");
+                    const auto *bytes = reinterpret_cast<const std::uint8_t *>(body_.data());
+                    const std::size_t offset = 2 + (static_cast<std::size_t>(bytes[0]) << 8) + bytes[1];
+                    if (offset >= body_.size())
+                        throw Error(RetCode::EPARAM, "missing name or command");
+                    const auto id = server_.graph_.lookup(body_.substr(2, offset - 2));
+                    return server_.execute_control(body_.substr(offset), id);
+                });
                 break;
             default:
                 return respond(DiagOpcode::RESP_ERR, "EPARAM unknown opcode");
@@ -226,11 +237,11 @@ void DiagService::start_accept()
     });
 }
 
-std::string DiagService::execute_control(const std::string &command)
+std::string DiagService::execute_control(const std::string &command, NodeId named)
 {
     // Everything after the first separator is part of the exact name.
     constexpr auto prefix_size = sizeof(control::find_prefix) - 1;
-    if (command.compare(0, prefix_size, control::find_prefix) == 0)
+    if (!named && command.compare(0, prefix_size, control::find_prefix) == 0)
         return id_reply(graph_.lookup(command.substr(prefix_size)));
 
     std::istringstream input(command);
@@ -240,7 +251,8 @@ std::string DiagService::execute_control(const std::string &command)
         throw Error(RetCode::EPARAM, "unknown control command");
 
     std::string target;
-    input >> target;
+    if (!named)
+        input >> target;
     const auto check_end = [&] {
         std::string extra;
         if (!input || input >> extra)
@@ -248,7 +260,7 @@ std::string DiagService::execute_control(const std::string &command)
     };
     const auto checked_target = [&] {
         check_end();
-        const auto id = parse_diag_node_id(target);
+        const auto id = named ? named : parse_diag_node_id(target);
         if (!id)
             throw Error(RetCode::EPARAM, "invalid node ID");
         return id;

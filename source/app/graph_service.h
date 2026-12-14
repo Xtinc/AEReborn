@@ -49,17 +49,16 @@ class GraphService
     /// @brief Prepare, bind, and publish an endpoint on the control thread.
     /// @param binding The initially unbound backend binding to publish on success.
     /// @throws Error RetCode::EPARAM when an argument is empty.
-    NodeId add_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding,
-                        NodeName name = {});
+    NodeId add_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding);
 
     /// @brief Publish a transfer binding whose lifecycle calls are serialized with caller-thread I/O.
-    NodeId add_transfer_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding,
-                                 const std::string &name = {});
+    NodeId add_transfer_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding);
 
     /// @brief Add a node to the draft graph.
     /// @pre Call on the control thread.
-    NodeId add_node(std::unique_ptr<Node> node, const std::string &name = {});
+    NodeId add_node(std::unique_ptr<Node> node);
 
+    void set_name(NodeId id, const std::string &name);
     NodeId lookup(const std::string &name) const;
 
     /// @brief Borrow a draft node as a concrete type on the control thread.
@@ -153,8 +152,7 @@ class GraphService
         NodeBinding *get() const noexcept { return owned ? owned.get() : transfer.get(); }
     };
 
-    NodeId bind_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding,
-                         bool transfer, NodeName name);
+    NodeId bind_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding, bool transfer);
     void assert_on_thread() const noexcept;
     NodeBinding *find_binding(NodeId node) const noexcept;
     void apply_plan(bool start_clock);

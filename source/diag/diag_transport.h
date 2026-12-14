@@ -17,14 +17,14 @@ namespace aereborn
 class DiagTransport
 {
   public:
-    static constexpr auto default_timeout = std::chrono::seconds(5);
-
     /// @brief Connect to 127.0.0.1:port, replacing any existing connection.
-    RetCode connect(std::uint16_t port, std::string &detail,
-                    std::chrono::milliseconds timeout = default_timeout);
+    RetCode connect(std::uint16_t port, std::string &detail);
 
     /// @brief Close the current connection.
     void disconnect() noexcept;
+
+    /// @brief Check an idle connection without sending traffic. Serialize with exchange().
+    void check_idle() noexcept;
 
     /// @brief Return the connected loopback port, or zero when disconnected.
     std::uint16_t port() const noexcept { return port_.load(std::memory_order_relaxed); }
@@ -39,6 +39,8 @@ class DiagTransport
         return exchange(DiagOpcode::REQ_EXEC, command, reply, detail);
     }
 
+    RetCode exec_named(const std::string &name, const std::string &command, std::string &reply, std::string &detail);
+
   private:
     RetCode exchange(DiagOpcode opcode, const std::string &request, std::string &reply, std::string &detail);
     using Deadline = std::chrono::steady_clock::time_point;
@@ -46,7 +48,6 @@ class DiagTransport
 
     asio::io_context io_;
     asio::ip::tcp::socket socket_{io_};
-    std::chrono::milliseconds timeout_ = default_timeout;
     std::atomic<std::uint16_t> port_{0}; // Readable while another thread is blocked in I/O.
 };
 

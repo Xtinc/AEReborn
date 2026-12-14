@@ -2,6 +2,7 @@
 #include "app/graph_service.h"
 #include "tests/support/test_center.h"
 #include "aereborn_cpp.h"
+#include "aereborn_ctl_cpp.h"
 #include "backend/pcm_backend.h"
 #include "backend/wav_backend.h"
 #include "core/command_queue.h"
@@ -88,6 +89,31 @@ template <class Operation> bool allocation_fails(int countdown, Operation operat
     {
         return true;
     }
+}
+
+void control_allocation_failure()
+{
+    AudioCenter center(0);
+    ControlClient client;
+    check_status(client.connect(center.diag_port()));
+    const std::string missing = "absent";
+    bool failed = false;
+    for (int at = 0; at < 32; ++at)
+    {
+        RetCode result;
+        if (allocation_fails(at, [&] { result = client.clear_net_destinations(missing); }))
+            continue;
+        if (result == RetCode::ENODE)
+        {
+            check(failed, "Exercised a failed control exchange");
+            return;
+        }
+        check_status(result, RetCode::FAILED);
+        failed = true;
+        wait_for([&] { return client.connected(); }, "Reconnect after a failed allocation");
+        check_status(client.clear_net_destinations(missing), RetCode::ENODE);
+    }
+    check(false, "Control exchange succeeds after allocation failures");
 }
 
 void commit_allocation_rollback()
@@ -208,10 +234,9 @@ void passive_registry_allocation_rollback()
             auto endpoint = std::make_unique<Sink>();
             NodeId sink;
             if (allocation_fails(at, [&] {
-                    sink = graph.add_transfer_endpoint(std::move(endpoint), std::move(binding), "sink");
+                    sink = graph.add_transfer_endpoint(std::move(endpoint), std::move(binding));
                 }))
             {
-                expect_error(RetCode::ENODE, [&] { graph.lookup("sink"); });
                 check(!graph.dirty(), "Failed registrations must not dirty a clean draft");
                 if (bound)
                 {
@@ -781,6 +806,7 @@ int main(int argc, char **argv)
     return aereborn::test::run_tests(
         argc, argv,
         {{"commit_allocation_rollback", commit_allocation_rollback},
+         {"control_allocation_failure", control_allocation_failure},
          {"backend_allocation_rollback", backend_allocation_rollback},
          {"channel_map_allocation_failure", channel_map_allocation_failure},
          {"passive_registry_allocation_rollback", passive_registry_allocation_rollback},

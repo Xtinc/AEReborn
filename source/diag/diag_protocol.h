@@ -1,12 +1,14 @@
 #ifndef AEREBORN_DIAG_DIAG_PROTOCOL_H
 #define AEREBORN_DIAG_DIAG_PROTOCOL_H
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 
 namespace aereborn
 {
 
+constexpr auto diag_io_timeout = std::chrono::seconds(5);
 constexpr std::size_t diag_header_size = 8;
 constexpr std::uint8_t diag_protocol_version = 1;
 constexpr std::uint32_t diag_max_request_bytes = 4096;
@@ -16,9 +18,16 @@ enum class DiagOpcode : std::uint8_t
 {
     REQ_DUMP = 0x01,
     REQ_EXEC = 0x02,
+    REQ_EXEC_NAMED = 0x03, // Big-endian uint16 name length, exact UTF-8 name, then verb and arguments.
     RESP_OK = 0x81,
     RESP_ERR = 0x82
 };
+
+constexpr std::uint32_t diag_request_limit(DiagOpcode opcode) noexcept
+{
+    // Leave room for a full-length name and the command without changing legacy frame limits.
+    return opcode == DiagOpcode::REQ_EXEC_NAMED ? 2 * diag_max_request_bytes : diag_max_request_bytes;
+}
 
 /// @brief Decoded private frame header; opcode validity depends on the receiving peer.
 struct DiagHeader

@@ -256,19 +256,19 @@ void callback_parameters()
         for (const auto spec : {PortSpec{}, stereo_planar, PortSpec{BandWidth::Full, 0, SampleFormat::S16LE},
                                 PortSpec{BandWidth::Full, 2, static_cast<SampleFormat>(100)}})
         {
-            expect_error(RetCode::EPARAM, [&] { create(audio, spec, ignore, nullptr, 0, {}); });
+            expect_error(RetCode::EPARAM, [&] { create(audio, spec, ignore, nullptr, 0); });
         }
-        expect_error(RetCode::EPARAM, [&] { create(audio, stereo_pcm, nullptr, nullptr, 0, {}); },
+        expect_error(RetCode::EPARAM, [&] { create(audio, stereo_pcm, nullptr, nullptr, 0); },
                      {name, "callback must not be null"});
 
         expect_error(RetCode::TOOLARGE, [&] {
-            create(audio, stereo_pcm, ignore, nullptr, std::numeric_limits<std::size_t>::max(), {});
+            create(audio, stereo_pcm, ignore, nullptr, std::numeric_limits<std::size_t>::max());
         });
         check(center_snapshot(audio) == before, "Rejected callback parameters leave the graph unchanged");
         for (const auto format : {SampleFormat::S16LE, SampleFormat::S24_3LE, SampleFormat::S24LE,
                                  SampleFormat::S32LE, SampleFormat::F32LE})
         {
-            const auto id = create(audio, {BandWidth::Full, 2, format}, ignore, nullptr, 1, {});
+            const auto id = create(audio, {BandWidth::Full, 2, format}, ignore, nullptr, 1);
             check(static_cast<bool>(id), "Accept each interleaved format with a one-frame callback batch");
             audio.remove(id);
         }
@@ -490,12 +490,12 @@ void push_pull_parameters()
         for (const auto spec : {stereo_planar, PortSpec{BandWidth::Unknown, 2, SampleFormat::S16LE},
                                 PortSpec{BandWidth::Full, 0, SampleFormat::S16LE}})
         {
-            expect_error(RetCode::EPARAM, [&] { create(audio, spec, {}); });
+            expect_error(RetCode::EPARAM, [&] { create(audio, spec); });
         }
 
         for (const auto format : {SampleFormat::S24LE, SampleFormat::S32LE})
         {
-            const auto node = create(audio, {BandWidth::Full, 2, format}, {});
+            const auto node = create(audio, {BandWidth::Full, 2, format});
             check(static_cast<bool>(node), "Accept PCM in four-byte slots");
             audio.remove(node);
         }
@@ -969,8 +969,8 @@ void wav_routing_and_conversion()
     const auto out_stereo = create_owav(audio, stereo);
     const auto out_mono = create_owav(audio, mono, cd_mono);
     check(source && mixer && matrix && out_stereo && out_mono, "Create all WAV routes");
-    check(audio.find_node(stereo.substr(stereo.find_last_of("/\\") + 1)) == out_stereo,
-          "WAV output uses the filename including its extension");
+    audio.set_name(out_stereo, "stereo_out");
+    check(audio.find_node("stereo_out") == out_stereo, "WAV output can be named explicitly via set_name()");
     check(audio.output_spec(source) == stereo_graph, "WAV sources expose their graph-side specifications");
     expect_error(RetCode::EPORT, [&] { audio.output_spec(source[1]); });
     expect_error(RetCode::EPARAM, [&] { create_convert(audio, BandWidth::Full, BandWidth::Wide, 0); });

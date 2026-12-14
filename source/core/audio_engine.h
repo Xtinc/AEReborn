@@ -49,13 +49,14 @@ class Engine
     /// @return The new node ID.
     /// @throws Error RetCode::EPARAM for a null node or invalid port layout, or RetCode::TOOLARGE
     ///               if the port count or identifier space exceeds capacity.
-    NodeId add_node(std::unique_ptr<Node> instance, const std::string &name = {});
+    NodeId add_node(std::unique_ptr<Node> instance);
 
+    void set_name(NodeId id, const std::string &name);
     NodeId lookup(const std::string &name) const;
 
     /// @brief Prepare a node for this engine's block period before adding it to the draft.
     /// @throws Error As documented for add_node(), or if preparation fails.
-    NodeId add_prepared_node(std::unique_ptr<Node> instance, NodeName name = {});
+    NodeId add_prepared_node(std::unique_ptr<Node> instance);
 
     /// @brief Construct a node and add it to the draft graph.
     /// @tparam T Concrete node type derived from Node.

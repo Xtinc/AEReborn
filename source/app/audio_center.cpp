@@ -120,6 +120,11 @@ std::uint16_t AudioCenter::diag_port() const noexcept
     return state_->diag_port();
 }
 
+void AudioCenter::set_name(NodeId node, const std::string &name)
+{
+    state_->commands.sync([&] { state_->graph->set_name(node, name); });
+}
+
 NodeId AudioCenter::find_node(const std::string &name) const
 {
     return state_->commands.sync([&] { return state_->graph->lookup(name); });

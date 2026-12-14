@@ -24,10 +24,10 @@ void set_device_callback(AudioCenter &center, DeviceNotifyCallback callback, voi
     CenterAccess::sync(center, [&](auto &state) { state.devices->set_callback(callback, user_data); });
 }
 
-NodeId create_player(AudioCenter &center, BandWidth bandwidth, std::size_t channels, const std::string &name)
+NodeId create_player(AudioCenter &center, BandWidth bandwidth, std::size_t channels)
 {
     return CenterAccess::sync(center, [&](auto &state) {
-        return state.player.create_player(*state.graph, bandwidth, channels, name);
+        return state.player.create_player(*state.graph, bandwidth, channels);
     });
 }
 
@@ -45,40 +45,36 @@ RetCode stop_play(AudioCenter &center, NodeId player, const std::string &path)
     });
 }
 
-NodeId create_mixer(AudioCenter &center, BandWidth bandwidth, std::size_t channels, std::size_t inputs,
-                    const std::string &name)
+NodeId create_mixer(AudioCenter &center, BandWidth bandwidth, std::size_t channels, std::size_t inputs)
 {
     return CenterAccess::sync(center, [&](auto &state) {
-        return state.graph->add_node(std::make_unique<Mixer>(bandwidth, channels, inputs), name);
+        return state.graph->add_node(std::make_unique<Mixer>(bandwidth, channels, inputs));
     });
 }
 
-NodeId create_matrix(AudioCenter &center, BandWidth bandwidth, const ChannelMap &map, float gain,
-                     const std::string &name)
+NodeId create_matrix(AudioCenter &center, BandWidth bandwidth, const ChannelMap &map, float gain)
 {
     return CenterAccess::sync(center, [&](auto &state) {
         const auto &coefficients = map.coefficients();
         return state.graph->add_node(std::make_unique<Matrix>(
             bandwidth, map.input_channels(), map.output_channels(),
-            View<const float>{coefficients.data(), coefficients.size()}, gain), name);
+            View<const float>{coefficients.data(), coefficients.size()}, gain));
     });
 }
 
-NodeId create_convert(AudioCenter &center, BandWidth from, BandWidth to, std::size_t channels,
-                      const std::string &name)
+NodeId create_convert(AudioCenter &center, BandWidth from, BandWidth to, std::size_t channels)
 {
     return CenterAccess::sync(center, [&](auto &state) {
         const PortSpec input{from, channels, SampleFormat::F32P};
         const PortSpec output{to, channels, SampleFormat::F32P};
-        return state.graph->add_node(std::make_unique<Convert>(input, output), name);
+        return state.graph->add_node(std::make_unique<Convert>(input, output));
     });
 }
 
-NodeId create_nlms(AudioCenter &center, BandWidth bandwidth, std::size_t channels, std::size_t filter_length,
-                   const std::string &name)
+NodeId create_nlms(AudioCenter &center, BandWidth bandwidth, std::size_t channels, std::size_t filter_length)
 {
     return CenterAccess::sync(center, [&](auto &state) {
-        return state.graph->add_node(std::make_unique<Nlms>(bandwidth, channels, filter_length), name);
+        return state.graph->add_node(std::make_unique<Nlms>(bandwidth, channels, filter_length));
     });
 }
 

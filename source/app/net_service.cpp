@@ -820,20 +820,19 @@ void NetService::require_configuration(std::uint16_t port, const std::string &se
         throw Error(RetCode::BUSY);
 }
 
-NodeId NetService::create_tx(GraphService &graph, std::uint8_t token, PortSpec spec, NetCodec codec,
-                             const std::string &name)
+NodeId NetService::create_tx(GraphService &graph, std::uint8_t token, PortSpec spec, NetCodec codec)
 {
     NetEncoder encoder(codec, spec);
     const auto packet_period = net_packet_period(codec, spec, period_);
     auto node = std::make_unique<NetTx>(spec, packet_period);
     auto binding = std::make_unique<TxBinding>(*this, token, *node, std::move(encoder));
-    return graph.add_endpoint(std::move(node), std::move(binding), {name});
+    return graph.add_endpoint(std::move(node), std::move(binding));
 }
 
-NodeId NetService::create_rx(GraphService &graph, std::uint8_t token, PortSpec spec, const std::string &name)
+NodeId NetService::create_rx(GraphService &graph, std::uint8_t token, PortSpec spec)
 {
     auto binding = std::make_unique<RxBinding>(*this, token);
-    return graph.add_endpoint(std::make_unique<NetRx>(spec), std::move(binding), {name});
+    return graph.add_endpoint(std::make_unique<NetRx>(spec), std::move(binding));
 }
 
 void NetService::add_destination(GraphService &graph, NodeId sender, const NetDestination &destination)

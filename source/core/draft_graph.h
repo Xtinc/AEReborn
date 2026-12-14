@@ -21,23 +21,17 @@ struct PortMute
     void set(bool value) noexcept { muted.store(value, std::memory_order_relaxed); }
 };
 
-struct NodeName
-{
-    std::string text;
-    bool shared = false; // Device selectors and WAV basenames can identify multiple endpoints.
-};
-
 /// @brief Shared by the draft and any plan that still renders this instance.
 struct NodeEntry
 {
     NodeEntry(NodeId id, std::unique_ptr<Node> instance, View<const PortSpec> inputs, View<const PortSpec> outputs,
-              bool prepared = false, NodeName name = {})
+              bool prepared = false, std::string name = {})
         : id(id), name(std::move(name)), node(std::move(instance)), inputs(inputs), outputs(outputs), prepared(prepared),
           input_mutes(inputs.size()), output_mutes(outputs.size())
     {
     }
     const NodeId id;
-    const NodeName name;
+    std::string name; // Control-thread only.
     std::unique_ptr<Node> node;
     const View<const PortSpec> inputs;
     const View<const PortSpec> outputs;
@@ -78,8 +72,8 @@ class DraftGraph
 {
   public:
     PortSpec output_spec(NodeId port) const;
-    NodeId add_node(std::unique_ptr<Node> instance, BlockPeriod prepare_period = {},
-                    NodeName name = {});
+    NodeId add_node(std::unique_ptr<Node> instance, BlockPeriod prepare_period = {});
+    void set_name(NodeId id, const std::string &name);
     NodeId lookup(const std::string &name) const;
     void remove_node(NodeId id);
 
@@ -141,6 +135,7 @@ class DraftGraph
     };
     using Nodes = std::map<NodeId, DraftNode>;
     using Connections = std::map<ConnId, ConnectionPorts>;
+    NodeId find_by_name(const std::string &name) const;
     NodeId source_of(ConnId id) const noexcept;
     bool would_cycle(NodeId from, NodeId to) const;
     Connections::iterator erase_connection(Connections::iterator connection) noexcept;
