@@ -2,8 +2,12 @@
 #define AEREBORN_DIAG_DIAG_COMMANDS_H
 
 #include "aereborn_cpp.h"
+#include <cmath>
 #include <cstdint>
+#include <iomanip>
 #include <limits>
+#include <locale>
+#include <sstream>
 #include <string>
 
 namespace aereborn
@@ -34,7 +38,7 @@ inline NodeId parse_diag_node_id(const std::string &text) noexcept
     return parse_diag_decimal(text, number) ? NodeId::make(number) : NodeId{};
 }
 
-inline RetCode parse_diag_output_port(const std::string &text, std::size_t &port) noexcept
+inline RetCode parse_diag_port(const std::string &text, std::size_t &port) noexcept
 {
     std::uint64_t number;
     if (!parse_diag_decimal(text, number))
@@ -43,6 +47,86 @@ inline RetCode parse_diag_output_port(const std::string &text, std::size_t &port
         return RetCode::EPORT;
     port = static_cast<std::size_t>(number);
     return RetCode::OK;
+}
+
+inline bool parse_diag_token(const std::string &text, std::uint8_t &token) noexcept
+{
+    std::uint64_t number = 0;
+    if (!parse_diag_decimal(text, number) || number > std::numeric_limits<std::uint8_t>::max())
+        return false;
+    token = static_cast<std::uint8_t>(number);
+    return true;
+}
+
+// Accept finite decimal floating-point tokens in the classic locale without hex, NaN, Inf, or whitespace.
+inline bool parse_diag_double(const std::string &text, double &value)
+{
+    if (text.empty())
+        return false;
+    std::size_t i = 0;
+    if (text[i] == '+' || text[i] == '-')
+        ++i;
+    bool digits = false;
+    while (i < text.size() && text[i] >= '0' && text[i] <= '9')
+    {
+        digits = true;
+        ++i;
+    }
+    if (i < text.size() && text[i] == '.')
+    {
+        ++i;
+        while (i < text.size() && text[i] >= '0' && text[i] <= '9')
+        {
+            digits = true;
+            ++i;
+        }
+    }
+    if (!digits)
+        return false;
+    if (i < text.size() && (text[i] == 'e' || text[i] == 'E'))
+    {
+        ++i;
+        if (i < text.size() && (text[i] == '+' || text[i] == '-'))
+            ++i;
+        bool exp_digits = false;
+        while (i < text.size() && text[i] >= '0' && text[i] <= '9')
+        {
+            exp_digits = true;
+            ++i;
+        }
+        if (!exp_digits)
+            return false;
+    }
+    if (i != text.size())
+        return false;
+
+    std::istringstream stream(text);
+    stream.imbue(std::locale::classic());
+    double parsed = 0.0;
+    if (!(stream >> parsed) || !stream.eof() || !std::isfinite(parsed))
+        return false;
+    value = parsed == 0.0 ? 0.0 : parsed;
+    return true;
+}
+
+inline bool parse_diag_float(const std::string &text, float &value)
+{
+    double parsed = 0.0;
+    if (!parse_diag_double(text, parsed) || std::abs(parsed) > static_cast<double>(std::numeric_limits<float>::max()))
+        return false;
+    const auto result = static_cast<float>(parsed);
+    if (!std::isfinite(result))
+        return false;
+    value = result == 0.0f ? 0.0f : result;
+    return true;
+}
+
+inline std::string format_diag_float(float value)
+{
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::setprecision(std::numeric_limits<float>::max_digits10) << (value == 0.0f ? 0.0f : value);
+    return out.str();
 }
 
 // Text payloads of REQ_EXEC. Keep shell aliases and human-readable output in ae-ctl.
@@ -76,6 +160,36 @@ inline bool reply_number(const std::string &reply, const std::string &prefix, st
     return reply.compare(0, prefix.size(), prefix) == 0 && parse_diag_decimal(reply.substr(prefix.size()), value);
 }
 } // namespace meter_command
+
+namespace control_command
+{
+constexpr char gain[] = "gain";
+constexpr char mute[] = "mute";
+constexpr char unmute[] = "unmute";
+constexpr char net_mute[] = "net-mute";
+constexpr char net_unmute[] = "net-unmute";
+constexpr char wildcard[] = "*";
+constexpr char ok[] = "ok";
+
+inline std::string gain_request(NodeId target, float value)
+{
+    return std::string(gain) + ' ' + std::to_string(target.node()) + ' ' + format_diag_float(value);
+}
+
+inline std::string mute_request(NodeId target, bool muted)
+{
+    return std::string(muted ? mute : unmute) + ' ' + std::to_string(target.node()) + ' ' +
+           std::to_string(target.port());
+}
+
+inline std::string net_mute_request(NodeId target, const std::string &session_ip, const std::string &gateway_ip,
+                                    std::uint8_t send_token, bool muted)
+{
+    return std::string(muted ? net_mute : net_unmute) + ' ' + std::to_string(target.node()) + ' ' +
+           (session_ip.empty() ? std::string(wildcard) : session_ip) + ' ' +
+           (gateway_ip.empty() ? std::string(wildcard) : gateway_ip) + ' ' + std::to_string(send_token);
+}
+} // namespace control_command
 
 } // namespace aereborn
 

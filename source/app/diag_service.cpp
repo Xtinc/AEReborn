@@ -2,8 +2,11 @@
 
 #include "core/audio_message.h"
 #include "core/command_queue.h"
+#include "diag/diag_commands.h"
 #include "diag/diag_protocol.h"
 #include "graph_service.h"
+#include "net_service.h"
+#include "plugins/dsp_nodes.h"
 #include <asio/read.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/write.hpp>
@@ -11,11 +14,15 @@
 #include <cassert>
 #include <chrono>
 #include <exception>
+#include <locale>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <utility>
 
 using namespace aereborn;
+namespace meter = aereborn::meter_command;
+namespace control = aereborn::control_command;
 
 constexpr std::size_t max_sessions = 8;
 constexpr auto io_timeout = std::chrono::seconds(5);
@@ -102,7 +109,7 @@ struct DiagService::Session : std::enable_shared_from_this<Session>
                 reply = server_.commands_.sync([this] { return server_.graph_.dump_json(); });
                 break;
             case DiagOpcode::REQ_EXEC:
-                reply = server_.commands_.sync([this] { return server_.meters_.execute(body_); });
+                reply = server_.commands_.sync([this] { return server_.execute_control(body_); });
                 break;
             default:
                 return respond(DiagOpcode::RESP_ERR, "EPARAM unknown opcode");
@@ -211,4 +218,69 @@ void DiagService::start_accept()
                 start_accept();
         });
     });
+}
+
+std::string DiagService::execute_control(const std::string &command)
+{
+    std::istringstream input(command);
+    input.imbue(std::locale::classic());
+    std::string verb;
+    if (!(input >> verb))
+        throw Error(RetCode::EPARAM, "unknown control command");
+
+    if (verb == meter::attach || verb == meter::detach || verb == meter::reset)
+        return meters_.execute(command);
+
+    if (verb == control::gain)
+    {
+        std::string target, value_text, extra;
+        input >> target >> value_text >> extra;
+        if (target.empty() || value_text.empty() || !extra.empty())
+            throw Error(RetCode::EPARAM, "invalid control command arguments");
+        const auto id = parse_diag_node_id(target);
+        if (!id)
+            throw Error(RetCode::EPARAM, "invalid node ID");
+        float gain = 0.0f;
+        if (!parse_diag_float(value_text, gain))
+            throw Error(RetCode::EPARAM, "invalid gain value");
+        graph_.node<Matrix>(id).set_gain(gain);
+        return control::ok;
+    }
+
+    if (verb == control::mute || verb == control::unmute)
+    {
+        std::string target, port_text, extra;
+        input >> target >> port_text >> extra;
+        if (target.empty() || port_text.empty() || !extra.empty())
+            throw Error(RetCode::EPARAM, "invalid control command arguments");
+        const auto id = parse_diag_node_id(target);
+        if (!id)
+            throw Error(RetCode::EPARAM, "invalid node ID");
+        std::size_t port = 0;
+        const auto result = parse_diag_port(port_text, port);
+        if (!result)
+            throw Error(result, result == RetCode::EPARAM ? "invalid input port" : result.what());
+        graph_.node<Mixer>(id).set_muted(port, verb == control::mute);
+        return control::ok;
+    }
+
+    if (verb == control::net_mute || verb == control::net_unmute)
+    {
+        std::string target, session, gateway, token_text, extra;
+        input >> target >> session >> gateway >> token_text >> extra;
+        if (target.empty() || session.empty() || gateway.empty() || token_text.empty() || !extra.empty())
+            throw Error(RetCode::EPARAM, "invalid control command arguments");
+        const auto id = parse_diag_node_id(target);
+        if (!id)
+            throw Error(RetCode::EPARAM, "invalid node ID");
+        std::uint8_t token = 0;
+        if (!parse_diag_token(token_text, token))
+            throw Error(RetCode::EPARAM, "invalid send token");
+        const NetSourceId source{session == control::wildcard ? std::string{} : session,
+                                 gateway == control::wildcard ? std::string{} : gateway, token};
+        NetService::set_muted(graph_, id, source, verb == control::net_mute);
+        return control::ok;
+    }
+
+    throw Error(RetCode::EPARAM, "unknown control command");
 }

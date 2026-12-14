@@ -7,6 +7,7 @@
 #include <asio/steady_timer.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <thread>
 
 namespace aereborn
@@ -38,6 +39,7 @@ class DiagService
 
     void run() noexcept;
     void start_accept();
+    std::string execute_control(const std::string &command);
     CommandQueue &commands_;
     GraphService &graph_;
     DiagMeters meters_;

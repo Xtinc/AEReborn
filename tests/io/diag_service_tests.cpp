@@ -225,6 +225,21 @@ void diag_request_errors()
     expect(DiagOpcode::REQ_EXEC, "meter 281474976710656 0", "EPARAM invalid node ID");
     expect(DiagOpcode::REQ_EXEC, "meter 1 -1", "EPARAM invalid output port");
     expect(DiagOpcode::REQ_EXEC, "unmeter all 0", "EPARAM invalid control command arguments");
+    expect(DiagOpcode::REQ_EXEC, "gain 1", "EPARAM invalid control command arguments");
+    expect(DiagOpcode::REQ_EXEC, "gain 1 0.5 extra", "EPARAM invalid control command arguments");
+    expect(DiagOpcode::REQ_EXEC, "gain 281474976710656 0.5", "EPARAM invalid node ID");
+    expect(DiagOpcode::REQ_EXEC, "gain 1 nan", "EPARAM invalid gain value");
+    expect(DiagOpcode::REQ_EXEC, "gain 1 inf", "EPARAM invalid gain value");
+    expect(DiagOpcode::REQ_EXEC, "gain 1 1e40", "EPARAM invalid gain value");
+    expect(DiagOpcode::REQ_EXEC, "gain 1 0x1p0", "EPARAM invalid gain value");
+    expect(DiagOpcode::REQ_EXEC, "mute 1", "EPARAM invalid control command arguments");
+    expect(DiagOpcode::REQ_EXEC, "mute 1 0 extra", "EPARAM invalid control command arguments");
+    expect(DiagOpcode::REQ_EXEC, "mute 281474976710656 0", "EPARAM invalid node ID");
+    expect(DiagOpcode::REQ_EXEC, "mute 1 -1", "EPARAM invalid input port");
+    expect(DiagOpcode::REQ_EXEC, "net-mute 1 * 10.0.0.1", "EPARAM invalid control command arguments");
+    expect(DiagOpcode::REQ_EXEC, "net-mute 1 * 10.0.0.1 3 extra", "EPARAM invalid control command arguments");
+    expect(DiagOpcode::REQ_EXEC, "net-mute 281474976710656 * 10.0.0.1 3", "EPARAM invalid node ID");
+    expect(DiagOpcode::REQ_EXEC, "net-mute 1 * 10.0.0.1 256", "EPARAM invalid send token");
     expect(static_cast<DiagOpcode>(0x7F), "unknown", "EPARAM unknown opcode");
     expect(DiagOpcode::RESP_OK, {}, "EPARAM unknown opcode");
 }
@@ -360,6 +375,93 @@ void diag_meters()
     check(execute(client, "unmeter all") == "removed=0", "Removing an empty set does not commit again");
     check_plan(26, false);
     read_meter(business);
+}
+
+void diag_controls()
+{
+    TestCenter server;
+    auto &center = *server.center;
+    configure_network(center, 0, "127.0.0.1");
+    const auto mixer = create_mixer(center, BandWidth::Full, 1, 2);
+    const auto matrix = create_matrix(center, BandWidth::Full, ChannelMap::identity(1), 0.5f);
+    const auto rx = create_inet(center, 7, BandWidth::Full, 1);
+    const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
+    center.connect(rx, mixer);
+    center.connect(mixer, matrix);
+    center.connect(matrix, sink);
+    center.commit();
+
+    const auto node_text = [](NodeId id) { return std::to_string(id.node()); };
+    const auto execute = [](Client &client, const std::string &command, const char *error = nullptr) {
+        client.request(DiagOpcode::REQ_EXEC, command);
+        const auto result = client.response();
+        check(result.opcode == (error ? DiagOpcode::RESP_ERR : DiagOpcode::RESP_OK) &&
+                  (!error || result.body.find(std::string(error) + ' ') == 0),
+              (command + ": unexpected reply " + result.body).c_str());
+        return result.body;
+    };
+    const auto read_gain = [&] {
+        return with_test_node<Matrix>(center, matrix, [](const Matrix &node) { return node.gain(); });
+    };
+    const auto read_muted = [&](std::size_t port) {
+        return with_test_node<Mixer>(center, mixer, [port](const Mixer &node) { return node.muted(port); });
+    };
+    const auto check_plan = [&](int generation, bool dirty) {
+        const auto snapshot = center_snapshot(center);
+        check(snapshot.find("\"plan\":" + std::to_string(generation) + ',') != std::string::npos &&
+                  snapshot.find(dirty ? "\"dirty\":true" : "\"dirty\":false") != std::string::npos,
+              "Gain and mute controls must not commit or modify draft state");
+    };
+
+    Client client(server.port);
+    // Error validation for target node types, ports, and addresses.
+    execute(client, "gain " + node_text(mixer) + " 0.5", "ETYPE");
+    execute(client, "gain 281474976710655 0.5", "ENODE");
+    execute(client, "mute " + node_text(matrix) + " 0", "ETYPE");
+    execute(client, "mute 281474976710655 0", "ENODE");
+    execute(client, "mute " + node_text(mixer) + " 2", "EPORT");
+    execute(client, "mute " + node_text(mixer) + " 65535", "EPORT");
+    execute(client, "unmute " + node_text(mixer) + " 2", "EPORT");
+    execute(client, "net-mute " + node_text(mixer) + " * 10.0.0.1 3", "ETYPE");
+    execute(client, "net-mute 281474976710655 * 10.0.0.1 3", "ENODE");
+    execute(client, "net-mute " + node_text(rx) + " bad 10.0.0.1 3", "EPARAM");
+    execute(client, "net-unmute " + node_text(rx) + " * bad 3", "EPARAM");
+
+    // Matrix gain changes including zero and negative values.
+    check(execute(client, "gain " + node_text(matrix) + " 0.25") == "ok", "Set Matrix gain");
+    check(read_gain() == 0.25f && center_snapshot(center).find("\"gain\":0.25") != std::string::npos,
+          "Gain change updates Matrix immediately");
+    check(execute(client, "gain " + node_text(matrix) + " 0") == "ok", "Zero gain mutes Matrix");
+    check(read_gain() == 0.0f && center_snapshot(center).find("gain=0.00 [MUTE]") != std::string::npos,
+          "Zero gain is reported with [MUTE]");
+    check(execute(client, "gain " + node_text(matrix) + " -1.5") == "ok", "Negative finite gain is allowed");
+    check(read_gain() == -1.5f, "Negative gain updates Matrix");
+
+    // Mixer mute and unmute across input ports.
+    check(execute(client, "mute " + node_text(mixer) + " 1") == "ok", "Mute Mixer input 1");
+    check(!read_muted(0) && read_muted(1), "Only requested Mixer input is muted");
+    check(execute(client, "mute " + node_text(mixer) + " 0") == "ok", "Mute Mixer input 0");
+    check(read_muted(0) && read_muted(1), "Both Mixer inputs are muted");
+    check(execute(client, "unmute " + node_text(mixer) + " 1") == "ok", "Unmute Mixer input 1");
+    check(read_muted(0) && !read_muted(1), "Unmuting Mixer input 1 leaves input 0 muted");
+    check_plan(1, false);
+
+    // NetRx mute and unmute rules, including while draft has uncommitted changes.
+    center.set_paused(sink, true);
+    check(execute(client, "gain " + node_text(matrix) + " 1") == "ok", "Gain works with an uncommitted draft");
+    check(execute(client, "unmute " + node_text(mixer) + " 0") == "ok", "Unmute works with an uncommitted draft");
+    check(execute(client, "net-mute " + node_text(rx) + " * 10.0.0.1 3") == "ok", "Add wildcard NetRx mute rule");
+    check(execute(client, "net-mute " + node_text(rx) + " 192.168.1.5 * 42") == "ok", "Add session NetRx mute rule");
+    const auto with_rules = center_snapshot(center);
+    check(with_rules.find("{\"session_ip\":\"\",\"gateway_ip\":\"10.0.0.1\",\"send_token\":3}") != std::string::npos &&
+              with_rules.find("{\"session_ip\":\"192.168.1.5\",\"gateway_ip\":\"\",\"send_token\":42}") != std::string::npos,
+          "Snapshot exposes NetRx mute rules added via REQ_EXEC");
+    check(execute(client, "net-unmute " + node_text(rx) + " * 10.0.0.1 3") == "ok", "Remove wildcard NetRx mute rule");
+    const auto after_unmute = center_snapshot(center);
+    check(after_unmute.find("\"gateway_ip\":\"10.0.0.1\"") == std::string::npos &&
+              after_unmute.find("\"session_ip\":\"192.168.1.5\"") != std::string::npos,
+          "Removing one NetRx mute rule preserves other rules");
+    check_plan(1, true);
 }
 
 void diag_invalid_frames()
@@ -624,6 +726,7 @@ int main(int argc, char **argv)
                                 {"diag_snapshots", diag_snapshots},
                                 {"diag_request_errors", diag_request_errors},
                                 {"diag_meters", diag_meters},
+                                {"diag_controls", diag_controls},
                                 {"diag_invalid_frames", diag_invalid_frames},
                                 {"diag_frame_timeouts", diag_frame_timeouts},
                                 {"diag_session_limit", diag_session_limit},

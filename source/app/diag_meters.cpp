@@ -31,7 +31,7 @@ std::string DiagMeters::execute(const std::string &command)
     if (attaching)
     {
         std::size_t index = 0;
-        const auto result = parse_diag_output_port(port, index);
+        const auto result = parse_diag_port(port, index);
         if (!result)
             throw Error(result, result == RetCode::EPARAM ? "invalid output port" : result.what());
         return attach_meter(id[index]);

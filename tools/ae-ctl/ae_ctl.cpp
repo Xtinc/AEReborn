@@ -5,13 +5,17 @@
 #include "diag_view.h"
 #include "term_input.h"
 #include "term_ui.h"
+#include <asio/ip/address_v4.hpp>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <fstream>
 #include <initializer_list>
+#include <iomanip>
 #include <iostream>
 #include <limits>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -24,6 +28,7 @@
 
 using namespace aereborn;
 namespace meter = aereborn::meter_command;
+namespace control = aereborn::control_command;
 
 namespace
 {
@@ -44,7 +49,7 @@ class AeCtl
     enum class Command
     {
         Connect, Disconnect, Help, Quit, Dump, Status, Net, Nodes, Node,
-        Backends, Graph, Devices, Watch, Meters, Meter, Unmeter, MeterReset, Clear
+        Backends, Graph, Devices, Watch, Gain, Mute, Unmute, Meters, Meter, Unmeter, MeterReset, Clear
     };
 
     struct CommandSpec
@@ -73,6 +78,8 @@ class AeCtl
     void meter_attach(const std::string &arg, bool has_extra);
     void meter_detach(const std::string &arg, bool has_extra);
     void meter_reset(const std::string &arg, bool has_extra);
+    void gain_command(std::istream &input);
+    void mute_command(bool muted, std::istream &input);
     void watch_command(std::istream &input);
     static void write_watch_header(UiWriter &target, const WatchFrame &frame);
     static bool render_view(UiWriter &target, const DiagView &view, Command command, const std::string &filter = {},
@@ -110,6 +117,59 @@ std::uint16_t parse_port(const std::string &text)
 {
     const auto port = parse_id(text);
     return port <= std::numeric_limits<std::uint16_t>::max() ? static_cast<std::uint16_t>(port) : 0;
+}
+
+bool parse_node_port_arg(const std::string &arg, NodeId &target) noexcept
+{
+    const auto colon = arg.find(':');
+    const auto node = parse_diag_node_id(strip_hash_prefix(arg.substr(0, colon)));
+    std::size_t port = 0;
+    if (!node || (colon != std::string::npos && !parse_diag_port(arg.substr(colon + 1), port)))
+        return false;
+    target = node[port];
+    return true;
+}
+
+bool parse_gain_arg(const std::string &text, float &value)
+{
+    if (text.size() > 2 && lower(text.substr(text.size() - 2)) == "db")
+    {
+        double db = 0.0;
+        if (!parse_diag_double(text.substr(0, text.size() - 2), db))
+            return false;
+        const double linear = std::pow(10.0, db / 20.0);
+        if (!std::isfinite(linear) || linear > static_cast<double>(std::numeric_limits<float>::max()))
+            return false;
+        const auto result = static_cast<float>(linear);
+        if (!std::isfinite(result))
+            return false;
+        value = result == 0.0f ? 0.0f : result;
+        return true;
+    }
+    return parse_diag_float(text, value);
+}
+
+std::string format_gain(float value)
+{
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::defaultfloat << std::setprecision(6) << (value == 0.0f ? 0.0f : value);
+    return out.str();
+}
+
+bool parse_source_ip_arg(const std::string &text, std::string &ip)
+{
+    if (text == control::wildcard)
+    {
+        ip.clear();
+        return true;
+    }
+    asio::error_code ec;
+    const auto address = asio::ip::make_address_v4(text, ec);
+    if (ec)
+        return false;
+    ip = address.to_string();
+    return true;
 }
 
 void AeCtl::run(std::uint16_t initial_port)
@@ -328,21 +388,18 @@ void AeCtl::meter_command(Command command, std::istream &input)
 void AeCtl::meter_attach(const std::string &arg, bool has_extra)
 {
     std::string reply;
-    const auto colon = arg.find(':');
-    const auto from = parse_diag_node_id(strip_hash_prefix(arg.substr(0, colon)));
-    std::size_t port = 0;
-    if (has_extra || !from ||
-        (colon != std::string::npos && !parse_diag_output_port(arg.substr(colon + 1), port)))
+    NodeId from;
+    if (has_extra || !parse_node_port_arg(arg, from))
     {
         error("Usage: meter <node_id>[:<output_port>] or meter reset <meter_id>");
         return;
     }
-    if (request(reply, meter::attach_request(from[port])))
+    if (request(reply, meter::attach_request(from)))
     {
         std::uint64_t id = 0;
         if (meter::reply_number(reply, meter::id_prefix, id) && NodeId::make(id))
             ui_.line("Meter #" + std::to_string(id) + " attached to #" + std::to_string(from.node()) + ':' +
-                     std::to_string(port));
+                     std::to_string(from.port()));
         else
             error("Invalid meter response");
     }
@@ -384,6 +441,85 @@ void AeCtl::meter_reset(const std::string &arg, bool has_extra)
         error("Invalid meter reset response");
 }
 
+void AeCtl::gain_command(std::istream &input)
+{
+    std::string target, value_text, extra;
+    input >> target >> value_text >> extra;
+    const auto id = parse_diag_node_id(strip_hash_prefix(target));
+    float gain = 0.0f;
+    if (!id || value_text.empty() || !extra.empty() || !parse_gain_arg(value_text, gain))
+    {
+        error("Usage: gain <node_id> <linear|dB>");
+        return;
+    }
+    std::string reply;
+    if (!request(reply, control::gain_request(id, gain)))
+        return;
+    if (reply != control::ok)
+    {
+        error("Invalid gain response");
+        return;
+    }
+    auto line = StyledText("Matrix #" + std::to_string(id.node()) + " gain=" + format_gain(gain));
+    if (gain == 0.0f)
+        line += " " + styled_badge("MUTE", Style::Warn);
+    ui_.line(std::move(line));
+}
+
+void AeCtl::mute_command(bool muted, std::istream &input)
+{
+    const auto *verb = muted ? control::mute : control::unmute;
+    const auto usage = std::string("Usage: ") + verb + " <mixer_id>[:<input_port>] or " + verb +
+                       " <netrx_id> <session_ip|*> <gateway_ip|*> <send_token>";
+    std::string arg1, arg2, arg3, arg4, extra;
+    input >> arg1 >> arg2 >> arg3 >> arg4 >> extra;
+
+    if (!arg1.empty() && arg2.empty())
+    {
+        NodeId target;
+        if (!parse_node_port_arg(arg1, target))
+        {
+            error(usage);
+            return;
+        }
+        std::string reply;
+        if (!request(reply, control::mute_request(target, muted)))
+            return;
+        if (reply == control::ok)
+            ui_.line("Mixer #" + std::to_string(target.node()) + ':' + std::to_string(target.port()) +
+                     (muted ? " muted" : " unmuted"));
+        else
+            error(std::string("Invalid ") + verb + " response");
+        return;
+    }
+
+    if (!arg4.empty() && extra.empty())
+    {
+        const auto id = parse_diag_node_id(strip_hash_prefix(arg1));
+        std::string session, gateway;
+        std::uint8_t token = 0;
+        if (!id || !parse_source_ip_arg(arg2, session) || !parse_source_ip_arg(arg3, gateway) ||
+            !parse_diag_token(arg4, token))
+        {
+            error(usage);
+            return;
+        }
+        std::string reply;
+        if (!request(reply, control::net_mute_request(id, session, gateway, token, muted)))
+            return;
+        if (reply == control::ok)
+            ui_.line("NetRx #" + std::to_string(id.node()) + (muted ? " muted " : " unmuted ") +
+                     (session.empty() ? std::string(control::wildcard) : session) + ' ' +
+                     (gateway.empty() ? std::string(control::wildcard) : gateway) + " tok=" +
+                     std::to_string(token));
+        else
+            error(std::string("Invalid ") + verb + " response");
+        return;
+    }
+
+    error(usage);
+}
+
 const AeCtl::CommandSpec AeCtl::commands_[] = {
     {Command::Connect, {"connect", "c"}, "<port>", "Connect to a local diagnostics port", "Session"},
     {Command::Disconnect, {"disconnect", "dc"}, "", "Disconnect"},
@@ -396,6 +532,9 @@ const AeCtl::CommandSpec AeCtl::commands_[] = {
     {Command::Graph, {"graph", "g"}, "", "Show execution order and routes", nullptr, true},
     {Command::Watch, {"watch", "w"}, "[ms] <cmd>", "Refresh a view periodically (Space pause, q/Ctrl-C stop)"},
     {Command::Dump, {"dump"}, "[file_path]", "Print or save the original JSON"},
+    {Command::Gain, {"gain"}, "<id> <value>", "Set Matrix gain (linear or dB)", "Control"},
+    {Command::Mute, {"mute"}, "<id>[:port]", "Mute Mixer input or NetRx (<id> <ip|*> <gw|*> <tok>)"},
+    {Command::Unmute, {"unmute"}, "<id>[:port]", "Unmute Mixer input or NetRx (<id> <ip|*> <gw|*> <tok>)"},
     {Command::Meters, {"meters", "ms"}, "", "List attached meters and live levels", "Meters", true},
     {Command::Meter, {"meter", "m"}, "<id>[:port]", "Attach to an active F32P output"},
     {Command::Unmeter, {"unmeter", "um"}, "<id>|all", "Remove diagnostic meters"},
@@ -668,6 +807,16 @@ bool AeCtl::dispatch(const std::string &line, bool allow_empty)
     if (command == Command::Meter || command == Command::Unmeter || command == Command::MeterReset)
     {
         meter_command(command, input);
+        return true;
+    }
+    if (command == Command::Gain)
+    {
+        gain_command(input);
+        return true;
+    }
+    if (command == Command::Mute || command == Command::Unmute)
+    {
+        mute_command(command == Command::Mute, input);
         return true;
     }
 

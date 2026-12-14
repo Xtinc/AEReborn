@@ -103,7 +103,7 @@ if(AEREBORN_ENABLE_OPUS)
     endforeach()
 endif()
 aereborn_test_group(io diag_service_tests.cpp "aereborn::aereborn;asio"
-    diag_protocol diag_snapshots diag_request_errors diag_meters diag_invalid_frames diag_frame_timeouts
+    diag_protocol diag_snapshots diag_request_errors diag_meters diag_controls diag_invalid_frames diag_frame_timeouts
     diag_session_limit diag_dump_failures diag_write_timeout diag_inflight_shutdown diag_shutdown_stress)
 
 if(TARGET ae-ctl)
@@ -112,7 +112,7 @@ if(TARGET ae-ctl)
         add_executable(aereborn_ae_ctl_host io/ae_ctl_host.cpp)
         target_include_directories(aereborn_ae_ctl_host PRIVATE "${PROJECT_SOURCE_DIR}/source")
         target_link_libraries(aereborn_ae_ctl_host PRIVATE aereborn::aereborn)
-        foreach(case live views protocol terminal network devices meter)
+        foreach(case live views protocol terminal network devices meter control)
             add_test(NAME io.ae_ctl_${case} COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/io/ae_ctl_tests.py" ${case}
                 "$<TARGET_FILE:ae-ctl>" "$<TARGET_FILE:aereborn_ae_ctl_host>")

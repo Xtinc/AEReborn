@@ -79,7 +79,8 @@ def prompt(port):
 def live():
     for help_args in (("--help",), ("-h",), ("-r", "--help"), ("--color=never", "--help")):
         result = subprocess.run([CLI, *help_args], capture_output=True, timeout=5, check=True)
-        assert b"Usage:" in result.stdout and b"dump" in result.stdout and b"watch" in result.stdout and b"meters" in result.stdout
+        assert b"Usage:" in result.stdout and b"dump" in result.stdout and b"watch" in result.stdout
+        assert b"gain" in result.stdout and b"mute" in result.stdout and b"meters" in result.stdout
         assert b"ae>" not in result.stdout
     for args in (("0",), ("70000",), ("example.com",), ("-1",), ("123x",), ("dev",), ("devices",),
                  ("12345", "status"), ("12345", "dump", "graph.json"), ("12345", "12345"),
@@ -116,6 +117,19 @@ def live():
         assert b"Wrote" in cli.until(prompt(port))
         assert saved.read_bytes() == original_bytes
         matrix = next(node["id"] for node in json.loads(original_bytes)["nodes"] if node["type"] == "Matrix")
+        mixer = next(node["id"] for node in json.loads(original_bytes)["nodes"] if node["type"] == "Mixer")
+        cli.send(f"gain #{matrix} 0.75")
+        assert f"Matrix #{matrix} gain=0.75\n".encode() in cli.until(prompt(port))
+        cli.send("ls matrix")
+        assert b"gain=0.75" in cli.until(prompt(port))
+        cli.send(f"mute #{mixer}")
+        assert f"Mixer #{mixer}:0 muted\n".encode() in cli.until(prompt(port))
+        cli.send(f"n #{mixer}")
+        assert b"[MUTE]" in cli.until(prompt(port))
+        cli.send(f"unmute #{mixer}:0")
+        assert f"Mixer #{mixer}:0 unmuted\n".encode() in cli.until(prompt(port))
+        cli.send(f"n #{mixer}")
+        assert b"[MUTE]" not in cli.until(prompt(port))
         cli.send(f"m #{matrix}")
         report = cli.until(prompt(port))
         meter = re.search(rb"Meter #(\d+) attached to #" + str(matrix).encode() + rb":0", report)
@@ -782,6 +796,64 @@ def meter_commands():
     assert err.count(b"Usage: meter reset <meter_id>") == 3 and err.count(b"Usage: unmeter") == 2, err
 
 
+def control_commands():
+    exchanges = [
+        (b"gain 3 0.5", b"gain 3 0.5", b"ok"),
+        (b"gain #3 0", b"gain 3 0", b"ok"),
+        (b"gain 3 -1.25", b"gain 3 -1.25", b"ok"),
+        (b"gain 3 0dB", b"gain 3 1", b"ok"),
+        (b"gain 3 20db", b"gain 3 10", b"ok"),
+        (b"gain 3 -6dB", b"gain 3 0.501187205", b"ok"),
+        (b"mute 2", b"mute 2 0", b"ok"),
+        (b"mute #2:1", b"mute 2 1", b"ok"),
+        (b"unmute 2:1", b"unmute 2 1", b"ok"),
+        (b"unmute #2", b"unmute 2 0", b"ok"),
+        (b"mute 11 * 10.0.0.1 3", b"net-mute 11 * 10.0.0.1 3", b"ok"),
+        (b"unmute #11 192.168.1.5 * 255", b"net-unmute 11 192.168.1.5 * 255", b"ok"),
+    ]
+    raw = frame(json.dumps(snapshot()).encode())
+    requests = [frame(b"", 0x01)] + [frame(request, 0x02) for _, request, _ in exchanges]
+    responses = [raw] + [frame(reply) for _, _, reply in exchanges]
+    requests += [
+        frame(b"gain 2 0.5", 0x02),
+        frame(b"mute 3 0", 0x02),
+        frame(b"gain 3 1", 0x02),
+        frame(b"mute 2 0", 0x02),
+        frame(b"unmute 2 0", 0x02),
+    ]
+    responses += [
+        frame(b"ETYPE unexpected node type", 0x82),
+        frame(b"ETYPE unexpected node type", 0x82),
+        frame(b"unexpected"),
+        frame(b"unexpected"),
+        frame(b"unexpected"),
+    ]
+    commands = [command for command, _, _ in exchanges] + [
+        b"gain 2 0.5", b"mute 3", b"gain 3 1", b"mute 2", b"unmute 2",
+        b"gain", b"gain 3", b"gain 3 0.5 extra", b"gain bad 0.5", b"gain 3:0 0.5",
+        b"gain 3 nan", b"gain 3 inf", b"gain 3 db", b"gain 3 1000db",
+        b"mute", b"mute bad", b"mute 2:", b"mute 2:65535", b"mute 2 1",
+        b"mute 11:0 * 10.0.0.1 3", b"mute 11 bad 10.0.0.1 3", b"mute 11 * 10.0.0.1 256",
+        b"mute 11 * 10.0.0.1 3 extra",
+        b"unmute", b"unmute 2 0", b"unmute 11 * bad 3",
+        b"help", b"q",
+    ]
+    out, err = run_peer(responses, b"\n".join(commands) + b"\n", requests)
+    assert b"Matrix #3 gain=0.5\n" in out and b"Matrix #3 gain=0 [MUTE]\n" in out, out
+    assert b"Matrix #3 gain=-1.25\n" in out and b"Matrix #3 gain=1\n" in out and b"Matrix #3 gain=10\n" in out, out
+    assert b"Matrix #3 gain=0.501187\n" in out, out
+    assert b"Mixer #2:0 muted\n" in out and b"Mixer #2:1 muted\n" in out, out
+    assert b"Mixer #2:1 unmuted\n" in out and b"Mixer #2:0 unmuted\n" in out, out
+    assert b"NetRx #11 muted * 10.0.0.1 tok=3\n" in out, out
+    assert b"NetRx #11 unmuted 192.168.1.5 * tok=255\n" in out, out
+    assert b"gain <id> <value>" in out and b"mute <id>[:port]" in out and b"unmute <id>[:port]" in out, out
+    assert err.count(b"ETYPE unexpected node type") == 2 and b"Disconnected" not in err, err
+    assert b"Invalid gain response" in err and b"Invalid mute response" in err and b"Invalid unmute response" in err, err
+    assert err.count(b"Usage: gain <node_id> <linear|dB>") == 9, err
+    assert err.count(b"Usage: mute <mixer_id>[:<input_port>]") == 9, err
+    assert err.count(b"Usage: unmute <mixer_id>[:<input_port>]") == 3, err
+
+
 def network_views():
     view, status = render(snapshot(), "net", "status")
     assert b"Network not configured (no NetTx/NetRx nodes)." in view and b"Network" not in status
@@ -914,6 +986,14 @@ def network_loopback():
             else:
                 assert b"session=127.0.0.2  gw=127.0.0.1" in out and b"tok=7" in out, out
                 assert b"(jb=" in out and b" po=" in out and b"Network udp=:" + str(udp).encode() + b"  session=" not in out, out
+                ctrl = subprocess.run([CLI, port.decode()],
+                    input=b"mute " + rx_id + b" * 127.0.0.1 9\nnode " + rx_id +
+                          b"\nunmute " + rx_id + b" * 127.0.0.1 9\nnode " + rx_id + b"\nq\n",
+                    capture_output=True, timeout=8)
+                assert ctrl.returncode == 0 and not ctrl.stderr, ctrl
+                assert b"NetRx #" + rx_id + b" muted * 127.0.0.1 tok=9" in ctrl.stdout, ctrl.stdout
+                assert b"Mute Rules (2)" in ctrl.stdout and b"Mute Rules (1)" in ctrl.stdout, ctrl.stdout
+                assert b"NetRx #" + rx_id + b" unmuted * 127.0.0.1 tok=9" in ctrl.stdout, ctrl.stdout
         host.finish()
 
 
@@ -932,7 +1012,7 @@ def devices():
         intro, help_text, _, full, short, watched, _ = out.split(b"ae> ")
         assert b"connect <port>" in intro and b"devices (dev)" in help_text
         check_sections(help_text.rsplit(b"\n\n", 1)[0],
-                       b"Session", b"Inspect", b"Meters", b"Shell")
+                       b"Session", b"Inspect", b"Control", b"Meters", b"Shell")
         assert b"Unexpected arguments for dev" in shell.stderr and b"not connected" not in shell.stderr
         if unavailable in shell.stderr:
             assert shell.stderr.count(unavailable) == 3 and b"Watching" not in watched
@@ -953,4 +1033,4 @@ def devices():
 
 
 {"live": live, "views": views, "protocol": protocol, "terminal": terminal_modes, "network": network, "devices": devices,
- "meter": meter_commands}[CASE]()
+ "meter": meter_commands, "control": control_commands}[CASE]()
