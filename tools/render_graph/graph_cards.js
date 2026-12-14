@@ -128,15 +128,22 @@ function makeCard({node, backend, incoming, outgoing, styles, running, position}
     const hub = !!node.slots || node.inputs.length > 1 || node.outputs.length > 1;
     const output = !node.inputs.length;
     const slotPorts = hub ? (output ? node.outputs : node.inputs) : [];
-    const slots = slotPorts.map((_, i) => {
+    const slots = slotPorts.map((port, i) => {
+        const flags = [];
         if (output) {
             const routes = outgoing.filter(edge => edge.from[1] === i);
-            const status = !routes.length ? ' [Empty]' : routes.some(edge => edge.in_plan) ? '' : ' [Off-plan]';
+            if (port.muted)
+                flags.push('MUTE');
+            if (!routes.length)
+                flags.push('Empty');
+            else if (!routes.some(edge => edge.in_plan))
+                flags.push('Off-plan');
+            const status = flags.length ? ` [${flags.join(' ')}]` : '';
             return {label: outputLabel(node, i) + status, tone: status ? 'off-text' : ''};
         }
-        const {high, muted, suppressed} = node.slots?.[i] ?? {};
+        const {high, suppressed, muted: slotMuted} = node.slots?.[i] ?? {};
+        const muted = port.muted || slotMuted;
         const link = incoming.get(i);
-        const flags = [];
         if (high)
             flags.push('HIGH');
         if (muted)
@@ -167,9 +174,10 @@ function wireStyle(edge, source, target) {
     if (!edge.in_plan || [source, target].some(node => inactive(node) || (node.queue && !node.queue.online)))
         return {width: 1.5, dash: [4, 4], color: colors.inactive, paused: true};
     const slot = target.slots?.[edge.to[1]];
-    const {channels} = source.outputs[edge.from[1]];
-    const width = ribbonWidth(channels);
-    if (slot?.muted || source.gain === 0)
+    const sourcePort = source.outputs[edge.from[1]];
+    const targetPort = target.inputs[edge.to[1]];
+    const width = ribbonWidth(sourcePort.channels);
+    if (sourcePort?.muted || targetPort?.muted || slot?.muted || source.gain === 0)
         return {width, palette: 'muted'};
     if (slot?.suppressed && !slot.high)
         return {width: 1.5, dash: [5, 4], color: colors.suppressed};

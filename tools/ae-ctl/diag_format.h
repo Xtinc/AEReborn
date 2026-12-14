@@ -72,7 +72,7 @@ StyledText tx_node_summary(const Json &tx, const Json &queue);
 StyledText rx_node_summary(const Json &rx);
 void render_tx_node(UiWriter &ui, const Json &tx, const Json &queue);
 void render_rx_node(UiWriter &ui, const Json &rx);
-StyledText mixer_tags(const Json &slot, bool bracketed);
+StyledText mixer_tags(const Json &slot, bool bracketed, bool muted);
 std::string format_node_alerts(const Json &node, bool bracketed);
 bool priority_outputs(const std::string &type);
 

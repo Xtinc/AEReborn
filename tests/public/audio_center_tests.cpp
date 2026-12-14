@@ -1100,20 +1100,29 @@ void live_control_and_cleanup()
     expect_error(RetCode::EPORT, [&] { audio.remove(mix[1]); }, {"node #" + mix_id + " requires port 0, got port 1"});
     check_status(set_gain(audio, mix, 0.5f), RetCode::ETYPE);
     check_status(stop_play(audio, mix), RetCode::ETYPE);
-    check_status(set_muted(audio, mix[2], true), RetCode::EPORT);
+    check_status(set_imute(audio, mix[2], true), RetCode::EPORT);
+    check_status(set_omute(audio, sink, true), RetCode::EPORT);
+    check_status(set_imute(audio, source, true), RetCode::EPORT);
     audio.start();
     advance(audio, 8);
     check_status(set_high_priority(audio, mix[1], true));
     advance(audio, 8);
     check_status(set_gain(audio, gain, 0.5f));
     advance(audio, 8);
-    check_status(set_muted(audio, mix, true));
-    check_status(set_muted(audio, mix[1], true));
+    check_status(set_imute(audio, mix, true));
+    check_status(set_imute(audio, mix[1], true));
     advance(audio, 8);
-    check_status(set_muted(audio, mix[1], false));
+    check_status(set_imute(audio, mix[1], false));
     advance(audio, 8);
-    check(center_snapshot(audio).find("\"high\":true,\"muted\":false") != std::string::npos,
-          "Report the live priority setting");
+    const auto live_snap = center_snapshot(audio);
+    check(live_snap.find("\"high\":true,\"suppressed\":false") != std::string::npos &&
+              live_snap.find("\"muted\":true") != std::string::npos,
+          "Report the live priority and port mute settings");
+    check_status(set_omute(audio, gain, true));
+    check(center_snapshot(audio).find("\"outputs\":[{\"rate\":48000,\"channels\":2,\"format\":\"F32P\",\"muted\":true}]") !=
+              std::string::npos,
+          "Report output port mute in snapshot");
+    check_status(set_omute(audio, gain, false));
     audio.disconnect(sink);
     audio.commit();
     advance(audio, 8);
@@ -1180,7 +1189,8 @@ void concurrency_and_teardown()
             for (int i = 0; i < 10; ++i)
             {
                 check_status(set_gain(audio, matrix, 0.5f));
-                check_status(set_muted(audio, mixer[1], i % 2 != 0));
+                check_status(set_imute(audio, mixer[1], i % 2 != 0));
+                check_status(set_omute(audio, matrix, i % 2 != 0));
             }
         });
         auto diagnostics = std::async(std::launch::async, [&] {
@@ -1193,6 +1203,7 @@ void concurrency_and_teardown()
         });
         control.get();
         diagnostics.get();
+        check_status(set_omute(audio, matrix, false));
         advance(audio, 8);
     }
     check(original == read_file(input), "Existing input is byte-for-byte unchanged");

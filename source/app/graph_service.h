@@ -103,6 +103,14 @@ class GraphService
     void stop() noexcept;
 
     void set_paused(NodeId node, bool paused);
+    const NodeEntry &draft_entry(NodeId id) const
+    {
+        assert_on_thread();
+        return engine_.draft_entry(id);
+    }
+
+    void set_imute(NodeId input, bool muted);
+    void set_omute(NodeId output, bool muted);
 
     /// @brief Retain a typed binding across a caller-thread transfer or concurrent removal.
     /// @pre T serializes transfers with its lifecycle operations.

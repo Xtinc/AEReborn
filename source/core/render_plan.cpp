@@ -19,14 +19,14 @@ struct PoolSize
     std::size_t silence = 0;
     std::size_t offset = 0;
 
-    void count(PortSpec spec, BlockPeriod period, bool unconnected)
+    void count(PortSpec spec, BlockPeriod period, bool input)
     {
         const auto units = pool_units_per_channel(spec.format, max_block_frames(spec.bandwidth, period));
-        const auto available = unconnected ? limit - outputs : limit - outputs - silence;
+        const auto available = input ? limit - outputs : limit - outputs - silence;
         if (spec.channels > available / units)
             throw Error(RetCode::TOOLARGE);
         const auto size = spec.channels * units;
-        if (unconnected)
+        if (input)
             silence = std::max(silence, size);
         else
             outputs += size;
@@ -60,7 +60,7 @@ struct Engine::Runner::RenderPlan
 {
     struct Step
     {
-        Node *node;
+        const NodeEntry *entry;
         std::size_t first_input;
         std::size_t input_count;
         std::size_t first_output;
@@ -92,25 +92,37 @@ struct Engine::Runner::RenderPlan
         for (const auto &step : steps)
         {
             std::uint8_t active = step.input_count == 0;
-            for (std::size_t i = step.first_input; i < step.first_input + step.input_count; ++i)
+            for (std::size_t port = 0; port < step.input_count; ++port)
             {
-                const auto flag = output_active[input_sources[i]];
-                input_active[i] = flag;
-                active |= flag;
+                const auto i = step.first_input + port;
+                const auto src = input_sources[i];
+                const bool enabled = output_active[src] && !step.entry->input_mutes[port].get();
+                active |= enabled;
+                // Inputs start on silence. Rebind only when the effective activity changes.
+                if (input_active[i] != enabled)
+                {
+                    input_active[i] = enabled;
+                    const auto &source = outputs[src - 1];
+                    inputs[i] = enabled ? source : block(source.spec(), source.frames(), 0);
+                }
             }
 
             const auto output_flags = port_range(output_active.data() + 1, step.first_output, step.output_count);
             for (auto &flag : output_flags)
                 flag = active != 0;
-            step.node->process({period, tick, port_range(inputs.data(), step.first_input, step.input_count),
-                                port_range(outputs.data(), step.first_output, step.output_count),
-                                port_range(input_active.data(), step.first_input, step.input_count),
-                                output_flags, tick_time});
+            step.entry->node->process({period, tick,
+                                       port_range(inputs.data(), step.first_input, step.input_count),
+                                       port_range(outputs.data(), step.first_output, step.output_count),
+                                       port_range(input_active.data(), step.first_input, step.input_count),
+                                       output_flags, tick_time});
+            for (std::size_t port = 0; port < step.output_count; ++port)
+                if (step.entry->output_mutes[port].get())
+                    output_flags[port] = 0;
         }
     }
 
     bool has_fractional_ports = false;
-    // The zero-filled prefix of each pool is shared by unconnected inputs.
+    // The zero-filled prefix of each pool is shared by inactive inputs.
     std::vector<float> float_pool;
     std::vector<std::uint8_t> byte_pool;
     std::vector<IBBlock> inputs;
@@ -147,19 +159,16 @@ struct Engine::Runner::RenderPlan
             const auto outputs = entry->outputs;
             if (inputs.size() > max_inputs - layout.input_count || outputs.size() > max_outputs - layout.output_count)
                 throw Error(RetCode::TOOLARGE);
-            plan.steps.push_back(
-                {entry->node.get(), layout.input_count, inputs.size(), layout.output_count, outputs.size()});
+            plan.steps.push_back({entry.get(), layout.input_count, inputs.size(), layout.output_count, outputs.size()});
 
             for (const auto spec : outputs)
             {
                 layout.for_format(spec.format).count(spec, period, false);
                 plan.has_fractional_ports |= fractional(spec);
             }
-            for (std::size_t port = 0; port < inputs.size(); ++port)
+            // Reserve the shared silence prefix for every input so muted or inactive inputs can substitute it in O(1).
+            for (const auto spec : inputs)
             {
-                if (topology.links[layout.input_count + port].node_index != Link::unconnected)
-                    continue;
-                const auto spec = inputs[port];
                 layout.for_format(spec.format).count(spec, period, true);
                 plan.has_fractional_ports |= fractional(spec);
             }
@@ -185,7 +194,6 @@ struct Engine::Runner::RenderPlan
         plan.byte_pool.resize(layout.bytes.silence + layout.bytes.outputs);
         layout.floats.offset = layout.floats.silence;
         layout.bytes.offset = layout.bytes.silence;
-        // Outputs are bound upstream first. Connected inputs copy the corresponding read-only view.
         for (std::size_t node_index = 0; node_index < topology.nodes.size(); ++node_index)
         {
             const auto &entry = *topology.nodes[node_index];
@@ -201,18 +209,11 @@ struct Engine::Runner::RenderPlan
             for (std::size_t port = 0; port < step.input_count; ++port)
             {
                 const auto input_index = step.first_input + port;
+                const auto spec = entry.inputs[port];
+                plan.inputs[input_index] = plan.block(spec, max_block_frames(spec.bandwidth, period), 0);
                 const auto link = topology.links[input_index];
                 if (link.node_index != Link::unconnected)
-                {
-                    const auto source = plan.steps[link.node_index].first_output + link.port_index;
-                    plan.inputs[input_index] = plan.outputs[source];
-                    plan.input_sources[input_index] = source + 1;
-                }
-                else
-                {
-                    const auto spec = entry.inputs[port];
-                    plan.inputs[input_index] = plan.block(spec, max_block_frames(spec.bandwidth, period), 0);
-                }
+                    plan.input_sources[input_index] = plan.steps[link.node_index].first_output + link.port_index + 1;
             }
         }
     }
@@ -284,10 +285,10 @@ View<const Connection> Engine::Runner::connections() const noexcept
     return {current_->connections.data(), current_->connections.size()};
 }
 
-const Node &Engine::Runner::node_at(std::size_t index) const noexcept
+const NodeEntry &Engine::Runner::entry_at(std::size_t index) const noexcept
 {
     assert(current_ && index < current_->owners.size());
-    return *current_->owners[index]->node;
+    return *current_->owners[index];
 }
 
 /// @brief Reset nodes held by the current plan after removal or replacement in the draft.

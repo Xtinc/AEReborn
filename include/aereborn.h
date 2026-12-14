@@ -115,7 +115,8 @@ ae_status ae_create_nlms(ae_center *audio, uint32_t rate, size_t channels,
                          size_t filter_length, ae_node *out);
 
 ae_status ae_set_gain(ae_center *audio, ae_node matrix, float gain);
-ae_status ae_set_muted(ae_center *audio, ae_node mixer_input, bool muted);
+ae_status ae_set_imute(ae_center *audio, ae_node input, bool muted);
+ae_status ae_set_omute(ae_center *audio, ae_node output, bool muted);
 ae_status ae_set_high_priority(ae_center *audio, ae_node mixer_input, bool high);
 
 /* Hardware devices */

@@ -64,10 +64,14 @@ static void graph_test(void)
     CHECK(ae_connect(audio, source, ae_port(mixer, 1)) == AE_OK);
     CHECK(ae_connect(audio, mixer, matrix) == AE_OK);
     CHECK(ae_connect(audio, matrix, sink) == AE_OK);
-    CHECK(ae_set_muted(audio, ae_port(mixer, 2), true) == AE_EPORT);
+    CHECK(ae_set_imute(audio, ae_port(mixer, 2), true) == AE_EPORT);
+    CHECK(ae_set_omute(audio, sink, true) == AE_EPORT);
+    CHECK(ae_set_imute(audio, source, true) == AE_EPORT);
     CHECK(ae_set_gain(audio, mixer, 1.0f) == AE_ETYPE);
     CHECK(ae_set_high_priority(audio, ae_port(mixer, 1), true) == AE_OK);
-    CHECK(ae_set_muted(audio, mixer, true) == AE_OK);
+    CHECK(ae_set_imute(audio, mixer, true) == AE_OK);
+    CHECK(ae_set_omute(audio, source, true) == AE_OK);
+    CHECK(ae_set_omute(audio, source, false) == AE_OK);
     CHECK(ae_push(audio, source, input, 1) == 0);
     CHECK(ae_start(audio) == AE_OK);
     CHECK(ae_set_gain(audio, matrix, 1.0f) == AE_OK);

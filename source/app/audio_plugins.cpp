@@ -85,10 +85,17 @@ RetCode set_gain(AudioCenter &center, NodeId matrix, float gain)
     });
 }
 
-RetCode set_muted(AudioCenter &center, NodeId mixer_port, bool muted)
+RetCode set_imute(AudioCenter &center, NodeId input, bool muted)
 {
     return CenterAccess::status(center, [&](CenterAccess::State &state) {
-        state.graph->node<Mixer>(mixer_port.base()).set_muted(mixer_port.port(), muted);
+        state.graph->set_imute(input, muted);
+    });
+}
+
+RetCode set_omute(AudioCenter &center, NodeId output, bool muted)
+{
+    return CenterAccess::status(center, [&](CenterAccess::State &state) {
+        state.graph->set_omute(output, muted);
     });
 }
 

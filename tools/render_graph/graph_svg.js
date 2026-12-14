@@ -31,9 +31,9 @@ function nodeTitle(node, title, queue) {
         `Paused: ${node.paused ? 'yes' : 'no'}`];
     for (const [dir, ports] of [['Inputs', node.inputs], ['Outputs', node.outputs]]) {
         lines.push(`${dir}:${ports.length ? '' : ' none'}`);
-        ports.forEach((spec, i) => lines.push(`  ${i}: ${spec.rate} Hz, ${spec.channels} ch, ${spec.format}`));
+        ports.forEach((spec, i) => lines.push(`  ${i}: ${spec.rate} Hz, ${spec.channels} ch, ${spec.format}${spec.muted ? ' [MUTE]' : ''}`));
     }
-    node.slots?.forEach((slot, i) => lines.push(`Slot ${i}: high=${!!slot.high}, muted=${!!slot.muted}, suppressed=${!!slot.suppressed}`));
+    node.slots?.forEach((slot, i) => lines.push(`Slot ${i}: high=${!!slot.high}, muted=${!!(node.inputs[i]?.muted || slot.muted)}, suppressed=${!!slot.suppressed}`));
     if (node.gain !== undefined)
         lines.push(`Gain: ${node.gain}`);
     if (node.queue) {
@@ -52,7 +52,7 @@ function drawPort(node, side, port, x, y, width, count, caption = '') {
     const label = input ? `In ${port}` : outputLabel(node, port);
     const spec = (input ? node.inputs : node.outputs)[port];
     const height = Math.max(portMarkHeight, width);
-    const title = `${label}: ${specText(spec)}\n${count} ${count === 1 ? 'connection' : 'connections'}`;
+    const title = `${label}: ${specText(spec)}${spec?.muted ? ' [MUTE]' : ''}\n${count} ${count === 1 ? 'connection' : 'connections'}`;
     return `<g id="${side}-${node.id}-${port}">
         <title>${xml(title)}</title>
         <rect class="port ${count ? 'connected' : 'empty'}" x="${x}" y="${value(y - height / 2)}"

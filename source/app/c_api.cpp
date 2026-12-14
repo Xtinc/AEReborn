@@ -252,9 +252,14 @@ ae_status ae_set_gain(ae_center *audio, ae_node matrix, float gain)
     return control(audio, [&](AudioCenter &a) { return set_gain(a, {matrix}, gain); });
 }
 
-ae_status ae_set_muted(ae_center *audio, ae_node input, bool muted)
+ae_status ae_set_imute(ae_center *audio, ae_node input, bool muted)
 {
-    return control(audio, [&](AudioCenter &a) { return set_muted(a, {input}, muted); });
+    return control(audio, [&](AudioCenter &a) { return set_imute(a, {input}, muted); });
+}
+
+ae_status ae_set_omute(ae_center *audio, ae_node output, bool muted)
+{
+    return control(audio, [&](AudioCenter &a) { return set_omute(a, {output}, muted); });
 }
 
 ae_status ae_set_high_priority(ae_center *audio, ae_node input, bool high)

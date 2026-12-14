@@ -272,7 +272,7 @@ void matrix_and_mix_contracts()
     expect_error(RetCode::EPARAM, [] { Mixer wrong(rate, 1, 0); });
     Matrix gain(rate, 1);
     Mixer mix(rate, 1, 2);
-    expect_error(RetCode::EPORT, [&] { mix.set_muted(2, true); });
+    expect_error(RetCode::EPORT, [&] { mix.set_high_priority(2, true); });
     expect_error(RetCode::EPARAM, [&] { gain.set_gain(std::numeric_limits<float>::infinity()); });
     gain.prepare(period);
     gain.set_gain(-1);
@@ -288,13 +288,12 @@ void matrix_and_mix_contracts()
     const float expected[]{0.5f, 0, -0.5f, -1};
     check(std::equal(scaled, scaled + 4, expected), "An empty block does not consume the gain ramp");
     const IBBlock inputs[]{input, output};
-    mix.set_muted(0, true);
-    mix.process({period, 1, {inputs, 2}, {&mixed, 1}});
-    check(std::equal(result, result + 4, expected), "Muting one input leaves the other input intact");
-    mix.set_muted(0, false);
+    const std::uint8_t muted_first[]{0, 1};
+    mix.process({period, 1, {inputs, 2}, {&mixed, 1}, {muted_first, 2}});
+    check(std::equal(result, result + 4, expected), "An inactive input leaves the other input intact");
     mix.process({period, 2, {inputs, 2}, {&mixed, 1}});
     for (std::size_t frame = 0; frame < 4; ++frame)
-        check(result[frame] == 1.0f + expected[frame], "Unmuting restores the sum");
+        check(result[frame] == 1.0f + expected[frame], "Active inputs restore the sum");
 }
 
 void matrix_and_mix_activity()
@@ -321,17 +320,16 @@ void matrix_and_mix_activity()
           "A gain changed during an inactive block is in effect when input resumes");
     const IBBlock inputs[]{output, gap};
     const std::uint8_t input_flags[]{1, 0};
+    const std::uint8_t none_active[]{0, 0};
     mixer.process({period, 1, {inputs, 2}, {&sum, 1}, {input_flags, 2}, {&mix_active, 1}});
     check(mix_active && std::memcmp(mixed, scaled, sizeof(mixed)) == 0,
-          "Mixer emits its active, unmuted route");
-    mixer.set_muted(0, true);
-    mixer.process({period, 2, {inputs, 2}, {&sum, 1}, {input_flags, 2}, {&mix_active, 1}});
+          "Mixer emits its active route");
+    mixer.process({period, 2, {inputs, 2}, {&sum, 1}, {none_active, 2}, {&mix_active, 1}});
     check(!mix_active && std::memcmp(mixed, silence, sizeof(mixed)) == 0,
-          "Muting the only active input clears the previous mix");
-    mixer.set_muted(0, false);
+          "Deactivating the only active input clears the previous mix");
     mixer.process({period, 3, {inputs, 2}, {&sum, 1}, {input_flags, 2}, {&mix_active, 1}});
     check(mix_active && std::memcmp(mixed, scaled, sizeof(mixed)) == 0,
-          "Unmuting restores the mix and its activity flag");
+          "Reactivating restores the mix and its activity flag");
 
     matrix.set_gain(0.0f);
     matrix.process({period, 4, {&source, 1}, {&output, 1}, {&active, 1}, {&scale_active, 1}});
@@ -381,18 +379,14 @@ void mixer_priority_limits()
     check(mixer.inputs().size() == 64, "Mixer accepts 64 inputs");
     expect_error(RetCode::TOOLARGE, [] { Mixer invalid(rate, 1, 65); });
     const auto end = mixer.inputs().size();
-    expect_error(RetCode::EPORT, [&] { mixer.set_muted(end, true); });
-    expect_error(RetCode::EPORT, [&] { mixer.muted(end); });
     expect_error(RetCode::EPORT, [&] { mixer.set_high_priority(end, true); });
     expect_error(RetCode::EPORT, [&] { mixer.high_priority(end); });
     expect_error(RetCode::EPORT, [&] { mixer.suppressed(end); });
 
     const auto high = end - 1;
-    mixer.set_muted(high, true);
     mixer.set_high_priority(high, true);
-    check(mixer.muted(high) && mixer.high_priority(high) && !mixer.muted(0) && !mixer.high_priority(0),
+    check(mixer.high_priority(high) && !mixer.high_priority(0),
           "The highest bit can be set independently");
-    mixer.set_muted(high, false);
 
     const PortSpec mono(rate, 1, SampleFormat::F32P);
     const float silence = 0.0f, low_sample = 0.5f, high_sample = 0.25f;
@@ -442,11 +436,9 @@ void mixer_priority_transitions()
     check_mix({{1, 1, 0}}, {{1, 1, 1, 1}});
     check(mixer.suppressed(0), "One active high-priority input keeps the low input suppressed");
 
-    mixer.set_muted(1, true);
-    check_mix({{1, 1, 0}}, {{1, 2, 3, 4}});
-    check(!mixer.suppressed(0), "Muting the final high-priority input releases suppression");
-    check_mix({{1, 1, 0}}, {{4, 4, 4, 4}});
-    mixer.set_muted(1, false);
+    check_mix({{1, 0, 0}}, {{1, 2, 3, 4}});
+    check(!mixer.suppressed(0), "Deactivating the final high-priority input releases suppression");
+    check_mix({{1, 0, 0}}, {{4, 4, 4, 4}});
     check_mix({{0, 1, 0}}, {{1, 1, 1, 1}});
     check(!mixer.suppressed(0), "An inactive input is absent from the suppression report");
     check_mix({{1, 1, 0}}, {{1, 1, 1, 1}});
@@ -481,13 +473,11 @@ void mixer_priority_single_frame_and_reset()
     render(2);
     check(mixed[0] == 0.25f && mixed[1] == 0.25f, "Steady suppression isolates NaN and infinity");
 
-    mixer.set_muted(0, true);
     render(0);
     check(mixer.suppressed(0), "A zero-frame call preserves the previous suppression report");
     mixer.reset();
-    check(!mixer.suppressed(0) && mixer.muted(0) && mixer.high_priority(1),
+    check(!mixer.suppressed(0) && mixer.high_priority(1),
           "Reset clears suppression and retains requested settings");
-    mixer.set_muted(0, false);
     low[0] = 0.5f;
     render(2);
     check(mixed[0] == 0.5f, "Reset discards the previous gain so a new fade-out begins");

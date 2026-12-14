@@ -91,10 +91,14 @@ void diagnostic_scopes()
               plan.find(node_prefix(detached)) == std::string::npos,
           "Plan remains the default and uses execution order without paused draft nodes");
 
+    engine.set_omute(matrix, true);
     engine.replace_node(matrix, std::make_unique<Matrix>(rate, 1, 0.25f));
     const auto pending_route = engine.connect(detached, matrix);
     const auto draft = dump_json(engine, {}, DiagScope::Draft);
     const auto committed = dump_json(engine);
+    check(committed.find("\"muted\":true") != std::string::npos &&
+              draft.find("\"muted\":true") == std::string::npos,
+          "Only the committed instance retains its output mute after replacement");
     check(draft.find(order) != std::string::npos &&
               draft.find(node_prefix(matrix) + "\"Matrix\",\"in_plan\":false,\"paused\":false") != std::string::npos &&
               draft.find("\"gain\":0.25") != std::string::npos &&
@@ -185,7 +189,8 @@ void diagnostic_reports()
     connect(engine, convert, observer);
     connect(engine, matrix, playback);
     const auto pruned = connect(engine, matrix, detached);
-    engine.node<Mixer>(mixer)->set_muted(1, true);
+    engine.set_imute(mixer[1], true);
+    engine.set_omute(matrix, true);
     engine.commit();
 
     PushSource source(stereo_pcm);
@@ -245,8 +250,9 @@ void diagnostic_reports()
               snapshot.find("\"from\":[" + muted_id + ",0],\"to\":[" + mixer_id + ",1]") != std::string::npos &&
               snapshot.find("\"id\":" + std::to_string(input.value) + ",\"from\":") != std::string::npos &&
               snapshot.find("\"gain\":0.5") != std::string::npos &&
-              snapshot.find("\"high\":false,\"muted\":true,\"suppressed\":false") != std::string::npos &&
-              snapshot.find("\"format\":\"S16LE\"") != std::string::npos &&
+              snapshot.find("\"format\":\"F32P\",\"muted\":true") != std::string::npos &&
+              snapshot.find("\"high\":false,\"suppressed\":false") != std::string::npos &&
+              snapshot.find("\"format\":\"S16LE\",\"muted\":false") != std::string::npos &&
               snapshot.find("\"error\":\"EOS\"") != std::string::npos,
           "JSON reports queue levels, exact ports, sample formats, and backend errors");
 
@@ -278,26 +284,31 @@ void mixer_priority_diagnostics()
     auto &single_mixer = *engine.node<Mixer>(single);
     mixer.set_high_priority(1, true);
     mixer.set_high_priority(2, true);
-    mixer.set_muted(2, true);
+    engine.set_imute(mixed[2], true);
     single_mixer.set_high_priority(0, true);
     engine.commit();
     clock.start();
     clock.advance();
 
     const auto snapshot = dump_json(engine);
-    check(snapshot.find("\"slots\":[{\"high\":false,\"muted\":false,\"suppressed\":true},"
-                        "{\"high\":true,\"muted\":false,\"suppressed\":false},"
-                        "{\"high\":true,\"muted\":true,\"suppressed\":false}]") != std::string::npos &&
-              snapshot.find("\"slots\":[{\"high\":true,\"muted\":false,\"suppressed\":false}]") != std::string::npos,
-          "JSON reports suppression, priority and mute in port order");
+    check(snapshot.find("\"slots\":[{\"high\":false,\"suppressed\":true},"
+                        "{\"high\":true,\"suppressed\":false},"
+                        "{\"high\":true,\"suppressed\":false}]") != std::string::npos &&
+              snapshot.find("\"inputs\":[{\"rate\":48000,\"channels\":1,\"format\":\"F32P\",\"muted\":false},"
+                            "{\"rate\":48000,\"channels\":1,\"format\":\"F32P\",\"muted\":false},"
+                            "{\"rate\":48000,\"channels\":1,\"format\":\"F32P\",\"muted\":true}]") != std::string::npos &&
+              snapshot.find("\"slots\":[{\"high\":true,\"suppressed\":false}]") != std::string::npos,
+          "JSON reports suppression, priority and port mute in port order");
 
     single_mixer.set_high_priority(0, false);
-    single_mixer.set_muted(0, true);
-    check(dump_json(engine).find("\"slots\":[{\"high\":false,\"muted\":true,\"suppressed\":false}]")
-              != std::string::npos,
-          "JSON reports the single mixer's mute state");
+    engine.set_imute(single[0], true);
+    const auto single_muted = dump_json(engine);
+    check(single_muted.find("\"slots\":[{\"high\":false,\"suppressed\":false}]") != std::string::npos &&
+              single_muted.find("\"inputs\":[{\"rate\":48000,\"channels\":1,\"format\":\"F32P\",\"muted\":true}]") !=
+                  std::string::npos,
+          "JSON reports the single mixer's input mute state");
 
-    mixer.set_muted(1, true);
+    engine.set_imute(mixed[1], true);
     clock.advance();
     check(dump_json(engine).find("\"suppressed\":true") == std::string::npos,
           "JSON clears suppression when the high-priority inputs are muted");

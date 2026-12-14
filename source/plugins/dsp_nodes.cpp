@@ -286,16 +286,6 @@ View<const PortSpec> Mixer::outputs() const noexcept
 {
     return {&output_, 1};
 }
-void Mixer::set_muted(std::size_t input, bool muted)
-{
-    set_bit(muted_, checked_bit(input, inputs_.size()), muted);
-}
-
-bool Mixer::muted(std::size_t input) const
-{
-    const auto bit = checked_bit(input, inputs_.size());
-    return (muted_.load(std::memory_order_acquire) & bit) != 0;
-}
 
 void Mixer::set_high_priority(std::size_t input, bool high)
 {
@@ -332,19 +322,17 @@ void Mixer::process(const ProcessContext &context) noexcept
     if (frames == 0)
         return;
 
-    const auto muted = muted_.load(std::memory_order_acquire);
     const auto high = high_.load(std::memory_order_acquire);
-    const auto candidates = high & ~muted;
     const auto count = inputs_.size();
     std::uint64_t suppress = 0;
-    if (candidates)
+    if (high)
     {
         const auto normal = (~std::uint64_t{0} >> (max_inputs - count)) & ~high;
         if (normal)
         {
             for (std::size_t i = 0; i < count; ++i)
             {
-                if ((candidates & input_bit(i)) && context.has_input(i))
+                if ((high & input_bit(i)) && context.has_input(i))
                 {
                     suppress = normal;
                     break;
@@ -362,7 +350,7 @@ void Mixer::process(const ProcessContext &context) noexcept
     for (std::size_t i = 0; i < count; ++i)
     {
         const auto bit = input_bit(i);
-        if (!context.has_input(i) || (muted & bit))
+        if (!context.has_input(i))
             continue;
         suppressed |= suppress & bit;
         if (steady_suppressed & bit)
@@ -391,7 +379,6 @@ void Mixer::process(const ProcessContext &context) noexcept
 void Mixer::inspect(DiagWriter &out) const
 {
     const auto high = high_.load(std::memory_order_acquire);
-    const auto muted = muted_.load(std::memory_order_acquire);
     const auto suppressed = suppressed_.load(std::memory_order_relaxed);
     out.begin_array("slots");
     for (std::size_t i = 0; i < inputs_.size(); ++i)
@@ -399,7 +386,6 @@ void Mixer::inspect(DiagWriter &out) const
         out.begin_object();
         const auto bit = input_bit(i);
         out.field_bool("high", (high & bit) != 0);
-        out.field_bool("muted", (muted & bit) != 0);
         out.field_bool("suppressed", (suppressed & bit) != 0);
         out.end_object();
     }

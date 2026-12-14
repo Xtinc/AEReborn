@@ -80,7 +80,8 @@ def live():
     for help_args in (("--help",), ("-h",), ("-r", "--help"), ("--color=never", "--help")):
         result = subprocess.run([CLI, *help_args], capture_output=True, timeout=5, check=True)
         assert b"Usage:" in result.stdout and b"dump" in result.stdout and b"watch" in result.stdout
-        assert b"gain" in result.stdout and b"mute" in result.stdout and b"meters" in result.stdout
+        assert b"gain" in result.stdout and b"imute" in result.stdout and b"omute" in result.stdout
+        assert b"netmute" in result.stdout and b"meters" in result.stdout
         assert b"ae>" not in result.stdout
     for args in (("0",), ("70000",), ("example.com",), ("-1",), ("123x",), ("dev",), ("devices",),
                  ("12345", "status"), ("12345", "dump", "graph.json"), ("12345", "12345"),
@@ -118,16 +119,25 @@ def live():
         assert saved.read_bytes() == original_bytes
         matrix = next(node["id"] for node in json.loads(original_bytes)["nodes"] if node["type"] == "Matrix")
         mixer = next(node["id"] for node in json.loads(original_bytes)["nodes"] if node["type"] == "Mixer")
+        capture = next(node["id"] for node in json.loads(original_bytes)["nodes"] if node["type"] == "Capture")
         cli.send(f"gain #{matrix} 0.75")
         assert f"Matrix #{matrix} gain=0.75\n".encode() in cli.until(prompt(port))
         cli.send("ls matrix")
         assert b"gain=0.75" in cli.until(prompt(port))
-        cli.send(f"mute #{mixer}")
-        assert f"Mixer #{mixer}:0 muted\n".encode() in cli.until(prompt(port))
+        cli.send(f"imute #{mixer} on")
+        assert f"Node #{mixer} I[0] muted\n".encode() in cli.until(prompt(port))
         cli.send(f"n #{mixer}")
         assert b"[MUTE]" in cli.until(prompt(port))
-        cli.send(f"unmute #{mixer}:0")
-        assert f"Mixer #{mixer}:0 unmuted\n".encode() in cli.until(prompt(port))
+        cli.send(f"omute #{capture} on")
+        assert f"Node #{capture} O[0] muted\n".encode() in cli.until(prompt(port))
+        cli.send("ls capture")
+        assert b"omute:[0]" in cli.until(prompt(port))
+        cli.send("g")
+        assert b"MUTE" in cli.until(prompt(port))
+        cli.send(f"imute #{mixer}:0 off")
+        assert f"Node #{mixer} I[0] unmuted\n".encode() in cli.until(prompt(port))
+        cli.send(f"omute #{capture}:0 off")
+        assert f"Node #{capture} O[0] unmuted\n".encode() in cli.until(prompt(port))
         cli.send(f"n #{mixer}")
         assert b"[MUTE]" not in cli.until(prompt(port))
         cli.send(f"m #{matrix}")
@@ -804,54 +814,62 @@ def control_commands():
         (b"gain 3 0dB", b"gain 3 1", b"ok"),
         (b"gain 3 20db", b"gain 3 10", b"ok"),
         (b"gain 3 -6dB", b"gain 3 0.501187205", b"ok"),
-        (b"mute 2", b"mute 2 0", b"ok"),
-        (b"mute #2:1", b"mute 2 1", b"ok"),
-        (b"unmute 2:1", b"unmute 2 1", b"ok"),
-        (b"unmute #2", b"unmute 2 0", b"ok"),
-        (b"mute 11 * 10.0.0.1 3", b"net-mute 11 * 10.0.0.1 3", b"ok"),
-        (b"unmute #11 192.168.1.5 * 255", b"net-unmute 11 192.168.1.5 * 255", b"ok"),
+        (b"imute 2 on", b"imute 2 0 on", b"ok"),
+        (b"imute #2:1 ON", b"imute 2 1 on", b"ok"),
+        (b"imute 2:1 off", b"imute 2 1 off", b"ok"),
+        (b"omute 1 on", b"omute 1 0 on", b"ok"),
+        (b"omute #5:1 OFF", b"omute 5 1 off", b"ok"),
+        (b"netmute 11 * 10.0.0.1 3 on", b"net-mute 11 * 10.0.0.1 3 on", b"ok"),
+        (b"netmute #11 192.168.1.5 * 255 OFF", b"net-mute 11 192.168.1.5 * 255 off", b"ok"),
     ]
     raw = frame(json.dumps(snapshot()).encode())
     requests = [frame(b"", 0x01)] + [frame(request, 0x02) for _, request, _ in exchanges]
     responses = [raw] + [frame(reply) for _, _, reply in exchanges]
     requests += [
         frame(b"gain 2 0.5", 0x02),
-        frame(b"mute 3 0", 0x02),
+        frame(b"imute 1 0 on", 0x02),
         frame(b"gain 3 1", 0x02),
-        frame(b"mute 2 0", 0x02),
-        frame(b"unmute 2 0", 0x02),
+        frame(b"imute 2 0 on", 0x02),
+        frame(b"omute 1 0 on", 0x02),
+        frame(b"net-mute 11 * 10.0.0.1 3 on", 0x02),
     ]
     responses += [
         frame(b"ETYPE unexpected node type", 0x82),
-        frame(b"ETYPE unexpected node type", 0x82),
+        frame(b"EPORT Capture#1 input port 0 out of range (count=0)", 0x82),
+        frame(b"unexpected"),
         frame(b"unexpected"),
         frame(b"unexpected"),
         frame(b"unexpected"),
     ]
     commands = [command for command, _, _ in exchanges] + [
-        b"gain 2 0.5", b"mute 3", b"gain 3 1", b"mute 2", b"unmute 2",
+        b"gain 2 0.5", b"imute 1 on", b"gain 3 1", b"imute 2 on", b"omute 1 on", b"netmute 11 * 10.0.0.1 3 on",
         b"gain", b"gain 3", b"gain 3 0.5 extra", b"gain bad 0.5", b"gain 3:0 0.5",
         b"gain 3 nan", b"gain 3 inf", b"gain 3 db", b"gain 3 1000db",
-        b"mute", b"mute bad", b"mute 2:", b"mute 2:65535", b"mute 2 1",
-        b"mute 11:0 * 10.0.0.1 3", b"mute 11 bad 10.0.0.1 3", b"mute 11 * 10.0.0.1 256",
-        b"mute 11 * 10.0.0.1 3 extra",
-        b"unmute", b"unmute 2 0", b"unmute 11 * bad 3",
+        b"imute", b"imute 2", b"imute bad on", b"imute 2: on", b"imute 2:65535 on",
+        b"imute 2 maybe", b"imute 2 on extra",
+        b"omute", b"omute 1", b"omute 1:0 yes", b"omute 1 off extra",
+        b"netmute", b"netmute 11 * 10.0.0.1 3", b"netmute 11:0 * 10.0.0.1 3 on",
+        b"netmute 11 bad 10.0.0.1 3 on", b"netmute 11 * 10.0.0.1 256 on",
+        b"netmute 11 * 10.0.0.1 3 maybe", b"netmute 11 * 10.0.0.1 3 on extra",
         b"help", b"q",
     ]
     out, err = run_peer(responses, b"\n".join(commands) + b"\n", requests)
     assert b"Matrix #3 gain=0.5\n" in out and b"Matrix #3 gain=0 [MUTE]\n" in out, out
     assert b"Matrix #3 gain=-1.25\n" in out and b"Matrix #3 gain=1\n" in out and b"Matrix #3 gain=10\n" in out, out
     assert b"Matrix #3 gain=0.501187\n" in out, out
-    assert b"Mixer #2:0 muted\n" in out and b"Mixer #2:1 muted\n" in out, out
-    assert b"Mixer #2:1 unmuted\n" in out and b"Mixer #2:0 unmuted\n" in out, out
+    assert b"Node #2 I[0] muted\n" in out and b"Node #2 I[1] muted\n" in out and b"Node #2 I[1] unmuted\n" in out, out
+    assert b"Node #1 O[0] muted\n" in out and b"Node #5 O[1] unmuted\n" in out, out
     assert b"NetRx #11 muted * 10.0.0.1 tok=3\n" in out, out
     assert b"NetRx #11 unmuted 192.168.1.5 * tok=255\n" in out, out
-    assert b"gain <id> <value>" in out and b"mute <id>[:port]" in out and b"unmute <id>[:port]" in out, out
-    assert err.count(b"ETYPE unexpected node type") == 2 and b"Disconnected" not in err, err
-    assert b"Invalid gain response" in err and b"Invalid mute response" in err and b"Invalid unmute response" in err, err
+    assert b"gain <id> <value>" in out and b"imute <id>[:port] on|off" in out and b"omute <id>[:port] on|off" in out, out
+    assert b"netmute <id> <ip|*> <gw|*> <tok> on|off" in out, out
+    assert b"ETYPE unexpected node type" in err and b"EPORT Capture#1 input port 0" in err and b"Disconnected" not in err, err
+    assert all(msg in err for msg in (b"Invalid gain response", b"Invalid imute response",
+                                      b"Invalid omute response", b"Invalid netmute response")), err
     assert err.count(b"Usage: gain <node_id> <linear|dB>") == 9, err
-    assert err.count(b"Usage: mute <mixer_id>[:<input_port>]") == 9, err
-    assert err.count(b"Usage: unmute <mixer_id>[:<input_port>]") == 3, err
+    assert err.count(b"Usage: imute <node_id>[:<input_port>] on|off") == 7, err
+    assert err.count(b"Usage: omute <node_id>[:<output_port>] on|off") == 4, err
+    assert err.count(b"Usage: netmute <netrx_id> <session_ip|*> <gateway_ip|*> <send_token> on|off") == 7, err
 
 
 def network_views():
@@ -987,8 +1005,8 @@ def network_loopback():
                 assert b"session=127.0.0.2  gw=127.0.0.1" in out and b"tok=7" in out, out
                 assert b"(jb=" in out and b" po=" in out and b"Network udp=:" + str(udp).encode() + b"  session=" not in out, out
                 ctrl = subprocess.run([CLI, port.decode()],
-                    input=b"mute " + rx_id + b" * 127.0.0.1 9\nnode " + rx_id +
-                          b"\nunmute " + rx_id + b" * 127.0.0.1 9\nnode " + rx_id + b"\nq\n",
+                    input=b"netmute " + rx_id + b" * 127.0.0.1 9 on\nnode " + rx_id +
+                          b"\nnetmute " + rx_id + b" * 127.0.0.1 9 off\nnode " + rx_id + b"\nq\n",
                     capture_output=True, timeout=8)
                 assert ctrl.returncode == 0 and not ctrl.stderr, ctrl
                 assert b"NetRx #" + rx_id + b" muted * 127.0.0.1 tok=9" in ctrl.stdout, ctrl.stdout

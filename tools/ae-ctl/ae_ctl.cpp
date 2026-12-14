@@ -49,7 +49,7 @@ class AeCtl
     enum class Command
     {
         Connect, Disconnect, Help, Quit, Dump, Status, Net, Nodes, Node,
-        Backends, Graph, Devices, Watch, Gain, Mute, Unmute, Meters, Meter, Unmeter, MeterReset, Clear
+        Backends, Graph, Devices, Watch, Gain, Imute, Omute, NetMute, Meters, Meter, Unmeter, MeterReset, Clear
     };
 
     struct CommandSpec
@@ -79,7 +79,8 @@ class AeCtl
     void meter_detach(const std::string &arg, bool has_extra);
     void meter_reset(const std::string &arg, bool has_extra);
     void gain_command(std::istream &input);
-    void mute_command(bool muted, std::istream &input);
+    void port_mute_command(bool is_input, std::istream &input);
+    void net_mute_command(std::istream &input);
     void watch_command(std::istream &input);
     static void write_watch_header(UiWriter &target, const WatchFrame &frame);
     static bool render_view(UiWriter &target, const DiagView &view, Command command, const std::string &filter = {},
@@ -466,58 +467,54 @@ void AeCtl::gain_command(std::istream &input)
     ui_.line(std::move(line));
 }
 
-void AeCtl::mute_command(bool muted, std::istream &input)
+void AeCtl::port_mute_command(bool is_input, std::istream &input)
 {
-    const auto *verb = muted ? control::mute : control::unmute;
-    const auto usage = std::string("Usage: ") + verb + " <mixer_id>[:<input_port>] or " + verb +
-                       " <netrx_id> <session_ip|*> <gateway_ip|*> <send_token>";
-    std::string arg1, arg2, arg3, arg4, extra;
-    input >> arg1 >> arg2 >> arg3 >> arg4 >> extra;
-
-    if (!arg1.empty() && arg2.empty())
+    const auto *verb = is_input ? control::imute : control::omute;
+    const auto usage = std::string("Usage: ") + verb + " <node_id>[:<" + (is_input ? "input" : "output") +
+                       "_port>] on|off";
+    std::string target_text, state_text, extra;
+    input >> target_text >> state_text >> extra;
+    NodeId target;
+    bool muted = false;
+    if (!parse_node_port_arg(target_text, target) || !control::parse_switch(lower(state_text), muted) || !extra.empty())
     {
-        NodeId target;
-        if (!parse_node_port_arg(arg1, target))
-        {
-            error(usage);
-            return;
-        }
-        std::string reply;
-        if (!request(reply, control::mute_request(target, muted)))
-            return;
-        if (reply == control::ok)
-            ui_.line("Mixer #" + std::to_string(target.node()) + ':' + std::to_string(target.port()) +
-                     (muted ? " muted" : " unmuted"));
-        else
-            error(std::string("Invalid ") + verb + " response");
+        error(usage);
         return;
     }
+    std::string reply;
+    if (!request(reply, control::port_mute_request(verb, target, muted)))
+        return;
+    if (reply == control::ok)
+        ui_.line("Node #" + std::to_string(target.node()) + (is_input ? " I[" : " O[") +
+                 std::to_string(target.port()) + (muted ? "] muted" : "] unmuted"));
+    else
+        error(std::string("Invalid ") + verb + " response");
+}
 
-    if (!arg4.empty() && extra.empty())
+void AeCtl::net_mute_command(std::istream &input)
+{
+    constexpr auto usage = "Usage: netmute <netrx_id> <session_ip|*> <gateway_ip|*> <send_token> on|off";
+    std::string target_text, session_text, gateway_text, token_text, state_text, extra;
+    input >> target_text >> session_text >> gateway_text >> token_text >> state_text >> extra;
+    const auto id = parse_diag_node_id(strip_hash_prefix(target_text));
+    std::string session, gateway;
+    std::uint8_t token = 0;
+    bool muted = false;
+    if (!id || !parse_source_ip_arg(session_text, session) || !parse_source_ip_arg(gateway_text, gateway) ||
+        !parse_diag_token(token_text, token) || !control::parse_switch(lower(state_text), muted) || !extra.empty())
     {
-        const auto id = parse_diag_node_id(strip_hash_prefix(arg1));
-        std::string session, gateway;
-        std::uint8_t token = 0;
-        if (!id || !parse_source_ip_arg(arg2, session) || !parse_source_ip_arg(arg3, gateway) ||
-            !parse_diag_token(arg4, token))
-        {
-            error(usage);
-            return;
-        }
-        std::string reply;
-        if (!request(reply, control::net_mute_request(id, session, gateway, token, muted)))
-            return;
-        if (reply == control::ok)
-            ui_.line("NetRx #" + std::to_string(id.node()) + (muted ? " muted " : " unmuted ") +
-                     (session.empty() ? std::string(control::wildcard) : session) + ' ' +
-                     (gateway.empty() ? std::string(control::wildcard) : gateway) + " tok=" +
-                     std::to_string(token));
-        else
-            error(std::string("Invalid ") + verb + " response");
+        error(usage);
         return;
     }
-
-    error(usage);
+    std::string reply;
+    if (!request(reply, control::net_mute_request(id, session, gateway, token, muted)))
+        return;
+    if (reply == control::ok)
+        ui_.line("NetRx #" + std::to_string(id.node()) + (muted ? " muted " : " unmuted ") +
+                 (session.empty() ? std::string(control::wildcard) : session) + ' ' +
+                 (gateway.empty() ? std::string(control::wildcard) : gateway) + " tok=" + std::to_string(token));
+    else
+        error("Invalid netmute response");
 }
 
 const AeCtl::CommandSpec AeCtl::commands_[] = {
@@ -533,8 +530,9 @@ const AeCtl::CommandSpec AeCtl::commands_[] = {
     {Command::Watch, {"watch", "w"}, "[ms] <cmd>", "Refresh a view periodically (Space pause, q/Ctrl-C stop)"},
     {Command::Dump, {"dump"}, "[file_path]", "Print or save the original JSON"},
     {Command::Gain, {"gain"}, "<id> <value>", "Set Matrix gain (linear or dB)", "Control"},
-    {Command::Mute, {"mute"}, "<id>[:port]", "Mute Mixer input or NetRx (<id> <ip|*> <gw|*> <tok>)"},
-    {Command::Unmute, {"unmute"}, "<id>[:port]", "Unmute Mixer input or NetRx (<id> <ip|*> <gw|*> <tok>)"},
+    {Command::Imute, {"imute"}, "<id>[:port] on|off", "Mute or unmute a node input port"},
+    {Command::Omute, {"omute"}, "<id>[:port] on|off", "Mute or unmute a node output port"},
+    {Command::NetMute, {"netmute"}, "<id> <ip|*> <gw|*> <tok> on|off", "Mute or unmute a NetRx remote source"},
     {Command::Meters, {"meters", "ms"}, "", "List attached meters and live levels", "Meters", true},
     {Command::Meter, {"meter", "m"}, "<id>[:port]", "Attach to an active F32P output"},
     {Command::Unmeter, {"unmeter", "um"}, "<id>|all", "Remove diagnostic meters"},
@@ -814,9 +812,14 @@ bool AeCtl::dispatch(const std::string &line, bool allow_empty)
         gain_command(input);
         return true;
     }
-    if (command == Command::Mute || command == Command::Unmute)
+    if (command == Command::Imute || command == Command::Omute)
     {
-        mute_command(command == Command::Mute, input);
+        port_mute_command(command == Command::Imute, input);
+        return true;
+    }
+    if (command == Command::NetMute)
+    {
+        net_mute_command(input);
         return true;
     }
 

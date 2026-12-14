@@ -48,8 +48,8 @@ void subgroup_and_monitor()
     for (std::size_t tick = 0; tick < 8; ++tick)
     {
         const bool silent = tick == 3 || tick == 4;
-        engine.node<Mixer>(master)->set_muted(0, silent);
-        engine.node<Mixer>(master)->set_muted(1, silent);
+        engine.set_imute(master[0], silent);
+        engine.set_imute(master[1], silent);
         clock.advance();
         const std::size_t frames = tick % 2 ? 220 : 221;
         check(before->frames == frames && after->frames == frames && output->frames == frames &&
@@ -165,7 +165,6 @@ void live_input_switch()
         in_stereo.set(frame, 1, -0.5f);
     }
     auto *gain = engine.node<Matrix>(fader);
-    auto *mix = engine.node<Mixer>(mixer);
     const auto *monitor = engine.node<PacketSink>(tap);
     const auto *output = engine.node<PacketSink>(master);
     clock.start();
@@ -188,7 +187,7 @@ void live_input_switch()
     verify_block(first, in_mono, 0.25f, 0.25f, false);
     gain->set_gain(1.0f);
     verify_block(first, in_mono, 0.5f, 0.5f, true);
-    mix->set_muted(0, true);
+    engine.set_imute(mixer[0], true);
     verify_block(first, in_mono, 0, 0, false);
     expect_error(RetCode::INVFMT, [&] { engine.replace_node(input, std::make_unique<Capture>(rate, 2, 5ms)); });
     first.unbind();
@@ -203,7 +202,7 @@ void live_input_switch()
     check(engine.tick_position() >= tick, "Committing the new source preserves graph time");
     second.bind(*engine.node<Capture>(input));
     second.start();
-    mix->set_muted(0, false);
+    engine.set_imute(mixer[0], false);
     verify_block(second, in_stereo, -0.5f, 0.25f, false);
 }
 } // namespace

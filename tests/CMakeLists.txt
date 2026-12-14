@@ -66,7 +66,7 @@ aereborn_test_group(bus stream_tests.cpp aereborn::aereborn
 
 aereborn_test_group(core audio_engine_tests.cpp aereborn::aereborn
     graph_constraints composite_node_id port_activity commit_failure_and_retry clock_boundary_barriers
-    fractional_frames_and_ring_wrap)
+    fractional_frames_and_ring_wrap port_mute_routing)
 aereborn_test_group(core command_queue_tests.cpp aereborn::aereborn
     command_queue_sync_and_post command_queue_wake_between_batches command_queue_stop_and_concurrency
     command_queue_engine_control scope_exit_move)

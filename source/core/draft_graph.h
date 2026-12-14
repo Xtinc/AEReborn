@@ -2,6 +2,7 @@
 #define AEREBORN_CORE_DRAFT_GRAPH_H
 
 #include "graph_node.h"
+#include <atomic>
 #include <limits>
 #include <map>
 #include <memory>
@@ -11,12 +12,21 @@
 namespace aereborn
 {
 
+struct PortMute
+{
+    std::atomic<bool> muted{false};
+
+    bool get() const noexcept { return muted.load(std::memory_order_relaxed); }
+    void set(bool value) noexcept { muted.store(value, std::memory_order_relaxed); }
+};
+
 /// @brief Shared by the draft and any plan that still renders this instance.
 struct NodeEntry
 {
     NodeEntry(NodeId id, std::unique_ptr<Node> instance, View<const PortSpec> inputs, View<const PortSpec> outputs,
               bool prepared = false)
-        : id(id), node(std::move(instance)), inputs(inputs), outputs(outputs), prepared(prepared)
+        : id(id), node(std::move(instance)), inputs(inputs), outputs(outputs), prepared(prepared),
+          input_mutes(inputs.size()), output_mutes(outputs.size())
     {
     }
     const NodeId id;
@@ -25,6 +35,9 @@ struct NodeEntry
     const View<const PortSpec> outputs;
     bool prepared;
     bool reset_on_entry = false; // Control-thread only, set when this instance leaves a published plan.
+
+    std::vector<PortMute> input_mutes;
+    std::vector<PortMute> output_mutes;
 };
 
 struct Link
@@ -69,6 +82,9 @@ class DraftGraph
 
     void replace_node(NodeId id, std::unique_ptr<Node> replacement);
     void set_paused(NodeId id, bool paused);
+    void set_imute(NodeId input, bool muted);
+    void set_omute(NodeId output, bool muted);
+    const NodeEntry &entry(NodeId id) const;
     Node *node(NodeId id) const;
     const Node *node_if_present(NodeId id) const noexcept;
     bool paused(NodeId id) const;

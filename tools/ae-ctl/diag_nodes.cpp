@@ -13,31 +13,50 @@ struct MixerFlag
     const char *key;
     const char *tag;
     const char *summary;
+    bool port_mute = false;
+
+    bool enabled(const Json &slot, bool muted) const
+    {
+        return (port_mute && muted) || flag(slot, key);
+    }
 };
 
 static constexpr MixerFlag mixer_flags[] = {
-    {"high", "HIGH", "high"}, {"muted", "MUTE", "mute"}, {"suppressed", "SUPP", "supp"}
+    {"high", "HIGH", "high"}, {"muted", "MUTE", "mute", true}, {"suppressed", "SUPP", "supp"}
 };
 
-StyledText mixer_tags(const Json &slot, bool bracketed)
+StyledText mixer_tags(const Json &slot, bool bracketed, bool muted)
 {
     StyledText result;
     for (const auto &entry : mixer_flags)
-        if (flag(slot, entry.key))
+    {
+        if (entry.enabled(slot, muted))
             append(result, bracketed ? styled_badge(entry.tag, Style::Warn) : StyledText(entry.tag, Style::Warn),
                    bracketed ? " " : ", ");
+    }
     return result;
+}
+
+static std::string port_mute_summary(const Json &ports, const char *label)
+{
+    std::string indexes;
+    for (std::size_t i = 0; i < ports.size(); ++i)
+        if (flag(ports[i], "muted"))
+            append(indexes, std::to_string(i), ",");
+    return indexes.empty() ? std::string{} : std::string(label) + ":[" + indexes + ']';
 }
 
 static std::string mixer_summary(const Json &value, std::size_t connected)
 {
-    const auto &slots = array_field(value, "slots");
-    auto result = std::to_string(connected) + '/' + std::to_string(count(field(value, "inputs"))) + " I";
+    const auto &inputs = field(value, "inputs");
+    const auto &slots = field(value, "slots");
+    const auto count_ports = std::max(count(inputs), count(slots));
+    auto result = std::to_string(connected) + '/' + std::to_string(count(inputs)) + " I";
     for (const auto &entry : mixer_flags)
     {
         std::string indexes;
-        for (std::size_t i = 0; i < slots.size(); ++i)
-            if (flag(slots[i], entry.key))
+        for (std::size_t i = 0; i < count_ports; ++i)
+            if (entry.enabled(item(slots, i), flag(item(inputs, i), "muted")))
                 append(indexes, std::to_string(i), ",");
         if (!indexes.empty())
             result += ' ' + std::string(entry.summary) + ":[" + indexes + ']';
@@ -240,30 +259,30 @@ static StyledText node_summary(const Json &value, const Json &driver, std::size_
 {
     const auto view = node_view(field(value, "type"));
     auto summary = StyledText(node_metadata_summary(value, view));
-    switch (view)
-    {
-    case NodeView::Generic:
-    case NodeView::Matrix:
-    case NodeView::Meter:
+    const bool mixer = view == NodeView::Mixer && summary.empty();
+    if (view == NodeView::Generic || view == NodeView::Matrix || view == NodeView::Meter)
         append(summary, StyledText(format_node_alerts(value, true), Style::Error), "  ");
-        return summary.empty() ? "-" : summary;
-    case NodeView::Mixer:
-        return summary.empty() ? mixer_summary(value, connected_inputs) : summary;
-    case NodeView::Player:
-        return summary.empty() ? player_summary(value) : summary;
-    default:
-        break;
+    else if (mixer)
+        summary = mixer_summary(value, connected_inputs);
+    else if (summary.empty())
+    {
+        const auto &tx = field(value, "net_tx");
+        const auto &rx = field(value, "net_rx");
+        if (view == NodeView::Player)
+            summary = player_summary(value);
+        else if (tx.is_object())
+            summary = tx_node_summary(tx, field(value, "queue"));
+        else if (rx.is_object())
+            summary = rx_node_summary(rx);
+        else
+            summary = endpoint_summary(value, driver);
     }
-    if (!summary.empty())
-        return summary;
-    // Runtime fields can supply a summary even when the node type does not describe them.
-    const auto &tx = field(value, "net_tx");
-    if (tx.is_object())
-        return tx_node_summary(tx, field(value, "queue"));
-    const auto &rx = field(value, "net_rx");
-    if (rx.is_object())
-        return rx_node_summary(rx);
-    return endpoint_summary(value, driver);
+
+    // Mixer slot summaries already include input mute flags.
+    if (!mixer)
+        append(summary, StyledText(port_mute_summary(array_field(value, "inputs"), "imute"), Style::Warn), "  ");
+    append(summary, StyledText(port_mute_summary(array_field(value, "outputs"), "omute"), Style::Warn), "  ");
+    return summary.empty() ? "-" : summary;
 }
 
 Table make_meters_table()
@@ -458,15 +477,20 @@ void DiagView::render_node_routing(UiWriter &ui, std::uint64_t id, const Json &v
             const auto peers = port_routes.equal_range(i);
             StyledText tags;
             if (mixer && input)
-                tags = mixer_tags(item(slots, i), true);
-            if (!input && priority_outputs(type))
-                tags = i == 0 ? "(normal)" : "(high)";
+                tags = mixer_tags(item(slots, i), true, flag(ports[i], "muted"));
+            else
+            {
+                if (!input && priority_outputs(type))
+                    tags = i == 0 ? "(normal)" : "(high)";
+                if (flag(ports[i], "muted"))
+                    append(tags, styled_badge("MUTE", Style::Warn), " ");
+            }
             if (peers.first == peers.second)
             {
                 auto end = i + 1;
                 if (mixer && input && tags.empty())
                     while (end < ports.size() && port_routes.find(end) == port_routes.end() &&
-                           mixer_tags(item(slots, end), true).empty())
+                           mixer_tags(item(slots, end), true, flag(ports[end], "muted")).empty())
                         ++end;
                 if (end > i + 1)
                 {

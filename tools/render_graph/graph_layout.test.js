@@ -114,6 +114,26 @@ test('network cards show tokens and distinguish the receive outputs', async () =
     assert.doesNotMatch(svg, /PREFILL|steady:|Bound: undefined|class="target"/);
 });
 
+test('port-level imute and omute render muted ribbons and labels', async () => {
+    const spec = {rate: 48000, channels: 2, format: 'F32P', muted: false};
+    const muted = {...spec, muted: true};
+    const rx = {id: 1, type: 'NetRx', in_plan: true, inputs: [], outputs: [muted, spec], net_rx: {recv_token: 0}};
+    const mixer = {id: 2, type: 'Mixer', in_plan: true, inputs: [spec, muted], outputs: [spec],
+        slots: [{high: false, suppressed: false}, {high: false, suppressed: false}]};
+    const sink = {id: 3, type: 'Playback', in_plan: true, inputs: [spec], outputs: []};
+    const svg = await render({version: 1, engine: reference.engine, nodes: [rx, mixer, sink], backends: [],
+        connections: [
+            {id: 1, from: [1, 0], to: [2, 0], in_plan: true},
+            {id: 2, from: [1, 1], to: [2, 1], in_plan: true},
+            {id: 3, from: [2, 0], to: [3, 0], in_plan: true},
+        ]});
+    assert.match(svg, />Out 0 \[Normal\] \[MUTE\]<\/text>/);
+    assert.match(svg, />Slot 1 \[MUTE\]<\/text>/);
+    assert.match(svg, /id="output-1-0">\s*<title>Out 0 \[Normal\]: 48k\/2ch\/F32P \[MUTE\]/);
+    assert.match(svg, /id="input-2-1">\s*<title>In 1: 48k\/2ch\/F32P \[MUTE\]/);
+    assert.match(svg, /Muted/);
+});
+
 test('parallel ribbons share an output span and preserve distinct mixer input slots', async () => {
     const stereo = {channels: 2};
     const nodes = [

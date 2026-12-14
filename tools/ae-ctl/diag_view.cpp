@@ -316,11 +316,13 @@ void DiagView::render_connections(UiWriter &ui) const
         const auto &to = route["to"];
         const auto &source = snapshot_.node(number(from[0]));
         const auto &target = snapshot_.node(number(to[0]));
-        auto port = fmt_spec(item(field(source, "outputs"), number(from[1])), true);
+        const auto &from_port = item(field(source, "outputs"), number(from[1]));
+        const auto &to_port = item(field(target, "inputs"), number(to[1]));
+        auto port = fmt_spec(from_port, true);
         if (port == "-")
-            port = fmt_spec(item(field(target, "inputs"), number(to[1])), true);
+            port = fmt_spec(to_port, true);
         const auto &slot = field(target, "type") == "Mixer" ? item(field(target, "slots"), number(to[1])) : null_value;
-        auto note = mixer_tags(slot, false);
+        auto note = mixer_tags(slot, false, flag(from_port, "muted") || flag(to_port, "muted"));
         if (!flag(slot, "high") && number(from[1]) == 1 && priority_outputs(text(source, "type")))
             note = note.empty() ? StyledText("HIGH", Style::Warn) : StyledText("HIGH", Style::Warn) + ", " + note;
         if (flag(source, "paused"))

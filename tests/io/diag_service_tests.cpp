@@ -232,14 +232,18 @@ void diag_request_errors()
     expect(DiagOpcode::REQ_EXEC, "gain 1 inf", "EPARAM invalid gain value");
     expect(DiagOpcode::REQ_EXEC, "gain 1 1e40", "EPARAM invalid gain value");
     expect(DiagOpcode::REQ_EXEC, "gain 1 0x1p0", "EPARAM invalid gain value");
-    expect(DiagOpcode::REQ_EXEC, "mute 1", "EPARAM invalid control command arguments");
-    expect(DiagOpcode::REQ_EXEC, "mute 1 0 extra", "EPARAM invalid control command arguments");
-    expect(DiagOpcode::REQ_EXEC, "mute 281474976710656 0", "EPARAM invalid node ID");
-    expect(DiagOpcode::REQ_EXEC, "mute 1 -1", "EPARAM invalid input port");
-    expect(DiagOpcode::REQ_EXEC, "net-mute 1 * 10.0.0.1", "EPARAM invalid control command arguments");
-    expect(DiagOpcode::REQ_EXEC, "net-mute 1 * 10.0.0.1 3 extra", "EPARAM invalid control command arguments");
-    expect(DiagOpcode::REQ_EXEC, "net-mute 281474976710656 * 10.0.0.1 3", "EPARAM invalid node ID");
-    expect(DiagOpcode::REQ_EXEC, "net-mute 1 * 10.0.0.1 256", "EPARAM invalid send token");
+    expect(DiagOpcode::REQ_EXEC, "imute 1 0", "EPARAM invalid control command arguments");
+    expect(DiagOpcode::REQ_EXEC, "imute 1 0 on extra", "EPARAM invalid control command arguments");
+    expect(DiagOpcode::REQ_EXEC, "imute 281474976710656 0 on", "EPARAM invalid node ID");
+    expect(DiagOpcode::REQ_EXEC, "imute 1 -1 on", "EPARAM invalid input port");
+    expect(DiagOpcode::REQ_EXEC, "imute 1 0 maybe", "EPARAM invalid mute state");
+    expect(DiagOpcode::REQ_EXEC, "omute 1 -1 on", "EPARAM invalid output port");
+    expect(DiagOpcode::REQ_EXEC, "omute 1 0 yes", "EPARAM invalid mute state");
+    expect(DiagOpcode::REQ_EXEC, "net-mute 1 * 10.0.0.1 3", "EPARAM invalid control command arguments");
+    expect(DiagOpcode::REQ_EXEC, "net-mute 1 * 10.0.0.1 3 on extra", "EPARAM invalid control command arguments");
+    expect(DiagOpcode::REQ_EXEC, "net-mute 281474976710656 * 10.0.0.1 3 on", "EPARAM invalid node ID");
+    expect(DiagOpcode::REQ_EXEC, "net-mute 1 * 10.0.0.1 256 on", "EPARAM invalid send token");
+    expect(DiagOpcode::REQ_EXEC, "net-mute 1 * 10.0.0.1 3 bad", "EPARAM invalid mute state");
     expect(static_cast<DiagOpcode>(0x7F), "unknown", "EPARAM unknown opcode");
     expect(DiagOpcode::RESP_OK, {}, "EPARAM unknown opcode");
 }
@@ -403,8 +407,15 @@ void diag_controls()
     const auto read_gain = [&] {
         return with_test_node<Matrix>(center, matrix, [](const Matrix &node) { return node.gain(); });
     };
-    const auto read_muted = [&](std::size_t port) {
-        return with_test_node<Mixer>(center, mixer, [port](const Mixer &node) { return node.muted(port); });
+    const auto read_imuted = [&](NodeId port) {
+        return CenterAccess::sync(center, [&](CenterAccess::State &state) {
+            return state.graph->draft_entry(port.base()).input_mutes.at(port.port()).get();
+        });
+    };
+    const auto read_omuted = [&](NodeId port) {
+        return CenterAccess::sync(center, [&](CenterAccess::State &state) {
+            return state.graph->draft_entry(port.base()).output_mutes.at(port.port()).get();
+        });
     };
     const auto check_plan = [&](int generation, bool dirty) {
         const auto snapshot = center_snapshot(center);
@@ -417,15 +428,17 @@ void diag_controls()
     // Error validation for target node types, ports, and addresses.
     execute(client, "gain " + node_text(mixer) + " 0.5", "ETYPE");
     execute(client, "gain 281474976710655 0.5", "ENODE");
-    execute(client, "mute " + node_text(matrix) + " 0", "ETYPE");
-    execute(client, "mute 281474976710655 0", "ENODE");
-    execute(client, "mute " + node_text(mixer) + " 2", "EPORT");
-    execute(client, "mute " + node_text(mixer) + " 65535", "EPORT");
-    execute(client, "unmute " + node_text(mixer) + " 2", "EPORT");
-    execute(client, "net-mute " + node_text(mixer) + " * 10.0.0.1 3", "ETYPE");
-    execute(client, "net-mute 281474976710655 * 10.0.0.1 3", "ENODE");
-    execute(client, "net-mute " + node_text(rx) + " bad 10.0.0.1 3", "EPARAM");
-    execute(client, "net-unmute " + node_text(rx) + " * bad 3", "EPARAM");
+    execute(client, "imute 281474976710655 0 on", "ENODE");
+    execute(client, "omute 281474976710655 0 on", "ENODE");
+    execute(client, "imute " + node_text(rx) + " 0 on", "EPORT");
+    execute(client, "omute " + node_text(sink) + " 0 on", "EPORT");
+    execute(client, "imute " + node_text(mixer) + " 2 on", "EPORT");
+    execute(client, "imute " + node_text(mixer) + " 65535 on", "EPORT");
+    execute(client, "omute " + node_text(matrix) + " 1 on", "EPORT");
+    execute(client, "net-mute " + node_text(mixer) + " * 10.0.0.1 3 on", "ETYPE");
+    execute(client, "net-mute 281474976710655 * 10.0.0.1 3 on", "ENODE");
+    execute(client, "net-mute " + node_text(rx) + " bad 10.0.0.1 3 on", "EPARAM");
+    execute(client, "net-mute " + node_text(rx) + " * bad 3 off", "EPARAM");
 
     // Matrix gain changes including zero and negative values.
     check(execute(client, "gain " + node_text(matrix) + " 0.25") == "ok", "Set Matrix gain");
@@ -437,26 +450,33 @@ void diag_controls()
     check(execute(client, "gain " + node_text(matrix) + " -1.5") == "ok", "Negative finite gain is allowed");
     check(read_gain() == -1.5f, "Negative gain updates Matrix");
 
-    // Mixer mute and unmute across input ports.
-    check(execute(client, "mute " + node_text(mixer) + " 1") == "ok", "Mute Mixer input 1");
-    check(!read_muted(0) && read_muted(1), "Only requested Mixer input is muted");
-    check(execute(client, "mute " + node_text(mixer) + " 0") == "ok", "Mute Mixer input 0");
-    check(read_muted(0) && read_muted(1), "Both Mixer inputs are muted");
-    check(execute(client, "unmute " + node_text(mixer) + " 1") == "ok", "Unmute Mixer input 1");
-    check(read_muted(0) && !read_muted(1), "Unmuting Mixer input 1 leaves input 0 muted");
+    // Input and output port mute across arbitrary node types.
+    check(execute(client, "imute " + node_text(mixer) + " 1 on") == "ok", "Mute Mixer input 1");
+    check(!read_imuted(mixer[0]) && read_imuted(mixer[1]), "Only requested Mixer input is muted");
+    check(execute(client, "imute " + node_text(sink) + " 0 on") == "ok", "Mute Playback input 0");
+    check(read_imuted(sink[0]), "Any node with inputs can be imuted");
+    check(execute(client, "omute " + node_text(rx) + " 1 on") == "ok", "Mute NetRx output 1");
+    check(!read_omuted(rx[0]) && read_omuted(rx[1]), "Only requested output port is muted");
+    check(execute(client, "omute " + node_text(matrix) + " 0 on") == "ok", "Mute Matrix output 0");
+    check(read_omuted(matrix[0]), "Matrix output can be muted independently of gain");
+    check(execute(client, "imute " + node_text(mixer) + " 1 off") == "ok", "Unmute Mixer input 1");
+    check(execute(client, "omute " + node_text(rx) + " 1 off") == "ok", "Unmute NetRx output 1");
+    check(!read_imuted(mixer[1]) && !read_omuted(rx[1]) && read_imuted(sink[0]) && read_omuted(matrix[0]),
+          "Clearing one port mute preserves other muted ports");
     check_plan(1, false);
 
-    // NetRx mute and unmute rules, including while draft has uncommitted changes.
+    // Controls work while draft has uncommitted changes without committing.
     center.set_paused(sink, true);
     check(execute(client, "gain " + node_text(matrix) + " 1") == "ok", "Gain works with an uncommitted draft");
-    check(execute(client, "unmute " + node_text(mixer) + " 0") == "ok", "Unmute works with an uncommitted draft");
-    check(execute(client, "net-mute " + node_text(rx) + " * 10.0.0.1 3") == "ok", "Add wildcard NetRx mute rule");
-    check(execute(client, "net-mute " + node_text(rx) + " 192.168.1.5 * 42") == "ok", "Add session NetRx mute rule");
+    check(execute(client, "imute " + node_text(sink) + " 0 off") == "ok", "imute works with an uncommitted draft");
+    check(execute(client, "omute " + node_text(matrix) + " 0 off") == "ok", "omute works with an uncommitted draft");
+    check(execute(client, "net-mute " + node_text(rx) + " * 10.0.0.1 3 on") == "ok", "Add wildcard NetRx mute rule");
+    check(execute(client, "net-mute " + node_text(rx) + " 192.168.1.5 * 42 on") == "ok", "Add session NetRx mute rule");
     const auto with_rules = center_snapshot(center);
     check(with_rules.find("{\"session_ip\":\"\",\"gateway_ip\":\"10.0.0.1\",\"send_token\":3}") != std::string::npos &&
               with_rules.find("{\"session_ip\":\"192.168.1.5\",\"gateway_ip\":\"\",\"send_token\":42}") != std::string::npos,
           "Snapshot exposes NetRx mute rules added via REQ_EXEC");
-    check(execute(client, "net-unmute " + node_text(rx) + " * 10.0.0.1 3") == "ok", "Remove wildcard NetRx mute rule");
+    check(execute(client, "net-mute " + node_text(rx) + " * 10.0.0.1 3 off") == "ok", "Remove wildcard NetRx mute rule");
     const auto after_unmute = center_snapshot(center);
     check(after_unmute.find("\"gateway_ip\":\"10.0.0.1\"") == std::string::npos &&
               after_unmute.find("\"session_ip\":\"192.168.1.5\"") != std::string::npos,

@@ -231,15 +231,23 @@ std::string DiagService::execute_control(const std::string &command)
     if (verb == meter::attach || verb == meter::detach || verb == meter::reset)
         return meters_.execute(command);
 
-    if (verb == control::gain)
-    {
-        std::string target, value_text, extra;
-        input >> target >> value_text >> extra;
-        if (target.empty() || value_text.empty() || !extra.empty())
+    std::string target;
+    input >> target;
+    const auto checked_target = [&] {
+        std::string extra;
+        if (!input || input >> extra)
             throw Error(RetCode::EPARAM, "invalid control command arguments");
         const auto id = parse_diag_node_id(target);
         if (!id)
             throw Error(RetCode::EPARAM, "invalid node ID");
+        return id;
+    };
+
+    if (verb == control::gain)
+    {
+        std::string value_text;
+        input >> value_text;
+        const auto id = checked_target();
         float gain = 0.0f;
         if (!parse_diag_float(value_text, gain))
             throw Error(RetCode::EPARAM, "invalid gain value");
@@ -247,38 +255,45 @@ std::string DiagService::execute_control(const std::string &command)
         return control::ok;
     }
 
-    if (verb == control::mute || verb == control::unmute)
+    const auto mute_state = [](const std::string &text) {
+        bool muted;
+        if (!control::parse_switch(text, muted))
+            throw Error(RetCode::EPARAM, "invalid mute state");
+        return muted;
+    };
+
+    if (verb == control::imute || verb == control::omute)
     {
-        std::string target, port_text, extra;
-        input >> target >> port_text >> extra;
-        if (target.empty() || port_text.empty() || !extra.empty())
-            throw Error(RetCode::EPARAM, "invalid control command arguments");
-        const auto id = parse_diag_node_id(target);
-        if (!id)
-            throw Error(RetCode::EPARAM, "invalid node ID");
+        const bool is_input = verb == control::imute;
+        std::string port_text, state_text;
+        input >> port_text >> state_text;
+        const auto id = checked_target();
         std::size_t port = 0;
         const auto result = parse_diag_port(port_text, port);
         if (!result)
-            throw Error(result, result == RetCode::EPARAM ? "invalid input port" : result.what());
-        graph_.node<Mixer>(id).set_muted(port, verb == control::mute);
+            throw Error(result, result == RetCode::EPARAM
+                                    ? (is_input ? "invalid input port" : "invalid output port")
+                                    : result.what());
+        const bool muted = mute_state(state_text);
+        if (is_input)
+            graph_.set_imute(id[port], muted);
+        else
+            graph_.set_omute(id[port], muted);
         return control::ok;
     }
 
-    if (verb == control::net_mute || verb == control::net_unmute)
+    if (verb == control::net_mute)
     {
-        std::string target, session, gateway, token_text, extra;
-        input >> target >> session >> gateway >> token_text >> extra;
-        if (target.empty() || session.empty() || gateway.empty() || token_text.empty() || !extra.empty())
-            throw Error(RetCode::EPARAM, "invalid control command arguments");
-        const auto id = parse_diag_node_id(target);
-        if (!id)
-            throw Error(RetCode::EPARAM, "invalid node ID");
+        std::string session, gateway, token_text, state_text;
+        input >> session >> gateway >> token_text >> state_text;
+        const auto id = checked_target();
         std::uint8_t token = 0;
         if (!parse_diag_token(token_text, token))
             throw Error(RetCode::EPARAM, "invalid send token");
+        const bool muted = mute_state(state_text);
         const NetSourceId source{session == control::wildcard ? std::string{} : session,
                                  gateway == control::wildcard ? std::string{} : gateway, token};
-        NetService::set_muted(graph_, id, source, verb == control::net_mute);
+        NetService::set_muted(graph_, id, source, muted);
         return control::ok;
     }
 

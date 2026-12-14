@@ -420,6 +420,99 @@ void fractional_frames_and_ring_wrap()
         for (std::size_t ch = 0; ch < 2; ++ch)
             check(result.channel(ch)[frame] == source.channel(ch)[frame + 3], "Planar ring wrap preserves channel order");
 }
+
+void port_mute_routing()
+{
+    Engine engine(period);
+    ClockedGraph clock(engine);
+    const auto src_a = engine.emplace_node<FloatSource>(rate, 1, constant_samples(0.5f));
+    const auto src_b = engine.emplace_node<FloatSource>(rate, 1, constant_samples(0.25f));
+    const auto mixer = engine.emplace_node<Mixer>(rate, 1, 2);
+    const auto direct_a = engine.emplace_node<PacketSink>(mono);
+    const auto direct_b = engine.emplace_node<PacketSink>(mono);
+    const auto mixed_out = engine.emplace_node<PacketSink>(mono);
+    engine.connect(src_a, direct_a);
+    engine.connect(src_a, direct_b);
+    engine.connect(src_a, mixer[0]);
+    engine.connect(src_b, mixer[1]);
+    engine.connect(mixer, mixed_out);
+    engine.node<Mixer>(mixer)->set_high_priority(1, true);
+    engine.commit();
+
+    const auto &input_mute = engine.draft_entry(direct_a).input_mutes[0];
+    const auto &output_mute = engine.draft_entry(src_a).output_mutes[0];
+    expect_error(RetCode::ENODE, [&] { engine.set_imute(NodeId::make(999999), true); });
+    expect_error(RetCode::ENODE, [&] { engine.set_omute(NodeId::make(999999), true); });
+    expect_error(RetCode::EPORT, [&] { engine.set_imute(src_a, true); });
+    expect_error(RetCode::EPORT, [&] { engine.set_omute(direct_a, true); });
+    expect_error(RetCode::EPORT, [&] { engine.set_imute(mixer[2], true); });
+    expect_error(RetCode::EPORT, [&] { engine.set_omute(src_a[1], true); });
+    check(!engine.dirty() && !input_mute.get() && !output_mute.get(),
+          "Invalid port mute calls fail cleanly without dirtying the draft");
+
+    const auto *sink_a = engine.node<PacketSink>(direct_a);
+    const auto *sink_b = engine.node<PacketSink>(direct_b);
+    const auto *sink_mix = engine.node<PacketSink>(mixed_out);
+    const auto *source_a = engine.node<FloatSource>(src_a);
+    clock.start();
+
+    clock.advance();
+    clock.advance(); // Allow the priority fade to settle.
+    check(sink_a->active && sink_a->sample(0) == 0.5f && sink_b->active && sink_b->sample(0) == 0.5f,
+          "Fan-out branches receive the active source");
+    check(sink_mix->active && sink_mix->sample(0) == 0.25f && engine.node<Mixer>(mixer)->suppressed(0),
+          "Active high-priority input suppresses normal input");
+
+    engine.set_imute(direct_a, true);
+    check(!engine.dirty() && input_mute.get(), "imute takes effect without dirtying draft");
+    clock.advance();
+    check(!sink_a->active && sink_a->sample(0) == 0.0f && sink_b->active && sink_b->sample(0) == 0.5f,
+          "imute silences only the targeted input port with zeros");
+
+    engine.set_imute(mixer[1], true);
+    clock.advance();
+    clock.advance(); // Allow the priority fade to settle.
+    check(!engine.node<Mixer>(mixer)->suppressed(0) && sink_mix->sample(0) == 0.5f,
+          "imute on a Mixer high-priority input releases suppression");
+
+    const auto calls_before = source_a->calls;
+    engine.set_imute(direct_a, false);
+    engine.set_omute(src_a, true);
+    check(!engine.dirty() && output_mute.get(), "omute takes effect without dirtying draft");
+    clock.advance();
+    check(source_a->calls == calls_before + 1 && !sink_a->active && sink_a->sample(0) == 0.0f &&
+              !sink_b->active && sink_b->sample(0) == 0.0f && !sink_mix->active && sink_mix->sample(0) == 0.0f,
+          "omute silences every downstream branch with zero samples while upstream keeps running");
+
+    engine.set_omute(src_a, false);
+    engine.set_imute(mixer[1], false);
+    clock.advance();
+    check(sink_a->active && sink_a->sample(0) == 0.5f && sink_b->active && sink_b->sample(0) == 0.5f,
+          "Clearing omute immediately restores downstream branches");
+
+    engine.set_imute(direct_a, true);
+    engine.set_omute(src_a, true);
+    clock.stop();
+    engine.reset();
+    check(input_mute.get() && output_mute.get(), "Engine::reset preserves port mute state");
+    engine.replace_node(src_a, std::make_unique<FloatSource>(rate, 1, constant_samples(0.5f)));
+    check(!engine.draft_entry(src_a).output_mutes[0].get(), "replace_node starts the replacement unmuted");
+
+    struct WideNode final : NodeT<65, 65>
+    {
+        explicit WideNode(const std::array<PortSpec, 65> &ports) : NodeT(ports, ports) {}
+        void process(const ProcessContext &) noexcept override {}
+    };
+    std::array<PortSpec, 65> ports;
+    ports.fill(mono);
+    const auto wide = engine.emplace_node<WideNode>(ports);
+    engine.set_imute(wide[64], true);
+    engine.set_omute(wide[64], true);
+    const auto &entry = engine.draft_entry(wide);
+    check(entry.input_mutes[64].get() && entry.output_mutes[64].get() &&
+              !entry.input_mutes[0].get() && !entry.output_mutes[0].get(),
+          "Custom nodes retain independent mute flags beyond 64 ports");
+}
 } // namespace
 
 int main(int argc, char **argv)
@@ -429,5 +522,6 @@ int main(int argc, char **argv)
                                                 {"port_activity", port_activity},
                                                 {"commit_failure_and_retry", commit_failure_and_retry},
                                                 {"clock_boundary_barriers", clock_boundary_barriers},
-                                                {"fractional_frames_and_ring_wrap", fractional_frames_and_ring_wrap}});
+                                                {"fractional_frames_and_ring_wrap", fractional_frames_and_ring_wrap},
+                                                {"port_mute_routing", port_mute_routing}});
 }

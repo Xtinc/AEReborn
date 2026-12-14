@@ -86,6 +86,21 @@ class Engine
     /// @throws Error RetCode::EPORT for a nonzero port, or RetCode::ENODE for an absent node.
     void set_paused(NodeId node_id, bool paused);
 
+    /// @brief Mute or unmute a draft node's input port without modifying draft state.
+    /// @param input Handle selecting the node and zero-based input port.
+    /// @param muted True to silence the input port on subsequent blocks, false to unmute it.
+    /// @throws Error RetCode::ENODE for an absent node, or RetCode::EPORT for an out-of-range input port.
+    void set_imute(NodeId input, bool muted);
+
+    /// @brief Mute or unmute a draft node's output port without modifying draft state.
+    /// @param output Handle selecting the node and zero-based output port.
+    /// @param muted True to silence the output port on subsequent blocks, false to unmute it.
+    /// @throws Error RetCode::ENODE for an absent node, or RetCode::EPORT for an out-of-range output port.
+    void set_omute(NodeId output, bool muted);
+
+    /// @brief Borrow the draft node and its runtime port state for inspection.
+    const NodeEntry &draft_entry(NodeId id) const;
+
     /// @brief Look up a node in the draft graph.
     /// @param node_id ID of the node to look up.
     /// @return A borrowed node pointer.
@@ -228,6 +243,9 @@ class Engine
     /// @pre The index is less than plan_nodes().size().
     const Node &plan_node_at(std::size_t index) const;
 
+    /// @brief Borrow the committed node and its runtime port state at plan_nodes()[index].
+    const NodeEntry &plan_entry_at(std::size_t index) const;
+
     /// @brief Borrow committed connections, with the same lifetime as plan_nodes().
     View<const Connection> plan_connections() const;
 
@@ -267,7 +285,7 @@ class Engine
         void commit(Topology topology, BlockPeriod period, Clock *live_clock, PlanOrder *previous);
         View<const NodeId> nodes() const noexcept;
         View<const Connection> connections() const noexcept;
-        const Node &node_at(std::size_t index) const noexcept;
+        const NodeEntry &entry_at(std::size_t index) const noexcept;
         bool contains(NodeId id) const noexcept;
         void reset(const DraftGraph &draft) noexcept;
         bool render(BlockPeriod period, std::uint64_t tick, std::chrono::steady_clock::time_point time) noexcept;

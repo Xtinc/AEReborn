@@ -53,7 +53,7 @@ int main()
 ### 调用约定
 
 - `create_icallback()` 使用 `ICallback(void *output, frames, spec, user_data)`，应用填充缓冲。`create_ocallback()` 使用 `OCallback(const void *input, frames, spec, user_data)`，应用读取缓冲。
-- 网络发送优先级用 `set_net_priority(audio, sender, high)`，接收端静音用 `set_net_muted(audio, receiver, source, muted)`。混音输入继续用 `set_high_priority()` 和 `set_muted()`。
+- 网络发送优先级用 `set_net_priority(audio, sender, high)`，接收端静音用 `set_net_muted(audio, receiver, source, muted)`。任意节点端口的静音使用 `set_imute()`（输入端口）和 `set_omute()`（输出端口），混音输入高优继续用 `set_high_priority()`。
 - 用 `remove_net_destination(audio, sender, dest)` 删除单个目的地。空目的地返回 `EPARAM`，清空列表请调用 `clear_net_destinations(audio, sender)`。
 
 ## C11 接口
@@ -172,7 +172,7 @@ ae:12345> quit
 
 `net` 只列出网络相关的告警、收发节点和活跃来源。`buf` 表示当前/目标缓冲时长，`jit(p50/p99)` 同时显示中位数和 P99。对接收节点使用 `node <id>` 可查看全部来源、缓冲明细（`jb`/`po`）、`wsola(exp/cmp)` 实际伸缩次数和静音规则。
 
-控制命令可在运行中调整节点状态且不提交草稿：`gain <id> <value>` 设置 `Matrix` 的线性增益（也支持 `dB` 后缀，如 `gain 3 -6dB` 或 `gain 3 0`）；`mute <id>[:port]` / `unmute <id>[:port]` 控制 `Mixer` 输入端口静音（省略端口默认为 `0`）；对 `NetRx` 节点可用 `mute <id> <session_ip|*> <gateway_ip|*> <send_token>` 与 `unmute` 增删远端来源静音规则（`*` 表示通配任意地址）。
+控制命令可在运行中调整节点状态且不提交草稿：`gain <id> <value>` 设置 `Matrix` 的线性增益（也支持 `dB` 后缀，如 `gain 3 -6dB` 或 `gain 3 0`）；`imute <id>[:port] on|off` 与 `omute <id>[:port] on|off` 分别对任意节点的输入或输出端口执行硬切换静音（省略端口默认为 `0`，不自动推导方向）；`netmute <id> <session_ip|*> <gateway_ip|*> <send_token> on|off` 用于增删 `NetRx` 的远端来源静音规则（`*` 表示通配任意地址）。
 
 手动添加的 `meter` 探针会在断开后继续测量，可用 `meters`（简写 `ms`）汇总查看全部探针的电平条与读数，或用 `node <id>` 查看电平与异常详情。用 `unmeter <id>` 移除指定探针，或用 `unmeter all` 移除该宿主的全部诊断探针。
 

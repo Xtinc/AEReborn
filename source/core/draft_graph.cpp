@@ -142,9 +142,28 @@ void DraftGraph::set_paused(NodeId id, bool paused)
     found->second.paused = paused;
 }
 
+void DraftGraph::set_imute(NodeId input, bool muted)
+{
+    auto &entry = *find_node(nodes_, input.base())->second.entry;
+    const auto index = checked_port_index(*entry.node, input, "input", entry.inputs.size());
+    entry.input_mutes[index].set(muted);
+}
+
+void DraftGraph::set_omute(NodeId output, bool muted)
+{
+    auto &entry = *find_node(nodes_, output.base())->second.entry;
+    const auto index = checked_port_index(*entry.node, output, "output", entry.outputs.size());
+    entry.output_mutes[index].set(muted);
+}
+
+const NodeEntry &DraftGraph::entry(NodeId id) const
+{
+    return *find_node(nodes_, id)->second.entry;
+}
+
 Node *DraftGraph::node(NodeId id) const
 {
-    return find_node(nodes_, id)->second.entry->node.get();
+    return entry(id).node.get();
 }
 
 const Node *DraftGraph::node_if_present(NodeId id) const noexcept

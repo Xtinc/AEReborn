@@ -127,6 +127,24 @@ void Engine::set_paused(NodeId id, bool paused)
     graph_.set_paused(id, paused);
 }
 
+void Engine::set_imute(NodeId input, bool muted)
+{
+    require_control_thread();
+    graph_.set_imute(input, muted);
+}
+
+void Engine::set_omute(NodeId output, bool muted)
+{
+    require_control_thread();
+    graph_.set_omute(output, muted);
+}
+
+const NodeEntry &Engine::draft_entry(NodeId id) const
+{
+    require_control_thread();
+    return graph_.entry(id);
+}
+
 Node *Engine::node(NodeId id)
 {
     require_control_thread();
@@ -287,8 +305,13 @@ View<const NodeId> Engine::plan_nodes() const
 
 const Node &Engine::plan_node_at(std::size_t index) const
 {
+    return *plan_entry_at(index).node;
+}
+
+const NodeEntry &Engine::plan_entry_at(std::size_t index) const
+{
     require_control_thread();
-    return runner_.node_at(index);
+    return runner_.entry_at(index);
 }
 
 View<const Connection> Engine::plan_connections() const

@@ -164,30 +164,40 @@ inline bool reply_number(const std::string &reply, const std::string &prefix, st
 namespace control_command
 {
 constexpr char gain[] = "gain";
-constexpr char mute[] = "mute";
-constexpr char unmute[] = "unmute";
+constexpr char imute[] = "imute";
+constexpr char omute[] = "omute";
 constexpr char net_mute[] = "net-mute";
-constexpr char net_unmute[] = "net-unmute";
+constexpr char on[] = "on";
+constexpr char off[] = "off";
 constexpr char wildcard[] = "*";
 constexpr char ok[] = "ok";
+
+inline bool parse_switch(const std::string &text, bool &enabled) noexcept
+{
+    if (text != on && text != off)
+        return false;
+    enabled = text == on;
+    return true;
+}
 
 inline std::string gain_request(NodeId target, float value)
 {
     return std::string(gain) + ' ' + std::to_string(target.node()) + ' ' + format_diag_float(value);
 }
 
-inline std::string mute_request(NodeId target, bool muted)
+inline std::string port_mute_request(const char *verb, NodeId target, bool muted)
 {
-    return std::string(muted ? mute : unmute) + ' ' + std::to_string(target.node()) + ' ' +
-           std::to_string(target.port());
+    return std::string(verb) + ' ' + std::to_string(target.node()) + ' ' + std::to_string(target.port()) + ' ' +
+           (muted ? on : off);
 }
 
 inline std::string net_mute_request(NodeId target, const std::string &session_ip, const std::string &gateway_ip,
                                     std::uint8_t send_token, bool muted)
 {
-    return std::string(muted ? net_mute : net_unmute) + ' ' + std::to_string(target.node()) + ' ' +
+    return std::string(net_mute) + ' ' + std::to_string(target.node()) + ' ' +
            (session_ip.empty() ? std::string(wildcard) : session_ip) + ' ' +
-           (gateway_ip.empty() ? std::string(wildcard) : gateway_ip) + ' ' + std::to_string(send_token);
+           (gateway_ip.empty() ? std::string(wildcard) : gateway_ip) + ' ' + std::to_string(send_token) + ' ' +
+           (muted ? on : off);
 }
 } // namespace control_command
 

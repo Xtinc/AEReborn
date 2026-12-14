@@ -185,6 +185,18 @@ void GraphService::set_paused(NodeId node, bool paused)
     engine_.set_paused(node, paused);
 }
 
+void GraphService::set_imute(NodeId input, bool muted)
+{
+    assert_on_thread();
+    engine_.set_imute(input, muted);
+}
+
+void GraphService::set_omute(NodeId output, bool muted)
+{
+    assert_on_thread();
+    engine_.set_omute(output, muted);
+}
+
 std::string GraphService::dump_json()
 {
     assert_on_thread();

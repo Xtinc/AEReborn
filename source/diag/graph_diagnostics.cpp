@@ -103,36 +103,41 @@ class JsonDiagWriter final : public DiagWriter
     bool first_ = true;
 };
 
-void write_json_spec(JsonDiagWriter &out, const char *key, PortSpec spec)
+void write_spec_fields(JsonDiagWriter &out, PortSpec spec)
 {
-    out.begin_object(key);
     out.field_uint("rate", static_cast<std::uint32_t>(spec.bandwidth));
     out.field_uint("channels", spec.channels);
     out.field_string("format", sample_format_name(spec.format));
-    out.end_object();
 }
 
-void write_json_ports(JsonDiagWriter &out, const char *key, View<const PortSpec> ports)
+void write_json_ports(JsonDiagWriter &out, const char *key, View<const PortSpec> ports,
+                      const std::vector<PortMute> &mutes)
 {
     out.begin_array(key);
     for (std::size_t i = 0; i < ports.size(); ++i)
-        write_json_spec(out, nullptr, ports[i]);
+    {
+        out.begin_object();
+        write_spec_fields(out, ports[i]);
+        out.field_bool("muted", mutes[i].get());
+        out.end_object();
+    }
     out.end_array();
 }
 
-void write_json_node(JsonDiagWriter &out, NodeId id, const Node &node, bool in_plan, bool paused,
+void write_json_node(JsonDiagWriter &out, const NodeEntry &entry, bool in_plan, bool paused,
                      NodeInspectHook inspect_node, void *context)
 {
+    const auto &node = *entry.node;
     out.begin_object();
-    out.field_uint("id", id.node());
+    out.field_uint("id", entry.id.node());
     out.field_string("type", node.type_name());
     out.field_bool("in_plan", in_plan);
     out.field_bool("paused", paused);
-    write_json_ports(out, "inputs", node.inputs());
-    write_json_ports(out, "outputs", node.outputs());
+    write_json_ports(out, "inputs", entry.inputs, entry.input_mutes);
+    write_json_ports(out, "outputs", entry.outputs, entry.output_mutes);
     node.inspect(out);
     if (inspect_node)
-        inspect_node(id, out, context);
+        inspect_node(entry.id, out, context);
     out.end_object();
 }
 
@@ -149,7 +154,9 @@ void write_json_backend(JsonDiagWriter &out, const Backend &backend, NodeId endp
     out.field_string("state", backend.state_name());
     out.field_string("error", ret_code_name(error.code()));
     out.field_string("error_message", error.what());
-    write_json_spec(out, "device", backend.device_spec());
+    out.begin_object("device");
+    write_spec_fields(out, backend.device_spec());
+    out.end_object();
     out.field_uint("max_frames", backend.device_max_frames());
     out.field_bool("fir", backend.uses_resampler());
     out.field_bool("async", async);
@@ -222,10 +229,10 @@ std::string aereborn::dump_json(const Engine &engine, View<const Backend *const>
     for (std::size_t i = 0; i < node_count; ++i)
     {
         const auto id = draft ? draft_ids[i] : plan[i];
-        const auto *node = draft ? engine.node(id) : &engine.plan_node_at(i);
+        const auto &entry = draft ? engine.draft_entry(id) : engine.plan_entry_at(i);
         if (!backends.empty())
-            endpoint_ids.emplace(node, id);
-        write_json_node(writer, id, *node, !draft || plan_nodes.count(node) != 0,
+            endpoint_ids.emplace(entry.node.get(), id);
+        write_json_node(writer, entry, !draft || plan_nodes.count(entry.node.get()) != 0,
                         draft && engine.paused(id), inspect_node, context);
     }
     writer.end_array();

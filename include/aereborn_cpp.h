@@ -403,10 +403,15 @@ NodeId create_nlms(AudioCenter &center, BandWidth bandwidth = BandWidth::Full,
 /// @param gain Finite linear gain target.
 RetCode set_gain(AudioCenter &center, NodeId matrix, float gain);
 
-/// @brief Set a mixer's mute flag for the given input port.
-/// @param mixer_port Handle selecting the mixer input.
-/// @param muted True to mute the input.
-RetCode set_muted(AudioCenter &center, NodeId mixer_port, bool muted);
+/// @brief Mute or unmute a node's input port without modifying draft state.
+/// @param input Handle selecting the node and zero-based input port.
+/// @param muted True to silence the input port on subsequent blocks.
+RetCode set_imute(AudioCenter &center, NodeId input, bool muted);
+
+/// @brief Mute or unmute a node's output port without modifying draft state.
+/// @param output Handle selecting the node and zero-based output port.
+/// @param muted True to silence the output port on subsequent blocks.
+RetCode set_omute(AudioCenter &center, NodeId output, bool muted);
 
 /// @brief Set high priority on one mixer input.
 RetCode set_high_priority(AudioCenter &center, NodeId mixer_port, bool high);
