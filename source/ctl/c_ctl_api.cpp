@@ -104,4 +104,21 @@ ae_status ae_ctl_clear_net_destinations(ae_ctl *ctl, const char *sender)
     return call_ctl(ctl, sender, [&](ControlClient &client) { return client.clear_net_destinations(sender); });
 }
 
+ae_status ae_ctl_play(ae_ctl *ctl, const char *player, const char *path,
+                      int repeat, bool high, float gain)
+{
+    if (!path)
+        return AE_EPARAM;
+    return call_ctl(ctl, player, [&](ControlClient &client) {
+        return client.play(player, path, repeat, high, gain);
+    });
+}
+
+ae_status ae_ctl_stop_play(ae_ctl *ctl, const char *player, const char *path)
+{
+    return call_ctl(ctl, player, [&](ControlClient &client) {
+        return client.stop_play(player, path ? path : "");
+    });
+}
+
 } // extern "C"

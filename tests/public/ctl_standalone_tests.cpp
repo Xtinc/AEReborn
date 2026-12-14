@@ -11,6 +11,10 @@ int main()
         return 2;
     if (cpp_client.connect(0) != aereborn::RetCode::EPARAM)
         return 3;
+    if (cpp_client.play("player", "/tmp/a.wav") != aereborn::RetCode::ESTATE)
+        return 8;
+    if (cpp_client.stop_play("player") != aereborn::RetCode::ESTATE)
+        return 9;
 
     ae_ctl *c_client = nullptr;
     if (ae_ctl_create(&c_client) != AE_OK || !c_client)
@@ -29,6 +33,12 @@ int main()
     {
         ae_ctl_destroy(c_client);
         return 7;
+    }
+    if (ae_ctl_play(c_client, "player", "/tmp/a.wav", 0, false, 1.0f) != AE_ESTATE ||
+        ae_ctl_stop_play(c_client, "player", nullptr) != AE_ESTATE)
+    {
+        ae_ctl_destroy(c_client);
+        return 10;
     }
     ae_ctl_destroy(c_client);
     return 0;

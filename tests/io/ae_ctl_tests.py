@@ -821,9 +821,14 @@ def control_commands():
     raw = frame(json.dumps(snapshot()).encode())
     name = "主控: A".encode()
     prefix = struct.pack("!H", len(name)) + name
-    _, err = run_peer([raw, frame(b"ok"), frame(b"ok"), frame(b"id=42")],
-                      'gain @"主控: A" 0.5\nimute @"主控: A":1 on\nmeter @"主控: A":1\nq\n'.encode(),
-                      [frame(b"", 0x01)] + [frame(prefix + cmd, 0x03) for cmd in (b"gain 0.5", b"imute 1 on", b"meter 1")])
+    _, err = run_peer([raw, frame(b"ok"), frame(b"ok"), frame(b"id=42"), frame(b"ok"), frame(b"ok"), frame(b"ok")],
+                      ('gain @"主控: A" 0.5\nimute @"主控: A":1 on\nmeter @"主控: A":1\n'
+                       'play @"主控: A" "/tmp/my sound.wav" repeat=-1 high gain=-6dB\n'
+                       'stop @"主控: A" "/tmp/my sound.wav"\nstop @"主控: A"\nq\n').encode(),
+                      [frame(b"", 0x01)] + [frame(prefix + cmd, 0x03) for cmd in (
+                          b"gain 0.5", b"imute 1 on", b"meter 1",
+                          b"play -1 on 0.501187205 /tmp/my sound.wav",
+                          b"stop-play /tmp/my sound.wav", b"stop-play")])
     assert not err, err
 
     exchanges = [
@@ -840,6 +845,12 @@ def control_commands():
         (b"omute #5:1 OFF", b"omute 5 1 off", b"ok"),
         (b"netmute 11 * 10.0.0.1 3 on", b"net-mute 11 * 10.0.0.1 3 on", b"ok"),
         (b"netmute #11 192.168.1.5 * 255 OFF", b"net-mute 11 192.168.1.5 * 255 off", b"ok"),
+        (b"play 4 /tmp/a.wav", b"play 4 0 off 1 /tmp/a.wav", b"ok"),
+        (b'play #4 "/tmp/my sound.wav" repeat=2 high gain=0.5', b"play 4 2 on 0.5 /tmp/my sound.wav", b"ok"),
+        (b"play 4 /tmp/b.wav repeat=-1 high=off gain=0dB", b"play 4 -1 off 1 /tmp/b.wav", b"ok"),
+        (b"stop 4", b"stop-play 4", b"ok"),
+        (b'stop #4 "/tmp/my sound.wav"', b"stop-play 4 /tmp/my sound.wav", b"ok"),
+        (b"stopplay 4", b"stop-play 4", b"ok"),
     ]
     requests = [frame(b"", 0x01)] + [frame(request, 0x02) for _, request, _ in exchanges]
     responses = [raw] + [frame(reply) for _, _, reply in exchanges]
@@ -850,6 +861,8 @@ def control_commands():
         frame(b"imute 2 0 on", 0x02),
         frame(b"omute 1 0 on", 0x02),
         frame(b"net-mute 11 * 10.0.0.1 3 on", 0x02),
+        frame(b"play 4 0 off 1 /tmp/a.wav", 0x02),
+        frame(b"stop-play 4", 0x02),
     ]
     responses += [
         frame(b"ETYPE unexpected node type", 0x82),
@@ -858,9 +871,12 @@ def control_commands():
         frame(b"unexpected"),
         frame(b"unexpected"),
         frame(b"unexpected"),
+        frame(b"unexpected"),
+        frame(b"unexpected"),
     ]
     commands = [command for command, _, _ in exchanges] + [
         b"gain 2 0.5", b"imute 1 on", b"gain 3 1", b"imute 2 on", b"omute 1 on", b"netmute 11 * 10.0.0.1 3 on",
+        b"play 4 /tmp/a.wav", b"stop 4",
         b"gain", b"gain 3", b"gain 3 0.5 extra", b"gain bad 0.5", b"gain 3:0 0.5",
         b"gain 3 nan", b"gain 3 inf", b"gain 3 db", b"gain 3 1000db",
         b"imute", b"imute 2", b"imute bad on", b"imute 2: on", b"imute 2:65535 on",
@@ -869,6 +885,9 @@ def control_commands():
         b"netmute", b"netmute 11 * 10.0.0.1 3", b"netmute 11:0 * 10.0.0.1 3 on",
         b"netmute 11 bad 10.0.0.1 3 on", b"netmute 11 * 10.0.0.1 256 on",
         b"netmute 11 * 10.0.0.1 3 maybe", b"netmute 11 * 10.0.0.1 3 on extra",
+        b"play", b"play 4", b'play 4 ""', b"play 4 /tmp/a.wav bad", b"play 4 /tmp/a.wav high high",
+        b"play 4 /tmp/a.wav gain=-1", b"play 4 /tmp/a.wav repeat=abc",
+        b"stop", b"stop bad", b'stop 4 ""', b"stop 4 /tmp/a.wav extra",
         b"help", b"q",
     ]
     out, err = run_peer(responses, b"\n".join(commands) + b"\n", requests)
@@ -879,15 +898,23 @@ def control_commands():
     assert b"Node #1 O[0] muted\n" in out and b"Node #5 O[1] unmuted\n" in out, out
     assert b"NetRx #11 muted * 10.0.0.1 tok=3\n" in out, out
     assert b"NetRx #11 unmuted 192.168.1.5 * tok=255\n" in out, out
+    assert b"Player #4 playing /tmp/a.wav\n" in out, out
+    assert b"Player #4 playing /tmp/my sound.wav repeat=2 [HIGH] gain=0.5\n" in out, out
+    assert b"Player #4 playing /tmp/b.wav repeat=loop\n" in out, out
+    assert b"Player #4 stopped all voices\n" in out and b"Player #4 stopped /tmp/my sound.wav\n" in out, out
     assert b"gain <id> <value>" in out and b"imute <id>[:port] on|off" in out and b"omute <id>[:port] on|off" in out, out
     assert b"netmute <id> <ip|*> <gw|*> <tok> on|off" in out, out
+    assert b"play <id> <path>" in out and b"stop <id> [path] (stopplay)" in out, out
     assert b"ETYPE unexpected node type" in err and b"EPORT Capture#1 input port 0" in err and b"Disconnected" not in err, err
     assert all(msg in err for msg in (b"Invalid gain response", b"Invalid imute response",
-                                      b"Invalid omute response", b"Invalid netmute response")), err
+                                      b"Invalid omute response", b"Invalid netmute response",
+                                      b"Invalid play response", b"Invalid stop response")), err
     assert err.count(b"Usage: gain <node_id> <linear|dB>") == 9, err
     assert err.count(b"Usage: imute <node_id>[:<input_port>] on|off") == 7, err
     assert err.count(b"Usage: omute <node_id>[:<output_port>] on|off") == 4, err
     assert err.count(b"Usage: netmute <netrx_id> <session_ip|*> <gateway_ip|*> <send_token> on|off") == 7, err
+    assert err.count(b"Usage: play <player_id> <path> [repeat=<n>] [high] [gain=<linear|dB>]") == 7, err
+    assert err.count(b"Usage: stop <player_id> [path]") == 4, err
 
 
 def network_views():

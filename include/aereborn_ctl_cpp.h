@@ -13,7 +13,7 @@ namespace aereborn
 {
 
 /// @brief Thread-safe loopback client for live runtime control of an AudioCenter service.
-/// @note Exposes only gain, mute, and network destination controls without diagnostic
+/// @note Exposes only gain, mute, WAV playback, and network destination controls without diagnostic
 ///       inspection or TUI dependencies. All control methods return RetCode without committing draft changes.
 class ControlClient
 {
@@ -55,6 +55,13 @@ class ControlClient
     RetCode add_net_destination(const std::string &sender, const NetDestination &dest);
     RetCode remove_net_destination(const std::string &sender, const NetDestination &dest);
     RetCode clear_net_destinations(const std::string &sender);
+
+    /// Play a server-local WAV file on a named Player node.
+    /// Repeat counts extra passes (0 plays once, negative loops). Gain must be finite and nonnegative.
+    RetCode play(const std::string &player, const std::string &path,
+                 int repeat = 0, bool high_priority = false, float gain = 1.0f);
+    /// Stop one playing path on a named Player node, or pass an empty path to stop all voices.
+    RetCode stop_play(const std::string &player, const std::string &path = {});
 
   private:
     struct State;

@@ -34,14 +34,14 @@ NodeId create_player(AudioCenter &center, BandWidth bandwidth, std::size_t chann
 RetCode play(AudioCenter &center, NodeId player, const std::string &path, int repeat, bool high_priority, float gain)
 {
     return CenterAccess::status(center, [&](auto &state) {
-        state.player.play(*state.graph, player, path, repeat, high_priority, gain);
+        PlayerService::play(*state.graph, player, path, repeat, high_priority, gain);
     });
 }
 
 RetCode stop_play(AudioCenter &center, NodeId player, const std::string &path)
 {
     return CenterAccess::status(center, [&](auto &state) {
-        state.player.stop_play(*state.graph, player, path);
+        PlayerService::stop_play(*state.graph, player, path);
     });
 }
 

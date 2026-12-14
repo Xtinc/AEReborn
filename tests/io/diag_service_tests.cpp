@@ -3,6 +3,7 @@
 #include "diag/diag_protocol.h"
 #include "plugins/dsp_nodes.h"
 #include "tests/support/audio_fixture.h"
+#include "tests/support/io_fixture.h"
 #include "tests/support/test_center.h"
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
@@ -402,14 +403,21 @@ void diag_controls()
     configure_network(center, 0, "127.0.0.1");
     const auto mixer = create_mixer(center, BandWidth::Full, 1, 2);
     const auto matrix = create_matrix(center, BandWidth::Full, ChannelMap::identity(1), 0.5f);
+    const auto player = create_player(center, BandWidth::Full, 1);
     const auto tx = create_onet(center, 9, BandWidth::Full, 1);
     const auto rx = create_inet(center, 7, BandWidth::Full, 1);
     const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
-    center.connect(rx, mixer);
+    center.connect(rx, mixer[0]);
+    center.connect(player, mixer[1]);
     center.connect(mixer, matrix);
     center.connect(matrix, sink);
     center.connect(matrix, tx);
     center.commit();
+
+    TempWave files("diag-controls");
+    const auto wav_path = files.path(" alert tone.wav");
+    const auto wav_name = wav_path.substr(wav_path.find_last_of("/\\") + 1);
+    write_wave(wav_path, Pcm({BandWidth::Full, 1, SampleFormat::F32LE}, 480));
 
     const auto node_text = [](NodeId id) { return std::to_string(id.node()); };
     const auto execute = [](Client &client, const std::string &command, const char *error = nullptr) {
@@ -457,6 +465,20 @@ void diag_controls()
     execute(client, "net-remove " + node_text(tx) + " 127.0.0.1 19001 7", "ECONN");
     execute(client, "net-clear " + node_text(mixer), "ETYPE");
     execute(client, "net-clear 281474976710655", "ENODE");
+    execute(client, "play " + node_text(player) + " 0 off 1 " + wav_path, "ESTATE");
+    execute(client, "play " + node_text(mixer) + " 0 off 1 " + wav_path, "ETYPE");
+    execute(client, "play 281474976710655 0 off 1 " + wav_path, "ENODE");
+    execute(client, "play " + node_text(player) + " 999999999999999999999 off 1 " + wav_path, "EPARAM");
+    execute(client, "play " + node_text(player) + " -1x off 1 " + wav_path, "EPARAM");
+    execute(client, "stop-play " + node_text(player) + " " + wav_path + '\0', "EPARAM");
+    execute(client, "play " + node_text(player) + " bad off 1 " + wav_path, "EPARAM");
+    execute(client, "play " + node_text(player) + " 0 maybe 1 " + wav_path, "EPARAM");
+    execute(client, "play " + node_text(player) + " 0 off -0.5 " + wav_path, "EPARAM");
+    execute(client, "play " + node_text(player) + " 0 off 1", "EPARAM");
+    execute(client, "play " + node_text(player) + " 0 off 1 ", "EPARAM");
+    execute(client, "stop-play " + node_text(mixer), "ETYPE");
+    execute(client, "stop-play 281474976710655", "ENODE");
+    execute(client, "stop-play " + node_text(player) + " ", "EPARAM");
 
     // Matrix gain changes including zero and negative values.
     check(execute(client, "gain " + node_text(matrix) + " 0.25") == "ok", "Set Matrix gain");
@@ -516,6 +538,30 @@ void diag_controls()
     check(center_snapshot(center).find("\"destinations\":[]") != std::string::npos,
           "Clearing NetTx destinations empties the list");
     check_plan(1, true);
+
+    // Player play / stop-play work live while draft is dirty, including paths with spaces.
+    center.start();
+    center.set_paused(sink, false);
+    check(execute(client, "play " + node_text(player) + " -1 on 0.5 " + wav_path) == "ok",
+          "Play WAV with spaces via REQ_EXEC");
+    wait_for([&] {
+        const auto snap = center_snapshot(center);
+        return snap.find("\"file\":\"" + wav_name + "\",\"high\":true,\"gain\":0.5") != std::string::npos;
+    }, "Snapshot exposes voice started via REQ_EXEC");
+    execute(client, "play " + node_text(player) + " 0 off 1 " + wav_path, "BUSY");
+    execute(client, "play " + node_text(player) + " 0 off 1 " + wav_path + ".missing", "IOFAILED");
+    check(execute(client, "stop-play " + node_text(player) + " " + wav_path) == "ok",
+          "Stop specific WAV voice via REQ_EXEC");
+    wait_for([&] {
+        return center_snapshot(center).find("\"file\":\"" + wav_name + "\"") == std::string::npos;
+    }, "Stopped voice disappears from snapshot");
+    check(execute(client, "play " + node_text(player) + " -1 off 1 " + wav_path) == "ok",
+          "Replay WAV before stop-all");
+    check(execute(client, "stop-play " + node_text(player)) == "ok", "Stop all WAV voices via REQ_EXEC");
+    wait_for([&] {
+        return center_snapshot(center).find("\"file\":\"" + wav_name + "\"") == std::string::npos;
+    }, "Stop-all clears every player voice");
+    check_plan(2, true);
 }
 
 void diag_invalid_frames()

@@ -14,8 +14,10 @@
         }                                                                            \
     } while (0)
 
-int main(void)
+int main(int argc, char **argv)
 {
+    CHECK(argc == 2 && argv[1] && argv[1][0] != '\0');
+    const char *wav_path = argv[1];
     ae_center *audio = NULL;
     CHECK(ae_create(0, 10, &audio) == AE_OK && audio != NULL);
     const uint16_t port = ae_diag_port(audio);
@@ -28,14 +30,18 @@ int main(void)
     ae_destroy(conflict);
 
     CHECK(ae_configure_network(audio, 0, "127.0.0.1", NULL) == AE_OK);
-    ae_node mixer = 0, matrix = 0, tx = 0, rx = 0, found = 0;
+    ae_node mixer = 0, matrix = 0, player = 0, player_sink = 0, tx = 0, rx = 0, found = 0;
     const ae_map mono = {1, 1, NULL};
+    const ae_spec stereo_pcm = {48000, 2, AE_S16LE};
     CHECK(ae_create_mixer(audio, 48000, 1, 2, &mixer) == AE_OK);
     CHECK(ae_create_matrix(audio, 48000, mono, 1.0f, &matrix) == AE_OK);
+    CHECK(ae_create_player(audio, 48000, 2, &player) == AE_OK);
+    CHECK(ae_create_opull(audio, stereo_pcm, &player_sink) == AE_OK);
     CHECK(ae_create_onet(audio, 5, 48000, 1, AE_PCM, &tx) == AE_OK);
     CHECK(ae_create_inet(audio, 7, 48000, 1, &rx) == AE_OK);
     CHECK(ae_set_name(audio, mixer, "mix") == AE_OK);
     CHECK(ae_set_name(audio, matrix, "master") == AE_OK);
+    CHECK(ae_set_name(audio, player, "player") == AE_OK);
     CHECK(ae_set_name(audio, tx, "master") == AE_DUPLICATE);
     CHECK(ae_set_name(audio, tx, "tx") == AE_OK);
     CHECK(ae_set_name(audio, rx, "rx") == AE_OK);
@@ -44,6 +50,7 @@ int main(void)
     CHECK(ae_connect(audio, rx, mixer) == AE_OK);
     CHECK(ae_connect(audio, mixer, matrix) == AE_OK);
     CHECK(ae_connect(audio, matrix, tx) == AE_OK);
+    CHECK(ae_connect(audio, ae_port(player, 1), player_sink) == AE_OK);
     CHECK(ae_commit(audio) == AE_OK);
 
     /* NULL and standalone helper checks. */
@@ -81,6 +88,21 @@ int main(void)
     CHECK(ae_ctl_remove_net_destination(ctl, "tx", "127.0.0.1", 19001, 7) == AE_OK);
     CHECK(ae_ctl_add_net_destination(ctl, "tx", "127.0.0.1", 19003, 9) == AE_OK);
     CHECK(ae_ctl_clear_net_destinations(ctl, "tx") == AE_OK);
+
+    CHECK(ae_ctl_play(NULL, "player", wav_path, 0, false, 1.0f) == AE_EPARAM);
+    CHECK(ae_ctl_play(ctl, "player", NULL, 0, false, 1.0f) == AE_EPARAM);
+    CHECK(ae_ctl_play(ctl, "player", "", 0, false, 1.0f) == AE_EPARAM);
+    CHECK(ae_ctl_play(ctl, "player", wav_path, 0, false, -1.0f) == AE_EPARAM);
+    CHECK(ae_ctl_play(ctl, "player", wav_path, 0, false, 1.0f) == AE_ESTATE);
+    CHECK(ae_ctl_stop_play(NULL, "player", NULL) == AE_EPARAM);
+    CHECK(ae_ctl_stop_play(ctl, "mix", NULL) == AE_ETYPE);
+
+    CHECK(ae_start(audio) == AE_OK);
+    CHECK(ae_ctl_play(ctl, "player", wav_path, -1, true, 0.5f) == AE_OK);
+    CHECK(ae_ctl_play(ctl, "player", wav_path, 0, false, 1.0f) == AE_BUSY);
+    CHECK(ae_ctl_stop_play(ctl, "player", wav_path) == AE_OK);
+    CHECK(ae_ctl_play(ctl, "player", wav_path, -1, false, 1.0f) == AE_OK);
+    CHECK(ae_ctl_stop_play(ctl, "player", NULL) == AE_OK);
 
     ae_ctl_disconnect(ctl);
     CHECK(!ae_ctl_connected(ctl));

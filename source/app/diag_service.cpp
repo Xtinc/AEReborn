@@ -6,6 +6,7 @@
 #include "diag/diag_protocol.h"
 #include "graph_service.h"
 #include "net_service.h"
+#include "player_service.h"
 #include "plugins/dsp_nodes.h"
 #include <asio/read.hpp>
 #include <asio/steady_timer.hpp>
@@ -368,6 +369,33 @@ std::string DiagService::execute_control(const std::string &command, NodeId name
     {
         const auto id = checked_target();
         NetService::clear_destinations(graph_, id);
+        return control::ok;
+    }
+
+    if (verb == control::play || verb == control::stop_play)
+    {
+        const bool play = verb == control::play;
+        int repeat = 0;
+        bool high_priority = false;
+        float gain = 1.0f;
+        if (play)
+        {
+            std::string repeat_text, high_text, gain_text;
+            input >> repeat_text >> high_text >> gain_text;
+            if (!parse_diag_int(repeat_text, repeat) || !control::parse_switch(high_text, high_priority) ||
+                !parse_diag_float(gain_text, gain))
+                throw Error(RetCode::EPARAM, "invalid playback arguments");
+        }
+
+        // Consume exactly one separator. All remaining bytes belong to the path, except NUL is invalid.
+        std::string path;
+        if (!input.eof() && (input.get() != ' ' || !std::getline(input, path, '\0') || !input.eof()))
+            throw Error(RetCode::EPARAM, "invalid path");
+        const auto id = checked_target();
+        if (play)
+            PlayerService::play(graph_, id, path, repeat, high_priority, gain);
+        else
+            PlayerService::stop_play(graph_, id, path);
         return control::ok;
     }
 

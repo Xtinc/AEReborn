@@ -67,7 +67,8 @@ class AeCtl
     enum class Command
     {
         Connect, Disconnect, Help, Quit, Dump, Status, Net, Nodes, Node, Find,
-        Backends, Graph, Devices, Watch, Gain, Imute, Omute, NetMute, Meters, Meter, Unmeter, MeterReset, Clear
+        Backends, Graph, Devices, Watch, Gain, Imute, Omute, NetMute, Play, StopPlay,
+        Meters, Meter, Unmeter, MeterReset, Clear
     };
 
     struct CommandSpec
@@ -93,6 +94,7 @@ class AeCtl
     bool dispatch(const std::string &line, bool allow_empty = true);
     bool request(std::string &reply, const std::string &control = {}, const std::string &name = {},
                  std::string *err_out = nullptr);
+    bool send_control(const Target &target, const char *verb, const std::string &command);
     static Target read_target(std::istream &input, bool allow_port = false);
     bool lookup(const std::string &name, NodeId &id);
     void meter_command(Command command, std::istream &input);
@@ -102,6 +104,8 @@ class AeCtl
     void gain_command(std::istream &input);
     void port_mute_command(bool is_input, std::istream &input);
     void net_mute_command(std::istream &input);
+    void play_command(std::istream &input);
+    void stop_play_command(std::istream &input);
     void watch_command(std::istream &input);
     static void write_watch_header(UiWriter &target, const WatchFrame &frame);
     static bool render_view(UiWriter &target, const DiagView &view, Command command, const std::string &filter = {},
@@ -496,6 +500,17 @@ void AeCtl::meter_reset(const std::string &arg, bool has_extra)
         error("Invalid meter reset response");
 }
 
+bool AeCtl::send_control(const Target &target, const char *verb, const std::string &command)
+{
+    std::string reply;
+    if (!request(reply, command, target.name))
+        return false;
+    if (reply == control::ok)
+        return true;
+    error(std::string("Invalid ") + verb + " response");
+    return false;
+}
+
 void AeCtl::gain_command(std::istream &input)
 {
     std::string value_text, extra;
@@ -507,14 +522,8 @@ void AeCtl::gain_command(std::istream &input)
         error("Usage: gain <node_id> <linear|dB>");
         return;
     }
-    std::string reply;
-    if (!request(reply, control::gain_request(gain, target.id), target.name))
+    if (!send_control(target, "gain", control::gain_request(gain, target.id)))
         return;
-    if (reply != control::ok)
-    {
-        error("Invalid gain response");
-        return;
-    }
     auto line = StyledText("Matrix " + target.label() + " gain=" + format_gain(gain));
     if (gain == 0.0f)
         line += " " + styled_badge("MUTE", Style::Warn);
@@ -535,14 +544,10 @@ void AeCtl::port_mute_command(bool is_input, std::istream &input)
         error(usage);
         return;
     }
-    std::string reply;
-    if (!request(reply, control::port_mute_request(verb, target.port, muted, target.id), target.name))
+    if (!send_control(target, verb, control::port_mute_request(verb, target.port, muted, target.id)))
         return;
-    if (reply == control::ok)
-        ui_.line("Node " + target.label() + (is_input ? " I[" : " O[") +
-                 std::to_string(target.port) + (muted ? "] muted" : "] unmuted"));
-    else
-        error(std::string("Invalid ") + verb + " response");
+    ui_.line("Node " + target.label() + (is_input ? " I[" : " O[") +
+             std::to_string(target.port) + (muted ? "] muted" : "] unmuted"));
 }
 
 void AeCtl::net_mute_command(std::istream &input)
@@ -559,14 +564,84 @@ void AeCtl::net_mute_command(std::istream &input)
         error(usage);
         return;
     }
-    std::string reply;
-    if (!request(reply, control::net_mute_request(session, gateway, token, muted, target.id), target.name))
+    if (!send_control(target, "netmute", control::net_mute_request(session, gateway, token, muted, target.id)))
         return;
-    if (reply == control::ok)
-        ui_.line("NetRx " + target.label() + (muted ? " muted " : " unmuted ") +
-                 session + ' ' + gateway + " tok=" + std::to_string(token));
+    ui_.line("NetRx " + target.label() + (muted ? " muted " : " unmuted ") +
+             session + ' ' + gateway + " tok=" + std::to_string(token));
+}
+
+void AeCtl::play_command(std::istream &input)
+{
+    constexpr auto usage = "Usage: play <player_id> <path> [repeat=<n>] [high] [gain=<linear|dB>]";
+    const auto target = read_target(input);
+    std::string path;
+    if (!target || !(input >> std::quoted(path)) || path.empty())
+    {
+        error(usage);
+        return;
+    }
+    int repeat = 0;
+    bool high_priority = false;
+    float gain = 1.0f;
+    bool has_repeat = false, has_high = false, has_gain = false;
+    std::string option;
+    while (input >> option)
+    {
+        const auto separator = option.find('=');
+        const auto key = lower(option.substr(0, separator));
+        const auto value = separator == std::string::npos ? "" : option.substr(separator + 1);
+        if (key == "high" && !has_high &&
+            control::parse_switch(separator == std::string::npos ? control::on : lower(value), high_priority))
+            has_high = true;
+        else if (key == "repeat" && !has_repeat && parse_diag_int(value, repeat))
+            has_repeat = true;
+        else if (key == "gain" && !has_gain && parse_gain_arg(value, gain) && gain >= 0.0f)
+            has_gain = true;
+        else
+        {
+            error(usage);
+            return;
+        }
+    }
+    if (!send_control(target, "play", control::play_request(repeat, high_priority, gain, path, target.id)))
+        return;
+    auto line = StyledText("Player " + target.label() + " playing " + terminal_text(path));
+    if (repeat < 0)
+        line += " repeat=loop";
+    else if (repeat > 0)
+        line += " repeat=" + std::to_string(repeat);
+    if (high_priority)
+        line += " " + styled_badge("HIGH", Style::Accent);
+    if (gain != 1.0f)
+        line += " gain=" + format_gain(gain);
+    ui_.line(std::move(line));
+}
+
+void AeCtl::stop_play_command(std::istream &input)
+{
+    constexpr auto usage = "Usage: stop <player_id> [path]";
+    const auto target = read_target(input);
+    if (!target)
+    {
+        error(usage);
+        return;
+    }
+    std::string path, extra;
+    input >> std::ws;
+    if (!input.eof())
+    {
+        if (!(input >> std::quoted(path)) || path.empty() || (input >> extra))
+        {
+            error(usage);
+            return;
+        }
+    }
+    if (!send_control(target, "stop", control::stop_play_request(path, target.id)))
+        return;
+    if (path.empty())
+        ui_.line("Player " + target.label() + " stopped all voices");
     else
-        error("Invalid netmute response");
+        ui_.line("Player " + target.label() + " stopped " + terminal_text(path));
 }
 
 const AeCtl::CommandSpec AeCtl::commands_[] = {
@@ -586,6 +661,8 @@ const AeCtl::CommandSpec AeCtl::commands_[] = {
     {Command::Imute, {"imute"}, "<id>[:port] on|off", "Mute or unmute a node input port"},
     {Command::Omute, {"omute"}, "<id>[:port] on|off", "Mute or unmute a node output port"},
     {Command::NetMute, {"netmute"}, "<id> <ip|*> <gw|*> <tok> on|off", "Mute or unmute a NetRx remote source"},
+    {Command::Play, {"play"}, "<id> <path> [repeat=<n>] [high] [gain=<v>]", "Play a local WAV file on a Player node"},
+    {Command::StopPlay, {"stop", "stopplay"}, "<id> [path]", "Stop one or all voices on a Player node"},
     {Command::Meters, {"meters", "ms"}, "", "List attached meters and live levels", "Meters", true},
     {Command::Meter, {"meter", "m"}, "<id>[:port]", "Attach to an active F32P output"},
     {Command::Unmeter, {"unmeter", "um"}, "<id>|all", "Remove diagnostic meters"},
@@ -877,6 +954,16 @@ bool AeCtl::dispatch(const std::string &line, bool allow_empty)
     if (command == Command::NetMute)
     {
         net_mute_command(input);
+        return true;
+    }
+    if (command == Command::Play)
+    {
+        play_command(input);
+        return true;
+    }
+    if (command == Command::StopPlay)
+    {
+        stop_play_command(input);
         return true;
     }
 

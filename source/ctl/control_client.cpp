@@ -208,3 +208,22 @@ RetCode ControlClient::clear_net_destinations(const std::string &sender)
 {
     return state_ ? state_->execute(sender, control::net_clear) : RetCode::ESTATE;
 }
+
+RetCode ControlClient::play(const std::string &player, const std::string &path,
+                            int repeat, bool high_priority, float gain)
+{
+    if (!state_)
+        return RetCode::ESTATE;
+    if (path.empty() || path.find('\0') != std::string::npos || !std::isfinite(gain) || gain < 0.0f)
+        return RetCode::EPARAM;
+    return state_->execute(player, control::play_request(repeat, high_priority, gain, path));
+}
+
+RetCode ControlClient::stop_play(const std::string &player, const std::string &path)
+{
+    if (!state_)
+        return RetCode::ESTATE;
+    if (path.find('\0') != std::string::npos)
+        return RetCode::EPARAM;
+    return state_->execute(player, control::stop_play_request(path));
+}

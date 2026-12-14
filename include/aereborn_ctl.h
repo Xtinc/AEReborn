@@ -44,6 +44,13 @@ ae_status ae_ctl_remove_net_destination(ae_ctl *ctl, const char *sender, const c
                                         uint16_t port, uint8_t recv_token);
 ae_status ae_ctl_clear_net_destinations(ae_ctl *ctl, const char *sender);
 
+/* Play a server-local WAV file on a named Player node. Repeat counts extra passes
+ * (0 plays once, negative loops). Gain must be finite and nonnegative (1.0f is unity). */
+ae_status ae_ctl_play(ae_ctl *ctl, const char *player, const char *path,
+                      int repeat, bool high, float gain);
+/* Stop a playing path on a named Player node. Pass NULL or "" to stop all voices. */
+ae_status ae_ctl_stop_play(ae_ctl *ctl, const char *player, const char *path);
+
 #ifdef __cplusplus
 }
 #endif

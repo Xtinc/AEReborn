@@ -50,6 +50,33 @@ int main()
 
 完整示例见 [本地广播](examples/local_broadcast.cpp)、[对讲发送](examples/intercom_sender.cpp) 和 [对讲接收](examples/intercom_receiver.cpp)。
 
+### Linux 板卡双声卡音频服务
+
+[板卡服务](examples/board_audio_service.cpp) 同时打开 `hw:APE,0` 和 `hw:FSCBT1104QI,0` 的采集和播放端点，使用 48 kHz 双声道音频图和 10 ms 处理周期。ALSA 后端协商硬件采样格式。
+
+- 发送时，APE 采集双声道，FSCBT1104QI 采集单声道并复制到左右声道。两路相加后乘以 0.5，送到 PCM 发送节点 `tx`（发送令牌 66）。启动时目标列表为空。
+- 接收时，`rx` 在 UDP 19000 接收令牌为 88 的音频。播放混音器 `playback` 的输入 0 接 `rx[0]`，输入 1 接本地 `player[0]`。两路普通音频同时混音并送到两张声卡，高优先级端口未接入。本地 WAV 不送入网络发送节点。
+
+在安装了 ALSA 开发库的 Linux 环境中构建。以下假设本板 IPv4 地址为 `192.168.1.10`，对端运行同样的服务，地址为 `192.168.1.20`。
+
+```sh
+cmake -S . -B build -DBUILD_EXAMPLES=ON
+cmake --build build --target board_audio_service board_audio_ctl
+./build/examples/board_audio_service 192.168.1.10
+```
+
+服务启动时播放器空闲。板卡上的控制进程通过 SDK 连接 17900 端口后，调用 `ctl.play("player", "/audio/prompt.wav")` 播放一次，调用 `ctl.stop_play("player")` 停止全部播放。SDK 只下发指令和路径，WAV 文件需已在板卡上。
+
+在本板另一终端运行 [SDK 控制示例](examples/board_audio_ctl.cpp)。它通过本机 TCP 17900 操作 `tx`，参数依次为对端 IPv4、UDP 端口和对端接收令牌。双向通话时还需在对端添加本板为目标。
+
+```sh
+./build/examples/board_audio_ctl add 192.168.1.20 19000 88
+./build/examples/board_audio_ctl remove 192.168.1.20 19000 88
+./build/examples/board_audio_ctl clear
+```
+
+服务支持 Ctrl+C 和 SIGTERM 停止。声卡离线时会自动重试，可用 `./build/tools/ae-ctl/ae-ctl 17900 -c backends` 检查四个端点的实际状态。重启服务后需要重新下发目标。
+
 ### 调用约定
 
 - `create_icallback()` 使用 `ICallback(void *output, frames, spec, user_data)`，应用填充缓冲。`create_ocallback()` 使用 `OCallback(const void *input, frames, spec, user_data)`，应用读取缓冲。
@@ -148,7 +175,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 `AudioCenter` 构造时必须传入本机回环控制/诊断端口（监听 `127.0.0.1`，Linux 启用 TCP `SO_REUSEADDR` 以便服务重启后重新绑定原端口，Windows 保持关闭。传 `0` 由系统分配临时端口）。可通过 `AudioCenter::diag_port()`（C 接口为 `ae_diag_port(audio)`）查询实际绑定端口。启动失败时仅记录错误日志且不做重试，服务保持不可用，`diag_port()` 返回 `0`。启动日志会显示 `diag server listening on 127.0.0.1:<port>`。
 
-设置环境变量 `AEREBORN_DIAG=0` 可禁用诊断/控制服务。服务只监听回环地址，没有客户端身份验证。能连接该端口的本机进程可以修改音量、静音状态和网络音频发送目标。
+设置环境变量 `AEREBORN_DIAG=0` 可禁用诊断/控制服务。服务只监听回环地址，没有客户端身份验证。能连接该端口的本机进程可以修改音量、静音状态和网络音频发送目标，也可以控制宿主可读取的 WAV 文件播放。
 
 ### 按名称查找
 
@@ -211,7 +238,7 @@ ae:12345> quit
 
 `status` 显示引擎耗时、告警、设备与已挂载探针概况。`DIRTY` 表示草稿有待提交的修改。`IN-PLAN` 表示节点在当前执行计划中，设备是否在线需看后端状态。队列为 `-` 表示没有可用读数，`0%` 表示队列为空或占用率四舍五入为零。
 
-用 `find master` 查询 ID。`node`、`watch node`、`gain`、`imute`、`omute`、`netmute` 和 `meter` 支持 `@名称`。名称中有空格或冒号时用双引号包住名称，端口写在引号外。纯数字名称也要加 `@`，例如 `node @123`。
+用 `find master` 查询 ID。`node`、`watch node`、`gain`、`imute`、`omute`、`netmute`、`play`、`stop` 和 `meter` 支持 `@名称`。名称中有空格或冒号时用双引号包住名称，端口写在引号外。纯数字名称也要加 `@`，例如 `node @123`。
 
 ```text
 find "main mix"

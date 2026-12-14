@@ -171,7 +171,7 @@ endforeach()
 add_executable(aereborn_c_ctl_tests public/c_ctl_tests.c)
 set_target_properties(aereborn_c_ctl_tests PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS OFF)
 target_link_libraries(aereborn_c_ctl_tests PRIVATE aereborn::aereborn aereborn::ctl)
-add_test(NAME public.c_ctl COMMAND aereborn_c_ctl_tests)
+add_test(NAME public.c_ctl COMMAND aereborn_c_ctl_tests "${CMAKE_CURRENT_SOURCE_DIR}/data/dukou_excerpt.wav")
 set_tests_properties(public.c_ctl PROPERTIES LABELS public TIMEOUT 20)
 
 add_executable(aereborn_public_ctl_standalone public/ctl_standalone_tests.cpp)

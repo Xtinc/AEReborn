@@ -32,6 +32,15 @@ inline bool parse_diag_decimal(const std::string &text, std::uint64_t &value) no
     return true;
 }
 
+inline bool parse_diag_int(const std::string &text, int &value)
+{
+    if (text.empty() || text.front() == '+')
+        return false;
+    std::istringstream stream(text);
+    stream.imbue(std::locale::classic());
+    return (stream >> std::noskipws >> value) && stream.eof();
+}
+
 inline NodeId parse_diag_node_id(const std::string &text) noexcept
 {
     std::uint64_t number;
@@ -155,6 +164,8 @@ constexpr char net_mute[] = "net-mute";
 constexpr char net_add[] = "net-add";
 constexpr char net_remove[] = "net-remove";
 constexpr char net_clear[] = "net-clear";
+constexpr char play[] = "play";
+constexpr char stop_play[] = "stop-play";
 constexpr char on[] = "on";
 constexpr char off[] = "off";
 constexpr char wildcard[] = "*";
@@ -192,6 +203,18 @@ inline std::string net_dest_request(const char *verb, const std::string &ip,
 {
     return std::string(verb) + ' ' + ip + ' ' +
            std::to_string(port) + ' ' + std::to_string(recv_token);
+}
+
+inline std::string play_request(int repeat, bool high_priority, float gain, const std::string &path, NodeId id = {})
+{
+    return diag_verb(play, id) + ' ' + std::to_string(repeat) + ' ' + (high_priority ? on : off) + ' ' +
+           format_diag_float(gain) + ' ' + path;
+}
+
+inline std::string stop_play_request(const std::string &path = {}, NodeId id = {})
+{
+    const auto verb = diag_verb(stop_play, id);
+    return path.empty() ? verb : verb + ' ' + path;
 }
 } // namespace control_command
 

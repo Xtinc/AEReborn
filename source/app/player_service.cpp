@@ -330,16 +330,17 @@ void PlayerService::play(GraphService &graph, NodeId player, const std::string &
     voice.high_priority = high_priority;
     voice.repeat = repeat;
     voice.gain = gain;
-    if (!reader_.joinable())
-        reader_ = std::thread(&PlayerService::read_loop, this);
+    auto &service = binding.service;
+    if (!service.reader_.joinable())
+        service.reader_ = std::thread(&PlayerService::read_loop, &service);
 
     {
-        const std::lock_guard<std::mutex> lock(reader_mutex_);
+        const std::lock_guard<std::mutex> lock(service.reader_mutex_);
         voice.phase = Voice::Phase::Priming;
     }
     rollback.dismiss();
     AUDIO_INFO_PRINT("path=\"%s\" repeat=%d high=%d", path.c_str(), repeat, high_priority);
-    reader_cv_.notify_one();
+    service.reader_cv_.notify_one();
 }
 
 PlayerService::Voice &PlayerService::PlayerBinding::find_free_voice(const std::string &path)
@@ -391,7 +392,7 @@ void PlayerService::PlayerBinding::reclaim_voice(std::unique_lock<std::mutex> &l
 void PlayerService::stop_play(GraphService &graph, NodeId player, const std::string &path)
 {
     auto &binding = graph.binding<PlayerBinding>(player);
-    std::unique_lock<std::mutex> lock(reader_mutex_);
+    std::unique_lock<std::mutex> lock(binding.service.reader_mutex_);
     if (path.empty())
     {
         binding.stop_voices(lock);

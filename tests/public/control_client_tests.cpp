@@ -124,16 +124,22 @@ void control_client_validation_and_controls()
     configure_network(center, 0, "127.0.0.1");
     const auto mixer = create_mixer(center, BandWidth::Full, 1, 2);
     const auto matrix = create_matrix(center, BandWidth::Full, ChannelMap::identity(1), 0.5f);
+    const auto player = create_player(center, BandWidth::Full, 2);
+    const auto player_sink = create_opull(center, {BandWidth::Full, 2, SampleFormat::S16LE});
     const auto tx = create_onet(center, 9, BandWidth::Full, 1);
     const auto rx = create_inet(center, 7, BandWidth::Full, 1);
     center.set_name(mixer, "mixer");
     center.set_name(matrix, "matrix");
+    center.set_name(player, "player");
     center.set_name(tx, "tx");
     center.set_name(rx, "rx");
     center.connect(rx[0], mixer[0]);
     center.connect(mixer, matrix);
     center.connect(matrix, tx);
+    center.connect(player[1], player_sink);
     center.commit();
+
+    const std::string wav_path = AEREBORN_TEST_DATA "/dukou_excerpt.wav";
 
     ControlClient client;
     check(!client.connected(), "Fresh ControlClient starts disconnected");
@@ -158,6 +164,12 @@ void control_client_validation_and_controls()
     check(client.add_net_destination("tx", {"224.0.0.1", 5000, 1}) == RetCode::EPARAM, "Multicast IP is rejected");
     check(client.add_net_destination("tx", {"127.0.0.1", 0, 1}) == RetCode::EPARAM, "Destination port 0 is rejected");
     check(client.remove_net_destination("tx", {"0.0.0.0", 5000, 1}) == RetCode::EPARAM, "Unspecified IP is rejected");
+    check(client.play("player", "") == RetCode::EPARAM, "Empty play path is rejected");
+    check(client.play("player", std::string("a\0b", 3)) == RetCode::EPARAM, "NUL in play path is rejected");
+    check(client.play("player", wav_path, 0, false, -0.1f) == RetCode::EPARAM, "Negative play gain is rejected");
+    check(client.play("player", wav_path, 0, false, std::numeric_limits<float>::quiet_NaN()) == RetCode::EPARAM,
+          "NaN play gain is rejected");
+    check(client.stop_play("player", std::string("a\0b", 3)) == RetCode::EPARAM, "NUL in stop_play path is rejected");
 
     // Server-side exact RetCode round-trips.
     check(client.set_gain("mixer", 0.5f) == RetCode::ETYPE, "set_gain on Mixer returns ETYPE");
@@ -170,6 +182,10 @@ void control_client_validation_and_controls()
     check(client.remove_net_destination("tx", {"127.0.0.1", 5000, 1}) == RetCode::ECONN,
           "Removing a missing destination returns ECONN");
     check(client.clear_net_destinations("mixer") == RetCode::ETYPE, "clear_net_destinations on Mixer returns ETYPE");
+    check(client.play("mixer", wav_path) == RetCode::ETYPE, "play on Mixer returns ETYPE");
+    check(client.play("missing", wav_path) == RetCode::ENODE, "play on missing node returns ENODE");
+    check(client.play("player", wav_path) == RetCode::ESTATE, "play before start returns ESTATE");
+    check(client.stop_play("mixer") == RetCode::ETYPE, "stop_play on Mixer returns ETYPE");
 
     // Successful gain, mute, net mute, and destination controls.
     check(client.set_gain("matrix", 0.25f) == RetCode::OK, "set_gain succeeds");
@@ -209,6 +225,33 @@ void control_client_validation_and_controls()
           "Snapshot reports empty destinations after clear");
     check(center_snapshot(center).find("\"dirty\":false") != std::string::npos,
           "Remote controls do not dirty the draft");
+
+    // Server-local WAV playback and stop via ControlClient.
+    center.start();
+    check(client.play("player", wav_path + ".missing") == RetCode::IOFAILED && client.connected(),
+          "Missing WAV returns IOFAILED without dropping connection");
+    check(client.play("player", wav_path, -1, true, 0.5f) == RetCode::OK, "play starts server-local WAV");
+    wait_for([&] {
+        return center_snapshot(center).find("\"file\":\"dukou_excerpt.wav\",\"high\":true,\"gain\":0.5") !=
+               std::string::npos;
+    }, "Snapshot reflects remote WAV playback");
+    check(client.play("player", wav_path) == RetCode::BUSY, "Playing an active path returns BUSY");
+    std::array<std::int16_t, 480 * 2> played{};
+    wait_for([&] {
+        const auto frames = pull(center, player_sink, played.data(), 480);
+        for (std::size_t i = 0; i < frames * 2; ++i)
+            if (played[i] != 0)
+                return true;
+        return false;
+    }, "Remote play produces audible PCM on the player output");
+    check(client.stop_play("player", wav_path) == RetCode::OK, "stop_play stops specific path");
+    check(client.play("player", wav_path, -1) == RetCode::OK, "play restarts after stopping");
+    check(client.stop_play("player") == RetCode::OK, "stop_play with empty path stops all voices");
+    wait_for([&] {
+        return center_snapshot(center).find("\"file\":\"dukou_excerpt.wav\"") == std::string::npos;
+    }, "stop_play clears all active voices");
+    check(center_snapshot(center).find("\"dirty\":false") != std::string::npos,
+          "Remote play/stop_play do not dirty the draft");
 
     // Move semantics and disconnect.
     ControlClient moved(std::move(client));
