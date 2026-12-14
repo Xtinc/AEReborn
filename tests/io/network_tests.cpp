@@ -2317,6 +2317,11 @@ void network_opus_codec()
             audio.resize(channels, frames);
             check(decoder.decode(data, audio.block(frames)) == frames, "Decode Opus at the sender's native rate");
             check(decoder.conceal(1, {}, audio.block(frames)) == frames / 4, "Round Opus PLC to 2.5 ms");
+            const auto step = frames / 4;
+            check(decoder.conceal(step + 1, {}, audio.block(step + 1)) == step,
+                  "Clamp Opus PLC alignment to the caller's output capacity");
+            check(decoder.conceal(step - 1, {}, audio.block(step - 1)) == step - 1,
+                  "Fall back to fade when output capacity is below one Opus 2.5 ms step");
         }
 
     for (const auto channels : {1u, 2u})

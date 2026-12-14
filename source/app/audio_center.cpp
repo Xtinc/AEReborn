@@ -3,13 +3,48 @@
 #include "core/audio_message.h"
 #include "diag_service.h"
 #include "net_service.h"
+#include <cstdlib>
 #include <exception>
 #include <functional>
 #include <utility>
 
 using namespace aereborn;
 
-AudioCenter::State::State(BlockPeriod period)
+namespace
+{
+
+bool diag_disabled_by_env() noexcept
+{
+#if defined(_MSC_VER)
+    char buffer[16]{};
+    std::size_t length = 0;
+    if (::getenv_s(&length, buffer, sizeof(buffer), "AEREBORN_DIAG") != 0 || length <= 1)
+        return false;
+    const char *value = buffer;
+#else
+    const char *value = std::getenv("AEREBORN_DIAG");
+    if (!value || !*value)
+        return false;
+#endif
+    const auto eq_ci = [value](const char *literal) noexcept {
+        for (std::size_t i = 0;; ++i)
+        {
+            auto a = static_cast<unsigned char>(value[i]);
+            const auto b = static_cast<unsigned char>(literal[i]);
+            if (a >= 'A' && a <= 'Z')
+                a = static_cast<unsigned char>(a - 'A' + 'a');
+            if (a != b)
+                return false;
+            if (!a)
+                return true;
+        }
+    };
+    return eq_ci("0") || eq_ci("false") || eq_ci("off") || eq_ci("no");
+}
+
+} // namespace
+
+AudioCenter::State::State(BlockPeriod period, bool enable_diagnostics)
 {
     commands.sync([&] {
         // Keep the graph local until both services can be published.
@@ -17,14 +52,17 @@ AudioCenter::State::State(BlockPeriod period)
         devices = std::make_unique<DeviceService>(commands);
         graph = std::move(initial_graph);
     });
-    try
+    if (enable_diagnostics && !diag_disabled_by_env())
     {
-        diag_ = std::make_unique<DiagService>(commands, *graph);
-    }
-    catch (const std::exception &error)
-    {
-        // Diagnostics are optional, including when allocation or io_context construction fails.
-        AUDIO_ERROR_PRINT("diag server unavailable: %s", error.what());
+        try
+        {
+            diag_ = std::make_unique<DiagService>(commands, *graph);
+        }
+        catch (const std::exception &error)
+        {
+            // Diagnostics are optional, including when allocation or io_context construction fails.
+            AUDIO_ERROR_PRINT("diag server unavailable: %s", error.what());
+        }
     }
     AUDIO_INFO_PRINT("audio center created period=%ums", static_cast<unsigned>(period));
 }
@@ -56,15 +94,32 @@ std::uint16_t AudioCenter::State::configure_net(std::uint16_t port, const std::s
     if (network_)
         network_->require_configuration(port, session_ip);
     else
+    {
         network_ = std::make_unique<NetService>(port, session_ip, graph->block_period());
+        graph->set_prepare_inspect([](void *ctx) { static_cast<NetService *>(ctx)->capture_snapshot(); },
+                                   network_.get());
+    }
     return network_->listen_port();
 }
 
-AudioCenter::AudioCenter(BlockPeriod period) : state_(std::make_unique<State>(period))
+std::uint16_t AudioCenter::State::diag_port() const noexcept
+{
+    return diag_ ? diag_->port() : 0;
+}
+
+AudioCenter::AudioCenter(BlockPeriod period) : AudioCenter(period, true) {}
+
+AudioCenter::AudioCenter(BlockPeriod period, bool enable_diagnostics)
+    : state_(std::make_unique<State>(period, enable_diagnostics))
 {
 }
 
 AudioCenter::~AudioCenter() noexcept = default;
+
+std::uint16_t AudioCenter::diag_port() const noexcept
+{
+    return state_->diag_port();
+}
 
 PortSpec AudioCenter::output_spec(NodeId port) const
 {

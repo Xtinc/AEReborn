@@ -113,6 +113,7 @@ OFBlock WsolaTimeScaler::append_output(std::size_t frames) noexcept
         out_frames_ -= out_pos_;
         out_pos_ = 0;
     }
+    assert(out_frames_ + frames <= output_.capacity());
     const auto start = out_frames_;
     out_frames_ += frames;
     return output_.block(out_frames_).subblock(start, frames);

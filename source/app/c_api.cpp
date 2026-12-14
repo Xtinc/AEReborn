@@ -149,6 +149,11 @@ void ae_destroy(ae_center *audio)
     delete audio;
 }
 
+uint16_t ae_diag_port(const ae_center *audio)
+{
+    return audio ? audio->audio.diag_port() : 0;
+}
+
 ae_status ae_start(ae_center *audio)
 {
     return control(audio, [](AudioCenter &a) {

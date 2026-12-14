@@ -19,6 +19,7 @@ using namespace aereborn;
 
 constexpr std::size_t max_sessions = 8;
 constexpr auto io_timeout = std::chrono::seconds(5);
+constexpr auto accept_retry_delay = std::chrono::milliseconds(100);
 
 struct DiagService::Session : std::enable_shared_from_this<Session>
 {
@@ -152,12 +153,12 @@ struct DiagService::Session : std::enable_shared_from_this<Session>
 
 DiagService::DiagService(CommandQueue &commands, GraphService &graph)
     : commands_(commands), graph_(graph), meters_(graph), io_(1),
-      acceptor_(io_, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0))
+      acceptor_(io_, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0)),
+      accept_retry_timer_(io_), port_(acceptor_.local_endpoint().port())
 {
-    const auto port = acceptor_.local_endpoint().port();
     start_accept();
     worker_ = std::thread(&DiagService::run, this);
-    AUDIO_INFO_PRINT("diag server listening on 127.0.0.1:%u", static_cast<unsigned>(port));
+    AUDIO_INFO_PRINT("diag server listening on 127.0.0.1:%u", static_cast<unsigned>(port_));
 }
 
 DiagService::~DiagService() noexcept
@@ -186,8 +187,28 @@ void DiagService::run() noexcept
 void DiagService::start_accept()
 {
     acceptor_.async_accept([this](const asio::error_code &error, asio::ip::tcp::socket socket) {
-        start_accept();
-        if (!error && session_count_ < max_sessions)
-            std::make_shared<Session>(*this, std::move(socket))->read_first_byte();
+        if (error == asio::error::operation_aborted || !acceptor_.is_open())
+            return;
+        if (!error || error == asio::error::connection_aborted || error == asio::error::try_again ||
+            error == asio::error::would_block || error == asio::error::interrupted)
+        {
+            // Keep accepting even if the new session fails to allocate.
+            start_accept();
+            if (!error && session_count_ < max_sessions)
+                std::make_shared<Session>(*this, std::move(socket))->read_first_byte();
+            return;
+        }
+        if (error == asio::error::bad_descriptor || error == asio::error::invalid_argument ||
+            error == asio::error::not_socket)
+        {
+            AUDIO_ERROR_PRINT("diag accept stopped: %s", error.message().c_str());
+            return;
+        }
+        AUDIO_ERROR_PRINT("diag accept failed: %s", error.message().c_str());
+        accept_retry_timer_.expires_after(accept_retry_delay);
+        accept_retry_timer_.async_wait([this](const asio::error_code &timer_error) {
+            if (!timer_error && acceptor_.is_open())
+                start_accept();
+        });
     });
 }

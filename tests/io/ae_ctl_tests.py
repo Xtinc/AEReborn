@@ -728,7 +728,8 @@ def terminal_modes():
             frame2 = read_until(b"\x1b[?2026l")
             assert b"\x1b[?2026h" in frame2 and b"#2" in frame2 and b"\x1b[2J" not in frame2, frame2
             assert b"Endpoints & Devices" not in frame2, frame2
-            os.write(master, b" ")
+            # Navigation sequences must not stop watch or swallow the pause key.
+            os.write(master, b"\x1b[A\x1b[1;5D\x1bOF ")
             paused_frame = read_until(b"\x1b[?2026l")
             assert b"[PAUSED]" in paused_frame and b"Endpoints & Devices" not in paused_frame, paused_frame
             assert not pending and not select.select([master], [], [], 0.2)[0], pending

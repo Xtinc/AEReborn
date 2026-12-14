@@ -41,6 +41,7 @@ static void graph_test(void)
 
     CHECK(ae_create(3, &audio) == AE_EPARAM && !audio);
     CHECK(ae_create(0, NULL) == AE_EPARAM);
+    CHECK(ae_diag_port(NULL) == 0);
     CHECK(ae_start(NULL) == AE_EPARAM);
     CHECK(strcmp(ae_strerror(AE_EPARAM), "Invalid argument") == 0);
     CHECK(ae_create(0, &audio) == AE_OK);

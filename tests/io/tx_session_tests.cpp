@@ -53,6 +53,25 @@ void tx_split_deadlines()
     check(output.packets == 3 && output.last_size == 0 && !session.streaming(),
           "An inactive input sends exactly one end-of-stream packet");
     sender.close();
+
+    // Yielding on the per-turn datagram budget schedules an immediate continuation.
+    const PortSpec fast_spec{BandWidth::Full, 1, SampleFormat::F32P};
+    NetTx burst_sender(fast_spec, BlockPeriod::INR_10MS);
+    burst_sender.prepare(period);
+    burst_sender.open();
+    TxSession burst(burst_sender, NetEncoder(NetCodec::Pcm, fast_spec), period, scratch);
+    std::array<float, 480> mono_samples{};
+    const IBBlock mono_in{reinterpret_cast<const std::uint8_t *>(mono_samples.data()), fast_spec, 480};
+    burst_sender.process({period, 0, {&mono_in, 1}, {}, {}, {}, tick});
+    burst_sender.process({period, 1, {&mono_in, 1}, {}, {}, {}, tick + 10ms});
+    output.packets = 0;
+    const auto yield_now = tick + 15ms;
+    burst.pump(yield_now, true, 16, output);
+    check(output.packets == 1, "Fanout budget yields after sending the first queued packet");
+    check(burst.wakeup().deadline == yield_now, "Yielding schedules immediate continuation instead of waiting for poll");
+    burst.pump(yield_now, false, 16, output);
+    check(output.packets == 2 && !burst_sender.available(), "Immediate continuation drains the remaining packet");
+    burst_sender.close();
 }
 } // namespace
 

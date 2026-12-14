@@ -7,7 +7,6 @@
 #include "core/command_queue.h"
 #include "plugins/dsp_nodes.h"
 #include "plugins/stream_nodes.h"
-#include "tests/support/diag_test_port.h"
 #include "tests/support/io_fixture.h"
 #include "tests/support/test_backend.h"
 #include <atomic>
@@ -270,9 +269,8 @@ void audio_center_stop_without_heap()
 
 void audio_center_destroy_without_heap()
 {
-    std::unique_ptr<AudioCenter> audio;
-    const auto port = capture_diag_port([&] { audio = std::make_unique<AudioCenter>(); });
-    check(port != 0, "Exercise shutdown with a running diagnostics worker");
+    auto audio = std::make_unique<AudioCenter>();
+    check(audio->diag_port() != 0, "Exercise shutdown with a running diagnostics worker");
     configure_network(*audio, 0, "127.0.0.1");
     const auto source = create_ipush(*audio);
     const auto sink = create_opull(*audio);
@@ -293,10 +291,8 @@ void audio_center_diag_startup_rollback()
     for (int failure = 0; failure < 64; ++failure)
     {
         std::unique_ptr<AudioCenter> audio;
-        const auto port = capture_diag_port([&] {
-            allocation_fails(failure, [&] { audio = std::make_unique<AudioCenter>(); });
-        });
-        if (audio && port == 0)
+        allocation_fails(failure, [&] { audio = std::make_unique<AudioCenter>(); });
+        if (audio && audio->diag_port() == 0)
         {
             const auto matrix = create_matrix(*audio, rate, ChannelMap::identity(1));
             check_status(set_gain(*audio, matrix, 0.5f));

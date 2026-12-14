@@ -69,6 +69,10 @@ ae_status ae_create(uint32_t period_ms, ae_center **out);
  * Passing NULL is safe. */
 void ae_destroy(ae_center *audio);
 
+/* Return the bound loopback diagnostics port, or 0 if unavailable or disabled
+ * (e.g. via AEREBORN_DIAG=0). Passing NULL returns 0. */
+uint16_t ae_diag_port(const ae_center *audio);
+
 /* Start publishes pending edits. Commit publishes edits while running.
  * Stop is synchronous. The center and its nodes can be started again. */
 ae_status ae_start(ae_center *audio);

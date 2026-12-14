@@ -286,9 +286,9 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     bool selects(const std::string &id) const
     {
-        if (holds(id))
-            return true;
-        return !uses_default() && matches_fixed_device(config_.name, id, is_capture());
+        if (uses_default())
+            return holds(id);
+        return matches_name(device_, id) || matches_fixed_device(config_.name, id, is_capture());
     }
 
     bool fixed_arrival(const RawDeviceEvent &event, bool check_claim)

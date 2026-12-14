@@ -16,11 +16,12 @@ class NetService;
 
 struct AudioCenter::State
 {
-    explicit State(BlockPeriod period);
+    explicit State(BlockPeriod period, bool enable_diagnostics);
     ~State() noexcept;
 
     NetService &net();
     std::uint16_t configure_net(std::uint16_t port, const std::string &session_ip);
+    std::uint16_t diag_port() const noexcept;
 
     CommandQueue commands;
     PlayerService player;

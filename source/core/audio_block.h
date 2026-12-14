@@ -210,6 +210,9 @@ class Buffer
     /// @brief Zero all samples in the workspace.
     void clear() noexcept;
 
+    /// @brief Return the prepared frame capacity per channel.
+    std::size_t capacity() const noexcept { return capacity_frames_; }
+
   private:
     std::vector<float> samples_;
     std::size_t channels_ = 0;

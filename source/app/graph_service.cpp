@@ -198,6 +198,8 @@ std::string GraphService::dump_json()
         if (const auto *binding = static_cast<const GraphService *>(context)->find_binding(id))
             binding->inspect(out);
     };
+    if (prepare_inspect_)
+        prepare_inspect_(inspect_context_);
     return aereborn::dump_json(engine_, {drivers.data(), drivers.size()},
                               DiagScope::Draft, inspect_binding, this);
 }

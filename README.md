@@ -145,7 +145,9 @@ ctest --test-dir build -C Release --output-on-failure
 
 ### 临时查看和导出
 
-每个 `AudioCenter` 创建时会尝试启动本机诊断服务。服务启动后持续监听，端口见日志中的 `diag server listening on 127.0.0.1:<port>`。
+`AudioCenter` 默认尝试启动本机诊断服务，监听 `127.0.0.1`。可通过 `AudioCenter::diag_port()`（C 接口为 `ae_diag_port(audio)`）查询端口，服务禁用或启动失败时返回 `0`。启动日志也会显示 `diag server listening on 127.0.0.1:<port>`。
+
+设置环境变量 `AEREBORN_DIAG=0` 可禁用诊断服务。C++ 也可用 `AudioCenter center(BlockPeriod::INR_10MS, false);` 单独禁用某个实例的诊断服务。
 
 客户端可以随时连接，也可以在两条命令之间长时间空闲。服务端只在收到查询时生成快照，发送完就释放。5 秒超时只用于接收已开始的请求和写回响应。
 

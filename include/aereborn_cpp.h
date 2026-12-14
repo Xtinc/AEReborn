@@ -233,12 +233,21 @@ class AudioCenter
     /// @throws Error RetCode::EPARAM if the period is unsupported.
     explicit AudioCenter(BlockPeriod period = BlockPeriod::INR_10MS);
 
+    /// @param period Duration of one engine tick (5, 10, or 20 ms).
+    /// @param enable_diagnostics Whether to launch the local loopback diagnostics server
+    ///                           (can also be disabled with AEREBORN_DIAG=0).
+    /// @throws Error RetCode::EPARAM if the period is unsupported.
+    explicit AudioCenter(BlockPeriod period, bool enable_diagnostics);
+
     /// @brief Stop the graph and release all its nodes and endpoints.
     /// @pre All external calls on this instance have returned.
     ~AudioCenter() noexcept;
 
     AudioCenter(const AudioCenter &) = delete;
     AudioCenter &operator=(const AudioCenter &) = delete;
+
+    /// @brief Return the bound loopback TCP port of the diagnostics server, or zero if unavailable or disabled.
+    std::uint16_t diag_port() const noexcept;
 
     /// @brief Read the graph-side specification of an output port.
     /// @param port Handle selecting the source output port.

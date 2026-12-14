@@ -15,7 +15,6 @@ struct RxScratch
 {
     void prepare(std::size_t capacity);
 
-    std::size_t packet_capacity = 0;
     Buffer decoded;
     Buffer mapped;
     Buffer converted;
@@ -57,7 +56,7 @@ class SourceSession
         : key(key), receiver_(receiver), slot_(receiver.slot(slot)), output_(receiver.spec()),
           engine_duration_(static_cast<std::uint32_t>(period)),
           block_frames_(max_block_frames(output_.bandwidth, period)),
-          scratch_(scratch), muted_(muted)
+          pipeline_(receiver, slot_, scratch), muted_(muted)
     {
     }
 
@@ -86,6 +85,73 @@ class SourceSession
         bool received = false;
     };
 
+    class PlayoutPipeline
+    {
+      public:
+        PlayoutPipeline(NetRx &receiver, PlaybackSlot &slot, RxScratch &scratch) noexcept
+            : receiver_(receiver), slot_(slot), output_(receiver.spec()), scratch_(scratch)
+        {
+        }
+
+        void configure(NetCodec codec, BandWidth input_rate, std::size_t channels, double max_asrc_offset);
+        void reset() noexcept;
+        void reset_resampler() noexcept { resampler_.reset(); }
+        void break_history() noexcept { wsola_.break_history(); }
+        void arm_fade_in() noexcept;
+        void flush_pending_input() noexcept { wsola_.flush(); }
+        void flush_tail(double asrc_scale) noexcept;
+        void drain_one_chunk(double asrc_scale) noexcept;
+        bool push_audio(View<const std::uint8_t> payload, std::size_t packet_frames,
+                        double asrc_scale, RxStats &stats) noexcept;
+        void conceal(std::size_t frames, View<const std::uint8_t> lookahead, NetDecoder::Loss loss,
+                     double asrc_scale, RxStats &stats) noexcept;
+
+        void set_wsola_mode(WsolaTimeScaler::Mode mode) noexcept { wsola_mode_ = mode; }
+        WsolaTimeScaler::Mode wsola_mode() const noexcept { return wsola_mode_; }
+        bool wsola_idle() const noexcept
+        {
+            return wsola_mode_ == WsolaTimeScaler::Mode::Bypass && !wsola_.buffered_frames();
+        }
+        bool has_pending_output() const noexcept { return wsola_.has_output(); }
+        bool has_pending_input() const noexcept { return wsola_.pending_input() != 0; }
+        std::size_t buffered_frames() const noexcept { return wsola_.buffered_frames(); }
+        std::size_t required_input(std::size_t output_frames, double asrc_scale) const noexcept
+        {
+            return resampler_.required_input(output_frames, asrc_scale);
+        }
+        bool matches_format(const PacketHeader &header) const noexcept
+        {
+            const auto spec = decoder_.spec();
+            return header.rate == spec.bandwidth && header.channels == spec.channels && header.codec == decoder_.codec();
+        }
+        PortSpec spec() const noexcept { return decoder_.spec(); }
+        BandWidth rate() const noexcept { return decoder_.spec().bandwidth; }
+        NetCodec codec() const noexcept { return decoder_.codec(); }
+
+      private:
+        OFBlock decoded_block(std::size_t frames) noexcept
+        {
+            return scratch_.decoded.block(frames).first_channels(decoder_.spec().channels);
+        }
+        IFBlock map_channels(IFBlock samples) noexcept;
+        void apply_fade_and_resample(IFBlock samples, double asrc_scale) noexcept;
+        void emit_decoded(IFBlock samples, double asrc_scale, RxStats &stats) noexcept;
+        void resample(IFBlock input, double asrc_scale) noexcept;
+
+        NetRx &receiver_;
+        PlaybackSlot &slot_;
+        const PortSpec output_;
+        RxScratch &scratch_;
+        NetDecoder decoder_;
+        WsolaTimeScaler wsola_;
+        WsolaTimeScaler::Mode wsola_mode_ = WsolaTimeScaler::Mode::Bypass;
+        SincResampler resampler_;
+        std::size_t stretch_wait_ = 0;
+        std::size_t pending_plc_frames_ = 0;
+        std::size_t fade_in_pos_ = 0;
+        std::size_t fade_in_total_ = 0;
+    };
+
     Admission admit_packet(std::uint32_t sequence, NetTimePoint now, bool sequence_restart) const noexcept;
     void configure_format(const AudioPacket &packet);
     void update_asrc(const AudioPacket &packet, NetTimePoint now) noexcept;
@@ -97,23 +163,10 @@ class SourceSession
     bool advance_draining(NetTimePoint now) noexcept;
     bool try_start_playing(NetTimePoint now) noexcept;
     bool handle_missing_or_empty(JitterBuffer::Next next, NetTimePoint now) noexcept;
-    bool matches_format(const PacketHeader &header) const noexcept
-    {
-        const auto spec = decoder_.spec();
-        return header.rate == spec.bandwidth && header.channels == spec.channels && header.codec == decoder_.codec();
-    }
-    BandWidth rate() const noexcept { return decoder_.spec().bandwidth; }
-    OFBlock decoded_block(std::size_t frames) noexcept
-    {
-        return scratch_.decoded.block(frames).first_channels(decoder_.spec().channels);
-    }
-    IFBlock map_channels(IFBlock samples) noexcept;
-    void apply_fade_and_resample(IFBlock samples) noexcept;
     void update_wsola_mode() noexcept;
-    void emit_decoded(IFBlock samples) noexcept;
     void conceal(std::size_t frames, View<const std::uint8_t> lookahead = {},
                  NetDecoder::Loss loss = NetDecoder::Loss::Confirmed) noexcept;
-    void resample(IFBlock input) noexcept;
+    BandWidth rate() const noexcept { return pipeline_.rate(); }
     bool missing() const noexcept { return missing_since_ != NetTimePoint{}; }
     NetTimePoint silence_deadline() const noexcept
     {
@@ -123,7 +176,7 @@ class SourceSession
     double jitter_buffer_ms() const noexcept { return frame_duration(rate(), jitter_.buffered_frames()).count(); }
     double queued_ms() const noexcept
     {
-        return frame_duration(rate(), jitter_.buffered_frames() + wsola_.buffered_frames()).count();
+        return frame_duration(rate(), jitter_.buffered_frames() + pipeline_.buffered_frames()).count();
     }
     double playout_buffer_ms(std::size_t frames) const noexcept { return frame_duration(output_.bandwidth, frames).count(); }
     double buffered_ms(std::size_t playout_frames) const noexcept
@@ -136,7 +189,7 @@ class SourceSession
         const double engine_ms = engine_duration_.count();
         const double target = initial_ && !muted_ ? Histogram::floor_ms(packet_ms_, engine_ms) : histogram_.target_ms();
         return std::max(frames_ceil_from_ms(rate(), std::max(target, engine_ms)),
-                        resampler_.required_input(block_frames_, asrc_.scale()));
+                        pipeline_.required_input(block_frames_, asrc_.scale()));
     }
 
     NetRx &receiver_;
@@ -144,22 +197,14 @@ class SourceSession
     const PortSpec output_;
     const std::chrono::milliseconds engine_duration_;
     const std::size_t block_frames_;
-    RxScratch &scratch_;
     JitterBuffer jitter_;
     Histogram histogram_;
     // A whole network packet can overshoot the startup target by tens of milliseconds.
     AsrcController asrc_{0.8, 0.05, net_asrc_max_ppm};
-    WsolaTimeScaler wsola_;
-    WsolaTimeScaler::Mode wsola_mode_ = WsolaTimeScaler::Mode::Bypass;
-    SincResampler resampler_;
-    NetDecoder decoder_;
+    PlayoutPipeline pipeline_;
     RxStats stats_;
     std::size_t packet_frames_ = 0;
     std::size_t playout_packet_frames_ = 0;
-    std::size_t stretch_wait_ = 0;
-    std::size_t pending_plc_frames_ = 0;
-    std::size_t fade_in_pos_ = 0;
-    std::size_t fade_in_total_ = 0;
     double packet_ms_ = 0.0;
     NetTimePoint last_arrival_{};
     NetTimePoint playout_deadline_ = NetTimePoint::max();

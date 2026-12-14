@@ -3,7 +3,6 @@
 #include "diag/diag_protocol.h"
 #include "plugins/dsp_nodes.h"
 #include "tests/support/audio_fixture.h"
-#include "tests/support/diag_test_port.h"
 #include "tests/support/test_center.h"
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
@@ -131,8 +130,8 @@ class Client
 
 struct TestCenter
 {
-    std::unique_ptr<AudioCenter> center;
-    const std::uint16_t port = capture_diag_port([this] { center = std::make_unique<AudioCenter>(); });
+    std::unique_ptr<AudioCenter> center = std::make_unique<AudioCenter>();
+    const std::uint16_t port = center->diag_port();
 };
 
 void check_snapshot(Client &client, AudioCenter &center)
@@ -171,8 +170,14 @@ void diag_protocol()
 
 void diag_snapshots()
 {
+    {
+        AudioCenter disabled(BlockPeriod::INR_10MS, false);
+        check(disabled.diag_port() == 0, "Disabling diagnostics leaves diag_port() at zero");
+    }
     TestCenter server;
     auto &center = *server.center;
+    check(server.port != 0,
+          "AudioCenter::diag_port() reports the bound diagnostics port");
     const auto mixer = create_mixer(center, BandWidth::CDQuality, 2, 2);
     const auto matrix = create_matrix(center, BandWidth::CDQuality, ChannelMap::identity(2));
     center.connect(mixer, matrix);

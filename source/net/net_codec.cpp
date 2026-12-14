@@ -180,18 +180,24 @@ std::size_t NetDecoder::conceal(std::size_t requested_frames, View<const std::ui
                                OFBlock output, Loss loss) noexcept
 {
     const auto frames = std::min(requested_frames, output.frames());
+    if (!frames)
+        return 0;
 #ifdef AEREBORN_HAS_OPUS
     if (opus_ && loss == Loss::Confirmed)
     {
-        const auto step = static_cast<unsigned>(spec_.bandwidth) / 400;
-        const auto aligned = (frames + step - 1) / step * step;
-        const auto block = output.subblock(0, aligned);
-        if (!next_payload.empty())
-            if (const auto decoded = decode_opus(next_payload, block, true))
+        const std::size_t step = static_cast<std::size_t>(static_cast<unsigned>(spec_.bandwidth) / 400);
+        const std::size_t max_aligned = (std::min(output.frames(), net_max_frames(spec_.bandwidth)) / step) * step;
+        if (max_aligned > 0)
+        {
+            const auto aligned = std::min(max_aligned, ((frames + step - 1) / step) * step);
+            const auto block = output.subblock(0, aligned);
+            if (!next_payload.empty())
+                if (const auto decoded = decode_opus(next_payload, block, true))
+                    return decoded;
+            if (const auto decoded = decode_opus({}, block, false))
                 return decoded;
-        if (const auto decoded = decode_opus({}, block, false))
-            return decoded;
-        return fade(block, spec_.bandwidth, last_);
+            return fade(block, spec_.bandwidth, last_);
+        }
     }
 #else
     (void)next_payload;

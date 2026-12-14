@@ -123,6 +123,14 @@ class GraphService
         });
     }
 
+    using PrepareInspectFn = void (*)(void *);
+    void set_prepare_inspect(PrepareInspectFn fn, void *context) noexcept
+    {
+        assert_on_thread();
+        prepare_inspect_ = fn;
+        inspect_context_ = context;
+    }
+
     std::string dump_json();
 
   private:
@@ -144,6 +152,8 @@ class GraphService
     // never driver operations, which may block on application I/O.
     std::mutex bindings_mutex_;
     std::map<NodeId, BindingEntry> bindings_;
+    PrepareInspectFn prepare_inspect_ = nullptr;
+    void *inspect_context_ = nullptr;
 };
 
 } // namespace aereborn

@@ -92,23 +92,40 @@ struct MuteRule
 
 } // namespace
 
-// Each call site lends storage for one operation. Asio releases it before invoking the handler.
+// Each call site lends storage for one operation, falling back to the heap if busy or oversized.
 template <class T> class NetService::HandlerAllocator
 {
   public:
     using value_type = T;
     explicit HandlerAllocator(HandlerStorage &storage) noexcept : storage_(&storage) {}
-    template <class U> HandlerAllocator(HandlerAllocator<U> other) noexcept : storage_(other.storage_) {}
+    template <class U> HandlerAllocator(const HandlerAllocator<U> &other) noexcept : storage_(other.storage_) {}
 
-    T *allocate(std::size_t count) const noexcept
+    T *allocate(std::size_t count) const
     {
-        static_assert(sizeof(T) <= sizeof(HandlerStorage::bytes), "Operation exceeds reserved storage");
-        static_assert(alignof(T) <= alignof(HandlerStorage), "Operation exceeds reserved alignment");
-        assert(count == 1);
-        (void)count;
-        return reinterpret_cast<T *>(storage_->bytes);
+        if (!storage_->in_use && alignof(T) <= alignof(HandlerStorage) &&
+            count <= sizeof(HandlerStorage::bytes) / sizeof(T))
+        {
+            storage_->in_use = true;
+            return reinterpret_cast<T *>(storage_->bytes);
+        }
+        return std::allocator<T>{}.allocate(count);
     }
-    void deallocate(T *, std::size_t) const noexcept {}
+    void deallocate(T *ptr, std::size_t count) const noexcept
+    {
+        if (static_cast<const void *>(ptr) == static_cast<const void *>(storage_->bytes))
+            storage_->in_use = false;
+        else
+            std::allocator<T>{}.deallocate(ptr, count);
+    }
+
+    template <class U> bool operator==(const HandlerAllocator<U> &other) const noexcept
+    {
+        return storage_ == other.storage_;
+    }
+    template <class U> bool operator!=(const HandlerAllocator<U> &other) const noexcept
+    {
+        return storage_ != other.storage_;
+    }
 
   private:
     template <class> friend class HandlerAllocator;
@@ -151,6 +168,7 @@ class NetService::NetBinding : public NodeBinding
   public:
     virtual void service(NetTimePoint now, bool poll_due) noexcept = 0;
     virtual Wakeup wakeup() const noexcept = 0;
+    virtual void capture_snapshot() = 0;
 };
 
 template <class Endpoint>
@@ -292,6 +310,20 @@ class NetService::TxBinding final : public EndpointBinding<NetTx>, private TxSes
     void inspect(DiagWriter &out) const override;
 
   private:
+    struct Snapshot
+    {
+        std::size_t queued = 0;
+        std::uint64_t sent = 0;
+        std::uint64_t errors = 0;
+    };
+
+    void capture_snapshot() override
+    {
+        auto &snap = snapshot_;
+        snap.queued = endpoint_->available();
+        snap.sent = packets_sent_;
+        snap.errors = send_errors_ + session_.encode_errors();
+    }
     void claim_token() override
     {
         if (service_.send_tokens_.test(token_))
@@ -331,6 +363,7 @@ class NetService::TxBinding final : public EndpointBinding<NetTx>, private TxSes
     std::uint64_t send_errors_ = 0;
     std::atomic<bool> high_{false};
     bool started_ = false;
+    Snapshot snapshot_;
 };
 
 void NetService::TxBinding::send_datagram(NetTimePoint now, std::size_t payload_bytes,
@@ -358,20 +391,11 @@ void NetService::TxBinding::send_datagram(NetTimePoint now, std::size_t payload_
 
 void NetService::TxBinding::inspect(DiagWriter &out) const
 {
+    const auto &snap = snapshot_;
     const auto high = high_.load(std::memory_order_acquire);
-    std::size_t queued = 0;
-    std::uint64_t sent = 0;
-    std::uint64_t errors = 0;
-    std::vector<Target> destinations;
-    service_.sync([&] {
-        queued = endpoint_->available();
-        sent = packets_sent_;
-        errors = send_errors_ + session_.encode_errors();
-        destinations = destinations_;
-    });
     out.begin_object("queue");
     out.field_uint("capacity", endpoint_->capacity());
-    out.field_uint("frames", queued);
+    out.field_uint("frames", snap.queued);
     out.field_uint("overflow", endpoint_->overflow());
     out.end_object();
     out.begin_object("net_tx");
@@ -381,10 +405,10 @@ void NetService::TxBinding::inspect(DiagWriter &out) const
     out.field_string("session_ip", format_source_address(service_.session_ip_).c_str());
     out.field_uint("packet_period_ms", static_cast<std::uint32_t>(endpoint_->packet_period()));
     out.field_string("codec", net_codec_name(session_.codec()));
-    out.field_uint("packets_sent", sent);
-    out.field_uint("send_errors", errors);
+    out.field_uint("packets_sent", snap.sent);
+    out.field_uint("send_errors", snap.errors);
     out.begin_array("destinations");
-    for (const auto &destination : destinations)
+    for (const auto &destination : destinations_)
     {
         const auto ip = destination.endpoint.address().to_string();
         out.begin_object();
@@ -417,6 +441,28 @@ class NetService::RxBinding final : public EndpointBinding<NetRx>
     void inspect(DiagWriter &out) const override;
 
   private:
+    struct Snapshot
+    {
+        std::array<SourceSnapshot, NetRx::slot_count> sources{};
+        std::size_t count = 0;
+        std::uint64_t unsupported = 0;
+        std::uint64_t invalid = 0;
+        std::uint64_t dropped_sources = 0;
+        std::uint64_t errors = 0;
+    };
+
+    void capture_snapshot() override
+    {
+        auto &snap = snapshot_;
+        snap.count = 0;
+        snap.unsupported = unsupported_;
+        snap.invalid = invalid_;
+        snap.dropped_sources = source_drops_;
+        snap.errors = service_.receive_errors_;
+        for (const auto &session : sessions_)
+            if (session)
+                snap.sources[snap.count++] = session->snapshot();
+    }
     void claim_token() override
     {
         auto &slot = service_.receivers_by_token_[token_];
@@ -446,6 +492,7 @@ class NetService::RxBinding final : public EndpointBinding<NetRx>
     std::uint64_t invalid_ = 0;
     std::uint64_t source_drops_ = 0;
     bool online_ = false;
+    Snapshot snapshot_;
 };
 
 void NetService::RxBinding::receive_datagram(View<const std::uint8_t> datagram, std::uint32_t gateway_ip,
@@ -569,32 +616,16 @@ void NetService::RxBinding::set_muted(const NetSourceId &source, bool muted)
 
 void NetService::RxBinding::inspect(DiagWriter &out) const
 {
-    std::array<SourceSnapshot, NetRx::slot_count> sources{};
-    std::vector<MuteRule> mute_rules;
-    std::size_t count = 0;
-    std::uint64_t unsupported = 0;
-    std::uint64_t invalid = 0;
-    std::uint64_t dropped_sources = 0;
-    std::uint64_t errors = 0;
-    service_.sync([&] {
-        unsupported = unsupported_;
-        invalid = invalid_;
-        dropped_sources = source_drops_;
-        errors = service_.receive_errors_;
-        mute_rules = mute_rules_;
-        for (const auto &session : sessions_)
-            if (session)
-                sources[count++] = session->snapshot();
-    });
+    const auto &snap = snapshot_;
     out.begin_object("net_rx");
     out.field_uint("recv_token", token_);
     out.field_uint("listen_port", service_.listen_port_);
-    out.field_uint("dropped_unsupported_codec", unsupported);
-    out.field_uint("dropped_invalid_packets", invalid);
-    out.field_uint("dropped_sources", dropped_sources);
-    out.field_uint("receive_errors", errors);
+    out.field_uint("dropped_unsupported_codec", snap.unsupported);
+    out.field_uint("dropped_invalid_packets", snap.invalid);
+    out.field_uint("dropped_sources", snap.dropped_sources);
+    out.field_uint("receive_errors", snap.errors);
     out.begin_array("mute_rules");
-    for (const auto &rule : mute_rules)
+    for (const auto &rule : mute_rules_)
     {
         out.begin_object();
         out.field_string("session_ip", format_source_address(rule.session_ip, rule.any_session).c_str());
@@ -604,9 +635,9 @@ void NetService::RxBinding::inspect(DiagWriter &out) const
     }
     out.end_array();
     out.begin_array("sources");
-    for (std::size_t i = 0; i < count; ++i)
+    for (std::size_t i = 0; i < snap.count; ++i)
     {
-        const auto &source = sources[i];
+        const auto &source = snap.sources[i];
         out.begin_object();
         out.field_string("session_ip", format_source_address(source.key.session_ip).c_str());
         out.field_string("gateway_ip", format_source_address(source.key.gateway_ip).c_str());
@@ -696,6 +727,16 @@ void NetService::shutdown() noexcept
         io_.stop();
         worker_.join();
     }
+}
+
+void NetService::capture_snapshot()
+{
+    // Refresh live counters and sessions in one NetIO turn. Destinations and mute rules
+    // only change via synchronous control commands, so inspect() reads them directly.
+    sync([this] {
+        for (auto *binding : bindings_)
+            binding->capture_snapshot();
+    });
 }
 
 void NetService::start_receive()

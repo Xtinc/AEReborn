@@ -5,26 +5,175 @@ using namespace aereborn;
 
 void RxScratch::prepare(std::size_t capacity)
 {
-    if (capacity <= packet_capacity)
+    if (capacity <= converted.capacity())
         return;
-    if (!packet_capacity)
+    if (!converted.capacity())
     {
         decoded.resize(net_max_channels, net_max_packet_frames);
         mapped.resize(net_max_channels, net_max_packet_frames);
     }
     converted.resize(net_max_channels, capacity);
-    packet_capacity = capacity;
 }
 
-void SourceSession::reset_processing() noexcept
+void SourceSession::PlayoutPipeline::configure(NetCodec codec, BandWidth input_rate,
+                                               std::size_t channels, double max_asrc_offset)
 {
-    asrc_.reset_filter();
+    NetDecoder decoder(codec, input_rate, channels);
+    wsola_.prepare(output_.channels, input_rate);
+    resampler_.prepare(output_.channels, input_rate, output_.bandwidth, max_asrc_offset);
+    decoder_ = std::move(decoder);
+    wsola_mode_ = WsolaTimeScaler::Mode::Bypass;
+}
+
+void SourceSession::PlayoutPipeline::reset() noexcept
+{
     decoder_.reset();
     wsola_.reset();
     wsola_mode_ = WsolaTimeScaler::Mode::Bypass;
     stretch_wait_ = 0;
     pending_plc_frames_ = 0;
     fade_in_pos_ = fade_in_total_ = 0;
+}
+
+void SourceSession::PlayoutPipeline::arm_fade_in() noexcept
+{
+    fade_in_total_ = frames_ceil_from_ms(rate(), net_fade_ms);
+    fade_in_pos_ = 0;
+}
+
+void SourceSession::PlayoutPipeline::resample(IFBlock input, double asrc_scale) noexcept
+{
+    const auto output = scratch_.converted.block(receiver_.packet_capacity()).first_channels(output_.channels);
+    const auto count = resampler_.process(input, output, asrc_scale);
+    assert(count.consumed == input.frames());
+    const auto written = slot_.write(output.subblock(0, count.produced));
+    assert(written == count.produced);
+    (void)written;
+}
+
+IFBlock SourceSession::PlayoutPipeline::map_channels(IFBlock samples) noexcept
+{
+    const auto channels = samples.channels();
+    if (channels != output_.channels)
+    {
+        const auto mapped = scratch_.mapped.block(samples.frames()).first_channels(output_.channels);
+        constexpr float mono[] = {1.0f, 1.0f};
+        constexpr float stereo[] = {0.5f, 0.5f};
+        apply_channel_map(samples, mapped, {channels == 1 ? mono : stereo, 2});
+        return mapped;
+    }
+    return samples;
+}
+
+void SourceSession::PlayoutPipeline::apply_fade_and_resample(IFBlock samples, double asrc_scale) noexcept
+{
+    if (fade_in_pos_ < fade_in_total_)
+    {
+        const auto faded = scratch_.mapped.block(samples.frames()).first_channels(samples.channels());
+        const auto ramp = std::min(samples.frames(), fade_in_total_ - fade_in_pos_);
+        for (std::size_t ch = 0; ch < samples.channels(); ++ch)
+        {
+            const auto *src = samples.channel(ch);
+            auto *dst = faded.channel(ch);
+            for (std::size_t frame = 0; frame < ramp; ++frame)
+                dst[frame] = src[frame] * static_cast<float>(fade_in_pos_ + frame + 1) / static_cast<float>(fade_in_total_);
+            if (ramp < samples.frames() && dst != src)
+                std::memcpy(dst + ramp, src + ramp, (samples.frames() - ramp) * sizeof(float));
+        }
+        fade_in_pos_ += ramp;
+        resample(faded, asrc_scale);
+        return;
+    }
+    resample(samples, asrc_scale);
+}
+
+void SourceSession::PlayoutPipeline::emit_decoded(IFBlock samples, double asrc_scale, RxStats &stats) noexcept
+{
+    using Mode = WsolaTimeScaler::Mode;
+    const auto mapped = map_channels(samples);
+    const bool allow = !stretch_wait_;
+    stretch_wait_ -= std::min(stretch_wait_, samples.frames());
+    // Expansion still needs history between edits. Idle compression needs no copying.
+    const bool bypass = wsola_mode_ == Mode::Bypass || (wsola_mode_ == Mode::Compress && !allow);
+    if (bypass && !wsola_.pending_input())
+    {
+        wsola_.break_history();
+        apply_fade_and_resample(mapped, asrc_scale);
+        return;
+    }
+
+    const auto before = wsola_.buffered_frames() + mapped.frames();
+    wsola_.push(mapped, wsola_mode_, allow);
+    const auto after = wsola_.buffered_frames();
+    if (before == after)
+        return;
+    const auto changed = std::max(before, after) - std::min(before, after);
+    const auto interval = changed * net_stretch_interval;
+    stretch_wait_ = interval - std::min(interval, before);
+    if (after > before)
+        ++stats.expansions;
+    else
+        ++stats.compressions;
+}
+
+void SourceSession::PlayoutPipeline::drain_one_chunk(double asrc_scale) noexcept
+{
+    apply_fade_and_resample(wsola_.take(net_max_frames(rate())), asrc_scale);
+}
+
+bool SourceSession::PlayoutPipeline::push_audio(View<const std::uint8_t> payload, std::size_t packet_frames,
+                                                double asrc_scale, RxStats &stats) noexcept
+{
+    const auto decoded = decoded_block(packet_frames);
+    const auto frames = decoder_.decode(payload, decoded);
+    if (!frames)
+        return false;
+    pending_plc_frames_ = 0;
+    emit_decoded(decoded.subblock(0, frames), asrc_scale, stats);
+    return true;
+}
+
+void SourceSession::PlayoutPipeline::conceal(std::size_t frames, View<const std::uint8_t> lookahead,
+                                             NetDecoder::Loss loss, double asrc_scale, RxStats &stats) noexcept
+{
+    wsola_mode_ = WsolaTimeScaler::Mode::Bypass;
+    wsola_.break_history();
+    const auto decoded = decoded_block(net_max_frames(rate()));
+    while (frames)
+    {
+        const auto produced = decoder_.conceal(frames, lookahead, decoded, loss);
+        const auto samples = decoded.subblock(0, produced);
+        if (loss == NetDecoder::Loss::Confirmed)
+        {
+            // Pending audio already covered this part of the gap. Advance the codec once,
+            // but never discard a real packet to repay a temporary shortage.
+            const auto covered = std::min(pending_plc_frames_, produced);
+            pending_plc_frames_ -= covered;
+            if (covered < produced)
+                emit_decoded(samples.subblock(covered, produced - covered), asrc_scale, stats);
+            break;
+        }
+        pending_plc_frames_ += produced;
+        resample(map_channels(samples), asrc_scale);
+        frames -= produced;
+    }
+    ++stats.concealed;
+}
+
+void SourceSession::PlayoutPipeline::flush_tail(double asrc_scale) noexcept
+{
+    const auto tail_frames = resampler_.tail_frames();
+    if (!tail_frames)
+        return;
+    const auto tail = scratch_.mapped.block(tail_frames).first_channels(output_.channels);
+    tail.clear();
+    resample(tail, asrc_scale);
+}
+
+void SourceSession::reset_processing() noexcept
+{
+    asrc_.reset_filter();
+    pipeline_.reset();
     playout_packet_frames_ = 0;
 }
 
@@ -42,7 +191,7 @@ void SourceSession::enter_standby() noexcept
 void SourceSession::restart_playout(NetTimePoint now) noexcept
 {
     slot_.close();
-    resampler_.reset();
+    pipeline_.reset_resampler();
     reset_processing();
     missing_since_ = {};
     recovery_pending_ = false;
@@ -64,14 +213,11 @@ void SourceSession::configure_format(const AudioPacket &packet)
     const auto input_rate = packet.header.rate;
     const auto channels = packet.header.channels;
     const auto codec = packet.header.codec;
-    NetDecoder decoder(codec, input_rate, channels);
     jitter_.ensure_capacity(std::max(packet.payload.size(), net_initial_slot_bytes(codec, input_rate, channels, packet.frames)));
-    wsola_.prepare(output_.channels, input_rate);
-    resampler_.prepare(output_.channels, input_rate, output_.bandwidth, asrc_.max_correction());
-    if (rate() == BandWidth::Unknown)
+    const bool first_format = rate() == BandWidth::Unknown;
+    pipeline_.configure(codec, input_rate, channels, asrc_.max_correction());
+    if (first_format)
         slot_.reset_underrun();
-    decoder_ = std::move(decoder);
-    wsola_mode_ = WsolaTimeScaler::Mode::Bypass;
     end_ = {};
     histogram_.reset();
     asrc_.reset();
@@ -136,12 +282,10 @@ void SourceSession::update_asrc(const AudioPacket &packet, NetTimePoint now) noe
     const auto age = FractionalMilliseconds(now - last_tick).count();
     const double engine_ms = engine_duration_.count();
     const auto offset = engine_ms * 0.5 - std::max(0.0, std::min(engine_ms, age));
-    const auto before = buffered_ms(slot_.available());
-    const auto after = before + frame_duration(rate(), packet.frames).count();
-    asrc_.update(frames_ceil_from_ms(output_.bandwidth, before),
-                 frames_ceil_from_ms(output_.bandwidth, after),
-                 frames_ceil_from_ms(output_.bandwidth, histogram_.target_ms() - offset),
-                 output_.bandwidth, packet.frames, rate());
+    const auto packet_duration = frame_duration(rate(), packet.frames).count();
+    const auto fill_ms = buffered_ms(slot_.available()) + 0.5 * packet_duration;
+    const auto error_seconds = (fill_ms - (histogram_.target_ms() - offset)) * 0.001;
+    asrc_.update_error(error_seconds, packet_duration * 0.001);
 }
 
 bool SourceSession::receive(const AudioPacket &packet, NetTimePoint now)
@@ -157,13 +301,13 @@ bool SourceSession::receive(const AudioPacket &packet, NetTimePoint now)
     const auto engine_ms = engine_duration_.count();
     if (admission == Admission::Late)
     {
-        if (delta < 0 && matches_format(packet.header))
+        if (delta < 0 && pipeline_.matches_format(packet.header))
             histogram_.observe(now, sequence, packet.header.timestamp, duration, engine_ms, Histogram::Arrival::Late);
         return false;
     }
 
     const bool reordered = admission == Admission::Accept && delta < 0;
-    const bool format_changed = !matches_format(packet.header);
+    const bool format_changed = !pipeline_.matches_format(packet.header);
     if (format_changed)
     {
         // A reordered packet in the previous format must not roll back a live format change.
@@ -206,8 +350,8 @@ bool SourceSession::receive(const AudioPacket &packet, NetTimePoint now)
                                 now - last_arrival_ >= net_duration_from_ms(0.5 * packet_ms_);
     // The controller weights updates by media duration, so skip bursts and coarse WSOLA transitions.
     if (phase_ == Phase::Playing && !muted_ && steady_arrival && !missing() &&
-        wsola_mode_ == WsolaTimeScaler::Mode::Bypass && !wsola_.buffered_frames() &&
-        slot_.status().online && sequence - jitter_.next_sequence() == jitter_.contiguous().packets)
+        pipeline_.wsola_idle() && slot_.status().online &&
+        sequence - jitter_.next_sequence() == jitter_.contiguous().packets)
         update_asrc(packet, now);
 
     jitter_.push(packet);
@@ -223,7 +367,7 @@ bool SourceSession::receive_eos(const PacketHeader &header, NetTimePoint now) no
 {
     const auto end_sequence = header.sequence;
     const auto distance = end_sequence - highest_sequence_;
-    if (standby() || !matches_format(header) || !distance || distance > JitterBuffer::slots ||
+    if (standby() || !pipeline_.matches_format(header) || !distance || distance > JitterBuffer::slots ||
         (end_.received && !net_sequence_before(end_.sequence, end_sequence)) ||
         (phase_ == Phase::Draining && end_sequence == jitter_.next_sequence()))
         return false;
@@ -275,7 +419,7 @@ void SourceSession::trim() noexcept
         const auto limit_ms = std::max(0.0, trim_target - slot_ms);
         jitter_.skip_gap();
         reset_processing();
-        fade_in_total_ = frames_ceil_from_ms(rate(), net_fade_ms);
+        pipeline_.arm_fade_in();
         histogram_.break_timing();
         while (jitter_buffer_ms() > limit_ms)
         {
@@ -302,130 +446,36 @@ void SourceSession::trim() noexcept
     }
 }
 
-void SourceSession::resample(IFBlock input) noexcept
-{
-    const auto output = scratch_.converted.block(receiver_.packet_capacity()).first_channels(output_.channels);
-    const auto count = resampler_.process(input, output, asrc_.scale());
-    assert(count.consumed == input.frames());
-    const auto written = slot_.write(output.subblock(0, count.produced));
-    assert(written == count.produced);
-    (void)written;
-}
-
-IFBlock SourceSession::map_channels(IFBlock samples) noexcept
-{
-    const auto channels = samples.channels();
-    if (channels != output_.channels)
-    {
-        const auto mapped = scratch_.mapped.block(samples.frames()).first_channels(output_.channels);
-        constexpr float mono[] = {1.0f, 1.0f};
-        constexpr float stereo[] = {0.5f, 0.5f};
-        apply_channel_map(samples, mapped, {channels == 1 ? mono : stereo, 2});
-        return mapped;
-    }
-    return samples;
-}
-
-void SourceSession::apply_fade_and_resample(IFBlock samples) noexcept
-{
-    if (fade_in_pos_ < fade_in_total_)
-    {
-        const auto faded = scratch_.mapped.block(samples.frames()).first_channels(samples.channels());
-        const auto ramp = std::min(samples.frames(), fade_in_total_ - fade_in_pos_);
-        for (std::size_t ch = 0; ch < samples.channels(); ++ch)
-        {
-            const auto *src = samples.channel(ch);
-            auto *dst = faded.channel(ch);
-            for (std::size_t frame = 0; frame < ramp; ++frame)
-                dst[frame] = src[frame] * static_cast<float>(fade_in_pos_ + frame + 1) / static_cast<float>(fade_in_total_);
-            if (ramp < samples.frames() && dst != src)
-                std::memcpy(dst + ramp, src + ramp, (samples.frames() - ramp) * sizeof(float));
-        }
-        fade_in_pos_ += ramp;
-        resample(faded);
-        return;
-    }
-    resample(samples);
-}
-
 void SourceSession::update_wsola_mode() noexcept
 {
     using Mode = WsolaTimeScaler::Mode;
-    const auto previous = wsola_mode_;
-    wsola_mode_ = Mode::Bypass;
-    if (end_.received)
-        return;
-
-    const double enter = std::max(net_wsola_enter_ms, 2.0 * packet_ms_);
-    const double exit = std::max(net_wsola_exit_ms, packet_ms_);
-    const double error = buffered_ms(slot_.available()) - histogram_.target_ms();
-
-    if (error > (previous == Mode::Compress ? exit : enter))
-        wsola_mode_ = Mode::Compress;
-    else if (-error > (previous == Mode::Expand ? exit : enter))
-        wsola_mode_ = Mode::Expand;
-
-    // Resolve holes with the normal deadline and PLC before changing speed.
-    if (wsola_mode_ != Mode::Bypass && jitter_.contiguous().frames != jitter_.buffered_frames())
-        wsola_mode_ = Mode::Bypass;
-    if (previous != wsola_mode_ && wsola_mode_ != Mode::Bypass)
-        asrc_.reset_filter();
-}
-
-void SourceSession::emit_decoded(IFBlock samples) noexcept
-{
-    using Mode = WsolaTimeScaler::Mode;
-    const auto mapped = map_channels(samples);
-    const bool allow = !stretch_wait_;
-    stretch_wait_ -= std::min(stretch_wait_, samples.frames());
-    // Expansion still needs history between edits. Idle compression needs no copying.
-    const bool bypass = wsola_mode_ == Mode::Bypass || (wsola_mode_ == Mode::Compress && !allow);
-    if (bypass && !wsola_.pending_input())
+    const auto previous = pipeline_.wsola_mode();
+    auto mode = Mode::Bypass;
+    if (!end_.received)
     {
-        wsola_.break_history();
-        apply_fade_and_resample(mapped);
-        return;
-    }
+        const double enter = std::max(net_wsola_enter_ms, 2.0 * packet_ms_);
+        const double exit = std::max(net_wsola_exit_ms, packet_ms_);
+        const double error = buffered_ms(slot_.available()) - histogram_.target_ms();
 
-    const auto before = wsola_.buffered_frames() + mapped.frames();
-    wsola_.push(mapped, wsola_mode_, allow);
-    const auto after = wsola_.buffered_frames();
-    if (before == after)
-        return;
-    const auto changed = std::max(before, after) - std::min(before, after);
-    const auto interval = changed * net_stretch_interval;
-    stretch_wait_ = interval - std::min(interval, before);
-    if (after > before)
-        ++stats_.expansions;
-    else
-        ++stats_.compressions;
+        if (error > (previous == Mode::Compress ? exit : enter))
+            mode = Mode::Compress;
+        else if (-error > (previous == Mode::Expand ? exit : enter))
+            mode = Mode::Expand;
+
+        // Resolve holes with the normal deadline and PLC before changing speed.
+        if (mode != Mode::Bypass && jitter_.contiguous().frames != jitter_.buffered_frames())
+            mode = Mode::Bypass;
+    }
+    pipeline_.set_wsola_mode(mode);
+    if (previous != mode && mode != Mode::Bypass)
+        asrc_.reset_filter();
 }
 
 void SourceSession::conceal(std::size_t frames, View<const std::uint8_t> lookahead, NetDecoder::Loss loss) noexcept
 {
-    wsola_mode_ = WsolaTimeScaler::Mode::Bypass;
-    wsola_.break_history();
-    const auto decoded = decoded_block(net_max_frames(rate()));
-    while (frames)
-    {
-        const auto produced = decoder_.conceal(frames, lookahead, decoded, loss);
-        const auto samples = decoded.subblock(0, produced);
-        if (loss == NetDecoder::Loss::Confirmed)
-        {
-            // Pending audio already covered this part of the gap. Advance the codec once,
-            // but never discard a real packet to repay a temporary shortage.
-            const auto covered = std::min(pending_plc_frames_, produced);
-            pending_plc_frames_ -= covered;
-            if (covered < produced)
-                emit_decoded(samples.subblock(covered, produced - covered));
-            break;
-        }
-        pending_plc_frames_ += produced;
+    if (loss == NetDecoder::Loss::Pending && frames)
         recovery_pending_ = true;
-        resample(map_channels(samples));
-        frames -= produced;
-    }
-    ++stats_.concealed;
+    pipeline_.conceal(frames, lookahead, loss, asrc_.scale(), stats_);
 }
 
 bool SourceSession::advance_draining(NetTimePoint now) noexcept
@@ -511,9 +561,8 @@ bool SourceSession::handle_missing_or_empty(JitterBuffer::Next next, NetTimePoin
     }
     if (asrc_.drift_ppm() > asrc_.clock_ppm())
         asrc_.reset_filter();
-    const auto needed = resampler_.required_input(block_frames_ - available, asrc_.scale());
-    fade_in_total_ = frames_ceil_from_ms(rate(), net_fade_ms);
-    fade_in_pos_ = 0;
+    const auto needed = pipeline_.required_input(block_frames_ - available, asrc_.scale());
+    pipeline_.arm_fade_in();
     conceal(std::max<std::size_t>(1, needed), {}, NetDecoder::Loss::Pending);
     return false;
 }
@@ -527,7 +576,7 @@ void SourceSession::pump(NetTimePoint now) noexcept
         if (!advance_draining(now))
             return;
     }
-    else if (!end_.received && now >= silence_deadline() && !slot_.available() && !wsola_.buffered_frames() &&
+    else if (!end_.received && now >= silence_deadline() && !slot_.available() && !pipeline_.buffered_frames() &&
              (muted_ || phase_ == Phase::Priming || jitter_.front(nullptr) != JitterBuffer::Next::Packet))
     {
         enter_standby();
@@ -543,9 +592,9 @@ void SourceSession::pump(NetTimePoint now) noexcept
     while (slot_.available() < receiver_.refill_frames())
     {
         // Always finish earlier output before decoding, switching ports or handling EOS.
-        if (wsola_.has_output())
+        if (pipeline_.has_pending_output())
         {
-            apply_fade_and_resample(wsola_.take(net_max_frames(rate())));
+            pipeline_.drain_one_chunk(asrc_.scale());
             continue;
         }
         JitterBuffer::QueuedPacket packet;
@@ -553,9 +602,9 @@ void SourceSession::pump(NetTimePoint now) noexcept
         const bool eos = reached_eos();
         const bool ready = next == JitterBuffer::Next::Packet;
         // A partial compression window belongs to the old continuous run.
-        if (wsola_.pending_input() && (eos || !ready || high_ != packet.high))
+        if (pipeline_.has_pending_input() && (eos || !ready || high_ != packet.high))
         {
-            wsola_.flush();
+            pipeline_.flush_pending_input();
             continue;
         }
         if (eos)
@@ -575,18 +624,11 @@ void SourceSession::pump(NetTimePoint now) noexcept
                 return;
             }
             slot_.close();
-            wsola_.break_history();
+            pipeline_.break_history();
             high_ = packet.high;
         }
         update_wsola_mode();
-        const auto decoded = decoded_block(packet.frames);
-        const auto frames = decoder_.decode(packet.payload, decoded);
-        if (frames)
-        {
-            pending_plc_frames_ = 0;
-            emit_decoded(decoded.subblock(0, frames));
-        }
-        else
+        if (!pipeline_.push_audio(packet.payload, packet.frames, asrc_.scale(), stats_))
             conceal(packet.frames);
         playout_packet_frames_ = packet.frames;
         jitter_.advance();
@@ -595,16 +637,10 @@ void SourceSession::pump(NetTimePoint now) noexcept
     if (phase_ != Phase::Playing)
         return;
 
-    if (reached_eos() && !wsola_.buffered_frames() && slot_.available() < receiver_.refill_frames())
+    if (reached_eos() && !pipeline_.buffered_frames() && slot_.available() < receiver_.refill_frames())
     {
         // Drain the resampler history with the last packet before releasing the slot.
-        const auto tail_frames = resampler_.tail_frames();
-        if (tail_frames)
-        {
-            const auto tail = scratch_.mapped.block(tail_frames).first_channels(output_.channels);
-            tail.clear();
-            resample(tail);
-        }
+        pipeline_.flush_tail(asrc_.scale());
         if (!slot_.available())
         {
             enter_standby();
@@ -623,8 +659,8 @@ SourceSnapshot SourceSession::snapshot() const noexcept
     constexpr const char *names[] = {"priming", "playing", "draining", "standby"};
     const auto jitter_buffer = queued_ms();
     const auto playout_buffer = playout_buffer_ms(slot_.available());
-    const auto spec = decoder_.spec();
-    return {key, names[static_cast<unsigned>(phase_)], high_, muted_, spec.bandwidth, spec.channels, decoder_.codec(),
+    const auto spec = pipeline_.spec();
+    return {key, names[static_cast<unsigned>(phase_)], high_, muted_, spec.bandwidth, spec.channels, pipeline_.codec(),
             histogram_.target_ms(), jitter_buffer, playout_buffer, asrc_.clock_ppm(), asrc_.drift_ppm(),
             histogram_.median_ms(), histogram_.tail_ms(), slot_.underrun_frames(), stats_};
 }

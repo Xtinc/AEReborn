@@ -182,7 +182,7 @@ void listen_for_cards(udev *context, udev_monitor *monitor, int monitor_fd, int 
         {
             if (fds[1].revents & (POLLIN | POLLERR))
                 receive_card(monitor, cards, on_card);
-            if (!pending.empty() && pending.front().due <= Clock::now())
+            while (!pending.empty() && pending.front().due <= Clock::now())
             {
                 auto event = std::move(pending.front().event);
                 pending.pop_front();

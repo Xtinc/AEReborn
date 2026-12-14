@@ -6,6 +6,7 @@
 #include "graph_service.h"
 #include "plugins/stream_nodes.h"
 #include <algorithm>
+#include <bitset>
 #include <chrono>
 #include <cmath>
 #include <deque>
@@ -48,11 +49,11 @@ struct PlayerService::Voice
     Result<std::size_t> read_frames() noexcept;
     bool pump() noexcept;
     void finish_slice(bool finished) noexcept;
-    void reset_stream() noexcept;
+    void close_stream() noexcept;
 
     const Player &player;
     Player::Slot &slot;
-    // The reader mutex protects phase and the reader's changes to path.
+    // The reader mutex protects phase and path transitions across the reader and control threads.
     Phase phase = Phase::Idle;
     std::string path;
     WavFile file;
@@ -161,11 +162,10 @@ void PlayerService::Voice::finish_slice(bool finished) noexcept
         phase = Phase::Draining;
 }
 
-void PlayerService::Voice::reset_stream() noexcept
+void PlayerService::Voice::close_stream() noexcept
 {
     file.close();
     slot.close();
-    path.clear();
 }
 
 struct PlayerService::PlayerBinding final : NodeBinding
@@ -230,10 +230,17 @@ struct PlayerService::PlayerBinding final : NodeBinding
         for (auto &voice : voices)
             voice.phase = Phase::Idle;
         service.reader_cv_.wait(lock, [&] { return !service.reading_ || &service.reading_->player != player; });
+        std::bitset<Player::max_voices> active;
+        for (std::size_t i = 0; i < voices.size(); ++i)
+            if (!voices[i].path.empty())
+            {
+                voices[i].path.clear();
+                active[i] = true;
+            }
         lock.unlock();
-        for (auto &voice : voices)
-            if (!voice.path.empty())
-                voice.reset_stream();
+        for (std::size_t i = 0; i < voices.size(); ++i)
+            if (active[i])
+                voices[i].close_stream();
     }
 
     void unbind() noexcept override
@@ -376,8 +383,9 @@ void PlayerService::PlayerBinding::reclaim_voice(std::unique_lock<std::mutex> &l
     service.reader_cv_.wait(lock, [&] { return service.reading_ != &voice; });
     if (voice.path.empty())
         return;
+    voice.path.clear();
     lock.unlock();
-    voice.reset_stream();
+    voice.close_stream();
 }
 
 void PlayerService::stop_play(GraphService &graph, NodeId player, const std::string &path)

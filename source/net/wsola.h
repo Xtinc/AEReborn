@@ -26,9 +26,11 @@ class WsolaTimeScaler
     bool has_output() const noexcept { return out_pos_ < out_frames_; }
 
     /// @brief Append planar input samples and process a WSOLA frame when ready for the active mode.
+    /// @pre Drain pending output with take() before calling push() so appended output fits within capacity.
     void push(IFBlock input, Mode mode, bool allow = true) noexcept;
 
     /// @brief Move any accumulated input samples directly to output without time-scaling.
+    /// @pre Drain pending output with take() before calling flush() so flushed samples fit within capacity.
     void flush() noexcept;
 
     /// @brief Borrow up to max_frames of ready output and advance the output read cursor.

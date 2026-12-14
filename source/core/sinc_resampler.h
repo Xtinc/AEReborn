@@ -45,6 +45,7 @@ class AsrcController
     }
     void update(std::size_t queued_before, std::size_t queued_after, std::size_t target_frames,
                 BandWidth logical_rate, std::size_t device_frames, BandWidth device_rate) noexcept;
+    void update_error(double error_seconds, double batch_seconds) noexcept;
 
   private:
     const double proportional_gain_;

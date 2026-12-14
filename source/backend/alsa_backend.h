@@ -18,7 +18,8 @@ struct DeviceInfo;
 /// @brief External-clock Linux ALSA backend supporting both Capture and Playback.
 /// @note An empty card name or "default" selects the ALSA default PCM. PCM names such as hw: or plug:
 ///       are passed through. A bare card name is expanded to hw:CARD=<card>,DEV=<device>.
-/// @note Prefers MMAP_INTERLEAVED when use_mmap is true and falls back to RW_INTERLEAVED.
+/// @note Uses MMAP_INTERLEAVED when use_mmap is true and RW_INTERLEAVED otherwise, without fallback
+///       (opening fails with RetCode::INVFMT if the requested access mode is unsupported).
 class AlsaBackend final : public ActiveBackend
 {
   public:

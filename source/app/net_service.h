@@ -32,6 +32,7 @@ class NetService
     void require_configuration(std::uint16_t port, const std::string &session_ip) const;
     std::uint16_t listen_port() const noexcept { return listen_port_; }
     void shutdown() noexcept;
+    void capture_snapshot();
 
     NodeId create_tx(GraphService &graph, std::uint8_t token, PortSpec spec, NetCodec codec);
     NodeId create_rx(GraphService &graph, std::uint8_t token, PortSpec spec);
@@ -51,6 +52,7 @@ class NetService
     struct HandlerStorage
     {
         alignas(std::max_align_t) unsigned char bytes[1024];
+        bool in_use = false;
     };
 
     static constexpr std::size_t token_count = std::numeric_limits<std::uint8_t>::max() + 1;

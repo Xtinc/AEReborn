@@ -93,7 +93,11 @@ void TxSession::pump(NetTimePoint now, bool poll_due, std::size_t fanout, Output
             break;
         }
         if (sent_datagrams >= max_datagrams)
+        {
+            if (paced_packet_at_ == never)
+                paced_packet_at_ = now;
             break;
+        }
 
         encode(now, frames, output);
         ++packet_index_;

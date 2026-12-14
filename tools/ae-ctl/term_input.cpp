@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cwchar>
 #include <iostream>
 #include <new>
 #include <thread>
@@ -171,6 +172,47 @@ bool read_byte(unsigned char &out) noexcept
     return ::read(STDIN_FILENO, &out, 1) == 1;
 }
 
+// Return false for a lone Escape. Bound each read so incomplete sequences cannot block editing.
+bool read_escape_sequence(KeyEvent &event) noexcept
+{
+    unsigned char byte = 0;
+    auto read_next = [&](int timeout) {
+        struct pollfd pfd{STDIN_FILENO, POLLIN, 0};
+        return ::poll(&pfd, 1, timeout) > 0 && (pfd.revents & POLLIN) && read_byte(byte);
+    };
+    if (!read_next(25))
+        return false;
+    if (byte != '[' && byte != 'O')
+        return true;
+
+    unsigned char first = 0;
+    for (int i = 0; i < 16 && read_next(5); ++i)
+    {
+        if (byte >= 0x40 && byte <= 0x7E)
+        {
+            switch (byte)
+            {
+            case 'A': event.kind = KeyKind::Up; break;
+            case 'B': event.kind = KeyKind::Down; break;
+            case 'C': event.kind = KeyKind::Right; break;
+            case 'D': event.kind = KeyKind::Left; break;
+            case 'H': event.kind = KeyKind::Home; break;
+            case 'F': event.kind = KeyKind::End; break;
+            case '~':
+                if (i != 1) break;
+                if (first == '1' || first == '7') event.kind = KeyKind::Home;
+                if (first == '3') event.kind = KeyKind::Delete;
+                if (first == '4' || first == '8') event.kind = KeyKind::End;
+                break;
+            }
+            break;
+        }
+        if (!i)
+            first = byte;
+    }
+    return true;
+}
+
 KeyEvent read_tty_key()
 {
     unsigned char ch = 0;
@@ -181,46 +223,8 @@ KeyEvent read_tty_key()
         return event;
     if (ch == 27)
     {
-        struct pollfd pfd{STDIN_FILENO, POLLIN, 0};
-        if (::poll(&pfd, 1, 25) <= 0)
-            return {KeyKind::None, {}};
-        unsigned char seq1 = 0;
-        if (!read_byte(seq1))
-            return {KeyKind::None, {}};
-        if (seq1 == '[' || seq1 == 'O')
-        {
-            unsigned char seq2 = 0;
-            if (!read_byte(seq2))
-                return {KeyKind::None, {}};
-            if (seq1 == '[')
-            {
-                if (seq2 >= '0' && seq2 <= '9')
-                {
-                    unsigned char seq3 = 0;
-                    if (!read_byte(seq3))
-                        return {KeyKind::None, {}};
-                    if (seq3 == '~')
-                    {
-                        if (seq2 == '1' || seq2 == '7') return {KeyKind::Home, {}};
-                        if (seq2 == '3') return {KeyKind::Delete, {}};
-                        if (seq2 == '4' || seq2 == '8') return {KeyKind::End, {}};
-                    }
-                    return {KeyKind::None, {}};
-                }
-                if (seq2 == 'A') return {KeyKind::Up, {}};
-                if (seq2 == 'B') return {KeyKind::Down, {}};
-                if (seq2 == 'C') return {KeyKind::Right, {}};
-                if (seq2 == 'D') return {KeyKind::Left, {}};
-                if (seq2 == 'H') return {KeyKind::Home, {}};
-                if (seq2 == 'F') return {KeyKind::End, {}};
-            }
-            else
-            {
-                if (seq2 == 'H') return {KeyKind::Home, {}};
-                if (seq2 == 'F') return {KeyKind::End, {}};
-            }
-        }
-        return {KeyKind::None, {}};
+        read_escape_sequence(event);
+        return event;
     }
     if (ch >= 0xC0)
     {
@@ -249,13 +253,12 @@ bool enable_win_vt(DWORD target) noexcept
 
 KeyEvent read_tty_key()
 {
-    const int ch = ::_getch();
-    auto event = common_key(ch);
-    if (event.kind != KeyKind::None)
-        return event;
+    const wint_t ch = ::_getwch();
+    if (ch == WEOF)
+        return {KeyKind::Eof, {}};
     if (ch == 0 || ch == 0xE0)
     {
-        const int ext = ::_getch();
+        const wint_t ext = ::_getwch();
         if (ext == 72) return {KeyKind::Up, {}};
         if (ext == 80) return {KeyKind::Down, {}};
         if (ext == 75) return {KeyKind::Left, {}};
@@ -265,7 +268,18 @@ KeyEvent read_tty_key()
         if (ext == 83) return {KeyKind::Delete, {}};
         return {KeyKind::None, {}};
     }
-    return {KeyKind::None, {}};
+    if (ch < 0x80)
+        return common_key(static_cast<int>(ch));
+    wchar_t units[2]{static_cast<wchar_t>(ch)};
+    int count = 1;
+    if (ch >= 0xD800 && ch <= 0xDBFF)
+        units[count++] = static_cast<wchar_t>(::_getwch());
+    char utf8[4];
+    const int bytes = ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, units, count,
+                                            utf8, sizeof(utf8), nullptr, nullptr);
+    if (!bytes)
+        return {};
+    return {KeyKind::Text, std::string(utf8, bytes)};
 }
 #endif
 
@@ -395,7 +409,14 @@ WatchAction WatchSession::wait(int interval_ms, std::istream &input) noexcept
             {
                 while (::_kbhit())
                 {
-                    const auto action = watch_key(::_getch());
+                    const int ch = ::_getch();
+                    if (ch == 0 || ch == 0xE0)
+                    {
+                        if (::_kbhit())
+                            ::_getch();
+                        continue;
+                    }
+                    const auto action = watch_key(ch);
                     if (action != WatchAction::Continue)
                         return action;
                 }
@@ -424,7 +445,16 @@ WatchAction WatchSession::wait(int interval_ms, std::istream &input) noexcept
             {
                 unsigned char ch = 0;
                 const auto got = ::read(STDIN_FILENO, &ch, 1);
-                const auto action = got <= 0 ? WatchAction::Stop : watch_key(ch);
+                if (got <= 0)
+                    return WatchAction::Stop;
+                if (ch == 27)
+                {
+                    KeyEvent ignored;
+                    if (read_escape_sequence(ignored))
+                        continue;
+                    return WatchAction::Stop;
+                }
+                const auto action = watch_key(ch);
                 if (action != WatchAction::Continue)
                     return action;
             }

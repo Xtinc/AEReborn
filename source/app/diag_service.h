@@ -4,7 +4,9 @@
 #include "diag_meters.h"
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
+#include <asio/steady_timer.hpp>
 #include <cstddef>
+#include <cstdint>
 #include <thread>
 
 namespace aereborn
@@ -29,6 +31,8 @@ class DiagService
     DiagService(const DiagService &) = delete;
     DiagService &operator=(const DiagService &) = delete;
 
+    std::uint16_t port() const noexcept { return port_; }
+
   private:
     struct Session;
 
@@ -41,6 +45,8 @@ class DiagService
     std::size_t session_count_ = 0;
     asio::io_context io_;
     asio::ip::tcp::acceptor acceptor_;
+    asio::steady_timer accept_retry_timer_;
+    std::uint16_t port_ = 0;
     std::thread worker_;
 };
 

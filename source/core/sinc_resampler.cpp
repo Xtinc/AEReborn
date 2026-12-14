@@ -349,12 +349,17 @@ void AsrcController::reset() noexcept
 void AsrcController::update(std::size_t queued_before, std::size_t queued_after, std::size_t target_frames,
                             BandWidth logical_rate, std::size_t device_frames, BandWidth device_rate) noexcept
 {
-    constexpr double filter_seconds = 0.25;
-
     const auto batch_seconds = static_cast<double>(device_frames) / static_cast<std::uint32_t>(device_rate);
     const auto fill_frames = (static_cast<double>(queued_before) + static_cast<double>(queued_after)) * 0.5;
     const auto error_seconds =
         (fill_frames - static_cast<double>(target_frames)) / static_cast<std::uint32_t>(logical_rate);
+    update_error(error_seconds, batch_seconds);
+}
+
+void AsrcController::update_error(double error_seconds, double batch_seconds) noexcept
+{
+    constexpr double filter_seconds = 0.25;
+
     filtered_error_ += -std::expm1(-batch_seconds / filter_seconds) * (error_seconds - filtered_error_);
     const auto proportional = proportional_gain_ * filtered_error_;
     const auto next_integral = integral_ + integral_gain_ * filtered_error_ * batch_seconds;
