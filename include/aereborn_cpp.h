@@ -387,6 +387,17 @@ NodeId create_matrix(AudioCenter &center, BandWidth bandwidth, const ChannelMap 
 /// @note Use create_matrix() to change the channel count.
 NodeId create_convert(AudioCenter &center, BandWidth from, BandWidth to, std::size_t channels = 2);
 
+/// @brief Create a normalized LMS adaptive filter with primary (port 0) and reference (port 1) F32P inputs.
+/// @param bandwidth Shared input and output sample rate.
+/// @param channels Channel count per port (one independent filter per channel).
+/// @param filter_length Number of FIR taps per channel, in [1, 4096].
+/// @throws Error RetCode::TOOLARGE if the tap limit is exceeded or rate (Hz) * channels * max(64, filter_length)
+///         exceeds 48000 * 4096 (at 48 kHz, up to 2048 taps per stereo channel).
+/// @return Handle of the filter node, also its primary input (port 0) and residual output (port 0).
+///         Connect the reference signal to node[1].
+NodeId create_nlms(AudioCenter &center, BandWidth bandwidth = BandWidth::Full,
+                   std::size_t channels = 2, std::size_t filter_length = 64);
+
 /// @brief Set a Matrix node's linear gain target.
 /// @param matrix Matrix handle with port index zero.
 /// @param gain Finite linear gain target.

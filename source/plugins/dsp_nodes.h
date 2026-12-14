@@ -229,6 +229,60 @@ class Meter final : public NodeT<1, 0>
     bool reset_pending_ = false;
 };
 
+/// @brief Multi-channel variable-step normalized LMS (VSS-NLMS) adaptive filter with primary (port 0) and reference (port 1) inputs.
+/// @note Output port 0 emits the residual e(n) = d(n) - w^T(n) * x(n), where d is input 0 and x is input 1.
+///       Each channel maintains an independent adaptive FIR filter, contiguous reference delay line, and automatic step-size control.
+class Nlms final : public NodeT<2, 1>
+{
+  public:
+    static constexpr std::size_t max_taps = 4096;
+
+    /// @copydoc Node::type_name
+    const char *type_name() const noexcept override { return "Nlms"; }
+    /// @copydoc Node::inspect
+    void inspect(DiagWriter &out) const override;
+
+    /// @brief Construct an NLMS adaptive filter node.
+    /// @param rate Sample rate of all ports.
+    /// @param channels Channel count per port.
+    /// @param filter_length Number of FIR taps per channel in [1, max_taps].
+    /// @throws Error RetCode::EPARAM for invalid port spec or zero taps.
+    /// @throws Error RetCode::TOOLARGE if filter_length exceeds max_taps or the processing limit documented
+    ///         by create_nlms() is exceeded.
+    Nlms(BandWidth rate, std::size_t channels, std::size_t filter_length = 64);
+
+    /// @brief Read the configured tap count per channel.
+    std::size_t filter_length() const noexcept { return length_; }
+
+    /// @brief Allocate per-channel reference delay buffers for the graph period and reset state.
+    void prepare(BlockPeriod period) override;
+
+    /// @copydoc Node::process
+    void process(const ProcessContext &context) noexcept override;
+
+    /// @brief Clear learned weights and reference history while preserving prepared storage.
+    /// @pre Serialize with process().
+    void reset() noexcept override;
+
+  private:
+    void clear_channel(std::size_t channel) noexcept;
+    void filter(std::size_t channel, const float *primary, const float *history,
+                float *output, std::size_t frames) noexcept;
+
+    struct GradientStats
+    {
+        double power = 0.0;
+        double weight = 0.0;
+    };
+
+    const std::size_t length_;
+    std::size_t tail_remaining_ = 0;
+    Buffer history_;
+    std::vector<float> weights_;
+    std::vector<float> grad_avg_;
+    std::vector<GradientStats> stats_;
+};
+
 } // namespace aereborn
 
 #endif // AEREBORN_PLUGINS_DSP_NODES_H

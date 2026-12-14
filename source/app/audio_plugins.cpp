@@ -71,6 +71,13 @@ NodeId create_convert(AudioCenter &center, BandWidth from, BandWidth to, std::si
     });
 }
 
+NodeId create_nlms(AudioCenter &center, BandWidth bandwidth, std::size_t channels, std::size_t filter_length)
+{
+    return CenterAccess::sync(center, [&](auto &state) {
+        return state.graph->add_node(std::make_unique<Nlms>(bandwidth, channels, filter_length));
+    });
+}
+
 RetCode set_gain(AudioCenter &center, NodeId matrix, float gain)
 {
     return CenterAccess::status(center, [&](CenterAccess::State &state) {

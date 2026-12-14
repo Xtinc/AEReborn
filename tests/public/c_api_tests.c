@@ -208,6 +208,28 @@ static void network_test(void)
     ae_destroy(audio);
 }
 
+static void nlms_test(void)
+{
+    ae_center *audio = NULL;
+    ae_node primary, reference, nlms, sink;
+    ae_spec spec;
+    CHECK(ae_create(10, &audio) == AE_OK);
+    CHECK(ae_create_nlms(audio, 48000, 1, 0, &nlms) == AE_EPARAM);
+    CHECK(ae_create_nlms(audio, 48000, 2, 2049, &nlms) == AE_TOOLARGE);
+    CHECK(ae_create_nlms(audio, 48000, 1, 32, &nlms) == AE_OK);
+    CHECK(ae_output_spec(audio, nlms, &spec) == AE_OK && spec.rate == 48000 && spec.channels == 1 &&
+          spec.format == AE_F32P);
+    CHECK(ae_create_ipush(audio, mono, &primary) == AE_OK);
+    CHECK(ae_create_ipush(audio, mono, &reference) == AE_OK);
+    CHECK(ae_create_opull(audio, mono, &sink) == AE_OK);
+    CHECK(ae_connect(audio, primary, nlms) == AE_OK);
+    CHECK(ae_connect(audio, reference, ae_port(nlms, 1)) == AE_OK);
+    CHECK(ae_connect(audio, nlms, sink) == AE_OK);
+    CHECK(ae_start(audio) == AE_OK);
+    ae_stop(audio);
+    ae_destroy(audio);
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 2);
@@ -216,5 +238,6 @@ int main(int argc, char **argv)
     file_test(argv[1]);
     device_test();
     network_test();
+    nlms_test();
     return 0;
 }

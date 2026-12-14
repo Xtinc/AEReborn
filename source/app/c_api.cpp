@@ -240,6 +240,13 @@ ae_status ae_create_convert(ae_center *audio, uint32_t from_rate, uint32_t to_ra
     });
 }
 
+ae_status ae_create_nlms(ae_center *audio, uint32_t rate, size_t channels, size_t filter_length, ae_node *out)
+{
+    return create_node(audio, out, [&](AudioCenter &a) {
+        return create_nlms(a, BandWidth(rate), channels, filter_length);
+    });
+}
+
 ae_status ae_set_gain(ae_center *audio, ae_node matrix, float gain)
 {
     return control(audio, [&](AudioCenter &a) { return set_gain(a, {matrix}, gain); });

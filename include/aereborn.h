@@ -107,6 +107,12 @@ ae_status ae_create_mixer(ae_center *audio, uint32_t rate, size_t channels, size
 ae_status ae_create_matrix(ae_center *audio, uint32_t rate, ae_map map, float gain, ae_node *out);
 ae_status ae_create_convert(ae_center *audio, uint32_t from_rate, uint32_t to_rate,
                             size_t channels, ae_node *out);
+/* An NLMS adaptive filter has input port 0 (primary signal) and input port 1
+ * (reference signal), and outputs the cleaned residual on port 0.
+ * filter_length is 1..4096 taps per channel. The processing limit is
+ * rate * channels * max(64, filter_length) <= 48000 * 4096 (AE_TOOLARGE). */
+ae_status ae_create_nlms(ae_center *audio, uint32_t rate, size_t channels,
+                         size_t filter_length, ae_node *out);
 
 ae_status ae_set_gain(ae_center *audio, ae_node matrix, float gain);
 ae_status ae_set_muted(ae_center *audio, ae_node mixer_input, bool muted);

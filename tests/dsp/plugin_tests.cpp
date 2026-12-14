@@ -632,6 +632,260 @@ void fractional_rate_and_antialias()
         check(offset == hz * 12 / 200 && stop_energy < 0.01, "The total frame count and rejection band are correct");
     }
 }
+
+void nlms_contracts_and_activity()
+{
+    expect_error(RetCode::EPARAM, [] { Nlms invalid(BandWidth::Unknown, 1); });
+    expect_error(RetCode::EPARAM, [] { Nlms invalid(rate, 0); });
+    expect_error(RetCode::EPARAM, [] { Nlms invalid(rate, 1, 0); });
+    expect_error(RetCode::TOOLARGE, [] { Nlms invalid(rate, 1, Nlms::max_taps + 1); });
+
+    Nlms stereo(rate, 2, 2048);
+    Nlms wide(BandWidth::Wide, 2, 4096);
+    Nlms short_filter(rate, 64, 1);
+    check(short_filter.filter_length() == 1, "The workload limit preserves the requested tap count");
+    expect_error(RetCode::TOOLARGE, [] { Nlms invalid(rate, 65, 1); });
+    expect_error(RetCode::TOOLARGE, [] { Nlms invalid(rate, 2, 2049); });
+    expect_error(RetCode::TOOLARGE, [] { Nlms invalid(rate, std::numeric_limits<std::size_t>::max(), 1); });
+
+    Nlms nlms(rate, 1, 4);
+    nlms.reset(); // Reset before first prepare must be safe.
+    expect_error(RetCode::EPARAM, [&] { nlms.prepare(static_cast<BlockPeriod>(3)); });
+    nlms.prepare(period);
+
+    const PortSpec mono(rate, 1, SampleFormat::F32P);
+    float primary_buf[4]{0.25f, -0.5f, 0.75f, -0.125f};
+    float ref_buf[4]{1.0f, 0.5f, -0.5f, 0.25f};
+    float out_buf[4]{9.0f, 9.0f, 9.0f, 9.0f};
+    const IBBlock inputs[]{{reinterpret_cast<const std::uint8_t *>(primary_buf), mono, 4},
+                           {reinterpret_cast<const std::uint8_t *>(ref_buf), mono, 4}};
+    const OBBlock output{reinterpret_cast<std::uint8_t *>(out_buf), mono, 4};
+
+    // 1. Primary inactive, reference active -> output silent & inactive.
+    std::uint8_t in_active[2]{0, 1}, out_active = 1;
+    nlms.process({period, 0, {inputs, 2}, {&output, 1}, {in_active, 2}, {&out_active, 1}});
+    check(!out_active && out_buf[0] == 0.0f && out_buf[3] == 0.0f,
+          "Inactive primary input produces silent inactive output even when reference is active");
+
+    // 2. Fresh reset + primary active + reference inactive -> exact passthrough.
+    nlms.reset();
+    in_active[0] = 1;
+    in_active[1] = 0;
+    out_active = 0;
+    nlms.process({period, 1, {inputs, 2}, {&output, 1}, {in_active, 2}, {&out_active, 1}});
+    check(out_active == 1 && out_buf[0] == primary_buf[0] && out_buf[3] == primary_buf[3],
+          "Inactive reference with empty history passes primary through unchanged");
+
+    // 3. Non-finite inputs must be sanitized without poisoning output or weights.
+    float nan_primary[4]{std::numeric_limits<float>::quiet_NaN(), 0.5f, std::numeric_limits<float>::infinity(), 0.25f};
+    float nan_ref[4]{std::numeric_limits<float>::infinity(), 1.0f, std::numeric_limits<float>::quiet_NaN(), 1.0f};
+    const IBBlock bad_inputs[]{{reinterpret_cast<const std::uint8_t *>(nan_primary), mono, 4},
+                               {reinterpret_cast<const std::uint8_t *>(nan_ref), mono, 4}};
+    nlms.process({period, 2, {bad_inputs, 2}, {&output, 1}, {in_active, 2}, {&out_active, 1}});
+    check(out_buf[0] == 0.0f && out_buf[1] == 0.5f && out_buf[2] == 0.0f && out_buf[3] == 0.25f,
+          "Passthrough also sanitizes non-finite primary samples");
+    in_active[1] = 1;
+    nlms.process({period, 3, {bad_inputs, 2}, {&output, 1}, {in_active, 2}, {&out_active, 1}});
+    for (float sample : out_buf)
+        check(std::isfinite(sample), "Non-finite inputs never emit NaN or Inf");
+
+    // A reference impulse during a primary gap must train a delayed tap on return.
+    Nlms delayed(rate, 1, 3);
+    delayed.prepare(period);
+    auto step = [&](bool active, float d, bool ref_active, float x) {
+        const IBBlock samples[]{{reinterpret_cast<const std::uint8_t *>(&d), mono, 1},
+                                {reinterpret_cast<const std::uint8_t *>(&x), mono, 1}};
+        const OBBlock result{reinterpret_cast<std::uint8_t *>(out_buf), mono, 1};
+        in_active[0] = active;
+        in_active[1] = ref_active;
+        delayed.process({period, 0, {samples, 2}, {&result, 1}, {in_active, 2}, {&out_active, 1}});
+        check(out_active == active, "Only primary activity controls the residual output");
+        return out_buf[0];
+    };
+    step(true, std::numeric_limits<float>::max(), true, 0.8f);
+    check(step(true, 0, true, 1) == 0, "An overflowing gradient cannot corrupt the next prediction");
+    delayed.reset();
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        step(false, 0, true, 1);
+        step(false, 0, false, 0);
+        const float residual = step(true, 1, false, 0);
+        check(std::abs(residual - (pass == 0 ? 1.0f : 0.5f)) < 0.001f,
+              "The last delayed tap survives a primary gap and learns across blocks");
+        check(step(true, 1, false, 0) == 1, "Exhausted history passes primary samples through");
+    }
+}
+
+void nlms_echo_and_noise_cancellation()
+{
+    // Part A: Stereo multi-tap echo cancellation with distinct per-channel impulse responses,
+    // plus sudden echo-path change re-tracking (verifying automatic variable step size).
+    const float h0[] = {0.20f, 0.50f, -0.30f, 0.15f, -0.05f};
+    const float h1[] = {0.00f, 0.00f, 0.40f, -0.25f, 0.10f};
+    std::atomic<bool> flipped{false};
+    auto prng_sample = [](std::uint64_t frame, std::size_t ch) -> float {
+        std::uint64_t x = (frame + 1) * 6364136223846793005ULL + (ch + 1) * 1442695040888963407ULL;
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33;
+        const auto u = static_cast<double>(x >> 11) * (1.0 / 9007199254740992.0);
+        return static_cast<float>(u - 0.5);
+    };
+    auto echo_sample = [&](std::uint64_t frame, std::size_t ch) -> float {
+        const float *h = ch == 0 ? h0 : h1;
+        const float sign = flipped.load(std::memory_order_relaxed) ? -1.0f : 1.0f;
+        float sum = 0.0f;
+        for (std::size_t k = 0; k < 5 && k <= frame; ++k)
+            sum += sign * h[k] * prng_sample(frame - k, ch);
+        return sum;
+    };
+
+    Engine engine(period);
+    ClockedGraph clock(engine);
+    const PortSpec stereo(rate, 2, SampleFormat::F32P);
+    const auto primary = engine.emplace_node<FloatSource>(rate, 2, echo_sample);
+    const auto reference = engine.emplace_node<FloatSource>(rate, 2, prng_sample);
+    const auto nlms = engine.emplace_node<Nlms>(rate, 2, 16);
+    const auto sink = engine.emplace_node<PacketSink>(stereo);
+    connect(engine, primary, nlms, 0);
+    connect(engine, reference, nlms, 1);
+    connect(engine, nlms, sink);
+    engine.commit();
+
+    const auto *out = engine.node<PacketSink>(sink);
+    clock.start();
+
+    auto energy = [&](std::size_t ch) {
+        check(out->active && out->frames == 240, "NLMS emits active blocks matching the engine period");
+        double sum = 0.0;
+        for (std::size_t i = 0; i < out->frames; ++i)
+            sum += static_cast<double>(out->sample(i, ch)) * out->sample(i, ch);
+        return sum;
+    };
+    clock.advance();
+    const double initial_err[]{energy(0), energy(1)};
+    for (int tick = 1; tick < 25; ++tick)
+        clock.advance();
+    for (std::size_t ch = 0; ch < 2; ++ch)
+    {
+        const double erle_db = 10.0 * std::log10(initial_err[ch] / std::max(energy(ch), 1e-12));
+        check(erle_db > 30.0, "Both stereo channels independently achieve >30 dB echo cancellation");
+    }
+
+    // Sudden echo-path sign flip: VSS-NLMS must detect coherence rise and re-converge quickly.
+    flipped.store(true, std::memory_order_relaxed);
+    for (int t = 0; t < 25; ++t)
+        clock.advance();
+    const double retrack_erle_db = 10.0 * std::log10(initial_err[0] / std::max(energy(0), 1e-12));
+    check(retrack_erle_db > 25.0, "VSS-NLMS re-tracks a sudden echo path change without user tuning");
+
+    // Pausing and rejoining resets learned weights automatically via Node::reset().
+    clock.stop();
+    engine.set_paused(nlms, true);
+    engine.commit();
+    engine.set_paused(nlms, false);
+    engine.commit();
+    clock.start();
+    clock.advance();
+    check(energy(0) > initial_err[0] * 0.1, "Rejoining the plan resets learned weights");
+    clock.stop();
+
+    // Preserve the desired tone while suppressing delayed interference.
+    Engine anc_engine(period);
+    ClockedGraph anc_clock(anc_engine);
+    const PortSpec mono(rate, 1, SampleFormat::F32P);
+    auto clean_fn = [](std::uint64_t frame, std::size_t) -> float {
+        return static_cast<float>(0.4 * std::sin(two_pi * 440.0 * frame / 48000.0));
+    };
+    auto noise_fn = [](std::uint64_t frame, std::size_t) -> float {
+        return static_cast<float>(0.3 * std::sin(two_pi * 1500.0 * frame / 48000.0));
+    };
+    auto noisy_fn = [&](std::uint64_t frame, std::size_t ch) -> float {
+        const float delayed_noise = frame >= 3 ? 0.8f * noise_fn(frame - 3, ch) : 0.0f;
+        return clean_fn(frame, ch) + delayed_noise;
+    };
+    const auto anc_primary = anc_engine.emplace_node<FloatSource>(rate, 1, noisy_fn);
+    const auto anc_ref = anc_engine.emplace_node<FloatSource>(rate, 1, noise_fn);
+    const auto anc_nlms = anc_engine.emplace_node<Nlms>(rate, 1, 16);
+    const auto anc_sink = anc_engine.emplace_node<PacketSink>(mono);
+    connect(anc_engine, anc_primary, anc_nlms, 0);
+    connect(anc_engine, anc_ref, anc_nlms, 1);
+    connect(anc_engine, anc_nlms, anc_sink);
+    anc_engine.commit();
+    const auto *anc_out = anc_engine.node<PacketSink>(anc_sink);
+    anc_clock.start();
+    std::uint64_t frame_cursor = 0;
+    double noise_before = 0.0, noise_after = 0.0;
+    for (int tick = 0; tick < 60; ++tick)
+    {
+        anc_clock.advance();
+        if (tick >= 45)
+        {
+            for (std::size_t i = 0; i < anc_out->frames; ++i)
+            {
+                const double clean = clean_fn(frame_cursor + i, 0);
+                const double raw_err = noisy_fn(frame_cursor + i, 0) - clean;
+                const double filtered_err = anc_out->sample(i, 0) - clean;
+                noise_before += raw_err * raw_err;
+                noise_after += filtered_err * filtered_err;
+            }
+        }
+        frame_cursor += anc_out->frames;
+    }
+    anc_clock.stop();
+    const double nr_db = 10.0 * std::log10(noise_before / std::max(noise_after, 1e-12));
+    check(nr_db > 15.0, "Parameter-free VSS-NLMS achieves >15 dB noise reduction under continuous double-talk");
+}
+
+void nlms_audio_center_integration()
+{
+    AudioCenter center(BlockPeriod::INR_10MS, false);
+    const PortSpec pcm_spec(BandWidth::Full, 1, SampleFormat::S16LE);
+    const auto primary = create_ipush(center, pcm_spec);
+    const auto reference = create_ipush(center, pcm_spec);
+    const auto nlms = create_nlms(center, BandWidth::Full, 1, 16);
+    const auto sink = create_opull(center, pcm_spec);
+
+    expect_error(RetCode::EPARAM, [&] { create_nlms(center, BandWidth::Full, 1, 0); });
+    expect_error(RetCode::TOOLARGE, [&] { create_nlms(center, BandWidth::Full, 1, 5000); });
+
+    center.connect(primary, nlms[0]);
+    center.connect(reference, nlms[1]);
+    center.connect(nlms, sink);
+    center.start();
+
+    constexpr std::size_t block = 480;
+    // Both tones repeat exactly every block. A silent output must fail the lower energy bound.
+    std::int16_t ref_pcm[block], pri_pcm[block], out_pcm[block];
+    double desired_energy = 0.0;
+    for (std::size_t i = 0; i < block; ++i)
+    {
+        const double desired = 3000.0 * std::sin(two_pi * 500.0 * i / 48000.0);
+        ref_pcm[i] = static_cast<std::int16_t>(15000.0 * std::sin(two_pi * 1000.0 * i / 48000.0));
+        pri_pcm[i] = static_cast<std::int16_t>(desired + 0.5 * ref_pcm[i]);
+        desired_energy += desired * desired;
+    }
+
+    std::size_t late_frames = 0;
+    double late_energy = 0.0;
+    for (int iter = 0; iter < 40; ++iter)
+    {
+        check(push(center, reference, ref_pcm, block) == block && push(center, primary, pri_pcm, block) == block,
+              "Both NLMS input streams accept complete blocks");
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const auto got = pull(center, sink, out_pcm, block);
+        if (iter < 25)
+            continue;
+        late_frames += got;
+        for (std::size_t i = 0; i < got; ++i)
+            late_energy += static_cast<double>(out_pcm[i]) * out_pcm[i];
+    }
+    center.stop();
+    check(late_frames >= block * 5, "AudioCenter NLMS route streams audio end-to-end");
+    const double expected = desired_energy * late_frames / block;
+    check(late_energy > expected * 0.5 && late_energy < expected * 2.0,
+          "AudioCenter NLMS suppresses correlated interference while retaining the desired tone");
+}
 } // namespace
 
 int main(int argc, char **argv)
@@ -648,5 +902,8 @@ int main(int argc, char **argv)
                                                 {"fractional_rate_and_antialias", fractional_rate_and_antialias},
                                                 {"convert_activity_and_tail", convert_activity_and_tail},
                                                 {"meter_samples_and_publication", meter_samples_and_publication},
-                                                {"stateful_nodes_rejoin", stateful_nodes_rejoin}});
+                                                {"stateful_nodes_rejoin", stateful_nodes_rejoin},
+                                                {"nlms_contracts_and_activity", nlms_contracts_and_activity},
+                                                {"nlms_echo_and_noise_cancellation", nlms_echo_and_noise_cancellation},
+                                                {"nlms_audio_center_integration", nlms_audio_center_integration}});
 }

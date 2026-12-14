@@ -557,3 +557,205 @@ void Meter::inspect(DiagWriter &out) const
     out.field_uint("nonfinite_samples", reading.nonfinite_samples);
     out.end_object();
 }
+
+namespace
+{
+
+constexpr double nlms_regularization = 1e-4;
+constexpr double nlms_min_ref_power = 1e-8;
+constexpr double nlms_min_step = 0.005;
+constexpr double nlms_max_step = 0.5;
+constexpr float nlms_leak_decay = 1.0f - 1e-5f;
+constexpr float nlms_grad_beta = 0.995f;
+constexpr float nlms_grad_alpha = 1.0f - nlms_grad_beta;
+
+// Independent accumulators let the compiler vectorize the two tap reductions
+// without relaxing floating-point rules for the rest of the filter.
+template <typename Sample>
+double nlms_energy(std::size_t length, Sample sample) noexcept
+{
+    double sums[4]{};
+    std::size_t k = 0;
+    for (; k + 4 <= length; k += 4)
+    {
+        for (std::size_t lane = 0; lane < 4; ++lane)
+        {
+            const double value = sample(k + lane, lane);
+            sums[lane] += value * value;
+        }
+    }
+    double sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+    for (; k < length; ++k)
+    {
+        const double value = sample(k, 0);
+        sum += value * value;
+    }
+    return sum;
+}
+
+void copy_sanitized(float *dst, const float *src, std::size_t frames) noexcept
+{
+    for (std::size_t i = 0; i < frames; ++i)
+        dst[i] = std::isfinite(src[i]) ? src[i] : 0.0f;
+}
+
+} // namespace
+
+constexpr std::size_t Nlms::max_taps;
+
+Nlms::Nlms(BandWidth rate, std::size_t channels, std::size_t filter_length)
+    : NodeT({PortSpec(rate, channels, SampleFormat::F32P), PortSpec(rate, channels, SampleFormat::F32P)},
+            {PortSpec(rate, channels, SampleFormat::F32P)}),
+      length_(filter_length)
+{
+    if (!inputs()[0].valid() || filter_length == 0)
+        throw Error(RetCode::EPARAM, "Invalid NLMS filter specification");
+    // Bound work per second independently of the engine period. Divide first
+    // so even untrusted channel and tap counts cannot overflow the check.
+    constexpr auto tap_rate_limit = max_taps * static_cast<std::size_t>(BandWidth::Full);
+    const auto total_taps = tap_rate_limit / static_cast<std::size_t>(rate);
+    // Short filters still pay the per-sample normalization and step-control cost.
+    const auto charged_taps = std::max<std::size_t>(64, filter_length);
+    if (filter_length > max_taps || charged_taps > total_taps / channels)
+        throw Error(RetCode::TOOLARGE, "NLMS filter length or total tap rate exceeds supported limit");
+    weights_.resize(channels * filter_length, 0.0f);
+    grad_avg_.resize(channels * filter_length, 0.0f);
+    stats_.resize(channels);
+}
+
+void Nlms::prepare(BlockPeriod period)
+{
+    if (!is_block_period(period))
+        throw Error(RetCode::EPARAM);
+    const auto frames = max_block_frames(inputs()[0].bandwidth, period);
+    history_.resize(inputs()[0].channels, length_ - 1 + frames);
+    tail_remaining_ = 0; // Buffer::resize already zeroed the delay line.
+    reset();
+}
+
+void Nlms::clear_channel(std::size_t channel) noexcept
+{
+    std::fill_n(weights_.data() + channel * length_, length_, 0.0f);
+    std::fill_n(grad_avg_.data() + channel * length_, length_, 0.0f);
+    stats_[channel] = {};
+}
+
+void Nlms::reset() noexcept
+{
+    if (tail_remaining_)
+        history_.clear();
+    tail_remaining_ = 0;
+    for (std::size_t ch = 0; ch < stats_.size(); ++ch)
+        clear_channel(ch);
+}
+
+void Nlms::filter(std::size_t channel, const float *primary, const float *history,
+                  float *output, std::size_t frames) noexcept
+{
+    auto *w = weights_.data() + channel * length_;
+    auto *avg = grad_avg_.data() + channel * length_;
+    auto &stats = stats_[channel];
+
+    for (std::size_t n = 0; n < frames; ++n)
+    {
+        const float d = primary[n];
+        if (!std::isfinite(d))
+        {
+            output[n] = 0.0f;
+            continue;
+        }
+
+        // Accumulate energy with the prediction so a large sample leaving the
+        // window cannot cancel the remaining energy through roundoff.
+        const auto *x = history + n;
+        float prediction[4]{};
+        const double power = nlms_energy(length_, [&](std::size_t k, std::size_t lane) {
+            prediction[lane] += w[k] * x[k];
+            return x[k];
+        });
+        const float y = (prediction[0] + prediction[1]) + (prediction[2] + prediction[3]);
+        const float e = d - y;
+        if (!std::isfinite(e))
+        {
+            clear_channel(channel);
+            output[n] = d;
+            continue;
+        }
+        output[n] = e;
+        if (power <= nlms_min_ref_power)
+            continue;
+
+        const double scale = e / (nlms_regularization + power);
+        // Skip an unrepresentable normalized error before it contaminates the EMA.
+        if (std::abs(scale) > std::numeric_limits<float>::max())
+            continue;
+
+        const float g_scale = static_cast<float>(scale);
+        const double avg_norm_sq = nlms_energy(length_, [&](std::size_t k, std::size_t) {
+            avg[k] = nlms_grad_beta * avg[k] + nlms_grad_alpha * (g_scale * x[k]);
+            return avg[k];
+        });
+
+        // Coherent gradients increase the step. Weight corrects the initial EMA bias.
+        stats.power = nlms_grad_beta * stats.power + nlms_grad_alpha * scale * scale * power;
+        stats.weight = nlms_grad_beta * stats.weight + nlms_grad_alpha;
+        const double coherence = std::min(1.0, avg_norm_sq / (stats.weight * stats.power + 1e-12));
+        const double mu = nlms_min_step + (nlms_max_step - nlms_min_step) * coherence;
+        const float gain = static_cast<float>(mu * scale);
+        for (std::size_t k = 0; k < length_; ++k)
+            w[k] = nlms_leak_decay * w[k] + gain * x[k];
+    }
+}
+
+void Nlms::process(const ProcessContext &context) noexcept
+{
+    const auto output = context.outputs[0].f32p_view();
+    const auto frames = output.frames();
+    const bool primary_active = context.has_input(0);
+    const bool ref_active = context.has_input(1);
+    if (primary_active)
+        context.set_output_active(0, true);
+    else
+        context.silence_output(0);
+    if (frames == 0)
+        return;
+
+    const auto primary = context.inputs[0].f32p_view();
+    if (!ref_active && tail_remaining_ == 0)
+    {
+        if (primary_active)
+            for (std::size_t ch = 0; ch < output.channels(); ++ch)
+                copy_sanitized(output.channel(ch), primary.channel(ch), frames);
+        return;
+    }
+
+    // Keep the delay line advancing during primary gaps, but freeze adaptation.
+    const auto reference = context.inputs[1].f32p_view();
+    const auto tail = length_ - 1;
+    const auto history = history_.block(history_.capacity());
+    for (std::size_t offset = 0; offset < frames;)
+    {
+        const auto chunk = std::min(history.frames() - tail, frames - offset);
+        for (std::size_t ch = 0; ch < output.channels(); ++ch)
+        {
+            auto *h = history.channel(ch);
+            if (ref_active)
+                copy_sanitized(h + tail, reference.channel(ch) + offset, chunk);
+            else
+                std::fill_n(h + tail, chunk, 0.0f);
+            if (primary_active)
+                filter(ch, primary.channel(ch) + offset, h, output.channel(ch) + offset, chunk);
+            if (tail)
+                std::memmove(h, h + chunk, tail * sizeof(float));
+        }
+        offset += chunk;
+    }
+    tail_remaining_ = ref_active ? tail : tail_remaining_ - std::min(tail_remaining_, frames);
+}
+
+void Nlms::inspect(DiagWriter &out) const
+{
+    const auto summary = "taps=" + std::to_string(length_);
+    out.field_uint("taps", length_);
+    out.field_string("summary", summary.c_str());
+}
