@@ -423,14 +423,10 @@ void diag_controls()
     const auto read_gain = [&] {
         return with_test_node<Matrix>(center, matrix, [](const Matrix &node) { return node.gain(); });
     };
-    const auto read_imuted = [&](NodeId port) {
+    const auto mutes_match = [&](NodeId id, PortMask inputs, PortMask outputs) {
         return CenterAccess::sync(center, [&](CenterAccess::State &state) {
-            return state.graph->draft_entry(port.base()).input_mutes.at(port.port()).get();
-        });
-    };
-    const auto read_omuted = [&](NodeId port) {
-        return CenterAccess::sync(center, [&](CenterAccess::State &state) {
-            return state.graph->draft_entry(port.base()).output_mutes.at(port.port()).get();
+            const auto &entry = state.graph->draft_entry(id);
+            return entry.input_mutes.snapshot() == inputs && entry.output_mutes.snapshot() == outputs;
         });
     };
     const auto check_plan = [&](int generation, bool dirty) {
@@ -474,16 +470,17 @@ void diag_controls()
 
     // Input and output port mute across arbitrary node types.
     check(execute(client, "imute " + node_text(mixer) + " 1 on") == "ok", "Mute Mixer input 1");
-    check(!read_imuted(mixer[0]) && read_imuted(mixer[1]), "Only requested Mixer input is muted");
+    check(mutes_match(mixer, 2, 0), "Only requested Mixer input is muted");
     check(execute(client, "imute " + node_text(sink) + " 0 on") == "ok", "Mute Playback input 0");
-    check(read_imuted(sink[0]), "Any node with inputs can be imuted");
+    check(mutes_match(sink, 1, 0), "Any node with inputs can be imuted");
     check(execute(client, "omute " + node_text(rx) + " 1 on") == "ok", "Mute NetRx output 1");
-    check(!read_omuted(rx[0]) && read_omuted(rx[1]), "Only requested output port is muted");
+    check(mutes_match(rx, 0, 2), "Only requested output port is muted");
     check(execute(client, "omute " + node_text(matrix) + " 0 on") == "ok", "Mute Matrix output 0");
-    check(read_omuted(matrix[0]), "Matrix output can be muted independently of gain");
+    check(mutes_match(matrix, 0, 1), "Matrix output can be muted independently of gain");
     check(execute(client, "imute " + node_text(mixer) + " 1 off") == "ok", "Unmute Mixer input 1");
     check(execute(client, "omute " + node_text(rx) + " 1 off") == "ok", "Unmute NetRx output 1");
-    check(!read_imuted(mixer[1]) && !read_omuted(rx[1]) && read_imuted(sink[0]) && read_omuted(matrix[0]),
+    check(mutes_match(mixer, 0, 0) && mutes_match(rx, 0, 0) &&
+              mutes_match(sink, 1, 0) && mutes_match(matrix, 0, 1),
           "Clearing one port mute preserves other muted ports");
     check_plan(1, false);
 

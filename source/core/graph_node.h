@@ -3,7 +3,11 @@
 
 #include "audio_primitives.h"
 #include <array>
+#include <atomic>
+#include <bitset>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace aereborn
 {
@@ -36,6 +40,24 @@ class DiagWriter
     /// @brief Close the current nested array.
     virtual void end_array() = 0;
 };
+
+constexpr std::size_t max_node_ports = std::numeric_limits<std::uint64_t>::digits;
+using PortMask = std::bitset<max_node_ports>;
+
+/// @pre The port has been checked against the node's input or output count.
+constexpr std::uint64_t port_bit(std::size_t port) noexcept
+{
+    return std::uint64_t{1} << port;
+}
+
+inline void set_port_bit(std::atomic<std::uint64_t> &mask, std::uint64_t bit, bool enabled,
+                         std::memory_order order = std::memory_order_relaxed) noexcept
+{
+    if (enabled)
+        mask.fetch_or(bit, order);
+    else
+        mask.fetch_and(~bit, order);
+}
 
 /// @brief Graph execution unit with immutable input and output port layouts.
 /// @pre Port descriptors stay valid and unchanged while the engine owns the node.

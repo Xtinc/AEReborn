@@ -118,7 +118,7 @@ NodeId DraftGraph::add_node(std::unique_ptr<Node> instance, BlockPeriod prepare_
         throw Error(RetCode::EPARAM);
     for (const auto ports : {inputs, outputs})
     {
-        if (ports.size() > NodeId::invalid_port)
+        if (ports.size() > max_node_ports)
             throw Error(RetCode::TOOLARGE);
         for (const auto &port : ports)
             if (!port.valid())
@@ -175,14 +175,14 @@ void DraftGraph::set_imute(NodeId input, bool muted)
 {
     auto &entry = *find_node(nodes_, input.base())->second.entry;
     const auto index = checked_port_index(*entry.node, input, "input", entry.inputs.size());
-    entry.input_mutes[index].set(muted);
+    entry.input_mutes.set(index, muted);
 }
 
 void DraftGraph::set_omute(NodeId output, bool muted)
 {
     auto &entry = *find_node(nodes_, output.base())->second.entry;
     const auto index = checked_port_index(*entry.node, output, "output", entry.outputs.size());
-    entry.output_mutes[index].set(muted);
+    entry.output_mutes.set(index, muted);
 }
 
 const NodeEntry &DraftGraph::entry(NodeId id) const

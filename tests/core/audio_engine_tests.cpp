@@ -421,6 +421,12 @@ void fractional_frames_and_ring_wrap()
             check(result.channel(ch)[frame] == source.channel(ch)[frame + 3], "Planar ring wrap preserves channel order");
 }
 
+template <std::size_t N> struct WideNode final : NodeT<N, N>
+{
+    explicit WideNode(const std::array<PortSpec, N> &ports) : NodeT<N, N>(ports, ports) {}
+    void process(const ProcessContext &) noexcept override {}
+};
+
 void port_mute_routing()
 {
     Engine engine(period);
@@ -439,15 +445,15 @@ void port_mute_routing()
     engine.node<Mixer>(mixer)->set_high_priority(1, true);
     engine.commit();
 
-    const auto &input_mute = engine.draft_entry(direct_a).input_mutes[0];
-    const auto &output_mute = engine.draft_entry(src_a).output_mutes[0];
+    const auto &input_mutes = engine.draft_entry(direct_a).input_mutes;
+    const auto &output_mutes = engine.draft_entry(src_a).output_mutes;
     expect_error(RetCode::ENODE, [&] { engine.set_imute(NodeId::make(999999), true); });
     expect_error(RetCode::ENODE, [&] { engine.set_omute(NodeId::make(999999), true); });
     expect_error(RetCode::EPORT, [&] { engine.set_imute(src_a, true); });
     expect_error(RetCode::EPORT, [&] { engine.set_omute(direct_a, true); });
     expect_error(RetCode::EPORT, [&] { engine.set_imute(mixer[2], true); });
     expect_error(RetCode::EPORT, [&] { engine.set_omute(src_a[1], true); });
-    check(!engine.dirty() && !input_mute.get() && !output_mute.get(),
+    check(!engine.dirty() && !input_mutes.snapshot()[0] && !output_mutes.snapshot()[0],
           "Invalid port mute calls fail cleanly without dirtying the draft");
 
     const auto *sink_a = engine.node<PacketSink>(direct_a);
@@ -464,7 +470,7 @@ void port_mute_routing()
           "Active high-priority input suppresses normal input");
 
     engine.set_imute(direct_a, true);
-    check(!engine.dirty() && input_mute.get(), "imute takes effect without dirtying draft");
+    check(!engine.dirty() && input_mutes.snapshot()[0], "imute takes effect without dirtying draft");
     clock.advance();
     check(!sink_a->active && sink_a->sample(0) == 0.0f && sink_b->active && sink_b->sample(0) == 0.5f,
           "imute silences only the targeted input port with zeros");
@@ -478,7 +484,7 @@ void port_mute_routing()
     const auto calls_before = source_a->calls;
     engine.set_imute(direct_a, false);
     engine.set_omute(src_a, true);
-    check(!engine.dirty() && output_mute.get(), "omute takes effect without dirtying draft");
+    check(!engine.dirty() && output_mutes.snapshot()[0], "omute takes effect without dirtying draft");
     clock.advance();
     check(source_a->calls == calls_before + 1 && !sink_a->active && sink_a->sample(0) == 0.0f &&
               !sink_b->active && sink_b->sample(0) == 0.0f && !sink_mix->active && sink_mix->sample(0) == 0.0f,
@@ -494,24 +500,32 @@ void port_mute_routing()
     engine.set_omute(src_a, true);
     clock.stop();
     engine.reset();
-    check(input_mute.get() && output_mute.get(), "Engine::reset preserves port mute state");
+    check(input_mutes.snapshot()[0] && output_mutes.snapshot()[0], "Engine::reset preserves port mute state");
     engine.replace_node(src_a, std::make_unique<FloatSource>(rate, 1, constant_samples(0.5f)));
-    check(!engine.draft_entry(src_a).output_mutes[0].get(), "replace_node starts the replacement unmuted");
+    check(engine.draft_entry(src_a).output_mutes.snapshot().none(), "replace_node starts the replacement unmuted");
 
-    struct WideNode final : NodeT<65, 65>
-    {
-        explicit WideNode(const std::array<PortSpec, 65> &ports) : NodeT(ports, ports) {}
-        void process(const ProcessContext &) noexcept override {}
-    };
-    std::array<PortSpec, 65> ports;
+    std::array<PortSpec, max_node_ports> ports;
     ports.fill(mono);
-    const auto wide = engine.emplace_node<WideNode>(ports);
-    engine.set_imute(wide[64], true);
-    engine.set_omute(wide[64], true);
+    const auto wide = engine.emplace_node<WideNode<max_node_ports>>(ports);
     const auto &entry = engine.draft_entry(wide);
-    check(entry.input_mutes[64].get() && entry.output_mutes[64].get() &&
-              !entry.input_mutes[0].get() && !entry.output_mutes[0].get(),
-          "Custom nodes retain independent mute flags beyond 64 ports");
+    const auto last = wide[max_node_ports - 1];
+    engine.set_imute(wide, true);
+    engine.set_imute(last, true);
+    engine.set_omute(last, true);
+    const auto inputs = entry.input_mutes.snapshot();
+    const auto outputs = entry.output_mutes.snapshot();
+    check(inputs[0] && inputs[last.port()] && !outputs[0] && outputs[last.port()],
+          "The first and last ports have independent input and output mutes");
+    engine.set_imute(last, false);
+    engine.set_omute(last, false);
+    check(entry.input_mutes.snapshot() == PortMask{1} && entry.output_mutes.snapshot().none(),
+          "Clearing the highest mute bit preserves other ports");
+    expect_error(RetCode::EPORT, [&] { engine.set_imute(wide[max_node_ports], true); });
+    expect_error(RetCode::EPORT, [&] { engine.set_omute(wide[max_node_ports], true); });
+
+    std::array<PortSpec, max_node_ports + 1> too_many;
+    too_many.fill(mono);
+    expect_error(RetCode::TOOLARGE, [&] { engine.emplace_node<WideNode<max_node_ports + 1>>(too_many); });
 }
 } // namespace
 

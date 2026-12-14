@@ -120,7 +120,7 @@ class Matrix final : public NodeT<1, 1>
 class Mixer final : public Node
 {
   public:
-    static constexpr std::size_t max_inputs = 64;
+    static constexpr std::size_t max_inputs = max_node_ports;
 
     /// @copydoc Node::type_name
     const char *type_name() const noexcept override { return "Mixer"; }

@@ -3,6 +3,7 @@
 
 #include "graph_node.h"
 #include <atomic>
+#include <cstdint>
 #include <limits>
 #include <map>
 #include <memory>
@@ -13,12 +14,14 @@
 namespace aereborn
 {
 
-struct PortMute
+class PortMutes
 {
-    std::atomic<bool> muted{false};
+  public:
+    PortMask snapshot() const noexcept { return bits_.load(std::memory_order_relaxed); }
+    void set(std::size_t port, bool muted) noexcept { set_port_bit(bits_, port_bit(port), muted); }
 
-    bool get() const noexcept { return muted.load(std::memory_order_relaxed); }
-    void set(bool value) noexcept { muted.store(value, std::memory_order_relaxed); }
+  private:
+    std::atomic<std::uint64_t> bits_{0};
 };
 
 /// @brief Shared by the draft and any plan that still renders this instance.
@@ -26,8 +29,7 @@ struct NodeEntry
 {
     NodeEntry(NodeId id, std::unique_ptr<Node> instance, View<const PortSpec> inputs, View<const PortSpec> outputs,
               bool prepared = false, std::string name = {})
-        : id(id), name(std::move(name)), node(std::move(instance)), inputs(inputs), outputs(outputs), prepared(prepared),
-          input_mutes(inputs.size()), output_mutes(outputs.size())
+        : id(id), name(std::move(name)), node(std::move(instance)), inputs(inputs), outputs(outputs), prepared(prepared)
     {
     }
     const NodeId id;
@@ -38,8 +40,8 @@ struct NodeEntry
     bool prepared;
     bool reset_on_entry = false; // Control-thread only, set when this instance leaves a published plan.
 
-    std::vector<PortMute> input_mutes;
-    std::vector<PortMute> output_mutes;
+    PortMutes input_mutes;
+    PortMutes output_mutes;
 };
 
 struct Link

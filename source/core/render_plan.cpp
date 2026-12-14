@@ -91,12 +91,13 @@ struct Engine::Runner::RenderPlan
 
         for (const auto &step : steps)
         {
+            const auto input_mutes = step.entry->input_mutes.snapshot();
             std::uint8_t active = step.input_count == 0;
             for (std::size_t port = 0; port < step.input_count; ++port)
             {
                 const auto i = step.first_input + port;
                 const auto src = input_sources[i];
-                const bool enabled = output_active[src] && !step.entry->input_mutes[port].get();
+                const bool enabled = output_active[src] && !input_mutes[port];
                 active |= enabled;
                 // Inputs start on silence. Rebind only when the effective activity changes.
                 if (input_active[i] != enabled)
@@ -115,9 +116,13 @@ struct Engine::Runner::RenderPlan
                                        port_range(outputs.data(), step.first_output, step.output_count),
                                        port_range(input_active.data(), step.first_input, step.input_count),
                                        output_flags, tick_time});
-            for (std::size_t port = 0; port < step.output_count; ++port)
-                if (step.entry->output_mutes[port].get())
-                    output_flags[port] = 0;
+            const auto output_mutes = step.entry->output_mutes.snapshot();
+            if (output_mutes.any())
+            {
+                for (std::size_t port = 0; port < step.output_count; ++port)
+                    if (output_mutes[port])
+                        output_flags[port] = 0;
+            }
         }
     }
 

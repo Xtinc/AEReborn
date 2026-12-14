@@ -232,24 +232,11 @@ PortSpec mixer_output(BandWidth rate, std::size_t channels, std::size_t inputs)
     return spec;
 }
 
-constexpr std::uint64_t input_bit(std::size_t input) noexcept
-{
-    return std::uint64_t{1} << input;
-}
-
 std::uint64_t checked_bit(std::size_t input, std::size_t count)
 {
     if (input >= count)
         throw Error(RetCode::EPORT);
-    return input_bit(input);
-}
-
-void set_bit(std::atomic<std::uint64_t> &mask, std::uint64_t bit, bool enabled) noexcept
-{
-    if (enabled)
-        mask.fetch_or(bit, std::memory_order_release);
-    else
-        mask.fetch_and(~bit, std::memory_order_release);
+    return port_bit(input);
 }
 
 template <bool FadeOut>
@@ -289,7 +276,7 @@ View<const PortSpec> Mixer::outputs() const noexcept
 
 void Mixer::set_high_priority(std::size_t input, bool high)
 {
-    set_bit(high_, checked_bit(input, inputs_.size()), high);
+    set_port_bit(high_, checked_bit(input, inputs_.size()), high, std::memory_order_release);
 }
 
 bool Mixer::high_priority(std::size_t input) const
@@ -332,7 +319,7 @@ void Mixer::process(const ProcessContext &context) noexcept
         {
             for (std::size_t i = 0; i < count; ++i)
             {
-                if ((high & input_bit(i)) && context.has_input(i))
+                if ((high & port_bit(i)) && context.has_input(i))
                 {
                     suppress = normal;
                     break;
@@ -349,7 +336,7 @@ void Mixer::process(const ProcessContext &context) noexcept
     std::uint64_t suppressed = 0;
     for (std::size_t i = 0; i < count; ++i)
     {
-        const auto bit = input_bit(i);
+        const auto bit = port_bit(i);
         if (!context.has_input(i))
             continue;
         suppressed |= suppress & bit;
@@ -384,7 +371,7 @@ void Mixer::inspect(DiagWriter &out) const
     for (std::size_t i = 0; i < inputs_.size(); ++i)
     {
         out.begin_object();
-        const auto bit = input_bit(i);
+        const auto bit = port_bit(i);
         out.field_bool("high", (high & bit) != 0);
         out.field_bool("suppressed", (suppressed & bit) != 0);
         out.end_object();

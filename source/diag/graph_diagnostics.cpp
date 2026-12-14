@@ -110,15 +110,14 @@ void write_spec_fields(JsonDiagWriter &out, PortSpec spec)
     out.field_string("format", sample_format_name(spec.format));
 }
 
-void write_json_ports(JsonDiagWriter &out, const char *key, View<const PortSpec> ports,
-                      const std::vector<PortMute> &mutes)
+void write_json_ports(JsonDiagWriter &out, const char *key, View<const PortSpec> ports, PortMask muted)
 {
     out.begin_array(key);
     for (std::size_t i = 0; i < ports.size(); ++i)
     {
         out.begin_object();
         write_spec_fields(out, ports[i]);
-        out.field_bool("muted", mutes[i].get());
+        out.field_bool("muted", muted[i]);
         out.end_object();
     }
     out.end_array();
@@ -134,8 +133,8 @@ void write_json_node(JsonDiagWriter &out, const NodeEntry &entry, bool in_plan, 
     out.field_bool("in_plan", in_plan);
     out.field_bool("paused", paused);
     out.field_string("name", entry.name.c_str());
-    write_json_ports(out, "inputs", entry.inputs, entry.input_mutes);
-    write_json_ports(out, "outputs", entry.outputs, entry.output_mutes);
+    write_json_ports(out, "inputs", entry.inputs, entry.input_mutes.snapshot());
+    write_json_ports(out, "outputs", entry.outputs, entry.output_mutes.snapshot());
     node.inspect(out);
     if (inspect_node)
         inspect_node(entry.id, out, context);
