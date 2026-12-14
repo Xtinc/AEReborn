@@ -7,7 +7,7 @@
 
 int main()
 {
-    aereborn::AudioCenter audio(aereborn::BlockPeriod::INR_05MS);
+    aereborn::AudioCenter audio(0, aereborn::BlockPeriod::INR_05MS);
     audio.commit();
     audio.start();
     audio.stop();

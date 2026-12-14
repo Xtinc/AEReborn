@@ -11,9 +11,9 @@ int main(int argc, char **argv)
 
     ae_center *audio = NULL;
     ae_node player, speaker;
-    ae_status status = ae_create(0, &audio);
+    ae_status status = ae_create(0, 0, &audio);
     if (status == AE_OK)
-        status = ae_create_player(audio, 48000, 2, &player);
+        status = ae_create_player(audio, 48000, 2, NULL, &player);
     if (status == AE_OK)
         status = ae_create_odev(audio, NULL, &speaker);
     if (status == AE_OK)

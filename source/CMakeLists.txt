@@ -70,3 +70,17 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Windows")
     target_sources(aereborn PRIVATE app/device_monitor_win.cpp backend/wasapi_backend.cpp)
     target_link_libraries(aereborn PRIVATE ole32 uuid winmm)
 endif()
+
+add_library(aereborn_ctl STATIC
+    diag/diag_transport.cpp
+    ctl/control_client.cpp
+    ctl/c_ctl_api.cpp
+)
+add_library(aereborn::ctl ALIAS aereborn_ctl)
+
+target_include_directories(aereborn_ctl
+    PUBLIC  "${PROJECT_SOURCE_DIR}/include"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+target_compile_features(aereborn_ctl PUBLIC cxx_std_14)
+target_link_libraries(aereborn_ctl PRIVATE Threads::Threads asio)

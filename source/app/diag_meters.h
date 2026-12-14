@@ -14,13 +14,12 @@ class DiagMeters
 {
   public:
     explicit DiagMeters(GraphService &graph) : graph_(graph) {}
-    std::string execute(const std::string &command);
+    std::string attach(NodeId from);
+    std::string detach(NodeId id);
+    std::string detach_all();
 
   private:
     using MeterSet = std::set<NodeId>;
-    std::string attach_meter(NodeId from);
-    std::string detach_meter(NodeId id);
-    std::string detach_all_meters();
     std::string remove_meters(MeterSet::iterator first, MeterSet::iterator last);
     // Remove stale IDs in the selected range and return its first remaining entry.
     MeterSet::iterator prune_meters(MeterSet::iterator first, MeterSet::iterator last);

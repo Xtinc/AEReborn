@@ -1,11 +1,11 @@
 #include "diag/diag_commands.h"
 #include "aereborn_cpp.h"
-#include "diag_client.h"
+#include "diag/diag_transport.h"
 #include "diag_format.h"
 #include "diag_view.h"
 #include "term_input.h"
 #include "term_ui.h"
-#include <asio/ip/address_v4.hpp>
+#include "net/ip_address.h"
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -48,7 +48,7 @@ class AeCtl
   private:
     enum class Command
     {
-        Connect, Disconnect, Help, Quit, Dump, Status, Net, Nodes, Node,
+        Connect, Disconnect, Help, Quit, Dump, Status, Net, Nodes, Node, Find,
         Backends, Graph, Devices, Watch, Gain, Imute, Omute, NetMute, Meters, Meter, Unmeter, MeterReset, Clear
     };
 
@@ -74,8 +74,10 @@ class AeCtl
     static LineEditor::Completion complete(const std::string &prefix);
     bool dispatch(const std::string &line, bool allow_empty = true);
     bool request(std::string &reply, const std::string &control = {}, std::string *err_out = nullptr);
+    bool read_target(std::istream &input, NodeId &target, bool allow_port = false);
+    bool lookup(const std::string &name, NodeId &id);
     void meter_command(Command command, std::istream &input);
-    void meter_attach(const std::string &arg, bool has_extra);
+    void meter_attach(NodeId from, bool has_extra);
     void meter_detach(const std::string &arg, bool has_extra);
     void meter_reset(const std::string &arg, bool has_extra);
     void gain_command(std::istream &input);
@@ -94,7 +96,7 @@ class AeCtl
 
     UiWriter ui_;
     UiWriter err_ui_;
-    DiagClient client_;
+    DiagTransport client_;
     bool failed_ = false;
 };
 
@@ -103,32 +105,10 @@ std::string strip_hash_prefix(const std::string &text)
     return !text.empty() && text.front() == '#' ? text.substr(1) : text;
 }
 
-std::uint64_t parse_id(const std::string &text)
-{
-    std::uint64_t value = 0;
-    return parse_diag_decimal(text, value) ? value : 0;
-}
-
-std::uint64_t parse_node_arg(const std::string &text)
-{
-    return parse_id(strip_hash_prefix(text));
-}
-
 std::uint16_t parse_port(const std::string &text)
 {
-    const auto port = parse_id(text);
-    return port <= std::numeric_limits<std::uint16_t>::max() ? static_cast<std::uint16_t>(port) : 0;
-}
-
-bool parse_node_port_arg(const std::string &arg, NodeId &target) noexcept
-{
-    const auto colon = arg.find(':');
-    const auto node = parse_diag_node_id(strip_hash_prefix(arg.substr(0, colon)));
-    std::size_t port = 0;
-    if (!node || (colon != std::string::npos && !parse_diag_port(arg.substr(colon + 1), port)))
-        return false;
-    target = node[port];
-    return true;
+    std::uint16_t port = 0;
+    return parse_diag_u16_port(text, port) ? port : 0;
 }
 
 bool parse_gain_arg(const std::string &text, float &value)
@@ -141,10 +121,7 @@ bool parse_gain_arg(const std::string &text, float &value)
         const double linear = std::pow(10.0, db / 20.0);
         if (!std::isfinite(linear) || linear > static_cast<double>(std::numeric_limits<float>::max()))
             return false;
-        const auto result = static_cast<float>(linear);
-        if (!std::isfinite(result))
-            return false;
-        value = result == 0.0f ? 0.0f : result;
+        value = static_cast<float>(linear);
         return true;
     }
     return parse_diag_float(text, value);
@@ -156,21 +133,6 @@ std::string format_gain(float value)
     out.imbue(std::locale::classic());
     out << std::defaultfloat << std::setprecision(6) << (value == 0.0f ? 0.0f : value);
     return out.str();
-}
-
-bool parse_source_ip_arg(const std::string &text, std::string &ip)
-{
-    if (text == control::wildcard)
-    {
-        ip.clear();
-        return true;
-    }
-    asio::error_code ec;
-    const auto address = asio::ip::make_address_v4(text, ec);
-    if (ec)
-        return false;
-    ip = address.to_string();
-    return true;
 }
 
 void AeCtl::run(std::uint16_t initial_port)
@@ -229,6 +191,8 @@ bool AeCtl::request(std::string &reply, const std::string &control, std::string 
     const auto result = control.empty() ? client_.dump(reply, detail) : client_.exec(control, reply, detail);
     if (result)
         return true;
+    if (!port && result == RetCode::ESTATE)
+        detail += ". Run connect <port> first.";
     const auto disconnected = port && !client_.port() ? "Disconnected from 127.0.0.1:" + std::to_string(port) + ". " : "";
     const auto msg = disconnected + (detail.empty() ? "diagnostics request failed" : terminal_text(detail));
     if (err_out)
@@ -366,40 +330,105 @@ static void render_devices(UiWriter &ui, const std::vector<DeviceInfo> &devices)
         ui.line("No hardware audio devices found.");
 }
 
+bool AeCtl::lookup(const std::string &name, NodeId &id)
+{
+    if (name.empty())
+    {
+        error("Expected a non-empty node name");
+        return false;
+    }
+    std::string reply;
+    if (!request(reply, control::find_request(name)))
+        return false;
+    id = parse_id_reply(reply);
+    if (!id)
+        error("Invalid find response");
+    return static_cast<bool>(id);
+}
+
+// Report lookup failures here. Leave syntax errors to the command's usage message.
+bool AeCtl::read_target(std::istream &input, NodeId &target, bool allow_port)
+{
+    input >> std::ws;
+    const bool named = input.peek() == '@';
+    if (named)
+        input.get();
+    std::string arg, suffix;
+    if (named && input.peek() == '"')
+    {
+        if (!(input >> std::quoted(arg)))
+            return true;
+        if (input.peek() == ':')
+            input >> suffix;
+        else if (!input.eof() && input.peek() != ' ' && input.peek() != '\t')
+            return true;
+    }
+    else
+    {
+        input >> arg;
+        const auto colon = arg.find(':');
+        if (colon != std::string::npos)
+        {
+            suffix = arg.substr(colon);
+            arg.resize(colon);
+        }
+    }
+    std::size_t port = 0;
+    if (!suffix.empty() && (!allow_port || !parse_diag_port(suffix.substr(1), port)))
+        return true;
+    NodeId id;
+    if (named)
+    {
+        if (!lookup(arg, id))
+            return false;
+    }
+    else
+        id = parse_diag_node_id(strip_hash_prefix(arg));
+    target = id[port];
+    return true;
+}
+
 void AeCtl::meter_command(Command command, std::istream &input)
 {
     std::string arg, extra;
-    input >> arg;
-    if (command == Command::Meter && lower(arg) == "reset")
+    if (command == Command::Meter)
     {
-        command = Command::MeterReset;
-        arg.clear();
+        input >> std::ws;
+        if (input.peek() != 'r' && input.peek() != 'R')
+        {
+            NodeId from;
+            if (read_target(input, from, true))
+                meter_attach(from, static_cast<bool>(input >> extra));
+            return;
+        }
         input >> arg;
+        if (lower(arg) != "reset")
+        {
+            meter_attach({}, false);
+            return;
+        }
+        arg.clear();
     }
+    input >> arg;
     const bool has_extra = static_cast<bool>(input >> extra);
-    switch (command)
-    {
-    case Command::Meter: meter_attach(arg, has_extra); break;
-    case Command::Unmeter: meter_detach(arg, has_extra); break;
-    case Command::MeterReset: meter_reset(arg, has_extra); break;
-    default: break;
-    }
+    if (command == Command::Unmeter)
+        meter_detach(arg, has_extra);
+    else
+        meter_reset(arg, has_extra);
 }
 
-void AeCtl::meter_attach(const std::string &arg, bool has_extra)
+void AeCtl::meter_attach(NodeId from, bool has_extra)
 {
     std::string reply;
-    NodeId from;
-    if (has_extra || !parse_node_port_arg(arg, from))
+    if (has_extra || !from)
     {
         error("Usage: meter <node_id>[:<output_port>] or meter reset <meter_id>");
         return;
     }
     if (request(reply, meter::attach_request(from)))
     {
-        std::uint64_t id = 0;
-        if (meter::reply_number(reply, meter::id_prefix, id) && NodeId::make(id))
-            ui_.line("Meter #" + std::to_string(id) + " attached to #" + std::to_string(from.node()) + ':' +
+        if (const auto id = parse_id_reply(reply))
+            ui_.line("Meter #" + std::to_string(id.node()) + " attached to #" + std::to_string(from.node()) + ':' +
                      std::to_string(from.port()));
         else
             error("Invalid meter response");
@@ -444,9 +473,11 @@ void AeCtl::meter_reset(const std::string &arg, bool has_extra)
 
 void AeCtl::gain_command(std::istream &input)
 {
-    std::string target, value_text, extra;
-    input >> target >> value_text >> extra;
-    const auto id = parse_diag_node_id(strip_hash_prefix(target));
+    std::string value_text, extra;
+    NodeId id;
+    if (!read_target(input, id))
+        return;
+    input >> value_text >> extra;
     float gain = 0.0f;
     if (!id || value_text.empty() || !extra.empty() || !parse_gain_arg(value_text, gain))
     {
@@ -472,11 +503,13 @@ void AeCtl::port_mute_command(bool is_input, std::istream &input)
     const auto *verb = is_input ? control::imute : control::omute;
     const auto usage = std::string("Usage: ") + verb + " <node_id>[:<" + (is_input ? "input" : "output") +
                        "_port>] on|off";
-    std::string target_text, state_text, extra;
-    input >> target_text >> state_text >> extra;
+    std::string state_text, extra;
     NodeId target;
+    if (!read_target(input, target, true))
+        return;
+    input >> state_text >> extra;
     bool muted = false;
-    if (!parse_node_port_arg(target_text, target) || !control::parse_switch(lower(state_text), muted) || !extra.empty())
+    if (!target || !control::parse_switch(lower(state_text), muted) || !extra.empty())
     {
         error(usage);
         return;
@@ -494,13 +527,14 @@ void AeCtl::port_mute_command(bool is_input, std::istream &input)
 void AeCtl::net_mute_command(std::istream &input)
 {
     constexpr auto usage = "Usage: netmute <netrx_id> <session_ip|*> <gateway_ip|*> <send_token> on|off";
-    std::string target_text, session_text, gateway_text, token_text, state_text, extra;
-    input >> target_text >> session_text >> gateway_text >> token_text >> state_text >> extra;
-    const auto id = parse_diag_node_id(strip_hash_prefix(target_text));
-    std::string session, gateway;
+    std::string session, gateway, token_text, state_text, extra;
+    NodeId id;
+    if (!read_target(input, id))
+        return;
+    input >> session >> gateway >> token_text >> state_text >> extra;
     std::uint8_t token = 0;
     bool muted = false;
-    if (!id || !parse_source_ip_arg(session_text, session) || !parse_source_ip_arg(gateway_text, gateway) ||
+    if (!id || !valid_source_ipv4(session, control::wildcard) || !valid_source_ipv4(gateway, control::wildcard) ||
         !parse_diag_token(token_text, token) || !control::parse_switch(lower(state_text), muted) || !extra.empty())
     {
         error(usage);
@@ -511,8 +545,7 @@ void AeCtl::net_mute_command(std::istream &input)
         return;
     if (reply == control::ok)
         ui_.line("NetRx #" + std::to_string(id.node()) + (muted ? " muted " : " unmuted ") +
-                 (session.empty() ? std::string(control::wildcard) : session) + ' ' +
-                 (gateway.empty() ? std::string(control::wildcard) : gateway) + " tok=" + std::to_string(token));
+                 session + ' ' + gateway + " tok=" + std::to_string(token));
     else
         error("Invalid netmute response");
 }
@@ -524,6 +557,7 @@ const AeCtl::CommandSpec AeCtl::commands_[] = {
     {Command::Status, {"status", "st"}, "", "Show engine health, alerts and active voices", "Inspect", true},
     {Command::Net, {"net"}, "", "Show network audio and receive buffers", nullptr, true},
     {Command::Nodes, {"nodes", "ls"}, "[filter]", "List nodes (by type, net, in-plan, off-plan, paused, alerts)", nullptr, true},
+    {Command::Find, {"find"}, "<name>", "Look up an ID. Targets accept @name or @\"name with spaces\""},
     {Command::Node, {"node", "n"}, "<id>", "Inspect one node", nullptr, true},
     {Command::Backends, {"backends", "b"}, "", "List bound and detached backends", nullptr, true},
     {Command::Graph, {"graph", "g"}, "", "Show execution order and routes", nullptr, true},
@@ -582,21 +616,27 @@ void AeCtl::watch_command(std::istream &input)
 
     const auto command = spec->command;
     std::string arg, extra;
-    input >> arg >> extra;
     std::uint64_t id = 0;
     if (command == Command::Node)
     {
-        id = parse_node_arg(arg);
-        if (!id || !extra.empty())
+        NodeId target;
+        if (!read_target(input, target))
+            return;
+        id = target.node();
+        if (!id || input >> extra)
         {
-            error("Usage: watch [interval_ms] node <id>");
+            error("Usage: watch [interval_ms] node <id|@name>");
             return;
         }
     }
-    else if (command == Command::Nodes ? !extra.empty() : !arg.empty())
+    else
     {
-        error("Unexpected arguments for watch " + token);
-        return;
+        input >> arg >> extra;
+        if (command == Command::Nodes ? !extra.empty() : !arg.empty())
+        {
+            error("Unexpected arguments for watch " + token);
+            return;
+        }
     }
 
     WatchFrame frame{lower(token), interval_ms};
@@ -823,6 +863,27 @@ bool AeCtl::dispatch(const std::string &line, bool allow_empty)
         return true;
     }
 
+    if (command == Command::Find)
+    {
+        NodeId id;
+        if (!(input >> std::quoted(arg)) || input >> extra)
+            error("Usage: find <name> (quote names containing spaces)");
+        else if (lookup(arg, id))
+            ui_.line("#" + std::to_string(id.node()) + " " + terminal_text(arg));
+        return true;
+    }
+    if (command == Command::Node)
+    {
+        NodeId id;
+        if (!read_target(input, id))
+            return true;
+        if (id && !(input >> extra))
+            render(command, {}, id.node());
+        else
+            error("Usage: node <id|@name>");
+        return true;
+    }
+
     input >> arg >> extra;
     if (command == Command::Connect)
     {
@@ -834,15 +895,6 @@ bool AeCtl::dispatch(const std::string &line, bool allow_empty)
         return true;
     }
 
-    if (command == Command::Node)
-    {
-        const auto id = parse_node_arg(arg);
-        if (id && extra.empty())
-            render(command, {}, id);
-        else
-            error("Usage: node <id> (positive decimal node ID)");
-        return true;
-    }
     if (command == Command::Nodes ? !extra.empty() : !arg.empty())
         error("Unexpected arguments for " + name);
     else if (command == Command::Quit)

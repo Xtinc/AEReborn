@@ -258,7 +258,7 @@ void DiagView::render_net(UiWriter &ui) const
         for (const auto &sender : net.senders)
         {
             const auto &tx = sender.data;
-            table.add_row({std::to_string(sender.id), styled_node_state(sender.node),
+            table.add_row({std::to_string(sender.id) + name_suffix(sender.node), styled_node_state(sender.node),
                 std::to_string(number(tx, "send_token")), node_spec(sender.node, false),
                 tx_packet_spec(tx, "/"), std::to_string(count(field(tx, "destinations"))),
                 styled_queue_bar(ui.glyphs(), field(sender.node, "queue")), std::to_string(number(tx, "packets_sent")),
@@ -277,7 +277,7 @@ void DiagView::render_net(UiWriter &ui) const
         {
             const auto &rx = receiver.data;
             const auto &sources = array_field(rx, "sources");
-            table.add_row({std::to_string(receiver.id), styled_node_state(receiver.node),
+            table.add_row({std::to_string(receiver.id) + name_suffix(receiver.node), styled_node_state(receiver.node),
                 std::to_string(number(rx, "recv_token")), node_spec(receiver.node, false), std::to_string(sources.size()),
                 std::to_string(count(field(rx, "mute_rules")))});
             for (const auto &source : sources)
@@ -303,11 +303,11 @@ void render_network_summary(UiWriter &ui, const NetworkView &net)
 {
     ui.section("Network", network_details(net));
     for (const auto &sender : net.senders)
-        ui.wrapped("  TX  #" + std::to_string(sender.id) + "  " + tx_summary(sender.data, "  "));
+        ui.wrapped("  TX  #" + std::to_string(sender.id) + name_suffix(sender.node) + "  " + tx_summary(sender.data, "  "));
     for (const auto &receiver : net.receivers)
     {
         const auto &sources = array_field(receiver.data, "sources");
-        auto line = "  RX  #" + std::to_string(receiver.id) + "  " + token_text(receiver.data, "recv_token") +
+        auto line = "  RX  #" + std::to_string(receiver.id) + name_suffix(receiver.node) + "  " + token_text(receiver.data, "recv_token") +
             "  src=" + std::to_string(sources.size());
         double worst = -1;
         for (const auto &source : sources)

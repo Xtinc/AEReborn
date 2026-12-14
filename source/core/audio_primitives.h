@@ -4,6 +4,7 @@
 #include "audio_block.h"
 #include "aereborn_cpp.h"
 #include "platform.h"
+#include "status_name.h"
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -90,53 +91,6 @@ inline std::size_t file_name_offset(const std::string &path) noexcept
 {
     const auto separator = path.find_last_of("/\\");
     return separator == std::string::npos ? 0 : separator + 1;
-}
-
-/// @brief Return the short symbolic name of a status code for diagnostics.
-constexpr const char *ret_code_name(RetCode::Code code) noexcept
-{
-    switch (code)
-    {
-    case RetCode::OK:
-        return "OK";
-    case RetCode::FAILED:
-        return "FAILED";
-    case RetCode::EPARAM:
-        return "EPARAM";
-    case RetCode::EPORT:
-        return "EPORT";
-    case RetCode::ETYPE:
-        return "ETYPE";
-    case RetCode::ESTATE:
-        return "ESTATE";
-    case RetCode::BUSY:
-        return "BUSY";
-    case RetCode::INPUTBUSY:
-        return "INPUTBUSY";
-    case RetCode::ENODE:
-        return "ENODE";
-    case RetCode::ECONN:
-        return "ECONN";
-    case RetCode::IOFAILED:
-        return "IOFAILED";
-    case RetCode::INVFMT:
-        return "INVFMT";
-    case RetCode::TOOLARGE:
-        return "TOOLARGE";
-    case RetCode::DUPLICATE:
-        return "DUPLICATE";
-    case RetCode::CYCLE:
-        return "CYCLE";
-    case RetCode::DEVLOST:
-        return "DEVLOST";
-    case RetCode::EOS:
-        return "EOS";
-    case RetCode::CANCELLED:
-        return "CANCELLED";
-    case RetCode::TIMEOUT:
-        return "TIMEOUT";
-    }
-    return "Unknown";
 }
 
 /// @brief Return the short symbolic name of a sample format for diagnostics.

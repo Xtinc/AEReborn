@@ -207,8 +207,11 @@ void passive_registry_allocation_rollback()
             const auto *expected = binding.get();
             auto endpoint = std::make_unique<Sink>();
             NodeId sink;
-            if (allocation_fails(at, [&] { sink = graph.add_transfer_endpoint(std::move(endpoint), std::move(binding)); }))
+            if (allocation_fails(at, [&] {
+                    sink = graph.add_transfer_endpoint(std::move(endpoint), std::move(binding), "sink");
+                }))
             {
+                expect_error(RetCode::ENODE, [&] { graph.lookup("sink"); });
                 check(!graph.dirty(), "Failed registrations must not dirty a clean draft");
                 if (bound)
                 {
@@ -236,7 +239,7 @@ void audio_center_stop_without_heap()
 {
     static_assert(noexcept(std::declval<AudioCenter &>().stop()), "Stop must be noexcept");
 
-    AudioCenter audio;
+    AudioCenter audio(0);
     const auto source = create_ipush(audio, pcm);
     const auto sink = create_ocallback(audio, pcm, [](const void *, std::size_t, PortSpec, void *) {});
     audio.connect(source, sink);
@@ -269,7 +272,7 @@ void audio_center_stop_without_heap()
 
 void audio_center_destroy_without_heap()
 {
-    auto audio = std::make_unique<AudioCenter>();
+    auto audio = std::make_unique<AudioCenter>(0);
     check(audio->diag_port() != 0, "Exercise shutdown with a running diagnostics worker");
     configure_network(*audio, 0, "127.0.0.1");
     const auto source = create_ipush(*audio);
@@ -291,7 +294,7 @@ void audio_center_diag_startup_rollback()
     for (int failure = 0; failure < 64; ++failure)
     {
         std::unique_ptr<AudioCenter> audio;
-        allocation_fails(failure, [&] { audio = std::make_unique<AudioCenter>(); });
+        allocation_fails(failure, [&] { audio = std::make_unique<AudioCenter>(0); });
         if (audio && audio->diag_port() == 0)
         {
             const auto matrix = create_matrix(*audio, rate, ChannelMap::identity(1));
@@ -395,12 +398,12 @@ void meter_edit_rollback()
         graph.connect(source, graph.add_node(std::make_unique<PacketSink>(planar)));
         graph.commit();
 
-        const auto retry = [&](const std::string &command) {
+        const auto retry = [&](auto edit) {
             const auto before = graph.dump_json();
             for (int at = 0; at < 128; ++at)
             {
                 std::string reply;
-                if (!allocation_fails(at, [&] { reply = meters.execute(command); }))
+                if (!allocation_fails(at, [&] { reply = edit(); }))
                 {
                     check(at > 0 && !graph.dirty(), "The retried edit publishes a clean draft");
                     return reply;
@@ -410,10 +413,10 @@ void meter_edit_rollback()
             throw std::runtime_error("Meter edit could not be retried");
         };
 
-        const auto attached = retry("meter " + std::to_string(source.node()) + " 0");
+        const auto attached = retry([&] { return meters.attach(source); });
         check(attached.find("id=") == 0, "A probe is attached after allocation failures");
-        check(retry("unmeter all") == "removed=1", "Rollback keeps ownership of the original probe");
-        check(meters.execute("unmeter all") == "removed=0", "The probe is removed once");
+        check(retry([&] { return meters.detach_all(); }) == "removed=1", "Rollback keeps ownership of the original probe");
+        check(meters.detach_all() == "removed=0", "The probe is removed once");
     });
 }
 

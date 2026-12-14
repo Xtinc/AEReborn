@@ -22,7 +22,7 @@ int main(int, char **)
 {
     try
     {
-        AudioCenter center(BlockPeriod::INR_05MS);
+        AudioCenter center(0, BlockPeriod::INR_05MS);
         set_device_callback(center, on_device_status);
 
         DevConfig desk_mic_cfg{};

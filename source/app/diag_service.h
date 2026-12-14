@@ -21,9 +21,9 @@ class GraphService;
 class DiagService
 {
   public:
-    /// @brief Bind 127.0.0.1:0 and launch the network worker thread.
-    /// @note Startup exceptions propagate to the owner, which decides whether to continue without diagnostics.
-    DiagService(CommandQueue &commands, GraphService &graph);
+    /// @brief Bind 127.0.0.1:port with SO_REUSEADDR on Linux and launch the network worker thread.
+    /// @note Startup exceptions propagate to the owner, which logs the error and leaves the server unavailable.
+    DiagService(CommandQueue &commands, GraphService &graph, std::uint16_t port);
 
     /// @brief Stop the network worker and close the listener and sessions.
     /// @pre Destroy on the owning side, outside both worker threads.

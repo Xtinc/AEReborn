@@ -6,6 +6,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -20,16 +21,23 @@ struct PortMute
     void set(bool value) noexcept { muted.store(value, std::memory_order_relaxed); }
 };
 
+struct NodeName
+{
+    std::string text;
+    bool shared = false; // Device selectors and WAV basenames can identify multiple endpoints.
+};
+
 /// @brief Shared by the draft and any plan that still renders this instance.
 struct NodeEntry
 {
     NodeEntry(NodeId id, std::unique_ptr<Node> instance, View<const PortSpec> inputs, View<const PortSpec> outputs,
-              bool prepared = false)
-        : id(id), node(std::move(instance)), inputs(inputs), outputs(outputs), prepared(prepared),
+              bool prepared = false, NodeName name = {})
+        : id(id), name(std::move(name)), node(std::move(instance)), inputs(inputs), outputs(outputs), prepared(prepared),
           input_mutes(inputs.size()), output_mutes(outputs.size())
     {
     }
     const NodeId id;
+    const NodeName name;
     std::unique_ptr<Node> node;
     const View<const PortSpec> inputs;
     const View<const PortSpec> outputs;
@@ -70,7 +78,9 @@ class DraftGraph
 {
   public:
     PortSpec output_spec(NodeId port) const;
-    NodeId add_node(std::unique_ptr<Node> instance, BlockPeriod prepare_period = {});
+    NodeId add_node(std::unique_ptr<Node> instance, BlockPeriod prepare_period = {},
+                    NodeName name = {});
+    NodeId lookup(const std::string &name) const;
     void remove_node(NodeId id);
 
     /// @brief Roll back an insertion before the new node can have connections.

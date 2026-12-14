@@ -24,7 +24,7 @@ int main(int argc, char *argv[])
 
     try
     {
-        AudioCenter center(BlockPeriod::INR_10MS);
+        AudioCenter center(0, BlockPeriod::INR_10MS);
         configure_network(center, local_port, local_ip);
         NodeId wav = create_iwav(center, wav_path, /*repeat=*/-1);
         PortSpec spec = center.output_spec(wav);

@@ -66,7 +66,7 @@ static std::string mixer_summary(const Json &value, std::size_t connected)
 
 static bool reserved_node_key(const std::string &key)
 {
-    for (const auto *reserved : {"id", "type", "in_plan", "paused", "inputs", "outputs", "summary", "alerts"})
+    for (const auto *reserved : {"id", "type", "name", "in_plan", "paused", "inputs", "outputs", "summary", "alerts"})
         if (key == reserved)
             return true;
     return false;
@@ -380,8 +380,11 @@ void DiagView::render_nodes(UiWriter &ui, const std::string &type_filter) const
         }
         const auto io = std::to_string(count(field(value, "inputs"))) + "->" +
                         std::to_string(count(field(value, "outputs")));
-        table.add_row({std::to_string(entry.first), type, styled_node_state(value), io, node_spec(value, false),
-                              node_summary(value, driver, snapshot_.routes(entry.first).inputs.size())});
+        // The summary already includes the device selector or WAV filename.
+        const auto &device = field(value, "device_status");
+        const auto label = device.is_object() || field(driver, "file").is_string() ? type : node_label(value);
+        table.add_row({std::to_string(entry.first), label, styled_node_state(value), io, node_spec(value, false),
+                       node_summary(value, driver, snapshot_.routes(entry.first).inputs.size())});
     }
     if (table.size() == 0)
         ui.line(StyledText("No matching nodes.", Style::Dim));
@@ -409,7 +412,7 @@ void DiagView::render_meters(UiWriter &ui) const
 
 static void render_node_header(UiWriter &ui, std::uint64_t id, const Json &value, NodeView view)
 {
-    const auto type = text(value, "type");
+    const auto type = node_label(value);
     auto line = StyledText("Node #" + std::to_string(id) + "  " + type, Style::Bold) + "  " +
         styled_node_state(value, true);
     const auto spec = node_spec(value, true);
@@ -437,7 +440,7 @@ static void render_node_header(UiWriter &ui, std::uint64_t id, const Json &value
 std::string DiagView::endpoint(const Json &address) const
 {
     const auto id = number(address[0]);
-    return '#' + std::to_string(id) + ':' + std::to_string(number(address[1])) + ' ' + text(snapshot_.node(id), "type", "(removed)");
+    return '#' + std::to_string(id) + ':' + std::to_string(number(address[1])) + ' ' + node_label(snapshot_.node(id));
 }
 
 bool priority_outputs(const std::string &type)
@@ -584,13 +587,11 @@ static void render_endpoint_node(UiWriter &ui, const Json &value, const Json &dr
 
     const auto file = text(driver, "file", "");
     const auto actual = text(device, "device", "");
-    const auto configured = text(value, "name", "");
-    if (!file.empty())
+    const auto label = text(value, "name", "");
+    if (!file.empty() && file != label)
         detail("File", quote_terminal(file));
-    if (!actual.empty())
+    if (!actual.empty() && actual != label)
         detail("Device", quote_terminal(actual));
-    if (!configured.empty() && configured != actual)
-        detail("Cfg", quote_terminal(configured));
     if (driver.is_object())
     {
         auto format = fmt_spec(field(driver, "device"));

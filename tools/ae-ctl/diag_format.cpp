@@ -15,6 +15,23 @@ std::string text(const Json &object, const char *key, const char *fallback)
     return value.is_string() ? terminal_text(value.get_ref<const std::string &>()) : fallback;
 }
 
+std::string name_suffix(const Json &node)
+{
+    const auto name = text(node, "name", "");
+    if (name.empty())
+        return {};
+    if (name.find_first_of(" :\"\\") == std::string::npos)
+        return " @" + name;
+    std::ostringstream out;
+    out << " @" << std::quoted(name);
+    return out.str();
+}
+
+std::string node_label(const Json &node)
+{
+    return text(node, "type", "(removed)") + name_suffix(node);
+}
+
 std::string fixed(double value, int digits, bool sign)
 {
     std::ostringstream out;
@@ -321,7 +338,10 @@ std::string backend_target(const Json &node, const Json &driver)
     const auto file = text(driver, "file", "");
     if (!file.empty())
         return fmt_target(file);
-    const auto device = text(field(node, "device_status"), "device", "");
+    const auto &status = field(node, "device_status");
+    if (!status.is_object())
+        return {};
+    const auto device = text(status, "device", "");
     const auto name = text(node, "name", "");
     const bool named = !name.empty() && name != "default" && !is_wasapi_id(name);
     return fmt_target(device.empty() || named ? name : device);

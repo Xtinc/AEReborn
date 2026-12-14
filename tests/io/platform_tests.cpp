@@ -40,7 +40,7 @@ std::string stopped_device_error(AudioCenter &audio, NodeId id)
 void exercise_device(bool capture, DevConfig config, DevFlags flags = DevFlags::NONE,
                      BlockPeriod period = BlockPeriod::INR_10MS)
 {
-    AudioCenter audio(period);
+    AudioCenter audio(0, period);
     config.flags = flags;
     const auto device = capture ? create_idev(audio, config) : create_odev(audio, config);
     NodeId monitor;
@@ -156,7 +156,7 @@ void alsa_public_endpoints()
         exercise_device(false, virtual_pcm, DevFlags::NONE, period);
     }
 
-    AudioCenter audio;
+    AudioCenter audio(0);
     DevConfig missing{"AERebornNoCard"};
     const auto directions = AlsaBackend::probe_directions(AlsaBackend::normalize_device_name(missing.name));
     check(!directions.capture && !directions.playback, "An absent card exposes neither PCM direction");
@@ -201,7 +201,7 @@ void wasapi_rebind_after_open_error()
 
 void wasapi_device_names()
 {
-    AudioCenter audio;
+    AudioCenter audio(0);
     expect_error(RetCode::EPARAM, [&] {
         create_idev(audio, {std::string(1, static_cast<char>(0xff)), BandWidth::Full, 2, DevFlags::RECOVERSOFT});
     });
@@ -284,7 +284,7 @@ void wasapi_device(bool input, const std::wstring &id)
     check(!endpoint_id.empty(), "Resolve the configured endpoint ID without opening a stream");
     for (const auto period : {BlockPeriod::INR_05MS, BlockPeriod::INR_10MS, BlockPeriod::INR_20MS})
         exercise_device(input, config, DevFlags::MEMCPY, period);
-    AudioCenter audio;
+    AudioCenter audio(0);
     expect_error(RetCode::EPARAM, [&] { input ? create_odev(audio, config) : create_idev(audio, config); });
     if (friendly.empty())
         return;

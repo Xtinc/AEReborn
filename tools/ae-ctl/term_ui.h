@@ -1,6 +1,7 @@
 #ifndef AEREBORN_AE_CTL_TERM_UI_H
 #define AEREBORN_AE_CTL_TERM_UI_H
 
+#include "core/utf8.h"
 #include <cstddef>
 #include <initializer_list>
 #include <iosfwd>
@@ -35,19 +36,6 @@ void set_terminal_utf8(bool enabled) noexcept;
 
 /// @brief Display untrusted snapshot fields and command arguments without emitting control bytes.
 std::string terminal_text(const std::string &text);
-
-constexpr std::size_t utf8_sequence_length(unsigned char lead) noexcept
-{
-    if (lead < 0x80)
-        return 1;
-    if (lead >= 0xC2 && lead <= 0xDF)
-        return 2;
-    if (lead >= 0xE0 && lead <= 0xEF)
-        return 3;
-    if (lead >= 0xF0 && lead <= 0xF4)
-        return 4;
-    return 0;
-}
 
 /// @brief Return the terminal display column width of a UTF-8 string.
 std::size_t utf8_display_width(const std::string &text) noexcept;

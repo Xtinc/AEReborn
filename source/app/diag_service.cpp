@@ -24,6 +24,12 @@ using namespace aereborn;
 namespace meter = aereborn::meter_command;
 namespace control = aereborn::control_command;
 
+#if defined(__linux__)
+constexpr bool reuse_address = true;
+#else
+constexpr bool reuse_address = false;
+#endif
+
 constexpr std::size_t max_sessions = 8;
 constexpr auto io_timeout = std::chrono::seconds(5);
 constexpr auto accept_retry_delay = std::chrono::milliseconds(100);
@@ -158,9 +164,9 @@ struct DiagService::Session : std::enable_shared_from_this<Session>
     std::uint64_t deadline_ = 0;
 };
 
-DiagService::DiagService(CommandQueue &commands, GraphService &graph)
+DiagService::DiagService(CommandQueue &commands, GraphService &graph, std::uint16_t port)
     : commands_(commands), graph_(graph), meters_(graph), io_(1),
-      acceptor_(io_, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0)),
+      acceptor_(io_, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), port), reuse_address),
       accept_retry_timer_(io_), port_(acceptor_.local_endpoint().port())
 {
     start_accept();
@@ -222,26 +228,46 @@ void DiagService::start_accept()
 
 std::string DiagService::execute_control(const std::string &command)
 {
+    // Everything after the first separator is part of the exact name.
+    constexpr auto prefix_size = sizeof(control::find_prefix) - 1;
+    if (command.compare(0, prefix_size, control::find_prefix) == 0)
+        return id_reply(graph_.lookup(command.substr(prefix_size)));
+
     std::istringstream input(command);
     input.imbue(std::locale::classic());
     std::string verb;
     if (!(input >> verb))
         throw Error(RetCode::EPARAM, "unknown control command");
 
-    if (verb == meter::attach || verb == meter::detach || verb == meter::reset)
-        return meters_.execute(command);
-
     std::string target;
     input >> target;
-    const auto checked_target = [&] {
+    const auto check_end = [&] {
         std::string extra;
         if (!input || input >> extra)
             throw Error(RetCode::EPARAM, "invalid control command arguments");
+    };
+    const auto checked_target = [&] {
+        check_end();
         const auto id = parse_diag_node_id(target);
         if (!id)
             throw Error(RetCode::EPARAM, "invalid node ID");
         return id;
     };
+
+    if (verb == meter::detach)
+    {
+        if (target == meter::all)
+        {
+            check_end();
+            return meters_.detach_all();
+        }
+        return meters_.detach(checked_target());
+    }
+    if (verb == meter::reset)
+    {
+        graph_.node<Meter>(checked_target()).reset_hold();
+        return meter::ok;
+    }
 
     if (verb == control::gain)
     {
@@ -262,23 +288,33 @@ std::string DiagService::execute_control(const std::string &command)
         return muted;
     };
 
+    const auto checked_port = [&](const std::string &text, bool is_input) {
+        const auto id = checked_target();
+        std::size_t port = 0;
+        const auto result = parse_diag_port(text, port);
+        if (!result)
+            throw Error(result, result == RetCode::EPARAM
+                                    ? (is_input ? "invalid input port" : "invalid output port")
+                                    : result.what());
+        return id[port];
+    };
+    if (verb == meter::attach)
+    {
+        std::string port;
+        input >> port;
+        return meters_.attach(checked_port(port, false));
+    }
     if (verb == control::imute || verb == control::omute)
     {
         const bool is_input = verb == control::imute;
         std::string port_text, state_text;
         input >> port_text >> state_text;
-        const auto id = checked_target();
-        std::size_t port = 0;
-        const auto result = parse_diag_port(port_text, port);
-        if (!result)
-            throw Error(result, result == RetCode::EPARAM
-                                    ? (is_input ? "invalid input port" : "invalid output port")
-                                    : result.what());
+        const auto port = checked_port(port_text, is_input);
         const bool muted = mute_state(state_text);
         if (is_input)
-            graph_.set_imute(id[port], muted);
+            graph_.set_imute(port, muted);
         else
-            graph_.set_omute(id[port], muted);
+            graph_.set_omute(port, muted);
         return control::ok;
     }
 
@@ -294,6 +330,32 @@ std::string DiagService::execute_control(const std::string &command)
         const NetSourceId source{session == control::wildcard ? std::string{} : session,
                                  gateway == control::wildcard ? std::string{} : gateway, token};
         NetService::set_muted(graph_, id, source, muted);
+        return control::ok;
+    }
+
+    if (verb == control::net_add || verb == control::net_remove)
+    {
+        std::string ip, port_text, token_text;
+        input >> ip >> port_text >> token_text;
+        const auto id = checked_target();
+        std::uint16_t port = 0;
+        if (!parse_diag_u16_port(port_text, port))
+            throw Error(RetCode::EPARAM, "invalid destination port");
+        std::uint8_t token = 0;
+        if (!parse_diag_token(token_text, token))
+            throw Error(RetCode::EPARAM, "invalid receive token");
+        const NetDestination destination{ip, port, token};
+        if (verb == control::net_add)
+            NetService::add_destination(graph_, id, destination);
+        else
+            NetService::remove_destination(graph_, id, destination);
+        return control::ok;
+    }
+
+    if (verb == control::net_clear)
+    {
+        const auto id = checked_target();
+        NetService::clear_destinations(graph_, id);
         return control::ok;
     }
 

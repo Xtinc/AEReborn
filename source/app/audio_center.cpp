@@ -44,7 +44,7 @@ bool diag_disabled_by_env() noexcept
 
 } // namespace
 
-AudioCenter::State::State(BlockPeriod period, bool enable_diagnostics)
+AudioCenter::State::State(std::uint16_t diag_port, BlockPeriod period)
 {
     commands.sync([&] {
         // Keep the graph local until both services can be published.
@@ -52,16 +52,17 @@ AudioCenter::State::State(BlockPeriod period, bool enable_diagnostics)
         devices = std::make_unique<DeviceService>(commands);
         graph = std::move(initial_graph);
     });
-    if (enable_diagnostics && !diag_disabled_by_env())
+    if (!diag_disabled_by_env())
     {
         try
         {
-            diag_ = std::make_unique<DiagService>(commands, *graph);
+            diag_ = std::make_unique<DiagService>(commands, *graph, diag_port);
         }
         catch (const std::exception &error)
         {
-            // Diagnostics are optional, including when allocation or io_context construction fails.
-            AUDIO_ERROR_PRINT("diag server unavailable: %s", error.what());
+            // Diagnostics/control server failure logs an error and leaves the server unavailable without retry.
+            AUDIO_ERROR_PRINT("diag server unavailable on 127.0.0.1:%u: %s",
+                              static_cast<unsigned>(diag_port), error.what());
         }
     }
     AUDIO_INFO_PRINT("audio center created period=%ums", static_cast<unsigned>(period));
@@ -107,10 +108,8 @@ std::uint16_t AudioCenter::State::diag_port() const noexcept
     return diag_ ? diag_->port() : 0;
 }
 
-AudioCenter::AudioCenter(BlockPeriod period) : AudioCenter(period, true) {}
-
-AudioCenter::AudioCenter(BlockPeriod period, bool enable_diagnostics)
-    : state_(std::make_unique<State>(period, enable_diagnostics))
+AudioCenter::AudioCenter(std::uint16_t diag_port, BlockPeriod period)
+    : state_(std::make_unique<State>(diag_port, period))
 {
 }
 
@@ -119,6 +118,11 @@ AudioCenter::~AudioCenter() noexcept = default;
 std::uint16_t AudioCenter::diag_port() const noexcept
 {
     return state_->diag_port();
+}
+
+NodeId AudioCenter::find_node(const std::string &name) const
+{
+    return state_->commands.sync([&] { return state_->graph->lookup(name); });
 }
 
 PortSpec AudioCenter::output_spec(NodeId port) const

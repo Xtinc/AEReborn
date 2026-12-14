@@ -58,48 +58,21 @@ inline bool parse_diag_token(const std::string &text, std::uint8_t &token) noexc
     return true;
 }
 
+inline bool parse_diag_u16_port(const std::string &text, std::uint16_t &port) noexcept
+{
+    std::uint64_t number = 0;
+    if (!parse_diag_decimal(text, number) || number == 0 || number > std::numeric_limits<std::uint16_t>::max())
+        return false;
+    port = static_cast<std::uint16_t>(number);
+    return true;
+}
+
 // Accept finite decimal floating-point tokens in the classic locale without hex, NaN, Inf, or whitespace.
 inline bool parse_diag_double(const std::string &text, double &value)
 {
-    if (text.empty())
+    // Limit the alphabet here and let the classic-locale parser check the decimal grammar.
+    if (text.empty() || text.find_first_not_of("0123456789+-.eE") != std::string::npos)
         return false;
-    std::size_t i = 0;
-    if (text[i] == '+' || text[i] == '-')
-        ++i;
-    bool digits = false;
-    while (i < text.size() && text[i] >= '0' && text[i] <= '9')
-    {
-        digits = true;
-        ++i;
-    }
-    if (i < text.size() && text[i] == '.')
-    {
-        ++i;
-        while (i < text.size() && text[i] >= '0' && text[i] <= '9')
-        {
-            digits = true;
-            ++i;
-        }
-    }
-    if (!digits)
-        return false;
-    if (i < text.size() && (text[i] == 'e' || text[i] == 'E'))
-    {
-        ++i;
-        if (i < text.size() && (text[i] == '+' || text[i] == '-'))
-            ++i;
-        bool exp_digits = false;
-        while (i < text.size() && text[i] >= '0' && text[i] <= '9')
-        {
-            exp_digits = true;
-            ++i;
-        }
-        if (!exp_digits)
-            return false;
-    }
-    if (i != text.size())
-        return false;
-
     std::istringstream stream(text);
     stream.imbue(std::locale::classic());
     double parsed = 0.0;
@@ -114,10 +87,7 @@ inline bool parse_diag_float(const std::string &text, float &value)
     double parsed = 0.0;
     if (!parse_diag_double(text, parsed) || std::abs(parsed) > static_cast<double>(std::numeric_limits<float>::max()))
         return false;
-    const auto result = static_cast<float>(parsed);
-    if (!std::isfinite(result))
-        return false;
-    value = result == 0.0f ? 0.0f : result;
+    value = static_cast<float>(parsed);
     return true;
 }
 
@@ -125,8 +95,21 @@ inline std::string format_diag_float(float value)
 {
     std::ostringstream out;
     out.imbue(std::locale::classic());
-    out << std::setprecision(std::numeric_limits<float>::max_digits10) << (value == 0.0f ? 0.0f : value);
+    // The 9-digit spelling of FLT_MAX rounds above FLT_MAX when read as a double.
+    const int digits = std::abs(value) == std::numeric_limits<float>::max()
+                         ? std::numeric_limits<double>::max_digits10 : std::numeric_limits<float>::max_digits10;
+    out << std::setprecision(digits) << (value == 0.0f ? 0.0f : value);
     return out.str();
+}
+
+inline std::string id_reply(NodeId id)
+{
+    return "id=" + std::to_string(id.node());
+}
+
+inline NodeId parse_id_reply(const std::string &reply)
+{
+    return reply.compare(0, 3, "id=") == 0 ? parse_diag_node_id(reply.substr(3)) : NodeId{};
 }
 
 // Text payloads of REQ_EXEC. Keep shell aliases and human-readable output in ae-ctl.
@@ -136,7 +119,6 @@ constexpr char attach[] = "meter";
 constexpr char detach[] = "unmeter";
 constexpr char reset[] = "meter-reset";
 constexpr char all[] = "all";
-constexpr char id_prefix[] = "id=";
 constexpr char count_prefix[] = "removed=";
 constexpr char ok[] = "ok";
 
@@ -163,10 +145,20 @@ inline bool reply_number(const std::string &reply, const std::string &prefix, st
 
 namespace control_command
 {
+constexpr char find_prefix[] = "find ";
+
+inline std::string find_request(const std::string &name)
+{
+    return find_prefix + name;
+}
+
 constexpr char gain[] = "gain";
 constexpr char imute[] = "imute";
 constexpr char omute[] = "omute";
 constexpr char net_mute[] = "net-mute";
+constexpr char net_add[] = "net-add";
+constexpr char net_remove[] = "net-remove";
+constexpr char net_clear[] = "net-clear";
 constexpr char on[] = "on";
 constexpr char off[] = "off";
 constexpr char wildcard[] = "*";
@@ -198,6 +190,18 @@ inline std::string net_mute_request(NodeId target, const std::string &session_ip
            (session_ip.empty() ? std::string(wildcard) : session_ip) + ' ' +
            (gateway_ip.empty() ? std::string(wildcard) : gateway_ip) + ' ' + std::to_string(send_token) + ' ' +
            (muted ? on : off);
+}
+
+inline std::string net_dest_request(const char *verb, NodeId target, const std::string &ip,
+                                    std::uint16_t port, std::uint8_t recv_token)
+{
+    return std::string(verb) + ' ' + std::to_string(target.node()) + ' ' + ip + ' ' +
+           std::to_string(port) + ' ' + std::to_string(recv_token);
+}
+
+inline std::string net_clear_request(NodeId target)
+{
+    return std::string(net_clear) + ' ' + std::to_string(target.node());
 }
 } // namespace control_command
 

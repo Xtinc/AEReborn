@@ -54,7 +54,7 @@ test('the SVG includes every physical port, including empty mixer inputs and unu
 });
 
 test('a bound backend supplies the endpoint title and visible diagnostics', async () => {
-    const playback = {...nodes.find(node => node.id === 13), name: 'Playback',
+    const playback = {...nodes.find(node => node.id === 13), name: 'Speakers',
         device_status: {state: 'waiting', error: 'DEVLOST'}};
     const backend = {node: playback.id, type: 'WasapiPlayback', device: {rate: 44100, channels: 2, format: 'F32LE'},
         async: true, fir: true, drift_ppm: -43.5683975, max_frames: 441, state: 'Stopped', error: 'DEVLOST',
@@ -62,7 +62,7 @@ test('a bound backend supplies the endpoint title and visible diagnostics', asyn
     const svg = await render({version: 1, engine: reference.engine, nodes: [playback], connections: [], backends: [backend]});
     const card = svg.slice(svg.indexOf('id="node-13"'));
     const labels = [...card.matchAll(/<text\b[^>]*>([^<]*)<\/text>/g)].map(match => match[1]);
-    assert.deepEqual(labels, ['#13 WasapiPlayback', '48k/2ch/F32P', 'Device 44.1k/2ch/F32LE',
+    assert.deepEqual(labels, ['#13 WasapiPlayback (Speakers)', '48k/2ch/F32P', 'Device 44.1k/2ch/F32LE',
         'ASRC -43.57 ppm · FIR', 'Max batch 441f', 'State Stopped', 'Error DEVLOST', 'Device disconnected',
         'GetBuffer · HRESULT 0x88890004', 'Queue 1440/1920 (75%)', 'WAITING']);
     assert.doesNotMatch(svg, /external-backends|backend-link/);
@@ -212,4 +212,20 @@ test('meter readings and alerts remain visible and safe in a standalone SVG', as
     assert.match(svg, /class="alert">clip=4</);
     assert.match(svg, /class="alert">A &amp; &lt;B&gt;</);
     assert.doesNotMatch(svg, /id="legend"/);
+});
+
+test('named positions require a unique match, ID positions allow shared names', async () => {
+    const spec = {rate: 48000, channels: 1, format: 'F32P'};
+    const source = {id: 17, type: 'Capture', name: '主 <A&B>', inputs: [], outputs: [spec],
+        device_status: {state: 'online'}};
+    const snapshot = {version: 1, engine: reference.engine, nodes: [source], connections: [], backends: [],
+        positions: {'@主 <A&B>': [30, 40]}};
+    const svg = await render(snapshot);
+    assert.match(svg, /id="node-17" data-name="主 &lt;A&amp;B&gt;" transform="translate\(30 40\)"/);
+    assert.match(svg, /#17 Capture \(主 &lt;A&amp;B&gt;\)/);
+    const shared = {...snapshot, nodes: [source, {...source, id: 18}]};
+    await assert.rejects(render(shared), /Ambiguous position/);
+    await render({...shared, positions: undefined});
+    const byId = await render({...shared, positions: {17: [10, 20], 18: [500, 20]}});
+    assert.match(byId, /id="node-18" [^>]*translate\(500 20\)/);
 });

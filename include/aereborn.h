@@ -61,9 +61,10 @@ typedef uint64_t ae_node; /* A node handle also selects its port 0. Zero is inva
 
 typedef struct ae_center ae_center;
 
-/* Pass 0 for the default 10 ms period, or select 5, 10 or 20 ms.
- * The center owns its nodes. */
-ae_status ae_create(uint32_t period_ms, ae_center **out);
+/* Bind the local loopback control/diagnostics server on 127.0.0.1:diag_port
+ * (0 lets the system choose a free port). Pass 0 for period_ms for the default
+ * 10 ms period, or select 5, 10 or 20 ms. The center owns its nodes. */
+ae_status ae_create(uint16_t diag_port, uint32_t period_ms, ae_center **out);
 
 /* Finish all external calls on audio before destroying it. Also stops the graph.
  * Passing NULL is safe. */
@@ -79,8 +80,22 @@ ae_status ae_start(ae_center *audio);
 void ae_stop(ae_center *audio);
 ae_status ae_commit(ae_center *audio);
 
+/* Devices use config->name and WAV endpoints use the filename including its extension.
+ * Other factories take a unique name before out (NULL or "" for anonymous).
+ * Names are case-sensitive UTF-8, up to 4091 bytes without control or bidi override characters.
+ * Lookup returns AE_ENODE for missing names, AE_EPARAM for NULL, empty or invalid names,
+ * and AE_DUPLICATE for ambiguous names. Use the original ID in that case. */
+ae_status ae_find_node(const ae_center *audio, const char *name, ae_node *out);
+
 /* Select a zero-based port, e.g. ae_port(mixer, 1). */
-ae_node ae_port(ae_node node, size_t index);
+static inline ae_node ae_port(ae_node node, size_t index)
+{
+    const ae_node base = node & ~0xFFFFULL;
+    if (!base)
+        return 0;
+    return base | (index < 0xFFFFu ? (uint64_t)index : 0xFFFFULL);
+}
+
 ae_status ae_output_spec(const ae_center *audio, ae_node output, ae_spec *out);
 
 /* Edit the draft. Connect requires matching port specifications. Disconnect
@@ -103,16 +118,17 @@ typedef struct ae_map
 } ae_map;
 
 /* A mixer has 1 to 64 inputs and one output. Use ae_port to select an input. */
-ae_status ae_create_mixer(ae_center *audio, uint32_t rate, size_t channels, size_t inputs, ae_node *out);
-ae_status ae_create_matrix(ae_center *audio, uint32_t rate, ae_map map, float gain, ae_node *out);
+ae_status ae_create_mixer(ae_center *audio, uint32_t rate, size_t channels, size_t inputs,
+                          const char *name, ae_node *out);
+ae_status ae_create_matrix(ae_center *audio, uint32_t rate, ae_map map, float gain, const char *name, ae_node *out);
 ae_status ae_create_convert(ae_center *audio, uint32_t from_rate, uint32_t to_rate,
-                            size_t channels, ae_node *out);
+                            size_t channels, const char *name, ae_node *out);
 /* An NLMS adaptive filter has input port 0 (primary signal) and input port 1
  * (reference signal), and outputs the cleaned residual on port 0.
  * filter_length is 1..4096 taps per channel. The processing limit is
  * rate * channels * max(64, filter_length) <= 48000 * 4096 (AE_TOOLARGE). */
 ae_status ae_create_nlms(ae_center *audio, uint32_t rate, size_t channels,
-                         size_t filter_length, ae_node *out);
+                         size_t filter_length, const char *name, ae_node *out);
 
 ae_status ae_set_gain(ae_center *audio, ae_node matrix, float gain);
 ae_status ae_set_imute(ae_center *audio, ae_node input, bool muted);
@@ -160,8 +176,8 @@ ae_status ae_set_device_callback(ae_center *audio, ae_device_callback callback, 
 /* Application PCM */
 
 /* These endpoints take an interleaved PCM specification. */
-ae_status ae_create_ipush(ae_center *audio, ae_spec spec, ae_node *out);
-ae_status ae_create_opull(ae_center *audio, ae_spec spec, ae_node *out);
+ae_status ae_create_ipush(ae_center *audio, ae_spec spec, const char *name, ae_node *out);
+ae_status ae_create_opull(ae_center *audio, ae_spec spec, const char *name, ae_node *out);
 
 /* Return the frames transferred without waiting for audio or queue space.
  * A short transfer, including zero, is valid. Each frame includes all channels. */
@@ -175,9 +191,9 @@ size_t ae_pull(ae_center *audio, ae_node node, void *data, size_t frames);
 typedef void (*ae_icallback)(void *output, size_t frames, ae_spec spec, void *user);
 typedef void (*ae_ocallback)(const void *input, size_t frames, ae_spec spec, void *user);
 ae_status ae_create_icallback(ae_center *audio, ae_spec spec, ae_icallback callback, void *user,
-                              size_t batch, ae_node *out);
+                              size_t batch, const char *name, ae_node *out);
 ae_status ae_create_ocallback(ae_center *audio, ae_spec spec, ae_ocallback callback, void *user,
-                              size_t batch, ae_node *out);
+                              size_t batch, const char *name, ae_node *out);
 
 /* WAV files and players */
 
@@ -190,7 +206,7 @@ ae_status ae_create_owav(ae_center *audio, const char *path, ae_spec spec,
 
 /* Route player output 0 (normal) or 1 (high) before starting. Play after
  * start. A gain of 1 is unity. A NULL or empty stop path stops all voices. */
-ae_status ae_create_player(ae_center *audio, uint32_t rate, size_t channels, ae_node *out);
+ae_status ae_create_player(ae_center *audio, uint32_t rate, size_t channels, const char *name, ae_node *out);
 ae_status ae_play(ae_center *audio, ae_node player, const char *path, int repeat, bool high, float gain);
 ae_status ae_stop_play(ae_center *audio, ae_node player, const char *path);
 
@@ -202,9 +218,10 @@ enum { AE_PCM, AE_OPUS };
  * port. Pass NULL for bound_port if the caller does not need the selected port. */
 ae_status ae_configure_network(ae_center *audio, uint16_t port, const char *session_ip, uint16_t *bound_port);
 ae_status ae_create_onet(ae_center *audio, uint8_t send_token, uint32_t rate,
-                         size_t channels, uint8_t codec, ae_node *out);
+                         size_t channels, uint8_t codec, const char *name, ae_node *out);
 /* A receiver has output 0 for normal and output 1 for high priority. */
-ae_status ae_create_inet(ae_center *audio, uint8_t recv_token, uint32_t rate, size_t channels, ae_node *out);
+ae_status ae_create_inet(ae_center *audio, uint8_t recv_token, uint32_t rate, size_t channels,
+                         const char *name, ae_node *out);
 
 ae_status ae_add_net_destination(ae_center *audio, ae_node sender, const char *ip, uint16_t port, uint8_t recv_token);
 ae_status ae_remove_net_destination(ae_center *audio, ae_node sender, const char *ip, uint16_t port, uint8_t recv_token);

@@ -19,7 +19,7 @@ class PlayerService
   public:
     ~PlayerService();
 
-    NodeId create_player(GraphService &graph, BandWidth bandwidth, std::size_t channels);
+    NodeId create_player(GraphService &graph, BandWidth bandwidth, std::size_t channels, const std::string &name);
     void play(GraphService &graph, NodeId player, const std::string &path, int repeat, bool high_priority, float gain);
     void stop_play(GraphService &graph, NodeId player, const std::string &path);
 

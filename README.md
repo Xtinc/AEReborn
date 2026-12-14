@@ -2,10 +2,10 @@
 
 AEReborn 是一个 C++14 音频图引擎，提供 C++14 和 [C11](#c11-接口) 两套接口。应用可以连接硬件、WAV 文件、PCM 数据流和网络端点，并在运行期间调整路由、混音和音量。
 
-| 语言 | 头文件 |
-| --- | --- |
-| C++14 | [aereborn_cpp.h](include/aereborn_cpp.h) |
-| C11 | [aereborn.h](include/aereborn.h) |
+| 语言 | 引擎头文件 | 远程控制 SDK 头文件 |
+| --- | --- | --- |
+| C++14 | [aereborn_cpp.h](include/aereborn_cpp.h) | [aereborn_ctl_cpp.h](include/aereborn_ctl_cpp.h) |
+| C11 | [aereborn.h](include/aereborn.h) | [aereborn_ctl.h](include/aereborn_ctl.h) |
 
 ## C++ 接口
 
@@ -20,7 +20,7 @@ int main()
     using namespace aereborn;
     try
     {
-        AudioCenter audio;
+        AudioCenter audio(17900);
         const auto player = create_player(audio);
         const auto speaker = create_odev(audio);
         audio.connect(player, speaker);
@@ -68,9 +68,9 @@ C 程序只需包含 [`aereborn.h`](include/aereborn.h)。`ae_center *` 管理�
 ae_status start_stream(ae_center *audio, ae_node *input, ae_node *output)
 {
     const ae_spec pcm = {48000, 2, AE_S16LE};
-    ae_status rc = ae_create_ipush(audio, pcm, input);
+    ae_status rc = ae_create_ipush(audio, pcm, NULL, input);
     if (rc != AE_OK) return rc;
-    rc = ae_create_opull(audio, pcm, output);
+    rc = ae_create_opull(audio, pcm, NULL, output);
     if (rc != AE_OK) return rc;
     rc = ae_connect(audio, *input, *output);
     if (rc != AE_OK) return rc;
@@ -78,7 +78,7 @@ ae_status start_stream(ae_center *audio, ae_node *input, ae_node *output)
 }
 ```
 
-- 用 `ae_create(0, &audio)` 创建默认 10 ms 周期的宿主。`ae_start` 自动提交草稿，运行中修改路由后调用 `ae_commit`。结束所有外部调用后用 `ae_destroy(audio)` 停止并释放宿主。
+- 用 `ae_create(17900, 0, &audio)` 创建监听 `127.0.0.1:17900`、默认 10 ms 周期的宿主（端口传 `0` 由系统分配临时端口）。`ae_start` 自动提交草稿，运行中修改路由后调用 `ae_commit`。结束所有外部调用后用 `ae_destroy(audio)` 停止并释放宿主。
 - 建图和控制返回 `ae_status`，成功为 `AE_OK`。错误码与 C++ 的 `RetCode` 一致，`ae_strerror(rc)` 返回静态错误说明。创建函数仅在成功时写入末尾的输出参数。
 - `ae_push` 和 `ae_pull` 返回实际传输的帧数，可能小于请求值。`ae_spec` 中的采样率直接填写 Hz，帧数不乘声道数。
 - 默认输出设备用 `ae_create_odev(audio, NULL, &speaker)`。需要指定设备时，先把 `ae_dev_config` 零初始化，再填写需要的字段。设备离线时图仍可启动，可以用 `ae_set_device_callback` 接收通知。
@@ -109,7 +109,8 @@ target_link_libraries(my_audio PRIVATE aereborn::aereborn)
 
 | 路径 | 内容 |
 | --- | --- |
-| `include/` | C++14 的 `aereborn_cpp.h` 和 C11 的 `aereborn.h`。 |
+| `include/` | C++14 的 `aereborn_cpp.h` / `aereborn_ctl_cpp.h` 和 C11 的 `aereborn.h` / `aereborn_ctl.h`。 |
+| `source/ctl/` | 独立轻量远程控制 SDK（`aereborn::ctl`）的 C++ 与 C11 实现。 |
 | `source/app/` | 公开 API 的实现，以及图、设备、播放器和诊断服务。 |
 | `source/core/` | 图草稿、渲染计划、软件时钟、节点接口、控制队列、帧环和重采样。 |
 | `source/net/` | 网络节点、收发会话、编解码和音频包协议。 |
@@ -143,13 +144,58 @@ ctest --test-dir build -C Release --output-on-failure
 
 ## 工具
 
+### 本机诊断和控制服务
+
+`AudioCenter` 构造时必须传入本机回环控制/诊断端口（监听 `127.0.0.1`，Linux 启用 TCP `SO_REUSEADDR` 以便服务重启后重新绑定原端口，Windows 保持关闭。传 `0` 由系统分配临时端口）。可通过 `AudioCenter::diag_port()`（C 接口为 `ae_diag_port(audio)`）查询实际绑定端口。启动失败时仅记录错误日志且不做重试，服务保持不可用，`diag_port()` 返回 `0`。启动日志会显示 `diag server listening on 127.0.0.1:<port>`。
+
+设置环境变量 `AEREBORN_DIAG=0` 可禁用诊断/控制服务。服务只监听回环地址，没有客户端身份验证。能连接该端口的本机进程可以修改音量、静音状态和网络音频发送目标。
+
+### 按名称查找
+
+- `iwav` 和 `owav` 自动取文件名，包含扩展名。例如 `create_iwav(audio, "music/intro.wav")` 可以用 `audio.find_node("intro.wav")` 查找。
+- `idev` 和 `odev` 使用创建时的 `DevConfig::name`，设备重连时保持不变。未填写设备名时用 ID。
+- `mixer`、`matrix` 等其他创建函数可在末尾传入名称，省略或传空字符串表示匿名。显式名称在同一宿主内必须唯一，与已有名称冲突时创建返回 `DUPLICATE`。
+
+同一文件可以打开多次，设备输入和输出也可以同名。按名称命中多个实例时返回 `DUPLICATE`，此时用创建时返回的 ID 区分。名称按 UTF-8 字节精确匹配，区分大小写，保留空格，最长 4091 字节，不接受控制字符、双向嵌入、覆盖或隔离控制符。
+
+创建成功后即可在草稿中查询，无需提交。查询空名称返回 `EPARAM`，找不到返回 `ENODE`。删除后可立即复用名称，重建或服务重启后应重新查找 ID。
+
+```cpp
+using namespace aereborn;
+AudioCenter audio(17900);
+auto mix = create_mixer(audio, BandWidth::Full, 2, 8, "main mix");
+auto master = create_matrix(audio, BandWidth::Full, ChannelMap::identity(2), 1.0f, "master");
+audio.connect(mix, master);
+set_gain(audio, audio.find_node("master"), 0.75f);
+```
+
+C 接口中，设备和 WAV 的创建参数保持不变。其余创建函数在 `ae_node *out` 前新增 `const char *name`，匿名传 `NULL` 或 `""`。例如 `ae_create_mixer(audio, 48000, 2, 8, "main mix", &mix)`。用 `ae_find_node(audio, "main mix", &mix)` 查询。升级时请更新 C 调用参数并重新编译应用和库。C++ 直接调用可继续省略名称，通过函数指针调用时需补齐末尾的名称参数。
+
+### 控制 SDK（`aereborn::ctl`）
+
+独立进程只需链接静态库 `aereborn::ctl`，包含 [aereborn_ctl_cpp.h](include/aereborn_ctl_cpp.h) 或 [aereborn_ctl.h](include/aereborn_ctl.h)。客户端按名称取得句柄后，直接用它调整增益、端口静音、NetRx 来源静音或 NetTx 网络目标。查询只返回 ID，不传输完整快照。
+
+```cpp
+#include "aereborn_ctl_cpp.h"
+
+aereborn::RetCode adjust()
+{
+    aereborn::ControlClient ctl;
+    aereborn::NodeId master, mix;
+    auto rc = ctl.connect(17900);
+    if (rc) rc = ctl.find_node("master", master);
+    if (rc) rc = ctl.find_node("main mix", mix);
+    if (rc) rc = ctl.set_gain(master, 0.5f);
+    if (rc) rc = ctl.set_imute(mix[1], true);
+    return rc;
+}
+```
+
+C 客户端连接成功后可用 `ae_ctl_find_node(ctl, "main mix", &mix)` 取得句柄，再用 `ae_ctl_set_imute(ctl, ae_port(mix, 1), true)` 操作端口。两种语言的客户端都只在查找成功后写入输出参数。
+
+客户端可以在两条命令之间长时间空闲。服务端的 5 秒超时仅用于接收已开始的请求和写回响应。客户端的 I/O 超时默认也是 5 秒，可在连接时设置。
+
 ### 临时查看和导出
-
-`AudioCenter` 默认尝试启动本机诊断服务，监听 `127.0.0.1`。可通过 `AudioCenter::diag_port()`（C 接口为 `ae_diag_port(audio)`）查询端口，服务禁用或启动失败时返回 `0`。启动日志也会显示 `diag server listening on 127.0.0.1:<port>`。
-
-设置环境变量 `AEREBORN_DIAG=0` 可禁用诊断服务。C++ 也可用 `AudioCenter center(BlockPeriod::INR_10MS, false);` 单独禁用某个实例的诊断服务。
-
-客户端可以随时连接，也可以在两条命令之间长时间空闲。服务端只在收到查询时生成快照，发送完就释放。5 秒超时只用于接收已开始的请求和写回响应。
 
 假设端口是 `12345`，运行 `./build/tools/ae-ctl/ae-ctl 12345` 进入交互界面。下面的命令依次查看状态、列出节点和保存快照。
 
@@ -167,6 +213,15 @@ ae:12345> quit
 用 `cmake --build build --config Release --target ae-ctl` 构建。启动时只需指定可选的端口、显示模式或单次执行命令（`-c`/`--cmd`），例如 `ae-ctl 12345 -c "dump graph.json"`。也可以直接启动 `ae-ctl`，再输入 `connect <port>`。输入 `help` 或用 `ae-ctl -h` / `--help` 查看命令和简写。交互终端下支持命令历史（上下键）、行内光标编辑与 `Tab` 补全，命令名不区分大小写，节点编号支持可选 `#` 前缀（如 `node #6`）。
 
 `status` 显示引擎耗时、告警、设备与已挂载探针概况。`DIRTY` 表示草稿有待提交的修改。`IN-PLAN` 表示节点在当前执行计划中，设备是否在线需看后端状态。队列为 `-` 表示没有可用读数，`0%` 表示队列为空或占用率四舍五入为零。
+
+用 `find master` 查询 ID。`node`、`watch node`、`gain`、`imute`、`omute`、`netmute` 和 `meter` 支持 `@名称`。名称中有空格或冒号时用双引号包住名称，端口写在引号外。纯数字名称也要加 `@`，例如 `node @123`。
+
+```text
+find "main mix"
+node @master
+gain @master -6dB
+imute @"main mix":1 on
+```
 
 从 `status` 的 `Alerts` 找到节点编号后，输入 `node <id>` 查看路由和具体读数。例如，`#6 Playback` 的设备报错可用 `node 6` 查看实际设备、配置名称和驱动错误。`nodes [filter]` 列出节点，支持按类型名（或前缀）、`net`、`in-plan`、`off-plan`、`paused` 和 `alerts` 过滤；`backends` 列出后端，`graph` 查看执行顺序与路由，`watch [ms] <cmd>`（简写 `w`）按间隔持续刷新只读视图（按 `Space` 暂停/继续，`q` 或 `Ctrl-C` 停止；Rich 交互终端下使用备用屏幕、同步输出与行级差分避免闪烁）。
 
@@ -197,7 +252,7 @@ cmake --build build --target render_graph
 
 也可直接运行 `npm --prefix tools/render_graph run build:exe`，产物写入 `build/tools/render_graph/`。打包时会下载并校验 QuickJS-ng 0.18.0，缓存保存在构建目录的 `quickjs-ng-0.18.0/` 下。使用本地 QuickJS-ng 时，在 npm 打包命令后追加 `-- /absolute/path/to/qjs`，并把 `LICENSE` 和 `LICENSE.mimalloc` 放在 qjs 同一目录。
 
-打包后的程序内置运行时，可在对应系统和架构上直接执行。省略目标路径时，程序在 JSON 同目录生成同名 SVG。支持 `--help` 和 `--licenses`。也可直接用 `node tools/render_graph/render_graph.js INPUT.json [OUTPUT.svg]` 渲染交互命令 `dump` 保存的快照。图中每张卡片的 `#编号` 对应 `ae-ctl` 的节点 ID。例如看到 `#3 Matrix` 时，可输入 `node 3` 查看详情。线路宽度反映声道数，图例只列出当前图使用的样式。`Empty` 表示端口没有连接，`Off-plan` 表示有连接但未进入当前执行计划。
+打包后的程序内置运行时，可在对应系统和架构上直接执行。省略目标路径时，程序在 JSON 同目录生成同名 SVG。支持 `--help` 和 `--licenses`。也可直接用 `node tools/render_graph/render_graph.js INPUT.json [OUTPUT.svg]` 渲染交互命令 `dump` 保存的快照。卡片标题同时显示名称和编号。SVG 中有名称的卡片带有 `data-name` 属性。快照的可选 `positions` 也支持用 `"@master": [30, 40]` 指定卡片位置，同一张卡片优先采用编号对应的位置。名称取自快照顶层的 `name` 字段，重名时请用编号定位。图中每张卡片的 `#编号` 对应 `ae-ctl` 的节点 ID。例如看到 `#3 Matrix` 时，可输入 `node 3` 查看详情。线路宽度反映声道数，图例只列出当前图使用的样式。`Empty` 表示端口没有连接，`Off-plan` 表示有连接但未进入当前执行计划。
 
 两个工具共用 [混合场景快照](tests/data/mixed_snapshot.json) 做回归测试。
 

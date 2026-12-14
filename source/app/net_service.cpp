@@ -1,4 +1,5 @@
 #include "net_service.h"
+#include "net/ip_address.h"
 #include "aereborn_cpp.h"
 #include "graph_service.h"
 
@@ -27,9 +28,8 @@ using std::chrono::milliseconds;
 
 asio::ip::address_v4 parse_ipv4(const std::string &ip)
 {
-    asio::error_code error;
-    const auto address = asio::ip::make_address_v4(ip, error);
-    if (error || ip.find('\0') != std::string::npos)
+    asio::ip::address_v4 address;
+    if (!aereborn::parse_ipv4(ip, address))
         throw Error(RetCode::EPARAM);
     return address;
 }
@@ -37,7 +37,7 @@ asio::ip::address_v4 parse_ipv4(const std::string &ip)
 asio::ip::address_v4 parse_unicast_address(const std::string &ip)
 {
     const auto address = parse_ipv4(ip);
-    if (address.is_unspecified() || address.is_multicast() || address == asio::ip::address_v4::broadcast())
+    if (!is_unicast(address))
         throw Error(RetCode::EPARAM);
     return address;
 }
@@ -820,19 +820,20 @@ void NetService::require_configuration(std::uint16_t port, const std::string &se
         throw Error(RetCode::BUSY);
 }
 
-NodeId NetService::create_tx(GraphService &graph, std::uint8_t token, PortSpec spec, NetCodec codec)
+NodeId NetService::create_tx(GraphService &graph, std::uint8_t token, PortSpec spec, NetCodec codec,
+                             const std::string &name)
 {
     NetEncoder encoder(codec, spec);
     const auto packet_period = net_packet_period(codec, spec, period_);
     auto node = std::make_unique<NetTx>(spec, packet_period);
     auto binding = std::make_unique<TxBinding>(*this, token, *node, std::move(encoder));
-    return graph.add_endpoint(std::move(node), std::move(binding));
+    return graph.add_endpoint(std::move(node), std::move(binding), {name});
 }
 
-NodeId NetService::create_rx(GraphService &graph, std::uint8_t token, PortSpec spec)
+NodeId NetService::create_rx(GraphService &graph, std::uint8_t token, PortSpec spec, const std::string &name)
 {
     auto binding = std::make_unique<RxBinding>(*this, token);
-    return graph.add_endpoint(std::make_unique<NetRx>(spec), std::move(binding));
+    return graph.add_endpoint(std::make_unique<NetRx>(spec), std::move(binding), {name});
 }
 
 void NetService::add_destination(GraphService &graph, NodeId sender, const NetDestination &destination)

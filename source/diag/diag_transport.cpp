@@ -1,6 +1,6 @@
-#include "diag_client.h"
+#include "diag_transport.h"
 
-#include "diag/diag_protocol.h"
+#include "core/status_name.h"
 #include <asio/read.hpp>
 #include <asio/write.hpp>
 #include <array>
@@ -8,9 +8,9 @@
 
 using namespace aereborn;
 
-static constexpr auto io_timeout = std::chrono::seconds(5);
+constexpr std::chrono::seconds DiagTransport::default_timeout;
 
-template <class Start> RetCode DiagClient::transfer(Deadline deadline, Start start, std::string &detail)
+template <class Start> RetCode DiagTransport::transfer(Deadline deadline, Start start, std::string &detail)
 {
     asio::error_code result;
     io_.restart();
@@ -20,7 +20,7 @@ template <class Start> RetCode DiagClient::transfer(Deadline deadline, Start sta
     {
         disconnect();
         io_.run(); // Complete cancellation before the handler and its buffers leave scope.
-        detail = "diagnostics request timed out";
+        detail = "control request timed out";
         return RetCode::TIMEOUT;
     }
     if (result)
@@ -32,48 +32,52 @@ template <class Start> RetCode DiagClient::transfer(Deadline deadline, Start sta
     return RetCode::OK;
 }
 
-RetCode DiagClient::connect(std::uint16_t port, std::string &detail)
+RetCode DiagTransport::connect(std::uint16_t port, std::string &detail, std::chrono::milliseconds timeout)
 {
+    if (port == 0)
+    {
+        detail = "port must be nonzero";
+        return RetCode::EPARAM;
+    }
+    if (timeout.count() <= 0)
+    {
+        detail = "timeout must be positive";
+        return RetCode::EPARAM;
+    }
     disconnect();
-    const auto result = transfer(std::chrono::steady_clock::now() + io_timeout, [&](auto complete) {
+    const auto result = transfer(std::chrono::steady_clock::now() + timeout, [&](auto complete) {
         socket_.async_connect({asio::ip::address_v4::loopback(), port}, complete);
     }, detail);
     if (result)
+    {
+        detail.clear();
+        timeout_ = timeout;
         port_ = port;
+    }
     return result;
 }
 
-void DiagClient::disconnect() noexcept
+void DiagTransport::disconnect() noexcept
 {
     asio::error_code ignored;
     socket_.close(ignored);
     port_ = 0;
 }
 
-RetCode DiagClient::dump(std::string &json, std::string &detail)
-{
-    return exchange(DiagOpcode::REQ_DUMP, {}, json, detail);
-}
-
-RetCode DiagClient::exec(const std::string &command, std::string &reply, std::string &detail)
-{
-    return exchange(DiagOpcode::REQ_EXEC, command, reply, detail);
-}
-
-RetCode DiagClient::exchange(DiagOpcode opcode, const std::string &request, std::string &reply, std::string &detail)
+RetCode DiagTransport::exchange(DiagOpcode opcode, const std::string &request, std::string &reply, std::string &detail)
 {
     if (port_ == 0)
     {
-        detail = "not connected. Run connect <port> first.";
+        detail = "not connected";
         return RetCode::ESTATE;
     }
     if (request.size() > diag_max_request_bytes)
     {
-        detail = "diagnostics request exceeds 4096 bytes";
+        detail = "request exceeds 4096 bytes";
         return RetCode::TOOLARGE;
     }
 
-    const auto deadline = std::chrono::steady_clock::now() + io_timeout;
+    const auto deadline = std::chrono::steady_clock::now() + timeout_;
     std::array<std::uint8_t, diag_header_size> bytes;
     encode_diag_header(bytes.data(), opcode, static_cast<std::uint32_t>(request.size()));
     const std::array<asio::const_buffer, 2> buffers{{asio::buffer(bytes), asio::buffer(request)}};
@@ -97,13 +101,13 @@ RetCode DiagClient::exchange(DiagOpcode opcode, const std::string &request, std:
         (header.opcode != DiagOpcode::RESP_OK && header.opcode != DiagOpcode::RESP_ERR))
     {
         disconnect();
-        detail = "invalid diagnostic response header";
+        detail = "invalid response header";
         return RetCode::IOFAILED;
     }
     if (header.payload_len > diag_max_response_bytes)
     {
         disconnect();
-        detail = "diagnostic response exceeds 16 MiB";
+        detail = "response exceeds 16 MiB";
         return RetCode::IOFAILED;
     }
 
@@ -116,9 +120,12 @@ RetCode DiagClient::exchange(DiagOpcode opcode, const std::string &request, std:
     }
     if (header.opcode == DiagOpcode::RESP_ERR)
     {
+        const auto space = body.find(' ');
+        const auto code = parse_error_code(body.substr(0, space));
         detail = std::move(body);
-        return RetCode::FAILED;
+        return code;
     }
+    detail.clear();
     reply = std::move(body);
     return RetCode::OK;
 }

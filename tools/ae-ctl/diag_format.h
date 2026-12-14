@@ -25,6 +25,8 @@ enum class QueueLabel { Percent, WithFrames, WithCapacity };
 enum class NodeView { Generic, Endpoint, Matrix, Mixer, Player, NetTx, NetRx, Meter };
 
 std::string text(const Json &object, const char *key, const char *fallback = "-");
+std::string name_suffix(const Json &node);
+std::string node_label(const Json &node);
 std::string fixed(double value, int digits, bool sign = false);
 std::string decimal(const Json &object, const char *key, int digits, bool sign = false);
 std::string lower(std::string value);

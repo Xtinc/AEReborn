@@ -120,6 +120,16 @@ def live():
         matrix = next(node["id"] for node in json.loads(original_bytes)["nodes"] if node["type"] == "Matrix")
         mixer = next(node["id"] for node in json.loads(original_bytes)["nodes"] if node["type"] == "Mixer")
         capture = next(node["id"] for node in json.loads(original_bytes)["nodes"] if node["type"] == "Capture")
+        cli.send("find master")
+        assert f"#{matrix} master".encode() in cli.until(prompt(port))
+        cli.send('node @"main mix"')
+        assert b'Mixer @"main mix"' in cli.until(prompt(port))
+        cli.send("gain @master 0.6")
+        assert f"Matrix #{matrix} gain=0.6".encode() in cli.until(prompt(port))
+        cli.send('imute @"main mix":0 off')
+        assert f"Node #{mixer} I[0] unmuted".encode() in cli.until(prompt(port))
+        cli.send("find missing")
+        assert b"ENODE" in cli.until(prompt(port))
         cli.send(f"gain #{matrix} 0.75")
         assert f"Matrix #{matrix} gain=0.75\n".encode() in cli.until(prompt(port))
         cli.send("ls matrix")
@@ -373,12 +383,12 @@ def views():
     assert b"alarm.wav" in player_view and b"ding.wav" in player_view
     assert b" idle" not in player_view and b"(normal)" in player_view and b"(high)" in player_view
 
-    assert b'"' + guid.encode() + b'"' in playback and re.search(rb'Cfg +"default"', playback)
+    assert b'"' + guid.encode() + b'"' in playback and b'@default' in playback
     assert b"cap=1920f  ovf=256f" in playback
     assert b"44.1k/1ch F32LE  max=480f  [FIR]  [MAP]" in playback and b"-8.1ppm" in playback
     assert b'op=GetBuffer  hresult=0x0000ABCD' in playback
     assert b'[IOFAILED]  "GetBuffer\\x0Afailed \\"again\\""' in playback
-    assert b'(no backend) [failed]' in capture and re.search(rb'Cfg +"USB Input"', capture) and b"[OFFLINE]" in capture
+    assert b'(no backend) [failed]' in capture and b'@"USB Input"' in capture and b"[OFFLINE]" in capture
     assert b"44.1k/2ch F32P -> 11.025k/2ch S16LE" in convert_view
     assert re.search(rb"I\[0\] +44\.1k/2ch F32P +<-", convert_view), convert_view
     assert re.search(rb"O\[0\] +11\.025k/2ch S16LE +->", convert_view), convert_view
@@ -489,7 +499,7 @@ def views():
         b"[----------]   0%", b"-".ljust(17), b"[#####-----]  48%"], status
     assert b"WAV(Stopped)" in nodes and b"q:100%  WAV" in nodes and b"q:   -  Callback" in nodes
     assert b"[Stopped]" in status and b"WasapiPlayback" in backends and b"UsrCapture" in backends
-    assert re.search(rb'Device +"hw:0"\n  Cfg +"Studio Input"', hardware)
+    assert re.search(rb'Device +"hw:0"', hardware) and hardware.count(b'@"Studio Input"') == 1
     assert re.search(rb'File +"' + re.escape(long_file.encode()) + b'"', wav)
 
     # Long file names wrap under their label without losing the tail of the path.

@@ -2,6 +2,7 @@
 #include "center_access.h"
 #include "audio_io.h"
 #include "backend/wav_backend.h"
+#include "core/audio_primitives.h"
 #include <cassert>
 #include <limits>
 #include <mutex>
@@ -12,6 +13,13 @@ namespace
 using namespace aereborn;
 
 constexpr std::chrono::milliseconds wav_io_period{10};
+
+NodeName wav_name(const std::string &path)
+{
+    if (path.find('\0') != std::string::npos)
+        throw Error(RetCode::EPARAM, "WAV path contains NUL");
+    return {path.substr(file_name_offset(path)), true};
+}
 
 template <class Endpoint, class Driver> void bind_driver(Driver &driver, Node &node)
 {
@@ -103,25 +111,25 @@ auto pcm_transfer(Callback callback, void *user_data, const char *name)
 
 template <class Endpoint, class Driver>
 NodeId create_callback_endpoint(AudioCenter &center, PortSpec spec, typename Driver::Callback transfer,
-                                std::size_t frames)
+                                std::size_t frames, const std::string &name)
 {
     return CenterAccess::sync(center, [&](auto &state) {
         const auto batch = frames ? frames : max_block_frames(spec.bandwidth, state.graph->block_period());
         auto binding = std::make_unique<ActiveBinding<Endpoint, Driver>>(spec, std::move(transfer));
         const auto period = frame_duration_ceil(spec.bandwidth, batch);
         auto endpoint = std::make_unique<Endpoint>(spec.bandwidth, spec.channels, period, batch, EndpointClock::Graph);
-        return state.graph->add_endpoint(std::move(endpoint), std::move(binding));
+        return state.graph->add_endpoint(std::move(endpoint), std::move(binding), {name});
     });
 }
 
 template <class Endpoint, class Binding>
-NodeId create_transfer_endpoint(AudioCenter &center, PortSpec spec)
+NodeId create_transfer_endpoint(AudioCenter &center, PortSpec spec, const std::string &name)
 {
     return CenterAccess::sync(center, [&](auto &state) {
         auto binding = std::make_unique<Binding>(spec);
         auto endpoint = std::make_unique<Endpoint>(spec.bandwidth, spec.channels, state.graph->block_duration(), 0,
                                                    EndpointClock::Graph);
-        return state.graph->add_transfer_endpoint(std::move(endpoint), std::move(binding));
+        return state.graph->add_transfer_endpoint(std::move(endpoint), std::move(binding), name);
     });
 }
 
@@ -133,8 +141,7 @@ namespace aereborn
 NodeId create_iwav(AudioCenter &center, const std::string &path, int repeat)
 {
     return CenterAccess::sync(center, [&](auto &state) {
-        if (path.find('\0') != std::string::npos)
-            throw Error(RetCode::EPARAM, "create_iwav: path contains NUL");
+        auto name = wav_name(path);
         using Binding = ActiveBinding<Capture, WavCapture>;
         auto binding = std::make_unique<Binding>(path, repeat);
         const auto input = binding->driver.probe();
@@ -145,21 +152,20 @@ NodeId create_iwav(AudioCenter &center, const std::string &path, int repeat)
         }
         const auto spec = input.value();
         auto endpoint = std::make_unique<Capture>(spec.bandwidth, spec.channels, wav_io_period, 0, EndpointClock::Graph);
-        return state.graph->add_endpoint(std::move(endpoint), std::move(binding));
+        return state.graph->add_endpoint(std::move(endpoint), std::move(binding), std::move(name));
     });
 }
 
 NodeId create_owav(AudioCenter &center, const std::string &path, PortSpec spec, std::chrono::seconds segment_duration)
 {
     return CenterAccess::sync(center, [&](auto &state) {
-        if (path.find('\0') != std::string::npos)
-            throw Error(RetCode::EPARAM, "create_owav: path contains NUL");
+        auto name = wav_name(path);
         try
         {
             throw_if_error(WavFile::max_write_frames(spec).ret_code());
             auto endpoint = std::make_unique<Playback>(spec.bandwidth, spec.channels, wav_io_period, 0, EndpointClock::Graph);
             auto binding = std::make_unique<ActiveBinding<Playback, WavPlayback>>(path, spec.format, segment_duration);
-            return state.graph->add_endpoint(std::move(endpoint), std::move(binding));
+            return state.graph->add_endpoint(std::move(endpoint), std::move(binding), std::move(name));
         }
         catch (const Error &error)
         {
@@ -168,36 +174,38 @@ NodeId create_owav(AudioCenter &center, const std::string &path, PortSpec spec, 
     });
 }
 
-NodeId add_icallback(AudioCenter &center, PortSpec spec, UsrCapture::Callback transfer, std::size_t frames)
+NodeId add_icallback(AudioCenter &center, PortSpec spec, UsrCapture::Callback transfer, std::size_t frames,
+                     const std::string &name)
 {
-    return create_callback_endpoint<Capture, UsrCapture>(center, spec, std::move(transfer), frames);
+    return create_callback_endpoint<Capture, UsrCapture>(center, spec, std::move(transfer), frames, name);
 }
 
-NodeId add_ocallback(AudioCenter &center, PortSpec spec, UsrPlayback::Callback transfer, std::size_t frames)
+NodeId add_ocallback(AudioCenter &center, PortSpec spec, UsrPlayback::Callback transfer, std::size_t frames,
+                     const std::string &name)
 {
-    return create_callback_endpoint<Playback, UsrPlayback>(center, spec, std::move(transfer), frames);
+    return create_callback_endpoint<Playback, UsrPlayback>(center, spec, std::move(transfer), frames, name);
 }
 
 NodeId create_icallback(AudioCenter &center, PortSpec spec, ICallback callback, void *user_data,
-                        std::size_t frames)
+                        std::size_t frames, const std::string &name)
 {
-    return add_icallback(center, spec, pcm_transfer(callback, user_data, __func__), frames);
+    return add_icallback(center, spec, pcm_transfer(callback, user_data, __func__), frames, name);
 }
 
 NodeId create_ocallback(AudioCenter &center, PortSpec spec, OCallback callback, void *user_data,
-                        std::size_t frames)
+                        std::size_t frames, const std::string &name)
 {
-    return add_ocallback(center, spec, pcm_transfer(callback, user_data, __func__), frames);
+    return add_ocallback(center, spec, pcm_transfer(callback, user_data, __func__), frames, name);
 }
 
-NodeId create_ipush(AudioCenter &center, PortSpec spec)
+NodeId create_ipush(AudioCenter &center, PortSpec spec, const std::string &name)
 {
-    return create_transfer_endpoint<Capture, PushBinding>(center, spec);
+    return create_transfer_endpoint<Capture, PushBinding>(center, spec, name);
 }
 
-NodeId create_opull(AudioCenter &center, PortSpec spec)
+NodeId create_opull(AudioCenter &center, PortSpec spec, const std::string &name)
 {
-    return create_transfer_endpoint<Playback, PullBinding>(center, spec);
+    return create_transfer_endpoint<Playback, PullBinding>(center, spec, name);
 }
 
 std::size_t push(AudioCenter &center, NodeId node, const void *data, std::size_t frames) noexcept

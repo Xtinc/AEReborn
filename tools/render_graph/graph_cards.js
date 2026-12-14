@@ -89,7 +89,7 @@ function playerVoiceDetails(node) {
     return voices.flatMap((voice, i) => voice?.file ? ['Voice ' + i + ' · ' + voice.file] : []);
 }
 
-function backendDetails(backend, showRunning = false) {
+function backendDetails(backend, node) {
     const asrc = backend.async && (Number.isFinite(backend.drift_ppm) ? `ASRC ${value(backend.drift_ppm)} ppm` : 'ASRC');
     const processing = [asrc, backend.fir && 'FIR'].filter(Boolean).join(' · ');
     const error = backend.error && backend.error !== 'OK' && backend.error;
@@ -97,8 +97,8 @@ function backendDetails(backend, showRunning = false) {
     const failure = backend.operation && `${backend.operation}${Number.isInteger(backend.hresult)
         ? ` · HRESULT 0x${backend.hresult.toString(16)}` : ''}`;
     return [backend.device?.channels && `Device ${specText(backend.device)}`, processing,
-        backend.max_frames > 0 && `Max batch ${backend.max_frames}f`, backend.file,
-        backend.state && (showRunning || backend.state !== 'Running') && `State ${backend.state}`,
+        backend.max_frames > 0 && `Max batch ${backend.max_frames}f`, backend.file !== node?.name && backend.file,
+        backend.state && (!node || backend.state !== 'Running') && `State ${backend.state}`,
         error && `Error ${error}`, message, failure].filter(Boolean);
 }
 
@@ -109,7 +109,7 @@ function outputLabel(node, port) {
 function makeCard({node, backend, incoming, outgoing, styles, running, position}) {
     const type = backend?.type || node.type;
     let title = `#${node.id} ${type}`;
-    if (node.name && node.name !== node.type && node.name !== type)
+    if (node.name)
         title += ` (${node.name})`;
     const token = node.type === 'NetTx' ? node.net_tx?.send_token : node.net_rx?.recv_token;
     if (Number.isInteger(token))
@@ -120,7 +120,7 @@ function makeCard({node, backend, incoming, outgoing, styles, running, position}
     const alerts = Array.isArray(node.alerts) ? node.alerts.filter(line => typeof line === 'string' && line) : [];
     details.push(...playerVoiceDetails(node));
     if (backend)
-        details.push(...backendDetails(backend));
+        details.push(...backendDetails(backend, node));
     const deviceError = node.device_status?.error;
     if (deviceError && deviceError !== 'OK' && deviceError !== backend?.error)
         details.push(`Device error ${deviceError}`);
@@ -189,7 +189,7 @@ function wireStyle(edge, source, target) {
 
 function buildCards({engine, nodes, connections, anchors, backendByNode, detachedBackends}) {
     const detached = detachedBackends.map(backend => {
-        const details = backendDetails(backend, true);
+        const details = backendDetails(backend);
         const width = Math.max(...[backend.type, ...details].map(line => textWidth(line, 10)));
         return {type: backend.type, details, width};
     });

@@ -152,3 +152,32 @@ set_target_properties(aereborn_c_api_tests PROPERTIES C_STANDARD 11 C_STANDARD_R
 target_link_libraries(aereborn_c_api_tests PRIVATE aereborn::aereborn)
 add_test(NAME public.c_api COMMAND aereborn_c_api_tests "${CMAKE_CURRENT_SOURCE_DIR}/data/dukou_excerpt.wav")
 set_tests_properties(public.c_api PROPERTIES LABELS public TIMEOUT 20)
+
+add_executable(aereborn_public_control_client public/control_client_tests.cpp)
+target_compile_definitions(aereborn_public_control_client PRIVATE AEREBORN_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/data")
+target_link_libraries(aereborn_public_control_client PRIVATE aereborn::aereborn aereborn::ctl)
+target_include_directories(aereborn_public_control_client PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/support"
+    "${PROJECT_SOURCE_DIR}/source")
+foreach(case control_node_names control_client_validation_and_controls control_client_live_audio_and_reconnect)
+    add_test(NAME public.${case} COMMAND aereborn_public_control_client ${case})
+    set_tests_properties(public.${case} PROPERTIES LABELS public TIMEOUT 20)
+endforeach()
+
+add_executable(aereborn_c_ctl_tests public/c_ctl_tests.c)
+set_target_properties(aereborn_c_ctl_tests PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS OFF)
+target_link_libraries(aereborn_c_ctl_tests PRIVATE aereborn::aereborn aereborn::ctl)
+add_test(NAME public.c_ctl COMMAND aereborn_c_ctl_tests)
+set_tests_properties(public.c_ctl PROPERTIES LABELS public TIMEOUT 20)
+
+add_executable(aereborn_public_ctl_standalone public/ctl_standalone_tests.cpp)
+target_link_libraries(aereborn_public_ctl_standalone PRIVATE aereborn::ctl)
+add_test(NAME public.ctl_standalone COMMAND aereborn_public_ctl_standalone)
+set_tests_properties(public.ctl_standalone PROPERTIES LABELS public TIMEOUT 20)
+
+if(MSVC)
+    target_compile_options(aereborn_public_control_client PRIVATE /W4 /WX)
+    target_compile_options(aereborn_public_ctl_standalone PRIVATE /W4 /WX)
+else()
+    target_compile_options(aereborn_public_control_client PRIVATE -Wall -Wextra -Werror)
+    target_compile_options(aereborn_public_ctl_standalone PRIVATE -Wall -Wextra -Werror)
+endif()

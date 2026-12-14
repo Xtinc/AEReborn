@@ -18,7 +18,7 @@ int main(int argc, char *argv[])
     constexpr std::uint8_t kRecvToken = 88;
     try
     {
-        AudioCenter center(BlockPeriod::INR_10MS);
+        AudioCenter center(0, BlockPeriod::INR_10MS);
         configure_network(center, local_port, local_ip);
         NodeId rx = create_inet(center, kRecvToken, BandWidth::Full, 2);
         NodeId speaker = create_odev(center);

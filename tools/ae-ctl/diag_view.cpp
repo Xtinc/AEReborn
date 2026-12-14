@@ -82,7 +82,7 @@ static void append_endpoint_status(Table &endpoints, const Glyphs &glyphs, const
         const auto state = text(driver, "state");
         append(info, styled_badge(state, state_style(state)), " ");
     }
-    endpoints.add_row({id, text(value, "type"), styled_node_state(value), styled_queue_bar(glyphs, queue),
+    endpoints.add_row({id, target.empty() ? node_label(value) : text(value, "type"), styled_node_state(value), styled_queue_bar(glyphs, queue),
         StyledText(std::move(family), state_style(unavailable)), target.empty() ? "-" : std::move(target),
         info.empty() ? "-" : info});
 }
@@ -286,7 +286,7 @@ void DiagView::render_plan_order(UiWriter &ui) const
         if (removed)
             append(pending_removed, label, " ");
         auto step = StyledText(label, removed ? Style::Error : Style::Accent) + " " +
-                    StyledText(text(value, "type", "(removed)"), removed ? Style::Error : Style::Plain);
+                    StyledText(node_label(value), removed ? Style::Error : Style::Plain);
         if (line.width() > 2)
         {
             if (line.width() + 4 + step.width() <= plan_width)
@@ -390,7 +390,7 @@ void DiagView::render_off_plan_nodes(UiWriter &ui) const
             reason = "(pending commit)";
         else if (has_links)
             reason = "(no active sink)";
-        off_plan_nodes.add_row({'#' + std::to_string(id), text(value, "type"), styled_node_state(value),
+        off_plan_nodes.add_row({'#' + std::to_string(id), node_label(value), styled_node_state(value),
                                       StyledText(std::move(reason), Style::Dim)});
     }
     off_plan_nodes.render(ui, 2);

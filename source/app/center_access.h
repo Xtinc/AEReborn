@@ -16,7 +16,7 @@ class NetService;
 
 struct AudioCenter::State
 {
-    explicit State(BlockPeriod period, bool enable_diagnostics);
+    explicit State(std::uint16_t diag_port, BlockPeriod period);
     ~State() noexcept;
 
     NetService &net();

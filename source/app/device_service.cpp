@@ -203,8 +203,6 @@ struct DeviceService::DeviceBinding final : NodeBinding
         if (!device_.empty())
             out.field_string("device", device_.c_str());
         out.end_object();
-        if (!config_.name.empty())
-            out.field_string("name", config_.name.c_str());
     }
 
     void start() override
@@ -536,7 +534,8 @@ void DeviceService::ensure_monitor()
     monitor_attempted_ = true;
 }
 
-template <class Endpoint> NodeId DeviceService::create_device(GraphService &graph, const DevConfig &config)
+template <class Endpoint>
+NodeId DeviceService::create_device(GraphService &graph, const DevConfig &config)
 {
     assert(commands_.on_thread());
     constexpr auto capture = std::is_same<Endpoint, Capture>::value;
@@ -559,7 +558,7 @@ template <class Endpoint> NodeId DeviceService::create_device(GraphService &grap
         throw Error(RetCode::IOFAILED, "USB hotplug requires a device event subscription");
 
     auto binding = std::make_unique<DeviceBinding>(*this, std::move(device_config));
-    return graph.add_endpoint(std::move(endpoint), std::move(binding));
+    return graph.add_endpoint(std::move(endpoint), std::move(binding), {config.name, true});
 #endif
 }
 

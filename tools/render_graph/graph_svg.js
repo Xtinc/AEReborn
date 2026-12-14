@@ -119,7 +119,9 @@ function drawCard(card, position) {
             ${fraction > 0 ? `<path d="M${lineStart(waterY)} ${value(Math.max(0.5, waterY))} H${width}"
                 class="water-line" stroke="${border}"/>` : ''}
         </g>` : '';
-    return `<g id="${nodeKey(node.id)}" transform="translate(${value(position.x)} ${value(position.y)})">
+    const name = node.name
+        ? ` data-name="${xml(node.name)}"` : '';
+    return `<g id="${nodeKey(node.id)}"${name} transform="translate(${value(position.x)} ${value(position.y)})">
         <title>${xml(nodeTitle(node, title, queue))}</title>
         <rect width="${width}" height="${height}" rx="${radius}" fill="${fill}"/>
         ${water}

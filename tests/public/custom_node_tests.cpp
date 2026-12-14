@@ -44,7 +44,7 @@ class TestSource final : public NodeT<0, 1>
 
 void custom_node()
 {
-    AudioCenter audio;
+    AudioCenter audio(0);
     const auto source = add_test_node<TestSource>(audio, 1);
     const auto mix = create_mixer(audio, BandWidth::Full, 1, 1);
     const auto matrix = create_matrix(audio, BandWidth::Full, ChannelMap::identity(1), 0.5f);
@@ -85,7 +85,7 @@ void custom_node()
 
 void meter_levels()
 {
-    AudioCenter audio(BlockPeriod::INR_05MS);
+    AudioCenter audio(0, BlockPeriod::INR_05MS);
     const auto source = add_test_node<TestSource>(audio, 1);
     const auto matrix = create_matrix(audio, BandWidth::Full, ChannelMap::identity(1));
     const auto meter = add_test_node<Meter>(audio, BandWidth::Full, 1);

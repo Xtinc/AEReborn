@@ -133,6 +133,7 @@ void write_json_node(JsonDiagWriter &out, const NodeEntry &entry, bool in_plan, 
     out.field_string("type", node.type_name());
     out.field_bool("in_plan", in_plan);
     out.field_bool("paused", paused);
+    out.field_string("name", entry.name.text.c_str());
     write_json_ports(out, "inputs", entry.inputs, entry.input_mutes);
     write_json_ports(out, "outputs", entry.outputs, entry.output_mutes);
     node.inspect(out);

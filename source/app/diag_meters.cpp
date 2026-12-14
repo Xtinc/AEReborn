@@ -3,45 +3,11 @@
 #include "graph_service.h"
 #include "plugins/dsp_nodes.h"
 #include <iterator>
-#include <locale>
-#include <sstream>
 
 using namespace aereborn;
 namespace meter = aereborn::meter_command;
 
 constexpr std::size_t max_diag_meters = 16;
-
-std::string DiagMeters::execute(const std::string &command)
-{
-    std::istringstream input(command);
-    input.imbue(std::locale::classic());
-    std::string verb, target, port, extra;
-    input >> verb >> target >> port >> extra;
-    const bool attaching = verb == meter::attach, detaching = verb == meter::detach;
-    if (!attaching && !detaching && verb != meter::reset)
-        throw Error(RetCode::EPARAM, "unknown control command");
-    if (target.empty() || !extra.empty() || (attaching ? port.empty() : !port.empty()))
-        throw Error(RetCode::EPARAM, "invalid control command arguments");
-    if (detaching && target == meter::all)
-        return detach_all_meters();
-
-    const auto id = parse_diag_node_id(target);
-    if (!id)
-        throw Error(RetCode::EPARAM, "invalid node ID");
-    if (attaching)
-    {
-        std::size_t index = 0;
-        const auto result = parse_diag_port(port, index);
-        if (!result)
-            throw Error(result, result == RetCode::EPARAM ? "invalid output port" : result.what());
-        return attach_meter(id[index]);
-    }
-    if (detaching)
-        return detach_meter(id);
-
-    graph_.node<Meter>(id).reset_hold();
-    return meter::ok;
-}
 
 void DiagMeters::require_clean_draft() const
 {
@@ -66,7 +32,7 @@ DiagMeters::MeterSet::iterator DiagMeters::prune_meters(MeterSet::iterator first
     return live;
 }
 
-std::string DiagMeters::attach_meter(NodeId from)
+std::string DiagMeters::attach(NodeId from)
 {
     require_clean_draft();
     const auto spec = graph_.output_spec(from);
@@ -88,14 +54,14 @@ std::string DiagMeters::attach_meter(NodeId from)
     graph_.edit_nodes([&] {
         id = graph_.add_node(std::make_unique<Meter>(spec.bandwidth, spec.channels));
         diag_meters_.insert(id);
-        reply = meter::id_prefix + std::to_string(id.node());
+        reply = id_reply(id);
         graph_.connect(from, id);
     });
     rollback.dismiss();
     return reply;
 }
 
-std::string DiagMeters::detach_meter(NodeId id)
+std::string DiagMeters::detach(NodeId id)
 {
     require_clean_draft();
     const auto first = diag_meters_.find(id);
@@ -104,7 +70,7 @@ std::string DiagMeters::detach_meter(NodeId id)
     return remove_meters(first, std::next(first));
 }
 
-std::string DiagMeters::detach_all_meters()
+std::string DiagMeters::detach_all()
 {
     require_clean_draft();
     return remove_meters(diag_meters_.begin(), diag_meters_.end());

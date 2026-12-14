@@ -130,7 +130,7 @@ class Client
 
 struct TestCenter
 {
-    std::unique_ptr<AudioCenter> center = std::make_unique<AudioCenter>();
+    std::unique_ptr<AudioCenter> center = std::make_unique<AudioCenter>(0);
     const std::uint16_t port = center->diag_port();
 };
 
@@ -170,14 +170,15 @@ void diag_protocol()
 
 void diag_snapshots()
 {
-    {
-        AudioCenter disabled(BlockPeriod::INR_10MS, false);
-        check(disabled.diag_port() == 0, "Disabling diagnostics leaves diag_port() at zero");
-    }
     TestCenter server;
     auto &center = *server.center;
     check(server.port != 0,
           "AudioCenter::diag_port() reports the bound diagnostics port");
+    {
+        AudioCenter conflict(server.port, BlockPeriod::INR_10MS);
+        check(conflict.diag_port() == 0,
+              "A conflicting fixed diagnostics port logs an error and leaves diag_port() at zero");
+    }
     const auto mixer = create_mixer(center, BandWidth::CDQuality, 2, 2);
     const auto matrix = create_matrix(center, BandWidth::CDQuality, ChannelMap::identity(2));
     center.connect(mixer, matrix);
@@ -228,10 +229,8 @@ void diag_request_errors()
     expect(DiagOpcode::REQ_EXEC, "gain 1", "EPARAM invalid control command arguments");
     expect(DiagOpcode::REQ_EXEC, "gain 1 0.5 extra", "EPARAM invalid control command arguments");
     expect(DiagOpcode::REQ_EXEC, "gain 281474976710656 0.5", "EPARAM invalid node ID");
-    expect(DiagOpcode::REQ_EXEC, "gain 1 nan", "EPARAM invalid gain value");
-    expect(DiagOpcode::REQ_EXEC, "gain 1 inf", "EPARAM invalid gain value");
-    expect(DiagOpcode::REQ_EXEC, "gain 1 1e40", "EPARAM invalid gain value");
-    expect(DiagOpcode::REQ_EXEC, "gain 1 0x1p0", "EPARAM invalid gain value");
+    for (const auto *bad : {"nan", "inf", "1e40", "0x1p0", "1e+", "1.2.3", "--1", "."})
+        expect(DiagOpcode::REQ_EXEC, std::string("gain 1 ") + bad, "EPARAM invalid gain value");
     expect(DiagOpcode::REQ_EXEC, "imute 1 0", "EPARAM invalid control command arguments");
     expect(DiagOpcode::REQ_EXEC, "imute 1 0 on extra", "EPARAM invalid control command arguments");
     expect(DiagOpcode::REQ_EXEC, "imute 281474976710656 0 on", "EPARAM invalid node ID");
@@ -244,6 +243,17 @@ void diag_request_errors()
     expect(DiagOpcode::REQ_EXEC, "net-mute 281474976710656 * 10.0.0.1 3 on", "EPARAM invalid node ID");
     expect(DiagOpcode::REQ_EXEC, "net-mute 1 * 10.0.0.1 256 on", "EPARAM invalid send token");
     expect(DiagOpcode::REQ_EXEC, "net-mute 1 * 10.0.0.1 3 bad", "EPARAM invalid mute state");
+    expect(DiagOpcode::REQ_EXEC, "net-add 1 127.0.0.1 5000", "EPARAM invalid control command arguments");
+    expect(DiagOpcode::REQ_EXEC, "net-add 1 127.0.0.1 5000 7 extra", "EPARAM invalid control command arguments");
+    expect(DiagOpcode::REQ_EXEC, "net-add 281474976710656 127.0.0.1 5000 7", "EPARAM invalid node ID");
+    expect(DiagOpcode::REQ_EXEC, "net-add 1 127.0.0.1 0 7", "EPARAM invalid destination port");
+    expect(DiagOpcode::REQ_EXEC, "net-add 1 127.0.0.1 65536 7", "EPARAM invalid destination port");
+    expect(DiagOpcode::REQ_EXEC, "net-add 1 127.0.0.1 5000 256", "EPARAM invalid receive token");
+    expect(DiagOpcode::REQ_EXEC, "net-remove 1 127.0.0.1 0 7", "EPARAM invalid destination port");
+    expect(DiagOpcode::REQ_EXEC, "net-remove 1 127.0.0.1 5000 256", "EPARAM invalid receive token");
+    expect(DiagOpcode::REQ_EXEC, "net-clear", "EPARAM invalid control command arguments");
+    expect(DiagOpcode::REQ_EXEC, "net-clear 1 extra", "EPARAM invalid control command arguments");
+    expect(DiagOpcode::REQ_EXEC, "net-clear 281474976710656", "EPARAM invalid node ID");
     expect(static_cast<DiagOpcode>(0x7F), "unknown", "EPARAM unknown opcode");
     expect(DiagOpcode::RESP_OK, {}, "EPARAM unknown opcode");
 }
@@ -388,11 +398,13 @@ void diag_controls()
     configure_network(center, 0, "127.0.0.1");
     const auto mixer = create_mixer(center, BandWidth::Full, 1, 2);
     const auto matrix = create_matrix(center, BandWidth::Full, ChannelMap::identity(1), 0.5f);
+    const auto tx = create_onet(center, 9, BandWidth::Full, 1);
     const auto rx = create_inet(center, 7, BandWidth::Full, 1);
     const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
     center.connect(rx, mixer);
     center.connect(mixer, matrix);
     center.connect(matrix, sink);
+    center.connect(matrix, tx);
     center.commit();
 
     const auto node_text = [](NodeId id) { return std::to_string(id.node()); };
@@ -439,6 +451,12 @@ void diag_controls()
     execute(client, "net-mute 281474976710655 * 10.0.0.1 3 on", "ENODE");
     execute(client, "net-mute " + node_text(rx) + " bad 10.0.0.1 3 on", "EPARAM");
     execute(client, "net-mute " + node_text(rx) + " * bad 3 off", "EPARAM");
+    execute(client, "net-add " + node_text(mixer) + " 127.0.0.1 19001 7", "ETYPE");
+    execute(client, "net-add 281474976710655 127.0.0.1 19001 7", "ENODE");
+    execute(client, "net-add " + node_text(tx) + " 224.0.0.1 19001 7", "EPARAM");
+    execute(client, "net-remove " + node_text(tx) + " 127.0.0.1 19001 7", "ECONN");
+    execute(client, "net-clear " + node_text(mixer), "ETYPE");
+    execute(client, "net-clear 281474976710655", "ENODE");
 
     // Matrix gain changes including zero and negative values.
     check(execute(client, "gain " + node_text(matrix) + " 0.25") == "ok", "Set Matrix gain");
@@ -481,6 +499,21 @@ void diag_controls()
     check(after_unmute.find("\"gateway_ip\":\"10.0.0.1\"") == std::string::npos &&
               after_unmute.find("\"session_ip\":\"192.168.1.5\"") != std::string::npos,
           "Removing one NetRx mute rule preserves other rules");
+    check(execute(client, "net-add " + node_text(tx) + " 127.0.0.1 19001 7") == "ok", "Add first NetTx destination");
+    execute(client, "net-add " + node_text(tx) + " 127.0.0.1 19001 7", "DUPLICATE");
+    check(execute(client, "net-add " + node_text(tx) + " 127.0.0.1 19002 8") == "ok", "Add second NetTx destination");
+    const auto with_dests = center_snapshot(center);
+    check(with_dests.find("{\"ip\":\"127.0.0.1\",\"port\":19001,\"recv_token\":7}") != std::string::npos &&
+              with_dests.find("{\"ip\":\"127.0.0.1\",\"port\":19002,\"recv_token\":8}") != std::string::npos,
+          "Snapshot exposes NetTx destinations added via REQ_EXEC");
+    check(execute(client, "net-remove " + node_text(tx) + " 127.0.0.1 19001 7") == "ok", "Remove first NetTx destination");
+    const auto after_remove = center_snapshot(center);
+    check(after_remove.find("\"port\":19001") == std::string::npos &&
+              after_remove.find("\"port\":19002") != std::string::npos,
+          "Removing one NetTx destination preserves other destinations");
+    check(execute(client, "net-clear " + node_text(tx)) == "ok", "Clear NetTx destinations");
+    check(center_snapshot(center).find("\"destinations\":[]") != std::string::npos,
+          "Clearing NetTx destinations empties the list");
     check_plan(1, true);
 }
 
