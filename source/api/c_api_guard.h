@@ -1,8 +1,8 @@
-#ifndef AEREBORN_CORE_C_API_GUARD_H
-#define AEREBORN_CORE_C_API_GUARD_H
+#ifndef AEREBORN_API_C_API_GUARD_H
+#define AEREBORN_API_C_API_GUARD_H
 
 #include "aereborn.h"
-#include "aereborn_cpp.h"
+#include "core/audio_types.h"
 
 namespace aereborn
 {

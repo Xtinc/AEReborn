@@ -1,86 +1,72 @@
 cmake_minimum_required(VERSION 3.16)
-
 project(aereborn VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 14)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-find_package(Threads REQUIRED)
-
-include(FetchContent)
-if(POLICY CMP0135)
-    cmake_policy(SET CMP0135 NEW)
-endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/asio-1.38.2/include/asio.hpp")
-    message(STATUS "Using vendored Asio 1.38.2")
-    FetchContent_Declare(asio SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/asio-1.38.2")
-else()
-    FetchContent_Declare(asio
-        URL https://github.com/chriskohlhoff/asio/archive/refs/tags/asio-1-38-2.tar.gz
-        URL_HASH SHA256=9f2648fa483e58a6bf848d970ee0ea650ca19ed7769dfa520ed4f7b8d27af1db
-    )
-endif()
-FetchContent_MakeAvailable(asio)
-
-add_library(asio INTERFACE)
-target_include_directories(asio SYSTEM INTERFACE "${asio_SOURCE_DIR}/include")
-target_compile_definitions(asio INTERFACE
-    ASIO_STANDALONE
-    ASIO_NO_DEPRECATED
-    $<$<PLATFORM_ID:Windows>:_WIN32_WINNT=0x0601>
-)
-target_link_libraries(asio INTERFACE Threads::Threads)
-if(WIN32)
-    target_link_libraries(asio INTERFACE ws2_32 mswsock)
+set(aereborn_top_level OFF)
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    set(aereborn_top_level ON)
 endif()
 
-option(AEREBORN_ENABLE_OPUS "Enable Opus network codec support" ON)
-if(AEREBORN_ENABLE_OPUS)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/opus-1.6.1/CMakeLists.txt")
-        message(STATUS "Using vendored Opus 1.6.1")
-        FetchContent_Declare(opus SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/opus-1.6.1")
-    else()
-        FetchContent_Declare(opus
-            URL https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz
-            URL_HASH SHA256=6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1
-        )
-    endif()
-    function(aereborn_add_opus)
-        # Opus also reads BUILD_TESTING. Keep AEReborn's CTest setting outside this scope.
-        set(BUILD_TESTING OFF)
-        set(OPUS_BUILD_TESTING OFF)
-        set(OPUS_BUILD_PROGRAMS OFF)
-        FetchContent_MakeAvailable(opus)
-    endfunction()
-    aereborn_add_opus()
-endif()
+option(AEREBORN_BUILD_SHARED "Build aereborn as a shared library (OFF builds a static library)" ON)
+option(AEREBORN_ENABLE_OPUS "Enable Opus network audio" ON)
+option(AEREBORN_BUILD_CLI "Build ae-ctl" ${aereborn_top_level})
+option(AEREBORN_BUILD_RENDER_GRAPH "Build render_graph executable" OFF)
+option(BUILD_TESTING "Build AEReborn tests" OFF)
 
+# Only Linux and Windows are supported.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(ALSA QUIET)
-    if(ALSA_FOUND)
-        find_path(UDEV_INCLUDE_DIR NAMES libudev.h)
-        find_library(UDEV_LIBRARY NAMES udev)
+    find_path(UDEV_INCLUDE_DIR libudev.h)
+    find_library(UDEV_LIBRARY udev)
+    set(missing)
+    if(NOT ALSA_FOUND)
+        list(APPEND missing "ALSA (libasound2-dev)")
     endif()
+    if(NOT UDEV_INCLUDE_DIR OR NOT UDEV_LIBRARY)
+        list(APPEND missing "libudev (libudev-dev, or set UDEV_INCLUDE_DIR and UDEV_LIBRARY)")
+    endif()
+    if(missing)
+        string(JOIN "; " missing_text ${missing})
+        message(FATAL_ERROR "Linux builds require ${missing_text}.")
+    endif()
+    add_library(aereborn_udev INTERFACE)
+    target_include_directories(aereborn_udev SYSTEM INTERFACE "${UDEV_INCLUDE_DIR}")
+    target_link_libraries(aereborn_udev INTERFACE "${UDEV_LIBRARY}")
+elseif(NOT WIN32)
+    message(FATAL_ERROR "AEReborn only supports Linux and Windows.")
 endif()
 
-add_subdirectory(source)
+if(MSVC AND AEREBORN_BUILD_SHARED AND aereborn_top_level)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
-include(CTest)
-option(BUILD_EXAMPLES "Build AEReborn examples" ON)
-option(BUILD_TOOLS "Enable AEReborn CLI tool targets" ON)
+function(aereborn_runtime target)
+    if(MINGW)
+        # Include winpthreads with the MinGW POSIX runtime.
+        target_link_options(${target} PRIVATE -static)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_link_options(${target} PRIVATE -static-libstdc++ -static-libgcc)
+    endif()
+endfunction()
 
-if(BUILD_TESTING OR BUILD_EXAMPLES)
+if(AEREBORN_ENABLE_OPUS OR (aereborn_top_level AND BUILD_TESTING))
     enable_language(C)
 endif()
 
-if(BUILD_TOOLS)
-    add_subdirectory(tools)
+include(cmake/Dependencies.cmake)
+
+if(aereborn_top_level)
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/bin")
+    set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/bin")
+    set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/bin")
 endif()
 
-if(BUILD_TESTING)
+add_subdirectory(source)
+add_subdirectory(tools)
+if(aereborn_top_level AND BUILD_TESTING)
+    enable_testing()
     add_subdirectory(tests)
-endif()
-if(BUILD_EXAMPLES)
-    add_subdirectory(examples)
 endif()

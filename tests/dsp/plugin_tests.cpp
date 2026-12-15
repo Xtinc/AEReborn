@@ -1,3 +1,4 @@
+#include "app/audio_center.h"
 #include "tests/support/audio_fixture.h"
 #include "plugins/dsp_nodes.h"
 #include "plugins/stream_nodes.h"

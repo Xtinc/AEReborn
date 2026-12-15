@@ -1,4 +1,4 @@
-#include "aereborn_cpp.h"
+#include "app/audio_center.h"
 #include "tests/support/test_center.h"
 #include "app/net_service.h"
 #include "net/jitter.h"
@@ -9,7 +9,7 @@
 #include "plugins/dsp_nodes.h"
 #include "net/net_nodes.h"
 #include "tests/support/audio_fixture.h"
-#include "tests/support/test_harness.h"
+#include "tests/support/test_common.h"
 #include <asio/io_context.hpp>
 #include <asio/ip/udp.hpp>
 #include <algorithm>
@@ -37,7 +37,7 @@ std::uint16_t unused_udp_port()
 
 udp::endpoint configure_loopback(AudioCenter &center)
 {
-    const auto port = configure_network(center, 0, "127.0.0.1");
+    const auto port = center.configure_network(0, "127.0.0.1");
     return {asio::ip::address_v4::loopback(), port};
 }
 
@@ -691,24 +691,24 @@ void network_loopback()
         const std::string invalid_addresses[]{"", "invalid", "::1", "0.0.0.0", "239.1.2.3", "255.255.255.255",
                                               std::string("127.0.0.1") + '\0'};
         for (const auto &ip : invalid_addresses)
-            expect_error(RetCode::EPARAM, [&] { configure_network(receive, 0, ip); });
+            expect_error(RetCode::EPARAM, [&] { receive.configure_network(0, ip); });
     };
     check_invalid_configuration();
     expect_error(RetCode::ESTATE, [&] { create_inet(receive, 9, BandWidth::Full, 2); });
-    check(configure_network(receive, port, "127.0.0.1") == port, "Return the requested port after binding");
-    check(configure_network(receive, 0, "127.0.0.1") == port, "Zero reuses the fixed port");
+    check(receive.configure_network(port, "127.0.0.1") == port, "Return the requested port after binding");
+    check(receive.configure_network(0, "127.0.0.1") == port, "Zero reuses the fixed port");
     check_invalid_configuration();
-    expect_error(RetCode::BUSY, [&] { configure_network(receive, 0, "127.0.0.2"); });
-    const auto send_port = configure_network(send, 0, "127.0.0.1");
+    expect_error(RetCode::BUSY, [&] { receive.configure_network(0, "127.0.0.2"); });
+    const auto send_port = send.configure_network(0, "127.0.0.1");
     check(send_port != 0 && send_port != port, "The system assigns a free UDP port");
-    check(configure_network(send, 0, "127.0.0.1") == send_port, "Zero reuses the assigned port");
-    check(configure_network(send, send_port, "127.0.0.1") == send_port, "The assigned port matches explicitly");
-    expect_error(RetCode::BUSY, [&] { configure_network(receive, send_port, "127.0.0.1"); });
+    check(send.configure_network(0, "127.0.0.1") == send_port, "Zero reuses the assigned port");
+    check(send.configure_network(send_port, "127.0.0.1") == send_port, "The assigned port matches explicitly");
+    expect_error(RetCode::BUSY, [&] { receive.configure_network(send_port, "127.0.0.1"); });
     {
         AudioCenter collision(0);
-        expect_error(RetCode::IOFAILED, [&] { configure_network(collision, port, "127.0.0.1"); });
+        expect_error(RetCode::IOFAILED, [&] { collision.configure_network(port, "127.0.0.1"); });
         expect_error(RetCode::ESTATE, [&] { create_inet(collision, 9, BandWidth::Full, 2); });
-        const auto retry_port = configure_network(collision, 0, "127.0.0.1");
+        const auto retry_port = collision.configure_network(0, "127.0.0.1");
         check(retry_port != 0 && retry_port != port && retry_port != send_port,
               "Retry with an ephemeral port after a bind failure");
     }
@@ -721,7 +721,7 @@ void network_loopback()
     expect_error(RetCode::BUSY, [&] { create_onet(send, 9, BandWidth::Full, 2); });
     expect_error(RetCode::BUSY, [&] { create_inet(receive, 9, BandWidth::Full, 2); });
     expect_error(RetCode::EPARAM, [&] { create_onet(send, 8, BandWidth::Full, 3); });
-    const auto matrix = create_matrix(send, BandWidth::Full, ChannelMap::identity(1));
+    const auto matrix = create_matrix(send, BandWidth::Full, ae_map{1, 1, nullptr});
     check_status(set_net_priority(send, tx[1], true), RetCode::EPORT);
     check_status(set_net_priority(send, matrix[1], true), RetCode::EPORT);
     check_status(set_net_priority(send, matrix, true), RetCode::ETYPE);
@@ -1033,8 +1033,8 @@ void network_tx_grid_lock()
     configure_loopback(center);
     const auto source = create_icallback(
         center, spec,
-        [](void *out, std::size_t frames, PortSpec format, void *) noexcept {
-            std::memset(out, 0x10, frames * format.channels * sample_bytes(format.format));
+        [](void *out, std::size_t frames, ae_spec format, void *) noexcept {
+            std::memset(out, 0x10, frames * format.channels * sample_bytes(SampleFormat(format.format)));
         });
     const auto tx = create_onet(center, 15, spec.bandwidth, spec.channels);
     center.connect(source, tx);

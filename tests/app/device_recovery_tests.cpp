@@ -1,4 +1,4 @@
-#include "aereborn_cpp.h"
+#include "app/audio_center.h"
 #include "tests/support/test_center.h"
 #include "core/platform.h"
 #include "tests/support/io_fixture.h"
@@ -9,13 +9,15 @@
 #include <atomic>
 #include <cstring>
 #include <utility>
-#if defined(AEREBORN_HAS_ALSA)
+#if AEREBORN_OS_LINUX
 #include <cstdlib>
 #include <fstream>
 #endif
 
 namespace
 {
+constexpr float duplicate[] = {1, 1};
+constexpr float average[] = {0.5f, 0.5f};
 
 using namespace aereborn;
 using namespace aereborn::test;
@@ -36,15 +38,15 @@ void device_parameters()
     invalid.bandwidth = BandWidth::Unknown;
     expect_error(RetCode::EPARAM, [&] { create_idev(audio, invalid); });
     invalid = config;
-    invalid.primary_map = ChannelMap::identity(2);
+    invalid.primary_map = DeviceMap({2, 2, nullptr});
     expect_error(RetCode::EPARAM, [&] { create_idev(audio, invalid); }, {"DevConfig.primary_map"});
     invalid = config;
-    invalid.secondary_map = ChannelMap::to_mono(2);
+    invalid.secondary_map = DeviceMap({2, 1, average});
     expect_error(RetCode::EPARAM, [&] { create_odev(audio, invalid); }, {"DevConfig.secondary_map"});
-    invalid.secondary_map = ChannelMap::identity(1);
+    invalid.secondary_map = DeviceMap({1, 1, nullptr});
     invalid.primary_map = std::move(invalid.secondary_map);
     check(invalid.secondary_map.empty(), "Moving the secondary map leaves it unset");
-#if defined(AEREBORN_HAS_ALSA) || AEREBORN_OS_WINDOWS
+#if AEREBORN_OS_LINUX || AEREBORN_OS_WINDOWS
     check(static_cast<bool>(create_odev(audio, invalid)), "An unset secondary map is accepted");
 #else
     expect_error(RetCode::IOFAILED, [&] { create_odev(audio, invalid); });
@@ -70,17 +72,15 @@ void device_parameters()
     invalid.format = static_cast<SampleFormat>(99);
     expect_error(RetCode::EPARAM, [&] { create_idev(audio, invalid); }, {"DevConfig.format"});
     expect_error(RetCode::EPARAM, [&] { create_odev(audio, invalid); }, {"DevConfig.format"});
-#if !defined(AEREBORN_HAS_ALSA) && !AEREBORN_OS_WINDOWS
+#if !AEREBORN_OS_LINUX && !AEREBORN_OS_WINDOWS
     expect_error(RetCode::IOFAILED, [&] { create_idev(audio, config); });
     expect_error(RetCode::IOFAILED, [&] { create_odev(audio, with_flags(config, DevFlags::RECOVERHARD)); });
-#elif defined(AEREBORN_HAS_ALSA) && !defined(AEREBORN_HAS_UDEV)
-    expect_error(RetCode::IOFAILED, [&] { create_odev(audio, with_flags(config, DevFlags::HOTPLUG)); });
 #endif
 }
 
-#if defined(AEREBORN_HAS_ALSA)
+#if AEREBORN_OS_LINUX
 
-void count_status(NodeId, const char *, bool, RetCode, void *data)
+void count_status(ae_node, const char *, bool, ae_status, void *data)
 {
     ++*static_cast<std::atomic<int> *>(data);
 }
@@ -161,9 +161,9 @@ void alsa_device_channel_defaults()
     check_channels({}, {}, 2);
     check_channels(config, config, 1);
     DevConfig input;
-    input.primary_map = ChannelMap::to_mono(2);
+    input.primary_map = DeviceMap({2, 1, average});
     DevConfig output;
-    output.primary_map = ChannelMap::from_mono(2);
+    output.primary_map = DeviceMap({1, 2, duplicate});
     check_channels(input, output, 1);
 }
 
@@ -171,9 +171,9 @@ void alsa_device_channel_maps()
 {
     VirtualPcm pcm(true);
     DevConfig input;
-    input.secondary_map = ChannelMap::from_mono(2);
+    input.secondary_map = DeviceMap({1, 2, duplicate});
     auto output = input;
-    output.secondary_map = ChannelMap::to_mono(2);
+    output.secondary_map = DeviceMap({2, 1, average});
 
     AudioCenter audio(0, BlockPeriod::INR_05MS);
     auto capture = create_idev(audio, input);
@@ -223,14 +223,14 @@ void device_default_offline()
         int events = 0;
     } status;
     AudioCenter audio(0, BlockPeriod::INR_05MS);
-    set_device_callback(audio, [](NodeId id, const char *, bool online, RetCode error, void *data) {
+    set_device_callback(audio, [](ae_node id, const char *, bool online, ae_status error, void *data) {
         auto &status = *static_cast<Status *>(data);
         ++status.events;
-        if (online || error != RetCode::DEVLOST)
+        if (online || error != AE_DEVLOST)
             return;
-        if (id == status.capture)
+        if (id == status.capture.raw)
             ++status.capture_offline;
-        else if (id == status.playback)
+        else if (id == status.playback.raw)
             ++status.playback_offline;
     }, &status);
     status.capture = create_idev(audio, missing);
@@ -321,11 +321,11 @@ void device_offline_recovery()
         std::atomic<int> missing{0};
     } status;
     AudioCenter audio(0, BlockPeriod::INR_05MS);
-    set_device_callback(audio, [](NodeId, const char *name, bool online, RetCode error, void *data) {
+    set_device_callback(audio, [](ae_node, const char *name, bool online, ae_status error, void *data) {
         auto &status = *static_cast<Status *>(data);
         if (online)
             status.default_reported = std::strcmp(name, "default") == 0;
-        else if (error == RetCode::DEVLOST)
+        else if (error == AE_DEVLOST)
             ++status.missing;
     }, &status);
     const auto input = create_idev(audio, with_flags(config, DevFlags::RECOVERSOFT | DevFlags::MEMCPY));
@@ -448,8 +448,8 @@ void device_manual_restart()
     audio.start();
     check(device_has_state(audio, output, "online"), "A later restart opens the available default PCM");
 
-    set_device_callback(audio, [](NodeId, const char *, bool online, RetCode error, void *data) {
-        if (!online && error == RetCode::DEVLOST)
+    set_device_callback(audio, [](ae_node, const char *, bool online, ae_status error, void *data) {
+        if (!online && error == AE_DEVLOST)
             ++*static_cast<std::atomic<int> *>(data);
     }, &failed_commits);
     audio.set_paused(output, true);
@@ -469,7 +469,6 @@ void device_manual_restart()
     check(device_has_state(audio, output, "online"), "A resumed endpoint reopens the PCM during an online commit");
 }
 
-#if defined(AEREBORN_HAS_UDEV)
 void device_hotplug_waiting()
 {
     VirtualPcm pcm(false);
@@ -482,7 +481,6 @@ void device_hotplug_waiting()
     check(device_has_state(audio, slot, "waiting") && events == 0,
           "A USB slot with no available PCM waits without generating an offline notification");
 }
-#endif
 
 #endif
 
@@ -491,7 +489,7 @@ void device_hotplug_waiting()
 int main(int argc, char **argv)
 {
     return run_tests(argc, argv, {{"device_parameters", device_parameters},
-#if defined(AEREBORN_HAS_ALSA)
+#if AEREBORN_OS_LINUX
                                  {"alsa_device_channel_defaults", alsa_device_channel_defaults},
                                  {"alsa_device_channel_maps", alsa_device_channel_maps},
                                  {"device_default_offline", device_default_offline},
@@ -500,9 +498,7 @@ int main(int argc, char **argv)
                                  {"device_offline_recovery", device_offline_recovery},
                                  {"device_callback_registration", device_callback_registration},
                                  {"device_manual_restart", device_manual_restart},
-#if defined(AEREBORN_HAS_UDEV)
                                  {"device_hotplug_waiting", device_hotplug_waiting},
-#endif
 #endif
                                  });
 }

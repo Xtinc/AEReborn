@@ -1,5 +1,5 @@
 #include "diag_snapshot.h"
-#include "aereborn_cpp.h"
+#include "core/audio_types.h"
 
 namespace aereborn
 {

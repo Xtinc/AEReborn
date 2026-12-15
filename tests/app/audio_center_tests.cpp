@@ -1,15 +1,7 @@
-#include "aereborn_cpp.h"
+#include "app/audio_center.h"
 
-#if defined(AEREBORN_APP_CENTER_ACCESS_H) || defined(AEREBORN_CORE_GRAPH_NODE_H) || \
-    defined(AEREBORN_CORE_AUDIO_BLOCK_H) || defined(AEREBORN_CORE_COMMAND_QUEUE_H) || \
-    defined(AEREBORN_PLUGINS_MIXER_H) || defined(AEREBORN_BACKEND_BACKEND_H) || \
-    defined(AEREBORN_CORE_PLATFORM_H) || defined(WINDOWS_OS_ENVIRONMENT) || defined(LINUX_OS_ENVIRONMENT) || \
-    defined(AEREBORN_OS_WINDOWS) || defined(AEREBORN_OS_LINUX) || defined(AEREBORN_HAS_ALSA) || defined(AEREBORN_HAS_UDEV)
-#error Plugin APIs must be usable with only public headers.
-#endif
-
-#include "test_common.h"
-#include "test_center.h"
+#include "tests/support/test_common.h"
+#include "tests/support/test_center.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -31,7 +23,7 @@ using namespace aereborn::test;
 using namespace std::chrono_literals;
 using Bytes = std::vector<unsigned char>;
 
-static_assert(std::is_nothrow_default_constructible<ChannelMap>::value, "An unset channel map is noexcept");
+static_assert(std::is_nothrow_default_constructible<DeviceMap>::value, "An unset channel map is noexcept");
 static_assert(noexcept(push(std::declval<AudioCenter &>(), {}, nullptr, 0)), "Push cannot throw");
 static_assert(noexcept(pull(std::declval<AudioCenter &>(), {}, nullptr, 0)), "Pull cannot throw");
 
@@ -141,10 +133,11 @@ struct CallbackSource
     std::atomic<std::size_t> calls{0};
     std::atomic<bool> valid{true};
 
-    static void fill(void *output, std::size_t frames, PortSpec spec, void *data) noexcept
+    static void fill(void *output, std::size_t frames, ae_spec spec, void *data) noexcept
     {
         auto &self = *static_cast<CallbackSource *>(data);
-        if (!output || spec != self.spec || frames != self.batch_frames ||
+        if (!output || spec.rate != static_cast<uint32_t>(self.spec.bandwidth) || spec.channels != self.spec.channels ||
+            spec.format != static_cast<uint32_t>(self.spec.format) || frames != self.batch_frames ||
             std::this_thread::get_id() == self.control_thread)
         {
             self.valid = false;
@@ -171,12 +164,13 @@ struct CallbackSink
     {
     }
 
-    static void receive(const void *input, std::size_t frames, PortSpec spec, void *data) noexcept
+    static void receive(const void *input, std::size_t frames, ae_spec spec, void *data) noexcept
     {
         auto &self = *static_cast<CallbackSink *>(data);
         const auto delivered = self.delivered.load();
         const auto frame_bytes = 2 * self.spec.channels;
-        if (!input || spec != self.spec || !frames || frames > self.batch_frames ||
+        if (!input || spec.rate != static_cast<uint32_t>(self.spec.bandwidth) || spec.channels != self.spec.channels ||
+            spec.format != static_cast<uint32_t>(self.spec.format) || !frames || frames > self.batch_frames ||
             frames > self.samples.size() / frame_bytes - delivered ||
             std::this_thread::get_id() == self.control_thread)
         {
@@ -273,8 +267,8 @@ void callback_parameters()
             audio.remove(id);
         }
     };
-    verify(create_icallback, [](void *, std::size_t, PortSpec, void *) {}, "create_icallback");
-    verify(create_ocallback, [](const void *, std::size_t, PortSpec, void *) {}, "create_ocallback");
+    verify(create_icallback, [](void *, std::size_t, ae_spec, void *) {}, "create_icallback");
+    verify(create_ocallback, [](const void *, std::size_t, ae_spec, void *) {}, "create_ocallback");
 
     const PortSpec cd_pcm{BandWidth::CDQuality, 2, SampleFormat::S16LE};
     for (const auto requested : {std::size_t{0}, std::size_t{1470}})
@@ -306,7 +300,8 @@ void callback_mix_and_diagnostics()
     const auto user = create_icallback(audio, stereo_pcm, CallbackSource::fill, &source);
     const auto wave = create_iwav(audio, input, -1);
     const auto mix = create_mixer(audio, BandWidth::Full, 2, 2);
-    const auto swap = create_matrix(audio, BandWidth::Full, ChannelMap::select(2, {1, 0}));
+    const float swap_weights[] = {0, 1, 1, 0};
+    const auto swap = create_matrix(audio, BandWidth::Full, {2, 2, swap_weights});
     const auto callback = create_ocallback(audio, stereo_pcm, CallbackSink::receive, &sink);
     const auto wav_sink = create_owav(audio, archive);
     check(user && wave && mix && swap && callback && wav_sink, "Create the callback and WAV mix graph");
@@ -359,7 +354,8 @@ void callback_explicit_conversion()
     CallbackSink sink(cd_pcm, 1470);
     AudioCenter audio(0);
     const auto user = create_icallback(audio, mono_pcm, CallbackSource::fill, &source);
-    const auto matrix = create_matrix(audio, BandWidth::Wide, ChannelMap::dense(1, 2, {0.75f, -0.375f}));
+    const float matrix_weights[] = {0.75f, -0.375f};
+    const auto matrix = create_matrix(audio, BandWidth::Wide, {1, 2, matrix_weights});
     const auto up = create_convert(audio, BandWidth::Wide, BandWidth::Full);
     const auto mix = create_mixer(audio, BandWidth::Full, 2, 1);
     const auto down = create_convert(audio, BandWidth::Full, BandWidth::CDQuality);
@@ -426,7 +422,7 @@ void callback_isolation_and_drain()
         std::future<void> ready = release.get_future();
         std::atomic<bool> entered{false};
 
-        static void receive(const void *input, std::size_t frames, PortSpec spec, void *data)
+        static void receive(const void *input, std::size_t frames, ae_spec spec, void *data)
         {
             auto &self = *static_cast<SlowSink *>(data);
             if (!self.entered.exchange(true) && self.ready.wait_for(5s) != std::future_status::ready)
@@ -560,7 +556,8 @@ void push_pull_pcm()
         AudioCenter audio(0);
         const auto source = create_ipush(audio, spec);
         const auto mix = create_mixer(audio, BandWidth::Full, 2, 1);
-        const auto swap = create_matrix(audio, BandWidth::Full, ChannelMap::select(2, {1, 0}));
+        const float swap_weights[] = {0, 1, 1, 0};
+        const auto swap = create_matrix(audio, BandWidth::Full, {2, 2, swap_weights});
         const auto sink = create_opull(audio, spec);
         check(source && mix && swap && sink, "Create each same-rate PCM route");
         audio.connect(source, mix);
@@ -637,7 +634,8 @@ void push_pull_conversion()
     const PortSpec mono{BandWidth::Wide, 1, SampleFormat::S16LE};
     AudioCenter audio(0);
     const auto push = create_ipush(audio, mono);
-    const auto matrix = create_matrix(audio, BandWidth::Wide, ChannelMap::dense(1, 2, {1.0f, -1.0f}));
+    const float matrix_weights[] = {1, -1};
+    const auto matrix = create_matrix(audio, BandWidth::Wide, {1, 2, matrix_weights});
     const auto convert = create_convert(audio, BandWidth::Wide, BandWidth::Full);
     const auto wav = create_iwav(audio, input, -1);
     const auto mix = create_mixer(audio, BandWidth::Full, 2, 2);
@@ -729,7 +727,7 @@ void push_pull_concurrency()
 {
     AudioCenter audio(0);
     const auto source = create_ipush(audio, stereo_pcm);
-    const auto matrix = create_matrix(audio, BandWidth::Full, ChannelMap::identity(2));
+    const auto matrix = create_matrix(audio, BandWidth::Full, ae_map{2, 2, nullptr});
     const auto sink = create_opull(audio, stereo_pcm);
     check(source && matrix && sink, "Create the concurrent push/pull route");
     audio.connect(source, matrix);
@@ -826,7 +824,7 @@ void push_pull_during_control_wait()
         std::future<void> ready = release.get_future();
         std::atomic<bool> entered{false};
 
-        static void wait(const void *, std::size_t, PortSpec, void *data)
+        static void wait(const void *, std::size_t, ae_spec, void *data)
         {
             auto &gate = *static_cast<Gate *>(data);
             if (!gate.entered.exchange(true))
@@ -872,51 +870,28 @@ bool runs_before(const std::string &snapshot, NodeId first, NodeId second)
     return second_position != std::string::npos && first_position < second_position;
 }
 
+void audio_host()
+{
+    AudioCenter audio(0, BlockPeriod::INR_05MS);
+    audio.commit();
+    audio.start();
+    audio.stop();
+}
+
 void channel_map()
 {
-    check(ChannelMap{}.empty(), "A default-constructed map is unset");
-    const auto selected = ChannelMap::select(3, std::vector<std::size_t>{2, 0, 2});
-    check(selected.input_channels() == 3 && selected.output_channels() == 3 &&
-              selected.coefficients() == std::vector<float>{0, 0, 1, 1, 0, 0, 0, 0, 1},
-          "Selection reorders and duplicates input channels in output order");
-    const auto sliced = ChannelMap::slice(3, 1, 2);
-    check(sliced.coefficients() == std::vector<float>{0, 1, 0, 0, 0, 1}, "Slice preserves the selected channel order");
-    const auto mono = ChannelMap::to_mono(4);
-    check(mono.coefficients() == std::vector<float>{0.25f, 0.25f, 0.25f, 0.25f}, "Downmix averages all channels");
-    ChannelMap replaced(3, 1);
-    replaced.route(2, 0).mix({0, 1}, 0);
-    check(replaced.coefficients() == std::vector<float>{0.5f, 0.5f, 0},
-          "A mix replaces every weight in its output row");
-
-    const std::vector<float> raw{1.0f, -0.5f};
-    auto moved_from = ChannelMap::dense(2, 1, raw);
-    auto moved = std::move(moved_from);
-    check(moved.coefficients() == raw, "A dense map preserves coefficients through a move");
-    expect_error(RetCode::EPARAM, [&] { moved_from.route(0, 0); });
-    check(moved_from.empty() && moved_from.input_channels() == 0 && moved_from.output_channels() == 0 &&
-              moved_from.weight(0, 0) == 0.0f, "A move resets the original map to the empty layout");
-    auto reassigned = ChannelMap::identity(3);
-    reassigned = std::move(moved);
-    check(moved.empty() && reassigned.coefficients() == raw, "Move assignment replaces the old layout");
-    moved = ChannelMap::identity(2);
-    check(moved.weight(1, 1) == 1.0f, "A moved-from map can be reused");
-
-    const auto infinity = std::numeric_limits<float>::infinity();
-    expect_error(RetCode::EPARAM, [] { ChannelMap(0, 2); });
-    expect_error(RetCode::TOOLARGE, [] { ChannelMap::identity(std::numeric_limits<std::size_t>::max()); });
-    expect_error(RetCode::EPARAM, [] { ChannelMap::select(3, {}); });
-    expect_error(RetCode::EPARAM, [] { ChannelMap::select(3, {3}); });
-    expect_error(RetCode::EPARAM, [] { ChannelMap::slice(3, 1, std::numeric_limits<std::size_t>::max()); });
-    expect_error(RetCode::EPARAM, [] { ChannelMap::dense(2, 1, {1.0f}); });
-    expect_error(RetCode::EPARAM, [] { ChannelMap::dense(1, 1, {std::numeric_limits<float>::quiet_NaN()}); });
-    expect_error(RetCode::EPARAM, [&] { replaced.mix({}, 0); });
-    expect_error(RetCode::EPARAM, [&] { replaced.mix({0, 3}, 0); });
-    expect_error(RetCode::EPARAM, [&] { replaced.mix({0, 0}, 0); });
-    expect_error(RetCode::EPARAM, [&] { replaced.route(0, 0, infinity); });
-    expect_error(RetCode::EPARAM, [&] { replaced.route(0, 1); });
-    check(replaced.coefficients() == std::vector<float>{0.5f, 0.5f, 0}, "Rejected edits leave the map intact");
-    replaced.route(2, 0);
-    check(replaced.weight(2, 0) == 1.0f, "Successful edits can follow rejected ones");
+    check(DeviceMap{}.empty(), "Default device map is unset");
+    const DeviceMap identity({2, 2, nullptr});
+    check(identity.weights == std::vector<float>{1, 0, 0, 1}, "Null weights give an identity map");
+    float raw[] = {1, -0.5f};
+    const DeviceMap stored({2, 1, raw});
+    raw[0] = 0;
+    check(stored.inputs == 2 && stored.outputs == 1 && stored.weights == std::vector<float>{1, -0.5f},
+          "Device recovery keeps its own copy of channel weights");
+    expect_error(RetCode::EPARAM, [] { DeviceMap({0, 0, nullptr}); });
+    expect_error(RetCode::EPARAM, [] { DeviceMap({1, 2, nullptr}); });
+    const auto max = std::numeric_limits<std::size_t>::max();
+    expect_error(RetCode::TOOLARGE, [&] { DeviceMap({max, 2, raw}); });
 
     TempWave files("channel-map");
     const auto input = files.path("-input.wav");
@@ -924,10 +899,16 @@ void channel_map()
     write_constant_stereo(input);
     AudioCenter audio(0);
     expect_error(RetCode::EPARAM, [&] { create_matrix(audio, BandWidth::Full, {}); });
-    expect_error(RetCode::EPARAM, [&] { create_matrix(audio, BandWidth::Full, moved_from); });
+    expect_error(RetCode::EPARAM, [&] { create_matrix(audio, BandWidth::Full, {1, 2, nullptr}); });
+    expect_error(RetCode::TOOLARGE, [&] { create_matrix(audio, BandWidth::Full, {max, 2, raw}); });
+    for (const float invalid : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()})
+    {
+        expect_error(RetCode::EPARAM, [&] { DeviceMap({1, 1, &invalid}); });
+        expect_error(RetCode::EPARAM, [&] { create_matrix(audio, BandWidth::Full, {1, 1, &invalid}); });
+    }
     const auto source = create_iwav(audio, input, -1);
-    ChannelMap negative(2, 1);
-    negative.route(0, 0, 2.0f).mix(std::vector<std::size_t>{0, 1}, 0, -1.0f);
+    const float weights[] = {-0.5f, -0.5f};
+    const ae_map negative{2, 1, weights};
     const auto matrix = create_matrix(audio, BandWidth::Full, negative, 0.5f);
     const auto sink = create_owav(audio, output, {BandWidth::Full, 1, SampleFormat::S16LE});
     check(source && matrix && sink, "Create a two-to-one route from the map");
@@ -964,7 +945,7 @@ void wav_routing_and_conversion()
           "Rejecting WAV paths and specifications leaves the graph and filesystem untouched");
     const auto source = create_iwav(audio, input);
     const auto mixer = create_mixer(audio, BandWidth::Full, 2, 2);
-    const auto matrix = create_matrix(audio, BandWidth::Full, ChannelMap::identity(2));
+    const auto matrix = create_matrix(audio, BandWidth::Full, ae_map{2, 2, nullptr});
     write_file(stereo, read_file(input));
     const auto out_stereo = create_owav(audio, stereo);
     const auto out_mono = create_owav(audio, mono, cd_mono);
@@ -974,7 +955,8 @@ void wav_routing_and_conversion()
     check(audio.output_spec(source) == stereo_graph, "WAV sources expose their graph-side specifications");
     expect_error(RetCode::EPORT, [&] { audio.output_spec(source[1]); });
     expect_error(RetCode::EPARAM, [&] { create_convert(audio, BandWidth::Full, BandWidth::Wide, 0); });
-    const auto downmix = create_matrix(audio, BandWidth::Full, ChannelMap::to_mono(2));
+    const float downmix_weights[] = {0.5f, 0.5f};
+    const auto downmix = create_matrix(audio, BandWidth::Full, {2, 1, downmix_weights});
     const auto downsample = create_convert(audio, BandWidth::Full, BandWidth::CDQuality, 1);
     check(downmix && downsample, "Create explicit channel and rate converters");
     const auto before_rejected_links = center_snapshot(audio);
@@ -1041,7 +1023,8 @@ void wav_routing_and_conversion()
     const auto mono_source = create_iwav(audio, mono);
     const auto stereo_sink = create_owav(audio, upmixed);
     const auto upsample = create_convert(audio, BandWidth::CDQuality, BandWidth::Full, 1);
-    const auto upmix = create_matrix(audio, BandWidth::Full, ChannelMap::select(1, {0, 0}));
+    const float upmix_weights[] = {1, 1};
+    const auto upmix = create_matrix(audio, BandWidth::Full, {1, 2, upmix_weights});
     check(mono_source && stereo_sink && upsample && upmix, "Create the reverse specification route");
     audio.connect(mono_source, upsample);
     audio.connect(upsample, upmix);
@@ -1074,8 +1057,8 @@ void live_control_and_cleanup()
     AudioCenter audio(0);
     const auto source = create_iwav(audio, input, -1);
     const auto mix = create_mixer(audio, BandWidth::Full, 2, 2);
-    const auto gain = create_matrix(audio, BandWidth::Full, ChannelMap::identity(2));
-    const auto downstream = create_matrix(audio, BandWidth::Full, ChannelMap::identity(2));
+    const auto gain = create_matrix(audio, BandWidth::Full, ae_map{2, 2, nullptr});
+    const auto downstream = create_matrix(audio, BandWidth::Full, ae_map{2, 2, nullptr});
     const auto sink = create_owav(audio, output);
     const auto monitor_sink = create_owav(audio, monitor);
     check(source && mix && gain && downstream && sink && monitor_sink, "Create the live graph");
@@ -1178,7 +1161,7 @@ void concurrency_and_teardown()
     {
         AudioCenter audio(0);
         const auto source = create_iwav(audio, input, -1);
-        const auto matrix = create_matrix(audio, BandWidth::Full, ChannelMap::identity(2));
+        const auto matrix = create_matrix(audio, BandWidth::Full, ae_map{2, 2, nullptr});
         const auto mixer = create_mixer(audio, BandWidth::Full, 2, 2);
         const auto sink = create_owav(audio, output);
         check(source && matrix && mixer && sink, "Create the teardown graph");
@@ -1217,7 +1200,8 @@ void concurrency_and_teardown()
 int main(int argc, char **argv)
 {
     return run_tests(argc, argv,
-                     {{"channel_map", channel_map},
+                     {{"audio_host", audio_host},
+                      {"channel_map", channel_map},
                       {"wav_routing_and_conversion", wav_routing_and_conversion},
                       {"live_control_and_cleanup", live_control_and_cleanup},
                       {"concurrency_and_teardown", concurrency_and_teardown},

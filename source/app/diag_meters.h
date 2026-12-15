@@ -1,7 +1,7 @@
 #ifndef AEREBORN_APP_DIAG_METERS_H
 #define AEREBORN_APP_DIAG_METERS_H
 
-#include "aereborn_cpp.h"
+#include "core/audio_types.h"
 #include <set>
 #include <string>
 

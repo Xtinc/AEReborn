@@ -1,6 +1,5 @@
 #include "backend.h"
 
-#include "aereborn_cpp.h"
 #include "core/error_handling.h"
 #include "core/audio_primitives.h"
 #include <algorithm>

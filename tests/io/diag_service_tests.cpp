@@ -1,5 +1,4 @@
-#include "app/center_access.h"
-#include "aereborn_cpp.h"
+#include "app/audio_center.h"
 #include "diag/diag_protocol.h"
 #include "plugins/dsp_nodes.h"
 #include "tests/support/audio_fixture.h"
@@ -181,7 +180,7 @@ void diag_snapshots()
               "A conflicting fixed diagnostics port logs an error and leaves diag_port() at zero");
     }
     const auto mixer = create_mixer(center, BandWidth::CDQuality, 2, 2);
-    const auto matrix = create_matrix(center, BandWidth::CDQuality, ChannelMap::identity(2));
+    const auto matrix = create_matrix(center, BandWidth::CDQuality, ae_map{2, 2, nullptr});
     center.connect(mixer, matrix);
     center.set_paused(matrix, true);
     center.commit();
@@ -276,15 +275,15 @@ void diag_meters()
         void process(const ProcessContext &) noexcept override {}
     };
     const auto input = add_test_node<FloatSource>(center, BandWidth::Full, 1, constant_samples(2.0f));
-    const auto mono = ChannelMap::identity(1);
+    const auto mono = ae_map{1, 1, nullptr};
     const auto source = create_matrix(center, BandWidth::Full, mono);
     const auto pull_sink = create_opull(center, s16);
     const auto business = add_test_node<Meter>(center, BandWidth::Full, 1);
     const auto player = create_player(center, BandWidth::Full, 1);
     const auto idle = create_matrix(center, BandWidth::Full, mono);
     const auto paused = create_matrix(center, BandWidth::Full, mono);
-    const auto converter = CenterAccess::sync(center, [&](auto &state) {
-        auto &graph = *state.graph;
+    const auto converter = center.commands.sync([&] {
+        auto &graph = *center.graph;
         const auto id = graph.add_node(std::make_unique<Convert>(f32, s16));
         graph.connect(id, graph.add_node(std::make_unique<PcmSink>(s16)));
         return id;
@@ -365,8 +364,8 @@ void diag_meters()
     check(execute(client, "unmeter " + node_text(meter)) == "removed=1", "A diagnostic Meter can be removed");
     expect_error(RetCode::ENODE, [&] { read_meter(meter); });
     check_plan(4, false);
-    check(CenterAccess::sync(center, [&](auto &state) {
-        auto &graph = *state.graph;
+    check(center.commands.sync([&] {
+        auto &graph = *center.graph;
         return graph.in_plan(source) && graph.in_plan(pull_sink) && graph.in_plan(business);
     }), "Removing a diagnostic Meter leaves the original graph running");
 
@@ -400,9 +399,9 @@ void diag_controls()
 {
     TestCenter server;
     auto &center = *server.center;
-    configure_network(center, 0, "127.0.0.1");
+    center.configure_network(0, "127.0.0.1");
     const auto mixer = create_mixer(center, BandWidth::Full, 1, 2);
-    const auto matrix = create_matrix(center, BandWidth::Full, ChannelMap::identity(1), 0.5f);
+    const auto matrix = create_matrix(center, BandWidth::Full, ae_map{1, 1, nullptr}, 0.5f);
     const auto player = create_player(center, BandWidth::Full, 1);
     const auto tx = create_onet(center, 9, BandWidth::Full, 1);
     const auto rx = create_inet(center, 7, BandWidth::Full, 1);
@@ -432,8 +431,8 @@ void diag_controls()
         return with_test_node<Matrix>(center, matrix, [](const Matrix &node) { return node.gain(); });
     };
     const auto mutes_match = [&](NodeId id, PortMask inputs, PortMask outputs) {
-        return CenterAccess::sync(center, [&](CenterAccess::State &state) {
-            const auto &entry = state.graph->draft_entry(id);
+        return center.commands.sync([&] {
+            const auto &entry = center.graph->draft_entry(id);
             return entry.input_mutes.snapshot() == inputs && entry.output_mutes.snapshot() == outputs;
         });
     };
@@ -692,7 +691,7 @@ void diag_dump_failures()
     center.commit();
     Client client(server.port);
     const auto set_mode = [&](InspectNode::Mode mode) {
-        CenterAccess::sync(center, [&](CenterAccess::State &state) { state.graph->node<InspectNode>(node).mode = mode; });
+        center.commands.sync([&] { center.graph->node<InspectNode>(node).mode = mode; });
     };
     set_mode(InspectNode::Mode::Error);
     client.request();
@@ -704,8 +703,8 @@ void diag_dump_failures()
     result = client.response();
     check(result.opcode == DiagOpcode::RESP_ERR && result.body == "FAILED dump failed",
           "Unexpected inspection exceptions must become protocol errors");
-    CenterAccess::sync(center, [&](CenterAccess::State &state) {
-        auto &inspect = state.graph->node<InspectNode>(node);
+    center.commands.sync([&] {
+        auto &inspect = center.graph->node<InspectNode>(node);
         inspect.large.assign(diag_max_response_bytes, 'x');
         inspect.mode = InspectNode::Mode::Error;
     });
@@ -713,8 +712,8 @@ void diag_dump_failures()
     result = client.response();
     check(result.opcode == DiagOpcode::RESP_ERR && result.body == "TOOLARGE response exceeds protocol limit",
           "Custom exception messages must obey the response limit too");
-    CenterAccess::sync(center, [&](CenterAccess::State &state) {
-        auto &inspect = state.graph->node<InspectNode>(node);
+    center.commands.sync([&] {
+        auto &inspect = center.graph->node<InspectNode>(node);
         inspect.mode = InspectNode::Mode::Large;
     });
     client.request();
@@ -729,11 +728,11 @@ void diag_write_timeout()
 {
     TestCenter server;
     auto &center = *server.center;
-    CenterAccess::sync(center, [&](auto &state) {
+    center.commands.sync([&] {
         auto node = std::make_unique<InspectNode>();
         node->mode = InspectNode::Mode::Large;
         node->large.assign(4 * 1024 * 1024, 'x');
-        state.graph->add_node(std::move(node));
+        center.graph->add_node(std::move(node));
     });
     center.commit();
     Client stalled(server.port, 1024);
@@ -775,8 +774,8 @@ void diag_inflight_shutdown()
     auto released = release.get_future().share();
     TestCenter server;
     auto &center = *server.center;
-    CenterAccess::sync(center, [&](auto &state) {
-        state.graph->add_node(std::make_unique<BlockingNode>(entered, released));
+    center.commands.sync([&] {
+        center.graph->add_node(std::make_unique<BlockingNode>(entered, released));
     });
     center.commit();
     Client client(server.port);

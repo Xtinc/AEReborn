@@ -1,5 +1,4 @@
-#include "aereborn_cpp.h"
-#include "center_access.h"
+#include "app/audio_center.h"
 #include "core/audio_message.h"
 #include "diag_service.h"
 #include "net_service.h"
@@ -45,7 +44,7 @@ bool diag_disabled_by_env() noexcept
 
 } // namespace
 
-AudioCenter::State::State(std::uint16_t diag_port, BlockPeriod period)
+AudioCenter::AudioCenter(std::uint16_t diag_port, BlockPeriod period)
 {
     commands.sync([&] {
         // Keep the graph local until both services can be published.
@@ -69,7 +68,7 @@ AudioCenter::State::State(std::uint16_t diag_port, BlockPeriod period)
     AUDIO_INFO_PRINT("audio center created period=%ums", static_cast<unsigned>(period));
 }
 
-AudioCenter::State::~State() noexcept
+AudioCenter::~AudioCenter() noexcept
 {
     // Let any dump waiting on commands.sync() finish before stopping the command worker.
     diag_.reset();
@@ -84,7 +83,7 @@ AudioCenter::State::~State() noexcept
     commands.stop(std::cref(shutdown)); // stop() joins before the borrowed callable goes out of scope.
 }
 
-std::string AudioCenter::State::dump_json()
+std::string AudioCenter::dump_json()
 {
     assert(commands.on_thread());
     if (network_)
@@ -92,85 +91,75 @@ std::string AudioCenter::State::dump_json()
     return graph->dump_json();
 }
 
-NetService &AudioCenter::State::net()
+NetService &AudioCenter::net()
 {
     if (!network_)
         throw Error(RetCode::ESTATE);
     return *network_;
 }
 
-std::uint16_t AudioCenter::State::configure_net(std::uint16_t port, const std::string &session_ip)
+std::uint16_t AudioCenter::configure_network(std::uint16_t port, const std::string &session_ip)
 {
-    if (network_)
-        network_->require_configuration(port, session_ip);
-    else
-        network_ = std::make_unique<NetService>(port, session_ip, graph->block_period());
-    return network_->listen_port();
+    return commands.sync([&] {
+        if (network_)
+            network_->require_configuration(port, session_ip);
+        else
+            network_ = std::make_unique<NetService>(port, session_ip, graph->block_period());
+        return network_->listen_port();
+    });
 }
 
-std::uint16_t AudioCenter::State::diag_port() const noexcept
+std::uint16_t AudioCenter::diag_port() const noexcept
 {
     return diag_ ? diag_->port() : 0;
 }
 
-AudioCenter::AudioCenter(std::uint16_t diag_port, BlockPeriod period)
-    : state_(std::make_unique<State>(diag_port, period))
-{
-}
-
-AudioCenter::~AudioCenter() noexcept = default;
-
-std::uint16_t AudioCenter::diag_port() const noexcept
-{
-    return state_->diag_port();
-}
-
 void AudioCenter::set_name(NodeId node, const std::string &name)
 {
-    state_->commands.sync([&] { state_->graph->set_name(node, name); });
+    commands.sync([&] { graph->set_name(node, name); });
 }
 
 NodeId AudioCenter::find_node(const std::string &name) const
 {
-    return state_->commands.sync([&] { return state_->graph->lookup(name); });
+    return commands.sync([&] { return graph->lookup(name); });
 }
 
 PortSpec AudioCenter::output_spec(NodeId port) const
 {
-    return state_->commands.sync([&] { return state_->graph->output_spec(port); });
+    return commands.sync([&] { return graph->output_spec(port); });
 }
 
 void AudioCenter::connect(NodeId from, NodeId to)
 {
-    state_->commands.sync([&] { state_->graph->connect(from, to); });
+    commands.sync([&] { graph->connect(from, to); });
 }
 
 void AudioCenter::disconnect(NodeId to)
 {
-    state_->commands.sync([&] { state_->graph->disconnect(to); });
+    commands.sync([&] { graph->disconnect(to); });
 }
 
 void AudioCenter::remove(NodeId node)
 {
-    state_->commands.sync([&] { state_->graph->remove(node); });
+    commands.sync([&] { graph->remove(node); });
 }
 
 void AudioCenter::commit()
 {
-    state_->commands.sync([&] { state_->graph->commit(); });
+    commands.sync([&] { graph->commit(); });
 }
 
 void AudioCenter::start()
 {
-    state_->commands.sync([&] { state_->graph->start(); });
+    commands.sync([&] { graph->start(); });
 }
 
 void AudioCenter::stop() noexcept
 {
-    state_->commands.sync([&]() noexcept { state_->graph->stop(); });
+    commands.sync([&]() noexcept { graph->stop(); });
 }
 
 void AudioCenter::set_paused(NodeId node, bool paused)
 {
-    state_->commands.sync([&] { state_->graph->set_paused(node, paused); });
+    commands.sync([&] { graph->set_paused(node, paused); });
 }

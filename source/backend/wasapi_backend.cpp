@@ -1,5 +1,4 @@
 #include "wasapi_backend.h"
-#include "aereborn_cpp.h"
 #include "core/audio_message.h"
 
 #if !AEREBORN_OS_WINDOWS
@@ -10,11 +9,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <initguid.h>
 #include "win_com.h"
 #include <audioclient.h>
-#include <propsys.h>
-#include <functiondiscoverykeys_devpkey.h>
 #include <algorithm>
 #include <cassert>
 #include <cstring>
@@ -73,16 +69,6 @@ Result<ComPtr<IMMDeviceEnumerator>> open_enumerator(WasapiBackend::Failure *fail
     if (FAILED(rc))
         return record_failure(failure, "CoCreateInstance(MMDeviceEnumerator)", rc);
     return enumerator;
-}
-
-bool read_friendly_name(IMMDevice &device, PropertyValue &friendly) noexcept
-{
-    IPropertyStore *properties_ptr = nullptr;
-    if (FAILED(device.OpenPropertyStore(STGM_READ, &properties_ptr)))
-        return false;
-    const ComPtr<IPropertyStore> properties(properties_ptr);
-    return SUCCEEDED(properties->GetValue(PKEY_Device_FriendlyName, &friendly.value)) &&
-           friendly.value.vt == VT_LPWSTR && friendly.value.pwszVal;
 }
 
 Result<ComPtr<IMMDevice>> find_friendly_name(IMMDeviceEnumerator &enumerator, const std::wstring &name,
@@ -232,20 +218,6 @@ Result<UINT32> initialize(IAudioClient &client, const WAVEFORMATEX &format, Wasa
 
 } // namespace
 
-std::string WasapiBackend::utf8_id(const wchar_t *id)
-{
-    if (!id)
-        return {};
-    const auto size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, id, -1, nullptr, 0, nullptr, nullptr);
-    if (size <= 1)
-        return {};
-    std::string result(static_cast<std::size_t>(size), '\0');
-    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, id, -1, &result[0], size, nullptr, nullptr))
-        return {};
-    result.pop_back();
-    return result;
-}
-
 std::string WasapiBackend::endpoint_id() const
 {
     return utf8_id(device_id_.c_str());
@@ -261,36 +233,6 @@ std::string WasapiBackend::resolve_device_id(const std::string &name, bool captu
         return {};
     const auto id = get_endpoint_id(*device.value());
     return id ? utf8_id(id.value().get()) : std::string{};
-}
-
-std::vector<DeviceInfo> WasapiBackend::enumerate_devices()
-{
-    const ComApartment com(COINIT_APARTMENTTHREADED);
-    if (!com.ready(true))
-        throw Error(RetCode::IOFAILED, "Could not initialize COM for WASAPI enumeration");
-
-    const auto enumerator = open_enumerator();
-    if (!enumerator)
-        throw Error(RetCode::IOFAILED, "Could not create the WASAPI device enumerator");
-
-    std::vector<DeviceInfo> devices;
-    for (const auto flow : {eCapture, eRender})
-    {
-        const auto enumeration = visit_active_endpoints(*enumerator.value(), flow, [&](const ComPtr<IMMDevice> &device) {
-            const auto id = get_endpoint_id(*device);
-            auto name = id ? utf8_id(id.value().get()) : std::string{};
-            if (name.empty())
-                return true;
-
-            PropertyValue friendly;
-            auto description = read_friendly_name(*device, friendly) ? utf8_id(friendly.value.pwszVal) : std::string{};
-            devices.push_back({std::move(name), std::move(description), flow == eCapture, flow == eRender});
-            return true;
-        });
-        if (FAILED(enumeration.result))
-            throw Error(RetCode::IOFAILED, enumeration.operation);
-    }
-    return devices;
 }
 
 Result<OpenConfig> WasapiBackend::on_open(bool capture, PortSpec requested, std::chrono::microseconds period)

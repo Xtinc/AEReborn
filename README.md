@@ -1,87 +1,72 @@
 # AEReborn
 
-AEReborn 是一个 C++14 音频图引擎，提供 C++14 和 [C11](#c11-接口) 两套接口。应用可以连接硬件、WAV 文件、PCM 数据流和网络端点，并在运行期间调整路由、混音和音量。
+AEReborn 是一个音频图引擎，支持硬件设备、WAV、PCM 数据流、网络音频、混音和运行时路由。引擎内部使用 C++14，对外通过一个动态库提供 C11 接口。C 和 C++ 应用都可以直接使用。
 
-| 语言 | 引擎头文件 | 远程控制 SDK 头文件 |
+| 使用场景 | 包含的头文件 | 链接目标 |
 | --- | --- | --- |
-| C++14 | [aereborn_cpp.h](include/aereborn_cpp.h) | [aereborn_ctl_cpp.h](include/aereborn_ctl_cpp.h) |
-| C11 | [aereborn.h](include/aereborn.h) | [aereborn_ctl.h](include/aereborn_ctl.h) |
+| 创建音频服务、编辑图、传输音频 | [aereborn.h](include/aereborn.h) | `aereborn::aereborn` |
+| 在另一个进程按名称控制本机服务 | [aereborn_ctl.h](include/aereborn_ctl.h) | `aereborn::aereborn` |
 
-## C++ 接口
+音频服务只需 `aereborn.h`。控制头文件单向包含它以复用状态码和导出宏。原先链接 `aereborn_ctl` 的程序需要改用 `aereborn` 重新链接。原有 C++ 实现头文件已移入 `source/`，不再作为 SDK 发布。
 
-`AudioCenter` 管理连接和图的生命周期。插件函数的首个参数是宿主，节点统一使用 `NodeId`。`i` 表示向图提供音频，`o` 表示从图接收音频。例如，下面的播放器通过默认输出设备播放普通音轨。
+## 构建
 
-```cpp
-#include "aereborn_cpp.h"
-#include <iostream>
+需要 CMake 3.16+ 和支持 C++14 的编译器。启用 Opus 需要 C 编译器，示例和测试使用 C11。CMake 优先使用 `vendor/` 中的 Asio、Opus 和 nlohmann/json，缺失时下载指定版本。只有 `ae-ctl` 使用 nlohmann/json。
 
-int main()
-{
-    using namespace aereborn;
-    try
-    {
-        AudioCenter audio(17900);
-        const auto player = create_player(audio);
-        const auto speaker = create_odev(audio);
-        audio.connect(player, speaker);
-        audio.start();
-        const auto status = play(audio, player, "prompt.wav");
-        if (!status)
-        {
-            std::cerr << status.what() << '\n';
-            return 1;
-        }
-        std::cin.get(); // 按回车停止
-        audio.stop();
-    }
-    catch (const Error &error)
-    {
-        std::cerr << error.what() << '\n';
-        return 1;
-    }
-}
-```
-
-| 操作 | 结果 |
-| --- | --- |
-| 创建节点、配置网络、编辑图、提交和启动 | 失败抛出 `Error`，通过 `code()` 获取原因。`set_paused()` 编辑草稿，需要提交。 |
-| 播放、停止播放、增益、静音、优先级和网络目的地控制 | 返回 `RetCode`，用 `if (!status)` 判断失败。这些操作不会提交草稿。 |
-| `push()`、`pull()` | 返回实际传输帧数，允许部分传输，无法传输时返回零。 |
-
-完整示例见 [本地广播](examples/local_broadcast.cpp)、[对讲发送](examples/intercom_sender.cpp) 和 [对讲接收](examples/intercom_receiver.cpp)。
-
-### Linux 板卡双声卡音频服务
-
-[板卡服务](examples/board_audio_service.cpp) 同时打开 `hw:APE,0` 和 `hw:FSCBT1104QI,0` 的采集和播放端点，使用 48 kHz 双声道音频图和 10 ms 处理周期。ALSA 后端协商硬件采样格式。
-
-- 发送时，APE 采集双声道，FSCBT1104QI 采集单声道并复制到左右声道。两路相加后乘以 0.5，送到 PCM 发送节点 `tx`（发送令牌 66）。启动时目标列表为空。
-- 接收时，`rx` 在 UDP 19000 接收令牌为 88 的音频。播放混音器 `playback` 的输入 0 接 `rx[0]`，输入 1 接本地 `player[0]`。两路普通音频同时混音并送到两张声卡，高优先级端口未接入。本地 WAV 不送入网络发送节点。
-
-在安装了 ALSA 开发库的 Linux 环境中构建。以下假设本板 IPv4 地址为 `192.168.1.10`，对端运行同样的服务，地址为 `192.168.1.20`。
+Linux 构建必须同时具备 ALSA 和 libudev 的开发包，缺少任一项时 CMake 会在配置阶段报错。Debian / Ubuntu 可用 `sudo apt install libasound2-dev libudev-dev` 安装。交叉编译时，使用目标系统的头文件和库，可通过 `UDEV_INCLUDE_DIR` 和 `UDEV_LIBRARY` 指定 libudev 的头文件目录和库文件路径。Windows 使用 WASAPI，无需这两个开发包。
 
 ```sh
-cmake -S . -B build -DBUILD_EXAMPLES=ON
-cmake --build build --target board_audio_service board_audio_ctl
-./build/examples/board_audio_service 192.168.1.10
+cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release
+cmake --build build/release --config Release --parallel
 ```
 
-服务启动时播放器空闲。板卡上的控制进程通过 SDK 连接 17900 端口后，调用 `ctl.play("player", "/audio/prompt.wav")` 播放一次，调用 `ctl.stop_play("player")` 停止全部播放。SDK 只下发指令和路径，WAV 文件需已在板卡上。
+默认构建动态库，Linux 与 Windows 的全部产物均统一输出到构建目录下的 `bin/`（例如 `build/release/bin/libaereborn.so` 或 `build/release/bin/aereborn.dll` 及导入库、`ae-ctl` 等）；对外分发时手动拷贝动态库以及 `include/aereborn.h`、`include/aereborn_ctl.h` 即可。
 
-在本板另一终端运行 [SDK 控制示例](examples/board_audio_ctl.cpp)。它通过本机 TCP 17900 操作 `tx`，参数依次为对端 IPv4、UDP 端口和对端接收令牌。双向通话时还需在对端添加本板为目标。
+| CMake 选项 | 默认值 | 作用 |
+| --- | --- | --- |
+| `AEREBORN_BUILD_SHARED` | `ON` | `ON` 构建动态库；`OFF` 构建静态库（适合以子项目源码方式接入） |
+| `AEREBORN_BUILD_CLI` | 顶层 `ON` / 子项目 `OFF` | 构建独立的 `ae-ctl`，无需部署音频动态库即可运行 |
+| `AEREBORN_BUILD_RENDER_GRAPH` | `OFF` | 开启后通过 Node.js 打包独立的 `render_graph` 可执行文件 |
+| `AEREBORN_ENABLE_OPUS` | `ON` | 将 Opus 静态编入库。关闭后网络只支持 PCM |
+| `BUILD_TESTING` | `OFF` | 构建测试并启用 CTest |
+
+只构建库时使用 `-DAEREBORN_BUILD_CLI=OFF`。项目仅支持 Linux 和 Windows。Linux 部署环境需提供 `libasound` 和 `libudev` 运行库（无需 `-dev` 开发包）。Asio 以头文件方式使用，应用无需额外链接这些依赖。
+
+## 外部应用接入
+
+### 方式一：直接使用编译好的动态库和 C 头文件
+
+把 `include/aereborn.h`、`include/aereborn_ctl.h` 与构建产物 `libaereborn.so`（或 Windows 下的 `aereborn.dll` 及导入库）拷贝给调用方即可。`examples/` 本身就是一个将 AEReborn 作为外部库引入的独立工程：
 
 ```sh
-./build/examples/board_audio_ctl add 192.168.1.20 19000 88
-./build/examples/board_audio_ctl remove 192.168.1.20 19000 88
-./build/examples/board_audio_ctl clear
+cmake -S examples -B build/examples -DAEREBORN_LIB_DIR="$PWD/build/release/bin"
+cmake --build build/examples
 ```
 
-服务支持 Ctrl+C 和 SIGTERM 停止。声卡离线时会自动重试，可用 `./build/tools/ae-ctl/ae-ctl 17900 -c backends` 检查四个端点的实际状态。重启服务后需要重新下发目标。
+也可以直接用编译器链接：
 
-### 调用约定
+```sh
+cc -std=c11 examples/board_audio_service.c -Iinclude -Lbuild/release/bin -laereborn -lpthread -o build/board_audio_service
+LD_LIBRARY_PATH="$PWD/build/release/bin" ./build/board_audio_service 192.168.1.10
+```
 
-- `create_icallback()` 使用 `ICallback(void *output, frames, spec, user_data)`，应用填充缓冲。`create_ocallback()` 使用 `OCallback(const void *input, frames, spec, user_data)`，应用读取缓冲。
-- 网络发送优先级用 `set_net_priority(audio, sender, high)`，接收端静音用 `set_net_muted(audio, receiver, source, muted)`。任意节点端口的静音使用 `set_imute()`（输入端口）和 `set_omute()`（输出端口），混音输入高优继续用 `set_high_priority()`。
-- 用 `remove_net_destination(audio, sender, dest)` 删除单个目的地。空目的地返回 `EPARAM`，清空列表请调用 `clear_net_destinations(audio, sender)`。
+Windows 应用链接对应编译器的导入库，并把 `aereborn.dll` 放到可执行文件旁或系统可搜索的目录。
+
+### 方式二：作为 CMake 子项目接入源码
+
+作为子项目引入时默认关闭 `ae-ctl` 和 `render_graph`，可按需选择静态库或动态库：
+
+```cmake
+cmake_minimum_required(VERSION 3.16)
+project(my_audio LANGUAGES C CXX)
+set(AEREBORN_BUILD_SHARED OFF CACHE BOOL "" FORCE) # 改为 ON 则链接动态库
+add_subdirectory(third_party/AEReborn)
+add_executable(my_audio main.c)
+target_compile_features(my_audio PRIVATE c_std_11)
+target_link_libraries(my_audio PRIVATE aereborn::aereborn)
+```
+
+完整接口文档可在仓库根目录执行 `doxygen docs/Doxyfile` 生成，入口为 `build/docs/html/index.html`。
 
 ## C11 接口
 
@@ -95,9 +80,9 @@ C 程序只需包含 [`aereborn.h`](include/aereborn.h)。`ae_center *` 管理�
 ae_status start_stream(ae_center *audio, ae_node *input, ae_node *output)
 {
     const ae_spec pcm = {48000, 2, AE_S16LE};
-    ae_status rc = ae_create_ipush(audio, pcm, NULL, input);
+    ae_status rc = ae_create_ipush(audio, pcm, input);
     if (rc != AE_OK) return rc;
-    rc = ae_create_opull(audio, pcm, NULL, output);
+    rc = ae_create_opull(audio, pcm, output);
     if (rc != AE_OK) return rc;
     rc = ae_connect(audio, *input, *output);
     if (rc != AE_OK) return rc;
@@ -110,39 +95,50 @@ ae_status start_stream(ae_center *audio, ae_node *input, ae_node *output)
 - `ae_push` 和 `ae_pull` 返回实际传输的帧数，可能小于请求值。`ae_spec` 中的采样率直接填写 Hz，帧数不乘声道数。
 - 默认输出设备用 `ae_create_odev(audio, NULL, &speaker)`。需要指定设备时，先把 `ae_dev_config` 零初始化，再填写需要的字段。设备离线时图仍可启动，可以用 `ae_set_device_callback` 接收通知。
 
-完整的 WAV 播放示例见 [`examples/play_wav.c`](examples/play_wav.c)。在仓库内可用以下命令构建并运行。
+独立示例工程位于 `examples/`，包含 C++ 的[对讲发送](examples/intercom_sender.cpp)和[对讲接收](examples/intercom_receiver.cpp)，以及 Linux 下的 C [板卡服务](examples/board_audio_service.c)。可使用预编译动态库或源码子项目两种方式构建：
 
 ```sh
-cmake -S . -B build
-cmake --build build --target play_wav
-./build/examples/play_wav tests/data/dukou_excerpt.wav
+# 方式一：链接已编译好的动态库
+cmake -S examples -B build/examples -DAEREBORN_LIB_DIR="$PWD/build/release/bin"
+cmake --build build/examples
+
+# 方式二：作为源码子项目静态链接
+cmake -S examples -B build/examples-static -DAEREBORN_SOURCE_DIR="$PWD" -DAEREBORN_BUILD_SHARED=OFF
+cmake --build build/examples-static
 ```
 
-外部工程中保留 `.c` 源文件，启用 C 和 C++ 两种语言，CMake 会用 C 编译应用并用 C++ 链接引擎静态库。
+### Linux 板卡双声卡音频服务
 
-```cmake
-cmake_minimum_required(VERSION 3.16)
-project(my_audio LANGUAGES C CXX)
-set(BUILD_TESTING OFF)
-set(BUILD_EXAMPLES OFF)
-set(BUILD_TOOLS OFF)
-add_subdirectory(AEReborn)
-add_executable(my_audio main.c)
-set_target_properties(my_audio PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS OFF)
-target_link_libraries(my_audio PRIVATE aereborn::aereborn)
+[板卡服务](examples/board_audio_service.c) 同时打开 `hw:APE,0` 和 `hw:FSCBT1104QI,0` 的采集和播放端点，使用 48 kHz 双声道音频图和 10 ms 处理周期。ALSA 后端协商硬件采样格式。
+
+- 发送时，APE 采集双声道，FSCBT1104QI 采集单声道并复制到左右声道。两路相加后乘以 0.5，送到 PCM 发送节点 `tx`（发送令牌 66）。启动时目标列表为空。
+- 接收时，`rx` 在 UDP 19000 接收令牌为 88 的音频。播放混音器 `playback` 的输入 0 接 `rx[0]`，输入 1 接本地 `player[0]`。两路普通音频同时混音并送到两张声卡，高优先级端口未接入。本地 WAV 不送入网络发送节点。
+
+在 Linux 环境中先构建 `libaereborn.so`，再独立构建 `examples/`。以下假设本板 IPv4 地址为 `192.168.1.10`，对端运行同样的服务，地址为 `192.168.1.20`。
+
+```sh
+cmake -S examples -B build/examples -DAEREBORN_LIB_DIR="$PWD/build/release/bin"
+cmake --build build/examples --target board_audio_service
+./build/examples/board_audio_service 192.168.1.10
 ```
+
+服务启动时播放器空闲。板卡上的控制进程通过 `aereborn_ctl.h` 连接本机 17900 端口后，可调用 `ae_ctl_add_net_destination(ctl, "tx", "192.168.1.20", 19000, 88)` 管理发送目标，调用 `ae_ctl_play(ctl, "player", "/audio/prompt.wav", 0, false, 1.0f)` 播放一次，调用 `ae_ctl_stop_play(ctl, "player", NULL)` 停止全部播放。SDK 只下发指令和路径，WAV 文件需已在板卡上。
+
+服务支持 Ctrl+C 和 SIGTERM 停止。声卡离线时会自动重试，可用 `./build/bin/ae-ctl 17900 -c backends` 检查四个端点的实际状态。重启服务后需要重新下发目标。
 
 ## 项目结构
 
 | 路径 | 内容 |
 | --- | --- |
-| `include/` | C++14 的 `aereborn_cpp.h` / `aereborn_ctl_cpp.h` 和 C11 的 `aereborn.h` / `aereborn_ctl.h`。 |
-| `source/ctl/` | 独立轻量远程控制 SDK（`aereborn::ctl`）的 C++ 与 C11 实现。 |
-| `source/app/` | 公开 API 的实现，以及图、设备、播放器和诊断服务。 |
-| `source/core/` | 图草稿、渲染计划、软件时钟、节点接口、控制队列、帧环和重采样。 |
+| `include/` | 仅包含音频服务与控制客户端的两个公共 C 头文件。 |
+| `cmake/` | 第三方依赖声明（Asio、Opus、nlohmann/json）。 |
+| `source/api/` | 两套 C 接口的实现、错误码与异常转换。 |
+| `source/ctl/` | 本机控制客户端与自动重连。 |
+| `source/app/` | 音频引擎、图、设备、播放器和诊断服务。 |
+| `source/core/` | 音频基础类型、图草稿、渲染计划、软件时钟、节点接口、控制队列、帧环和重采样。 |
 | `source/net/` | 网络节点、收发会话、编解码和音频包协议。 |
 | `source/plugins/` | Convert、Matrix、Mixer、Player 和图侧端点。 |
-| `source/backend/` | ALSA、WASAPI、WAV、Null、PCM 推拉及回调后端。 |
+| `source/backend/` | 设备枚举、ALSA、WASAPI、WAV、Null、PCM 推拉及回调后端。 |
 | `source/diag/` | 图快照和诊断协议。 |
 | `tools/ae-ctl/` | 查看运行中引擎的命令行工具。 |
 | `tools/render_graph/` | 将 JSON 快照渲染为 SVG 的工具及其布局测试。 |
@@ -150,74 +146,46 @@ target_link_libraries(my_audio PRIVATE aereborn::aereborn)
 
 ### 一次修改如何生效
 
-1. `AudioCenter::State` 直接持有命令队列和各服务。宿主和插件共用同一条控制线程。`GraphService` 用一张表管理端点绑定，只有推拉端点需要共享所有权。`push()` 和 `pull()` 在调用线程取得绑定，释放表锁后传输音频。
+1. `AudioCenter` 直接持有命令队列和各服务。宿主和插件共用同一条控制线程。`GraphService` 用一张表管理端点绑定，只有推拉端点需要共享所有权。`push()` 和 `pull()` 在调用线程取得绑定，释放表锁后传输音频。
 2. `DraftGraph` 保存节点、连线和暂停状态。`Engine` 从草稿生成渲染计划并准备所需资源。准备失败时保留原计划。诊断探针通过同一个提交入口修改图，提交前失败会回滚探针修改。
 3. `start()` 和运行中的 `commit()` 共用端点切换流程。运行中先按新计划顺序启动新增绑定，启动抛出异常时只逆序停止本轮尝试启动的绑定，旧计划继续运行，草稿可重试。成功后在块边界发布，再按旧计划逆序停止退出的绑定，最后按节点 ID 顺序发送启动通知。`remove()` 仍立即解绑，不参与提交回滚。回滚只恢复绑定的运行状态，无法撤销新端点启动期间已经发生的 I/O 或用户回调。
 4. 时钟线程按计划处理音频块。后端和网络会话通过缓冲与图交接数据。`ae-ctl` 按需请求快照或操作电平探针，`render_graph` 离线读取 JSON 并生成 SVG。
 
 销毁宿主时先关闭诊断服务，让正在等待控制队列的请求结束。控制线程处理完已接受的命令后，停止设备监听和网络工作线程，再销毁图。此时绑定仍可访问设备、网络和播放器服务，完成解绑后再释放这些服务。
 
-## 构建
-
-需要 CMake 3.16+ 和支持 C++14 的编译器。构建 C 示例和测试需要支持 C11 的编译器。启用 Opus 也需要 C 编译器。在 Linux 上安装 ALSA 开发库可启用硬件端点，再安装 libudev 开发库可启用设备事件监听。Windows 使用 WASAPI。CMake 优先使用 `vendor/` 中的 Asio、Opus 和 nlohmann/json，缺失时下载项目指定的版本。可用 `-DAEREBORN_ENABLE_OPUS=OFF` 构建仅支持 PCM 网络音频的版本。nlohmann/json 用于 `ae-ctl`。
-
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release --parallel
-ctest --test-dir build -C Release --output-on-failure
-```
-
-应用可用 `add_subdirectory()` 接入本项目并链接 `aereborn::aereborn`，然后包含对应语言的头文件。只构建静态库时，在配置命令中加上 `-DBUILD_TESTING=OFF -DBUILD_EXAMPLES=OFF -DBUILD_TOOLS=OFF`。
-
 ## 工具
 
 ### 本机诊断和控制服务
 
-`AudioCenter` 构造时必须传入本机回环控制/诊断端口（监听 `127.0.0.1`，Linux 启用 TCP `SO_REUSEADDR` 以便服务重启后重新绑定原端口，Windows 保持关闭。传 `0` 由系统分配临时端口）。可通过 `AudioCenter::diag_port()`（C 接口为 `ae_diag_port(audio)`）查询实际绑定端口。启动失败时仅记录错误日志且不做重试，服务保持不可用，`diag_port()` 返回 `0`。启动日志会显示 `diag server listening on 127.0.0.1:<port>`。
+`ae_create()` 在 `127.0.0.1` 监听 TCP。端口传 0 时由系统分配，用 `ae_diag_port(audio)` 查询实际端口。监听失败时只记录日志，返回的端口为 0，音频功能仍可使用。
 
 设置环境变量 `AEREBORN_DIAG=0` 可禁用诊断/控制服务。服务只监听回环地址，没有客户端身份验证。能连接该端口的本机进程可以修改音量、静音状态和网络音频发送目标，也可以控制宿主可读取的 WAV 文件播放。
 
-### 按名称查找
+### 按名称控制
 
-所有节点创建时默认为匿名，创建后可用 `AudioCenter::set_name(node, name)`（C 接口为 `ae_set_name(audio, node, name)`）设置或清除唯一名称（空字符串或 `NULL` 清除名称）。节点名与硬件设备选择器、WAV 路径完全解耦，不会因为同卡全双工或重复打开同一文件而冲突。
+节点默认为匿名。服务使用 `ae_set_name(audio, node, name)` 设置名称，传入 NULL 或空字符串可清除。名称在同一宿主内唯一，区分大小写，最多 4091 个 UTF-8 字节，不接受控制字符和双向嵌入、覆盖或隔离控制符。改名无需提交，用 `ae_find_node(audio, name, &node)` 可立即查找。
 
-名称在同一宿主内必须唯一（冲突返回 `DUPLICATE`），按 UTF-8 字节精确匹配，区分大小写，保留空格，最长 4091 字节，不接受控制字符、双向嵌入、覆盖或隔离控制符。`set_name()` 不标脏草稿，无需提交即可查询。查询空名称返回 `EPARAM`，找不到返回 `ENODE`。删除或改名后原名称可立即复用。
+控制程序只需包含 `aereborn_ctl.h`。以下示例假设本机服务监听 17900，且已把一个矩阵节点命名为 `master`。
 
-```cpp
-using namespace aereborn;
-AudioCenter audio(17900);
-auto mix = create_mixer(audio);
-auto master = create_matrix(audio, BandWidth::Full, ChannelMap::identity(2));
-audio.set_name(mix, "main mix");
-audio.set_name(master, "master");
-audio.connect(mix, master);
-set_gain(audio, audio.find_node("master"), 0.75f);
-```
+```c
+#include <aereborn_ctl.h>
 
-C 接口使用 `ae_set_name(audio, mix, "main mix")` 与 `ae_find_node(audio, "main mix", &mix)`。
-
-### 控制 SDK（`aereborn::ctl`）
-
-独立进程只需链接静态库 `aereborn::ctl`，包含 [aereborn_ctl_cpp.h](include/aereborn_ctl_cpp.h) 或 [aereborn_ctl.h](include/aereborn_ctl.h)。宿主先用 `set_name()` 给需要远程控制的节点命名。SDK 在一次请求中发送名称和控制参数，宿主在同一次控制线程任务中查找节点并执行操作。端口从 0 开始编号。
-
-```cpp
-#include "aereborn_ctl_cpp.h"
-
-aereborn::RetCode adjust(aereborn::ControlClient &ctl)
+ae_status adjust(void)
 {
-    auto rc = ctl.set_gain("master", 0.5f);
-    if (rc) rc = ctl.set_imute("main mix", 1, true);
+    ae_ctl *ctl = NULL;
+    ae_status rc = ae_ctl_create(&ctl);
+    if (rc == AE_OK) rc = ae_ctl_connect(ctl, 17900);
+    if (rc == AE_OK) rc = ae_ctl_set_gain(ctl, "master", 0.5f);
+    ae_ctl_destroy(ctl);
     return rc;
 }
 ```
 
-在应用启动时创建并保留 `aereborn::ControlClient ctl`，调用 `ctl.connect(17900)` 连接本机宿主。C 客户端使用 `ae_ctl_connect(ctl, 17900)`，连接后可直接调用 `ae_ctl_set_gain(ctl, "master", 0.5f)` 和 `ae_ctl_set_imute(ctl, "main mix", 1, true)`。
+需要持续控制时，保留客户端直到应用退出。每次请求在服务端查找当前名称并执行命令，端口从 0 开始编号。
 
-- 首次连接失败会返回 `IOFAILED` 或 `TIMEOUT`。客户端在后台自动重连，退避间隔从 200 毫秒逐步增加至 2 秒。调用 `disconnect()` 或销毁客户端即可停止重连。
-- 连接可以长期空闲。连接和单次请求的超时均为 5 秒。重连期间的控制调用返回 `IOFAILED`，客户端不会缓存或重放命令。主动断开后调用返回 `ESTATE`。
-- 每次调用都按当前名称匹配。节点删除或改名后，旧名称返回 `ENODE`。同名节点重建后，下一次调用会控制新节点。宿主重启时应为相同用途的节点恢复原名。
-
-**升级提示**　请同时更新宿主、SDK 和 `ae-ctl`，并重新编译调用方。创建函数去掉了名称参数，设备和 WAV 节点也需要显式命名。SDK 已移除按 ID 控制、名称查找、端口查询和最近错误详情接口，连接函数不再接受超时参数。宿主仍可使用 `find_node()` 和节点 ID。
+- 首次连接失败会返回 `AE_IOFAILED` 或 `AE_TIMEOUT`。客户端在后台自动重连，退避间隔从 200 毫秒逐步增加至 2 秒。调用 `ae_ctl_disconnect()` 或销毁客户端即可停止重连。
+- 连接可以长期空闲。连接和单次请求的超时均为 5 秒。重连期间的控制调用返回 `AE_IOFAILED`，客户端不会缓存或重放命令。主动断开后调用返回 `AE_ESTATE`。
+- 每次调用都按当前名称匹配。节点删除或改名后，旧名称返回 `AE_ENODE`。同名节点重建后，下一次调用会控制新节点。宿主重启时应为相同用途的节点恢复原名。
 
 ### 临时查看和导出
 
@@ -259,22 +227,22 @@ imute @"main mix":1 on
 
 默认使用 ASCII 界面。加上 `-r`/`--rich` 或 `--color=always` 可启用 ANSI 高亮、UTF-8 分隔线、进度条以及中文等可打印 UTF-8 文本显示，`--color=auto` 会在交互终端自动启用（遵循 `NO_COLOR`）。Rich 模式下可用 `clear`（简写 `cls`）清屏，交互终端下会自动适配当前窗口宽度。所有模式均保留 `dump` 的原始 JSON 字节。
 
-在交互界面输入 `devices`（简写 `dev`），可直接列出本机的 ALSA 硬件 PCM 或 WASAPI 活动端点，无需连接诊断服务。按 `DIRECTION` 列选中所需设备后，将 `SELECTOR` 列的值填入 `DevConfig::name`。应用也可以直接调用 `enumerate_devices()` 获取这份列表。
+在交互界面输入 `devices`（简写 `dev`），可直接列出本机的 ALSA 硬件 PCM 或 WASAPI 活动端点，无需连接诊断服务。按 `DIRECTION` 列选中所需设备后，将 `SELECTOR` 列的值填入 `ae_dev_config.name`。应用也可以直接调用 `ae_enumerate_devices()` 获取这份列表。
 
-Visual Studio 等多配置生成器将程序写入配置子目录，例如 `build/tools/ae-ctl/Release/ae-ctl.exe`。
+Visual Studio 等多配置生成器将程序写入配置子目录，例如 `build/bin/Release/ae-ctl.exe`。
 
 ### render_graph
 
 在 Linux 或 Windows 上使用 Node.js 18+ 和 npm 构建。Windows 打包还需 Windows SDK 中的 `mt.exe`。PowerShell 中可用 `npm.cmd` 执行 npm 命令。
 
 ```sh
-cmake -S . -B build
 npm --prefix tools/render_graph ci
+cmake -S . -B build -DAEREBORN_BUILD_RENDER_GRAPH=ON
 cmake --build build --target render_graph
-./build/tools/render_graph/render_graph tools/render_graph/fixtures/sankey_reference.json build/reference.svg
+./build/bin/render_graph tools/render_graph/fixtures/sankey_reference.json build/reference.svg
 ```
 
-已有旧版 `build/` 时也需要先执行配置命令，更新其中的 `render_graph` 目标。构建结束会打印产物的完整路径。程序位于构建目录的 `tools/render_graph/` 下，Windows 文件名为 `render_graph.exe`。
+已有旧版 `build/` 时也需要先执行配置命令，更新其中的 `render_graph` 目标。构建结束会打印产物的完整路径。程序位于构建目录的 `bin/` 下，Windows 文件名为 `render_graph.exe`。
 
 也可直接运行 `npm --prefix tools/render_graph run build:exe`，产物写入 `build/tools/render_graph/`。打包时会下载并校验 QuickJS-ng 0.18.0，缓存保存在构建目录的 `quickjs-ng-0.18.0/` 下。使用本地 QuickJS-ng 时，在 npm 打包命令后追加 `-- /absolute/path/to/qjs`，并把 `LICENSE` 和 `LICENSE.mimalloc` 放在 qjs 同一目录。
 
@@ -286,16 +254,18 @@ cmake --build build --target render_graph
 
 网络接收的数据流、播放状态机和调速参数见[网络音频接收与自适应缓冲](docs/network-receive.md)。
 
-- **节点与端口**。用 `NodeId` 标识节点，端口下标从零开始。`connect(source, mix[1])` 将第一个输出接到第二个混音输入，`disconnect(mix[1])` 断开该输入。每个输入只接一条线，缺少输入时补静音。连接双方的采样率、声道数和格式必须一致。公开 DSP 节点使用 F32P。`Convert` 转换采样率，`Matrix` 应用声道映射和增益，`Mixer` 对多路输入求和。
-- **草稿与提交**。图编辑写入草稿，`commit()` 校验并发布执行计划。`start()` 提交待处理的草稿并启动图。运行中的计划在音频块边界切换，准备失败时保留当前计划。公开控制接口串行派发到控制线程，可以阻塞。建图和启动错误通过 `Error::code()` 查询，析构前应结束对实例的外部调用。
+- **节点与端口**。用 `ae_node` 标识节点，端口下标从零开始。`ae_connect(audio, source, ae_port(mix, 1))` 将第一个输出接到第二个混音输入，`ae_disconnect(audio, ae_port(mix, 1))` 断开该输入。每个输入只接一条线，缺少输入时补静音。连接双方的采样率、声道数和格式必须一致。公开 DSP 节点使用 F32P。`Convert` 转换采样率，`Matrix` 应用声道映射和增益，`Mixer` 对多路输入求和。
+- **草稿与提交**。图编辑写入草稿，`ae_commit()` 校验并发布执行计划。`ae_start()` 提交待处理的草稿并启动图。运行中的计划在音频块边界切换，准备失败时保留当前计划。公开控制接口串行派发到控制线程，可以阻塞。建图和启动错误通过 返回值 `ae_status` 查询，销毁前应结束对实例的外部调用。
 - **时钟与缓冲**。每个引擎由一条软件时钟线程推进，支持 5、10 和 20 ms 周期，默认 10 ms。支持 8、11.025、16、22.05、24、32、44.1 和 48 kHz 采样率。端口按累计帧位置计算每块帧数，例如 44.1 kHz 在 5 ms 周期交替处理 221 和 220 帧。渲染侧使用预分配缓冲，硬件和文件 I/O 通过有界队列交接，异步硬件后端按队列水位补偿设备时钟漂移。
 - **PCM 端点**。硬件、WAV、回调和推拉端点在图侧使用 F32P，并在后端交接 PCM。回调和推拉接口接收交错小端 PCM，推拉返回实际传输帧数。硬件、推拉和播放器的缓冲由引擎周期推导。应用 PCM 回调在端点工作线程执行，批次用精确帧数指定。传入零时使用对应采样率下最大的引擎块帧数，例如 44.1 kHz 和 5 ms 对应 221 帧。
-- **网络音频**。发送端 `create_onet()` 默认使用 PCM。传入 `NetCodec::Opus` 可发送 8、16、24 或 48 kHz 的单声道或双声道音频。引擎支持的其他采样率可在发送节点前用 `create_convert()` 转为 Opus 支持的采样率。发送端的 UDP 负载上限为 1400 字节（含音频协议头）。接收端按包头识别编码，可同时接收 PCM 和 Opus，每个包最多承载 20 ms 音频。
-- **设备与恢复**。设备标志通过 `DevConfig::flags` 设置，ALSA 默认使用 MMAP，需要 RW 时设置 `MEMCPY`。裸 ALSA 卡名对应 `DEV=0`，其他子设备可写完整 PCM 名。ALSA 硬件采样格式可通过 `DevConfig::format` 指定；默认 `F32P`（C 接口传 `0`）时按 `S16LE → S24LE → S24_3LE → S32LE → F32LE` 的顺序自动协商，优先选择低位深格式，指定具体交错 PCM 格式时仅按该格式打开（WASAPI 始终使用共享模式混音格式并忽略该字段）。Linux 按引擎周期请求硬件 I/O。固定 USB 设备、创建时无法确认总线的固定设备、ALSA 默认设备、`HOTPLUG` 槽位和 Windows 硬件端点的请求周期下限为 10 ms。ALSA 的 USB 缓冲以至少 4 个周期、约 20 ms 为协商目标，并接受设备支持的较小缓冲。硬件队列以图块帧数、I/O 批次帧数和相位滑过所需帧数中的最大值为底线，再加 Linux 3 ms 或 Windows 6 ms 的调度余量。采集达到该目标后开始读队列，播放还会为首批设备读取预留额外帧。可通过 `ChannelMap` 配置主映射和备用映射，两者的硬件声道数须不同。`channels` 默认为 `0`，此时图侧声道数由 `primary_map` 推导，未设置 `primary_map` 时使用双声道。设备状态回调由控制线程执行。`RECOVERSOFT` 可在设备或 I/O 失败后重连，`RECOVERHARD` 还处理超时和定期重开。`HOTPLUG` 使用空设备名创建按方向匹配的 USB 槽位，与固定恢复模式互斥。设备离线时保留图连接，受影响的分支补静音或丢弃输出。
-- **WAV 播放与录制**。一个图宿主可创建多个独立 Player，调用 `play(audio, player, path)` 选定节点并按需传入本次播放的非负增益。单声道 WAV 会复制到播放器的各声道。读盘以约 10 ms 音频为一批，缓冲达到补帧水位后开播，短音频可在读完后直接播放。普通和高优音轨分别从 `player[0]`、`player[1]` 输出。配置了高优输入的 Mixer 会在一块内压低普通输入，在高优消失后恢复。`stop_play(audio, player)` 停止该节点的全部音轨。单文件 WAV 输出在创建时覆盖已有目标文件，编号分卷会跳过已有文件。
+- **网络音频**。发送端 `ae_create_onet()` 传入 `AE_PCM` 时发送 PCM。传入 `AE_OPUS` 可发送 8、16、24 或 48 kHz 的单声道或双声道音频。引擎支持的其他采样率可在发送节点前用 `ae_create_convert()` 转为 Opus 支持的采样率。发送端的 UDP 负载上限为 1400 字节（含音频协议头）。接收端按包头识别编码，可同时接收 PCM 和 Opus，每个包最多承载 20 ms 音频。
+- **设备与恢复**。设备标志通过 `ae_dev_config.flags` 设置，ALSA 默认使用 MMAP，需要 RW 时设置 `AE_MEMCPY`。裸 ALSA 卡名对应 `DEV=0`，其他子设备可写完整 PCM 名。ALSA 硬件采样格式可通过 `ae_dev_config.format` 指定；默认 `F32P`（C 接口传 `0`）时按 `S16LE → S24LE → S24_3LE → S32LE → F32LE` 的顺序自动协商，优先选择低位深格式，指定具体交错 PCM 格式时仅按该格式打开（WASAPI 始终使用共享模式混音格式并忽略该字段）。Linux 按引擎周期请求硬件 I/O。固定 USB 设备、创建时无法确认总线的固定设备、ALSA 默认设备、`AE_HOTPLUG` 槽位和 Windows 硬件端点的请求周期下限为 10 ms。ALSA 的 USB 缓冲以至少 4 个周期、约 20 ms 为协商目标，并接受设备支持的较小缓冲。硬件队列以图块帧数、I/O 批次帧数和相位滑过所需帧数中的最大值为底线，再加 Linux 3 ms 或 Windows 6 ms 的调度余量。采集达到该目标后开始读队列，播放还会为首批设备读取预留额外帧。可通过 `ae_map` 配置主映射和备用映射，两者的硬件声道数须不同。`channels` 默认为 `0`，此时图侧声道数由 `primary_map` 推导，未设置 `primary_map` 时使用双声道。设备状态回调由控制线程执行。`AE_RECOVERSOFT` 可在设备或 I/O 失败后重连，`AE_RECOVERHARD` 还处理超时和定期重开。`AE_HOTPLUG` 使用空设备名创建按方向匹配的 USB 槽位，与固定恢复模式互斥。设备离线时保留图连接，受影响的分支补静音或丢弃输出。
+- **WAV 播放与录制**。一个图宿主可创建多个独立 Player，调用 `ae_play(audio, player, path, 0, false, 1.0f)` 选定节点并按需传入本次播放的非负增益。单声道 WAV 会复制到播放器的各声道。读盘以约 10 ms 音频为一批，缓冲达到补帧水位后开播，短音频可在读完后直接播放。普通和高优音轨分别从 `player`、`ae_port(player, 1)` 输出。配置了高优输入的 Mixer 会在一块内压低普通输入，在高优消失后恢复。`ae_stop_play(audio, player, NULL)` 停止该节点的全部音轨。单文件 WAV 输出在创建时覆盖已有目标文件，编号分卷会跳过已有文件。
 - **诊断**。在 `ae-ctl` 中用 `dump` 获取版本化快照，用 `meter` 在运行中的输出端口挂载电平探针。快照包括草稿节点、端口、连接、后端状态和已提交的 `plan_order`。`in_plan` 标记节点实例或连接是否属于当前计划。队列水位是估计值，`underrun` 和 `overflow` 分别计入采集缺帧和播放丢帧。
 
-## 编码约束
+## 内部 C++ 编码约束
+
+以下规则适用于内部实现。C 接口层捕获异常并转换为状态码。
 
 ### 命名
 
@@ -318,8 +288,8 @@ cmake --build build --target render_graph
 
 - 使用 C++14 和 `aereborn` 命名空间。优先复用现有类型，只有需要表达独立的含义、约束、所有权或生命周期时才引入新类型。普通计数和索引沿用现有整数类型。
 - 端点沿用 `idev`、`odev` 等方向缩写。少量可选参数直接给默认值，例如 `play(audio, player, path)`。只在多个字段需要共同表达一项配置时定义公开结构体。
-- 内部类直接持有状态与依赖。仅在需要隔离公开头文件的实现依赖，或能显著简化所有权和编译依赖时采用 PImpl。
-- 应用通过 `aereborn::aereborn` 链接静态库，目标只公开 `include/`。库内测试和示例需要内部头文件时，显式将 `source/` 加到目标的私有搜索路径。
+- C 接口使用不透明句柄。内部的 `AudioCenter` 与 `ControlClient` 直接管理各自的状态，设备和 PCM 回调沿用 C 接口签名。
+- 应用通过 `aereborn::aereborn` 链接动态库，目标只公开 `include/`。示例和公共接口测试只使用公开的 C 接口。
 - 每项规格保留一个定义来源。`source/core/audio_primitives.h` 提供内部校验和位宽计算，样本位深与存储字节数从 `SampleFormat` 推导。端口声明采样率、声道数和格式，Engine 持有推进周期。
 - 节点操作接收端口下标为零的 `NodeId`。连接保留两端的端口下标，遍历图时用 `base()` 取得节点句柄。
 - 函数名和参数顺序应体现数据方向。公开接口集中表达调用方需要配置、传递或查询的内容，底层辅助函数和临时状态留在所属实现内。用普通函数和直接的成员状态复用共同逻辑。模板用于有编译期差异的场景，例如固定端口数。采样率和处理周期作为运行时规格传递。
@@ -340,7 +310,13 @@ cmake --build build --target render_graph
 
 ## 测试与验证
 
+```sh
+cmake -S . -B build -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release -LE hardware --output-on-failure
+```
+
 - 业务接口和分支应有明确的调用需求，测试沿实际入口验证业务契约。改动集中在受影响的接口和实现，沿用周围代码风格，注释优先说明约束和原因。优先复用已有测试，在具体回归缺少覆盖时补充用例。
 - 音频测试检查实际帧数、声道数和输出值。路由测试使用测试源，经 Convert、Mixer、Matrix 和测试收端验证显式连接，设备交接使用 Capture / Playback。格式转换用独立的字节参照，混音和重采样用独立的数值参照。各场景独立注册到 CTest，共用准备和断言工具以及路由驱动逻辑。
-- CTest 按 `core`、`dsp`、`bus`、`io`、`public` 和 `regression` 分组。用 `ctest --test-dir build -C Release -L public --output-on-failure` 验证公共接口。Python 3 可用时，CTest 也会运行 `ae-ctl` 的集成测试。渲染器测试用 `npm --prefix tools/render_graph test` 运行。
-- 实机用例带 `hardware` 标签，缺少设备配置时跳过。Linux 用 `AEREBORN_ALSA_CAPTURE_PCM` 或 `AEREBORN_ALSA_PLAYBACK_PCM` 指定 PCM，Windows 用 `AEREBORN_WASAPI_CAPTURE_ID` 或 `AEREBORN_WASAPI_PLAYBACK_ID` 指定端点。USB 插拔测试在 Linux 上需要 libudev，可将 `AEREBORN_USB_HOTPLUG` 设为 `capture` 或 `playback`，再用 `ctest --test-dir build -C Release -R '^io.usb_hotplug_hardware$' -V` 按提示操作。MSVC 的分配回归测试使用 Release。
+- CTest 按 `app`、`core`、`dsp`、`bus`、`io`、`public` 和 `regression` 分组。用 `ctest --test-dir build -C Release -L public --output-on-failure` 验证公共接口。Python 3 可用时，CTest 也会运行 `ae-ctl` 的集成测试。渲染器测试用 `npm --prefix tools/render_graph test` 运行。
+- 实机用例带 `hardware` 标签，缺少设备配置时跳过。Linux 用 `AEREBORN_ALSA_CAPTURE_PCM` 或 `AEREBORN_ALSA_PLAYBACK_PCM` 指定 PCM，Windows 用 `AEREBORN_WASAPI_CAPTURE_ID` 或 `AEREBORN_WASAPI_PLAYBACK_ID` 指定端点。USB 插拔测试可将 `AEREBORN_USB_HOTPLUG` 设为 `capture` 或 `playback`，再用 `ctest --test-dir build -C Release -R '^io.usb_hotplug_hardware$' -V` 按提示操作。MSVC 的分配回归测试使用 Release。

@@ -6,7 +6,6 @@
 #include <csignal>
 #include <cwchar>
 #include <iostream>
-#include <new>
 #include <thread>
 #include <utility>
 
@@ -21,7 +20,6 @@
 #else
 #include <poll.h>
 #include <sys/ioctl.h>
-#include <termios.h>
 #include <unistd.h>
 #endif
 
@@ -135,38 +133,6 @@ KeyEvent common_key(int ch)
 }
 
 #ifndef _WIN32
-class TerminalInputMode
-{
-  public:
-    void enable(bool editing) noexcept
-    {
-        if (::tcgetattr(STDIN_FILENO, &saved_) != 0)
-            return;
-        auto mode = saved_;
-        mode.c_lflag &= static_cast<tcflag_t>(~(ICANON | ECHO));
-        mode.c_cc[VMIN] = editing ? 1 : 0;
-        mode.c_cc[VTIME] = 0;
-        if (editing)
-        {
-            mode.c_lflag &= static_cast<tcflag_t>(~ISIG);
-            mode.c_iflag &= static_cast<tcflag_t>(~(IXON | ICRNL));
-        }
-        active_ = ::tcsetattr(STDIN_FILENO, TCSANOW, &mode) == 0;
-    }
-
-    ~TerminalInputMode()
-    {
-        if (active_)
-            ::tcsetattr(STDIN_FILENO, TCSANOW, &saved_);
-    }
-
-    bool active() const noexcept { return active_; }
-
-  private:
-    termios saved_{};
-    bool active_ = false;
-};
-
 bool read_byte(unsigned char &out) noexcept
 {
     return ::read(STDIN_FILENO, &out, 1) == 1;
@@ -335,44 +301,51 @@ TerminalSize terminal_size() noexcept
     return {};
 }
 
-struct WatchSession::Impl
+#ifndef _WIN32
+void TerminalInputMode::enable(bool editing) noexcept
 {
-    bool tty = false;
-#ifdef _WIN32
-    bool handler_installed = false;
-#else
-    TerminalInputMode input_mode;
-    void (*prev_sigint)(int) = SIG_DFL;
-#endif
-};
+    if (::tcgetattr(STDIN_FILENO, &saved_) != 0)
+        return;
+    auto mode = saved_;
+    mode.c_lflag &= static_cast<tcflag_t>(~(ICANON | ECHO));
+    mode.c_cc[VMIN] = editing ? 1 : 0;
+    mode.c_cc[VTIME] = 0;
+    if (editing)
+    {
+        mode.c_lflag &= static_cast<tcflag_t>(~ISIG);
+        mode.c_iflag &= static_cast<tcflag_t>(~(IXON | ICRNL));
+    }
+    active_ = ::tcsetattr(STDIN_FILENO, TCSANOW, &mode) == 0;
+}
 
-WatchSession::WatchSession() noexcept : impl_(new (std::nothrow) Impl())
+TerminalInputMode::~TerminalInputMode()
+{
+    if (active_)
+        ::tcsetattr(STDIN_FILENO, TCSANOW, &saved_);
+}
+#endif
+
+WatchSession::WatchSession() noexcept : tty_(stdin_is_tty())
 {
     watch_interrupted.store(false, std::memory_order_release);
-    if (!impl_)
-        return;
-    impl_->tty = stdin_is_tty();
 #ifdef _WIN32
-    impl_->handler_installed = ::SetConsoleCtrlHandler(watch_ctrl_handler, TRUE) != 0;
+    handler_installed_ = ::SetConsoleCtrlHandler(watch_ctrl_handler, TRUE) != 0;
 #else
-    impl_->prev_sigint = std::signal(SIGINT, watch_signal_handler);
-    if (impl_->tty)
-        impl_->input_mode.enable(false);
+    prev_sigint_ = std::signal(SIGINT, watch_signal_handler);
+    if (tty_)
+        input_mode_.enable(false);
 #endif
 }
 
 WatchSession::~WatchSession() noexcept
 {
-    if (!impl_)
-        return;
 #ifdef _WIN32
-    if (impl_->handler_installed)
+    if (handler_installed_)
         ::SetConsoleCtrlHandler(watch_ctrl_handler, FALSE);
 #else
-    if (impl_->prev_sigint != SIG_ERR)
-        std::signal(SIGINT, impl_->prev_sigint);
+    if (prev_sigint_ != SIG_ERR)
+        std::signal(SIGINT, prev_sigint_);
 #endif
-    delete impl_;
 }
 
 static WatchAction watch_key(int ch) noexcept
@@ -387,12 +360,11 @@ static WatchAction watch_key(int ch) noexcept
 WatchAction WatchSession::wait(int interval_ms, std::istream &input) noexcept
 {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(interval_ms);
-    const bool tty = impl_ && impl_->tty;
     for (;;)
     {
         if (watch_interrupted.load(std::memory_order_acquire))
             return WatchAction::Stop;
-        if (!tty && (input.eof() || (input.rdbuf() && input.rdbuf()->in_avail() > 0)))
+        if (!tty_ && (input.eof() || (input.rdbuf() && input.rdbuf()->in_avail() > 0)))
             return WatchAction::Stop;
 
         const auto now = std::chrono::steady_clock::now();
@@ -402,7 +374,7 @@ WatchAction WatchSession::wait(int interval_ms, std::istream &input) noexcept
         const int slice = static_cast<int>(remaining > 50 ? 50 : remaining);
 
 #ifdef _WIN32
-        if (tty)
+        if (tty_)
         {
             const auto handle = ::GetStdHandle(STD_INPUT_HANDLE);
             if (::WaitForSingleObject(handle, static_cast<DWORD>(slice)) == WAIT_OBJECT_0)
@@ -439,7 +411,7 @@ WatchAction WatchSession::wait(int interval_ms, std::istream &input) noexcept
         {
             if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))
                 return WatchAction::Stop;
-            if (!tty)
+            if (!tty_)
                 return WatchAction::Stop;
             if (pfd.revents & POLLIN)
             {

@@ -1,7 +1,7 @@
-#include "aereborn_cpp.h"
-#include "aereborn_ctl_cpp.h"
-#include "../support/test_center.h"
-#include "../support/test_common.h"
+#include "app/audio_center.h"
+#include "ctl/control_client.h"
+#include "tests/support/test_center.h"
+#include "tests/support/test_common.h"
 #include "plugins/dsp_nodes.h"
 #include <asio/ip/tcp.hpp>
 #include <asio/read.hpp>
@@ -45,7 +45,7 @@ void control_node_names()
     ControlClient client;
     check_status(client.connect(center.diag_port()));
     const std::string name = u8" 主音量 \"A\" ";
-    const auto matrix = create_matrix(center, BandWidth::Full, ChannelMap::identity(1), 1.0f);
+    const auto matrix = create_matrix(center, BandWidth::Full, ae_map{1, 1, nullptr}, 1.0f);
     const auto mix = create_mixer(center, BandWidth::Full, 1, 2);
     const auto other_mix = create_mixer(other, BandWidth::Full, 1, 2);
     center.set_name(matrix, name);
@@ -104,7 +104,7 @@ void control_node_names()
           "Snapshot escapes node names");
     center.remove(matrix);
     check_status(client.set_gain(name, 0.5f), RetCode::ENODE);
-    const auto replacement = create_matrix(center, BandWidth::Full, ChannelMap::identity(1), 1.0f);
+    const auto replacement = create_matrix(center, BandWidth::Full, ae_map{1, 1, nullptr}, 1.0f);
     center.set_name(replacement, name);
     check_status(client.set_gain(name, 0.5f));
     check(center.find_node(name) == replacement, "Removal releases the name immediately");
@@ -122,9 +122,9 @@ void control_client_validation_and_controls()
               "A conflicting fixed port must leave the second center's diagnostics unavailable");
     }
 
-    configure_network(center, 0, "127.0.0.1");
+    center.configure_network(0, "127.0.0.1");
     const auto mixer = create_mixer(center, BandWidth::Full, 1, 2);
-    const auto matrix = create_matrix(center, BandWidth::Full, ChannelMap::identity(1), 0.5f);
+    const auto matrix = create_matrix(center, BandWidth::Full, ae_map{1, 1, nullptr}, 0.5f);
     const auto player = create_player(center, BandWidth::Full, 2);
     const auto player_sink = create_opull(center, {BandWidth::Full, 2, SampleFormat::S16LE});
     const auto tx = create_onet(center, 9, BandWidth::Full, 1);
@@ -254,10 +254,7 @@ void control_client_validation_and_controls()
     check(center_snapshot(center).find("\"dirty\":false") != std::string::npos,
           "Remote play/stop_play do not dirty the draft");
 
-    // Move semantics and disconnect.
-    ControlClient moved(std::move(client));
-    check(!client.connected() && client.set_gain("matrix", 1.0f) == RetCode::ESTATE, "Moved-from client is inactive");
-    check(moved.connected() && moved.set_gain("matrix", 1.0f) == RetCode::OK, "Moved-to client stays connected");
+    check(client.connected() && client.set_gain("matrix", 1.0f) == RetCode::OK, "Control connection stays active");
 
     // Concurrent calls on one ControlClient serialize cleanly.
     std::atomic<bool> ok{true};
@@ -267,8 +264,8 @@ void control_client_validation_and_controls()
         threads.emplace_back([&, t] {
             for (int i = 0; i < 20; ++i)
             {
-                const auto rc = (t % 2 == 0) ? moved.set_gain("matrix", 0.5f + 0.01f * static_cast<float>(i))
-                                             : moved.set_imute("mixer", 0, (i % 2) == 0);
+                const auto rc = (t % 2 == 0) ? client.set_gain("matrix", 0.5f + 0.01f * static_cast<float>(i))
+                                             : client.set_imute("mixer", 0, (i % 2) == 0);
                 if (!rc)
                     ok = false;
             }
@@ -277,10 +274,10 @@ void control_client_validation_and_controls()
     for (auto &thread : threads)
         thread.join();
     check(ok.load(), "Concurrent ControlClient calls succeed cleanly");
-    check(moved.set_imute("mixer", 0, false) == RetCode::OK, "Reset mute after concurrency test");
-    moved.disconnect();
-    check(!moved.connected(), "disconnect clears connected state");
-    check(moved.set_gain("matrix", 1.0f) == RetCode::ESTATE, "Calls after disconnect return ESTATE");
+    check(client.set_imute("mixer", 0, false) == RetCode::OK, "Reset mute after concurrency test");
+    client.disconnect();
+    check(!client.connected(), "disconnect clears connected state");
+    check(client.set_gain("matrix", 1.0f) == RetCode::ESTATE, "Calls after disconnect return ESTATE");
 }
 
 void control_client_live_audio_and_reconnect()
@@ -299,12 +296,12 @@ void control_client_live_audio_and_reconnect()
              "Background auto-reconnect connects automatically once server starts");
 
     AudioCenter receiver(0, BlockPeriod::INR_05MS);
-    configure_network(*sender, 0, "127.0.0.2");
-    const auto rx_udp_port = configure_network(receiver, 0, "127.0.0.1");
+    sender->configure_network(0, "127.0.0.2");
+    const auto rx_udp_port = receiver.configure_network(0, "127.0.0.1");
 
     const PortSpec pcm{BandWidth::Full, 1, SampleFormat::S16LE};
     const auto input = create_ipush(*sender, pcm);
-    const auto gain = create_matrix(*sender, BandWidth::Full, ChannelMap::identity(1), 1.0f);
+    const auto gain = create_matrix(*sender, BandWidth::Full, ae_map{1, 1, nullptr}, 1.0f);
     const auto tx = create_onet(*sender, 5, BandWidth::Full, 1);
     sender->set_name(gain, "gain");
     sender->set_name(tx, "tx");
@@ -431,7 +428,7 @@ void control_process_restart()
     {
         close(sync[0]);
         AudioCenter first(0);
-        const auto master = create_matrix(first, BandWidth::Full, ChannelMap::identity(1));
+        const auto master = create_matrix(first, BandWidth::Full, ae_map{1, 1, nullptr});
         first.set_name(master, "master");
         const auto port = first.diag_port();
         char byte;
@@ -452,11 +449,11 @@ void control_process_restart()
     wait_for([&] { return !client.connected(); }, "Detect process exit");
 
     AudioCenter second(port);
-    const auto other = create_matrix(second, BandWidth::Full, ChannelMap::identity(1));
+    const auto other = create_matrix(second, BandWidth::Full, ae_map{1, 1, nullptr});
     second.set_name(other, "other");
     wait_for([&] { return client.connected(); }, "Reconnect to second host");
     check_status(client.set_gain("master", 0.25f), RetCode::ENODE);
-    const auto master = create_matrix(second, BandWidth::Full, ChannelMap::identity(1));
+    const auto master = create_matrix(second, BandWidth::Full, ae_map{1, 1, nullptr});
     second.set_name(master, "master");
     check_status(client.set_gain("master", 0.25f));
     check(with_test_node<Matrix>(second, other, gain) == 1.0f && with_test_node<Matrix>(second, master, gain) == 0.25f,

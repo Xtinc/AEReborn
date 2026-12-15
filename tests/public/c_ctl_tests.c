@@ -53,7 +53,7 @@ int main(int argc, char **argv)
     CHECK(ae_connect(audio, ae_port(player, 1), player_sink) == AE_OK);
     CHECK(ae_commit(audio) == AE_OK);
 
-    /* NULL and standalone helper checks. */
+    /* NULL and error message checks. */
     CHECK(ae_ctl_create(NULL) == AE_EPARAM);
     CHECK(!ae_ctl_connected(NULL));
     CHECK(ae_ctl_connect(NULL, port) == AE_EPARAM);

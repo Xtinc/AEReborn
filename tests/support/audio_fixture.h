@@ -2,7 +2,7 @@
 #define AEREBORN_TESTS_AUDIO_FIXTURE_H
 #include "clocked_graph.h"
 #include "pcm_reference.h"
-#include "test_harness.h"
+#include "test_common.h"
 #include <algorithm>
 #include <cassert>
 #include <cmath>

@@ -7,6 +7,9 @@
 #include <iosfwd>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <termios.h>
+#endif
 
 namespace aereborn
 {
@@ -27,6 +30,25 @@ TerminalSize terminal_size() noexcept;
 /// @brief Outcome of waiting between watch frames.
 enum class WatchAction { Continue, TogglePause, Stop };
 
+#ifndef _WIN32
+/// @brief Restore the terminal settings after line editing or live polling.
+class TerminalInputMode
+{
+  public:
+    TerminalInputMode() = default;
+    ~TerminalInputMode();
+    TerminalInputMode(const TerminalInputMode &) = delete;
+    TerminalInputMode &operator=(const TerminalInputMode &) = delete;
+
+    void enable(bool editing) noexcept;
+    bool active() const noexcept { return active_; }
+
+  private:
+    termios saved_{};
+    bool active_ = false;
+};
+#endif
+
 /// @brief Scoped terminal and Ctrl-C guard for live watch polling.
 class WatchSession
 {
@@ -41,8 +63,13 @@ class WatchSession
     WatchAction wait(int interval_ms, std::istream &input) noexcept;
 
   private:
-    struct Impl;
-    Impl *impl_ = nullptr;
+    const bool tty_;
+#ifdef _WIN32
+    bool handler_installed_ = false;
+#else
+    TerminalInputMode input_mode_;
+    void (*prev_sigint_)(int);
+#endif
 };
 
 /// @brief Interactive single-line editor with history and tab completion when connected to a TTY.

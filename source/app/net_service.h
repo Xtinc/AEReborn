@@ -21,8 +21,6 @@ namespace aereborn
 {
 
 class GraphService;
-struct NetDestination;
-struct NetSourceId;
 
 class NetService
 {

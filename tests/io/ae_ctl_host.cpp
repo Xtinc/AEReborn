@@ -1,4 +1,4 @@
-#include "aereborn_cpp.h"
+#include "app/audio_center.h"
 #include "../support/test_center.h"
 #include "../support/test_common.h"
 #include <array>
@@ -16,8 +16,8 @@ int network_host(std::uint16_t send_port, std::uint16_t receive_port)
     using namespace std::chrono_literals;
     AudioCenter sender(0, BlockPeriod::INR_05MS);
     AudioCenter receiver(0, BlockPeriod::INR_05MS);
-    configure_network(sender, send_port, "127.0.0.2");
-    configure_network(receiver, receive_port, "127.0.0.1");
+    sender.configure_network(send_port, "127.0.0.2");
+    receiver.configure_network(receive_port, "127.0.0.1");
     const PortSpec pcm{BandWidth::Full, 2, SampleFormat::S16LE};
     const auto input = create_ipush(sender, pcm);
     const auto tx = create_onet(sender, 9, BandWidth::Full, 2);
@@ -70,7 +70,7 @@ int main(int argc, char **argv)
     AudioCenter center(0);
     const auto source = create_ipush(center, {BandWidth::Full, 1, SampleFormat::S16LE});
     const auto mixer = create_mixer(center, BandWidth::Full, 1, 1);
-    const auto matrix = create_matrix(center, BandWidth::Full, ChannelMap::identity(1), 0.5f);
+    const auto matrix = create_matrix(center, BandWidth::Full, ae_map{1, 1, nullptr}, 0.5f);
     center.set_name(mixer, "main mix");
     center.set_name(matrix, "master");
     const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});

@@ -1,6 +1,6 @@
 #include "tests/support/io_fixture.h"
 #include "tests/support/test_center.h"
-#include "aereborn_cpp.h"
+#include "app/audio_center.h"
 #include "backend/alsa_backend.h"
 #include "backend/pcm_backend.h"
 #include "backend/wasapi_backend.h"
@@ -120,7 +120,7 @@ class MonitoredDuplex
     Pcm block_{pcm, frames};
 };
 
-#if defined(AEREBORN_HAS_ALSA)
+#if AEREBORN_OS_LINUX
 void alsa_duplex(bool prefer_mmap)
 {
     MonitoredDuplex graph(0.0f);
@@ -355,7 +355,7 @@ int main(int argc, char **argv)
     }
     return run_tests(argc, argv, {{"wasapi_rebind_after_open_error", wasapi_rebind_after_open_error},
                                   {"wasapi_device_names", wasapi_device_names}});
-#elif defined(AEREBORN_HAS_ALSA)
+#elif AEREBORN_OS_LINUX
     if (argc > 1 && (std::strcmp(argv[1], "alsa_capture") == 0 || std::strcmp(argv[1], "alsa_playback") == 0))
     {
         const bool capture = std::strcmp(argv[1], "alsa_capture") == 0;

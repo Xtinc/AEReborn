@@ -1,6 +1,7 @@
 #include "device_monitor.h"
 #include "core/audio_message.h"
 #include "core/command_queue.h"
+#include "core/platform.h"
 #include <memory>
 #include <utility>
 
@@ -39,7 +40,7 @@ void DeviceMonitor::log_stopped() const noexcept
         AUDIO_INFO_PRINT("device monitor stopped");
 }
 
-#if !defined(AEREBORN_HAS_UDEV) && !defined(_WIN32)
+#if !AEREBORN_OS_LINUX && !AEREBORN_OS_WINDOWS
 struct DeviceMonitor::Subscription {};
 
 DeviceMonitor::DeviceMonitor() = default;

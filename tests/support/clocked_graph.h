@@ -2,7 +2,7 @@
 #define AEREBORN_TESTS_CLOCKED_GRAPH_H
 
 #include "core/audio_engine.h"
-#include "test_harness.h"
+#include "test_common.h"
 #include <chrono>
 #include <condition_variable>
 #include <mutex>

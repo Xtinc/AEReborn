@@ -1,7 +1,7 @@
 #ifndef AEREBORN_APP_PLAYER_SERVICE_H
 #define AEREBORN_APP_PLAYER_SERVICE_H
 
-#include "aereborn_cpp.h"
+#include "core/audio_types.h"
 #include <condition_variable>
 #include <mutex>
 #include <thread>

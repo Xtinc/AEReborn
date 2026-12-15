@@ -1,7 +1,6 @@
 #ifndef AEREBORN_APP_DIAG_SERVICE_H
 #define AEREBORN_APP_DIAG_SERVICE_H
 
-#include "center_access.h"
 #include "diag_meters.h"
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
@@ -14,6 +13,8 @@
 namespace aereborn
 {
 
+class AudioCenter;
+
 /// @brief Loopback TCP server exposing live diagnostics on its own network thread.
 /// @note The borrowed center state must outlive this service.
 class DiagService
@@ -21,7 +22,7 @@ class DiagService
   public:
     /// @brief Bind 127.0.0.1:port with SO_REUSEADDR on Linux and launch the network worker thread.
     /// @note Startup exceptions propagate to the owner, which logs the error and leaves the server unavailable.
-    DiagService(CenterAccess::State &center, std::uint16_t port);
+    DiagService(AudioCenter &center, std::uint16_t port);
 
     /// @brief Stop the network worker and close the listener and sessions.
     /// @pre Destroy on the owning side, outside both worker threads.
@@ -40,7 +41,7 @@ class DiagService
     // Both execution methods run on the control thread.
     std::string execute_control(const std::string &command, NodeId named = {});
     std::string execute_named_control(const std::string &payload);
-    CenterAccess::State &center_;
+    AudioCenter &center_;
     DiagMeters meters_;
     // Pending operations release their sessions during io_context destruction.
     std::size_t session_count_ = 0;

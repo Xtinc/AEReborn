@@ -1,7 +1,7 @@
 #ifndef AEREBORN_TESTS_TEST_COMMON_H
 #define AEREBORN_TESTS_TEST_COMMON_H
 
-#include "aereborn_cpp.h"
+#include "core/audio_types.h"
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -47,6 +47,19 @@ template <class Fn> void expect_error(RetCode::Code expected, Fn &&fn,
         return;
     }
     check(false, "Expected aereborn::Error was not thrown");
+}
+
+template <class Exception, class Operation> void expect_exception(Operation operation)
+{
+    try
+    {
+        operation();
+    }
+    catch (const Exception &)
+    {
+        return;
+    }
+    check(false, "Expected exception was not thrown");
 }
 
 struct TestCase

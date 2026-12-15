@@ -1,7 +1,7 @@
 #ifndef AEREBORN_DIAG_DIAG_COMMANDS_H
 #define AEREBORN_DIAG_DIAG_COMMANDS_H
 
-#include "aereborn_cpp.h"
+#include "core/audio_types.h"
 #include <cmath>
 #include <cstdint>
 #include <iomanip>

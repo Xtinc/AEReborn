@@ -1,7 +1,7 @@
 #ifndef AEREBORN_DIAG_DIAG_TRANSPORT_H
 #define AEREBORN_DIAG_DIAG_TRANSPORT_H
 
-#include "aereborn_cpp.h"
+#include "core/audio_types.h"
 #include "diag_protocol.h"
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>

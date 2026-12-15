@@ -1,6 +1,6 @@
 #include "aereborn_ctl.h"
-#include "aereborn_ctl_cpp.h"
-#include "core/c_api_guard.h"
+#include "ctl/control_client.h"
+#include "c_api_guard.h"
 
 using namespace aereborn;
 
@@ -25,7 +25,7 @@ extern "C" {
 
 const char *ae_ctl_strerror(ae_status status)
 {
-    return RetCode(RetCode::Code(status)).what();
+    return ae_strerror(status);
 }
 
 ae_status ae_ctl_create(ae_ctl **out)

@@ -1,4 +1,4 @@
-#include "aereborn_cpp.h"
+#include "app/audio_center.h"
 #include "tests/support/test_center.h"
 #include "core/sinc_resampler.h"
 #include "tests/support/io_fixture.h"

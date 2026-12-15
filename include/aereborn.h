@@ -1,3 +1,12 @@
+/**
+ * @file aereborn.h
+ * @brief C11 interface to the AEReborn audio engine.
+ * Link with aereborn. Input endpoints (i) feed the graph and output endpoints (o) consume it.
+ * @note Control operations serialize on a control thread and may block. Finish all external calls
+ * before destroying a center.
+ * @note Strings are NUL-terminated and borrowed for the call unless stated otherwise. Functions
+ * returning ae_status write output parameters only on success.
+ */
 #ifndef AEREBORN_H
 #define AEREBORN_H
 
@@ -5,89 +14,175 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* AEReborn C11 API. Link against aereborn::aereborn.
- * Endpoints prefixed with i feed the graph. Endpoints prefixed with o consume it.
- * Control calls may block. Check status against AE_OK before using results.
- * Output parameters are written only on success.
- * Strings are NUL-terminated and borrowed for the call, unless noted otherwise. */
+#ifndef AE_API
+#  if defined(_WIN32)
+#    if defined(AEREBORN_BUILDING_SHARED)
+#      define AE_API __declspec(dllexport)
+#    elif defined(AEREBORN_STATIC)
+#      define AE_API
+#    else
+#      define AE_API __declspec(dllimport)
+#    endif
+#  elif defined(__GNUC__) && defined(AEREBORN_BUILDING_SHARED)
+#    define AE_API __attribute__((visibility("default")))
+#  else
+#    define AE_API
+#  endif
+#endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Status, audio format and node handles */
+/** @name Status and audio types
+ *  @{ */
 
+/// @brief Signed result code. Compare with AE_OK before using outputs.
 typedef int32_t ae_status;
+
+/// @brief Result codes shared by the engine and the control client.
 enum
 {
-    AE_OK = 0,
-    AE_TIMEOUT = -1,
-    AE_CANCELLED = -2,
-    AE_EOS = -3,
-    AE_DEVLOST = -4,
-    AE_CYCLE = -5,
-    AE_DUPLICATE = -6,
-    AE_TOOLARGE = -7,
-    AE_INVFMT = -8,
-    AE_IOFAILED = -9,
-    AE_ECONN = -10,
-    AE_ENODE = -11,
-    AE_INPUTBUSY = -12,
-    AE_BUSY = -13,
-    AE_ESTATE = -14,
-    AE_ETYPE = -15,
-    AE_EPORT = -16,
-    AE_EPARAM = -17,
-    AE_FAILED = -18
+    AE_OK = 0,                ///< Operation succeeded.
+    AE_TIMEOUT = -1,          ///< I/O timed out.
+    AE_CANCELLED = -2,        ///< I/O was cancelled.
+    AE_EOS = -3,              ///< End of a finite stream.
+    AE_DEVLOST = -4,          ///< Audio device became unavailable.
+    AE_CYCLE = -5,            ///< Connection would create a graph cycle.
+    AE_DUPLICATE = -6,        ///< Name, connection or destination already exists.
+    AE_TOOLARGE = -7,         ///< Requested capacity exceeds a supported limit.
+    AE_INVFMT = -8,           ///< Formats or port layouts are incompatible.
+    AE_IOFAILED = -9,         ///< I/O operation failed.
+    AE_ECONN = -10,           ///< Connection or destination does not exist.
+    AE_ENODE = -11,           ///< Node is absent or has been removed.
+    AE_INPUTBUSY = -12,       ///< Input already has a source.
+    AE_BUSY = -13,            ///< Resource or execution context is busy.
+    AE_ESTATE = -14,          ///< Object is not ready for this operation.
+    AE_ETYPE = -15,           ///< Unexpected node type.
+    AE_EPORT = -16,           ///< Invalid port index for this operation.
+    AE_EPARAM = -17,          ///< Invalid argument.
+    AE_FAILED = -18           ///< Unclassified failure.
 };
 
-/* Return a static message with program lifetime. */
-const char *ae_strerror(ae_status status);
+/**
+ * @brief Describe a status code.
+ * @param status Status code to describe.
+ * @return A static message valid for the lifetime of the library. Do not free it.
+ */
+AE_API const char *ae_strerror(ae_status status);
 
-/* F32P is planar float32 for graph ports. The other formats are interleaved
- * little-endian PCM. S24_3LE packs each sample into 3 bytes. S24LE uses 4. */
-enum { AE_F32P, AE_S16LE, AE_S24_3LE, AE_S24LE, AE_S32LE, AE_F32LE };
+/// @brief Sample formats. Interleaved PCM uses little-endian byte order.
+enum
+{
+    AE_F32P,                  ///< Planar float32 graph audio. Also selects automatic ALSA format negotiation.
+    AE_S16LE,                 ///< Interleaved signed 16-bit PCM.
+    AE_S24_3LE,               ///< Interleaved signed 24-bit PCM packed into three bytes.
+    AE_S24LE,                 ///< Interleaved signed 24-bit PCM in four bytes.
+    AE_S32LE,                 ///< Interleaved signed 32-bit PCM.
+    AE_F32LE                  ///< Interleaved float32 PCM.
+};
 
+/**
+ * @brief Audio stream or graph port specification.
+ * Supported rates in Hz are 8000, 11025, 16000, 22050, 24000, 32000, 44100 and 48000.
+ */
 typedef struct ae_spec
 {
-    uint32_t rate;     /* Hz. Supported: 8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000. */
-    size_t channels;   /* Samples per frame. */
-    uint32_t format;   /* One of the AE_* sample formats above. */
+    uint32_t rate;                ///< Sample rate in Hz.
+    size_t channels;              ///< Samples per frame.
+    uint32_t format;              ///< Sample format, e.g. AE_S16LE.
 } ae_spec;
 
-typedef uint64_t ae_node; /* A node handle also selects its port 0. Zero is invalid. */
+/// @brief Node or port handle. A node selects port 0. Zero is invalid.
+typedef uint64_t ae_node;
 
-/* Graph and lifecycle */
-
+/// @brief Opaque owner of an audio graph, its nodes and services.
 typedef struct ae_center ae_center;
 
-/* Bind the local loopback control/diagnostics server on 127.0.0.1:diag_port
- * (0 lets the system choose a free port). Pass 0 for period_ms for the default
- * 10 ms period, or select 5, 10 or 20 ms. The center owns its nodes. */
-ae_status ae_create(uint16_t diag_port, uint32_t period_ms, ae_center **out);
+/** @} */
 
-/* Finish all external calls on audio before destroying it. Also stops the graph.
- * Passing NULL is safe. */
-void ae_destroy(ae_center *audio);
+/** @name Graph lifecycle and routing
+ *  @{ */
 
-/* Return the bound loopback diagnostics port, or 0 if unavailable or disabled
- * (e.g. via AEREBORN_DIAG=0). Passing NULL returns 0. */
-uint16_t ae_diag_port(const ae_center *audio);
+/**
+ * @brief Create a stopped audio graph with a loopback diagnostic service.
+ * @note A failed diagnostic bind does not prevent audio processing. Check ae_diag_port() for
+ * availability. Set AEREBORN_DIAG=0 to disable the service.
+ * @param diag_port TCP port on 127.0.0.1, or zero to request a free port.
+ * @param period_ms Processing period in milliseconds (5, 10 or 20). Zero selects 10.
+ * @param[out] out New center. Release with ae_destroy().
+ * @return AE_OK on success, AE_EPARAM for an invalid period or output pointer, or another error
+ * code.
+ */
+AE_API ae_status ae_create(uint16_t diag_port, uint32_t period_ms, ae_center **out);
 
-/* Start publishes pending edits. Commit publishes edits while running.
- * Stop is synchronous. The center and its nodes can be started again. */
-ae_status ae_start(ae_center *audio);
-void ae_stop(ae_center *audio);
-ae_status ae_commit(ae_center *audio);
+/**
+ * @brief Stop the graph and release all resources and node handles.
+ * @note All external calls on this center must have returned.
+ * @param audio Center to destroy, or NULL.
+ */
+AE_API void ae_destroy(ae_center *audio);
 
-/* Assign or clear a unique case-sensitive UTF-8 name on a node (port 0).
- * NULL or "" clears the name. Names allow up to 4091 bytes without control or bidi override
- * characters. Does not dirty the draft. Lookup returns AE_ENODE for missing names and
- * AE_EPARAM for NULL, empty or invalid names. */
-ae_status ae_set_name(ae_center *audio, ae_node node, const char *name);
-ae_status ae_find_node(const ae_center *audio, const char *name, ae_node *out);
+/**
+ * @brief Query the bound loopback diagnostic port.
+ * @param audio Audio center returned by ae_create().
+ * @return The TCP port, or zero if disabled, unavailable or audio is NULL.
+ */
+AE_API uint16_t ae_diag_port(const ae_center *audio);
 
-/* Select a zero-based port, e.g. ae_port(mixer, 1). */
+/**
+ * @brief Commit pending edits, activate endpoints and start the audio clock.
+ * @note Unavailable fixed devices can start offline. Use ae_set_device_callback() to observe their
+ * status.
+ * @param audio Audio center returned by ae_create().
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_start(ae_center *audio);
+
+/**
+ * @brief Synchronously stop the clock and endpoints without deleting nodes.
+ * @note Call ae_start() to restart the graph.
+ * @param audio Center to stop, or NULL.
+ */
+AE_API void ae_stop(ae_center *audio);
+
+/**
+ * @brief Publish pending graph edits and update active endpoints while running.
+ * @note A preparation failure keeps the current plan active. Pending edits can be retried. Removed
+ * endpoints are already unbound.
+ * @param audio Audio center returned by ae_create().
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_commit(ae_center *audio);
+
+/**
+ * @brief Assign or clear a unique node name without committing the graph.
+ * @param audio Audio center returned by ae_create().
+ * @param node Node handle with port index zero.
+ * @param name Case-sensitive UTF-8 name of up to 4091 bytes without control or bidi override
+ *     characters. NULL or empty clears the name.
+ * @return AE_OK on success, AE_DUPLICATE for a name conflict, AE_TOOLARGE for an oversized name,
+ * or a validation error.
+ */
+AE_API ae_status ae_set_name(ae_center *audio, ae_node node, const char *name);
+
+/**
+ * @brief Look up a draft node by its case-sensitive name.
+ * @param audio Audio center returned by ae_create().
+ * @param name Exact nonempty UTF-8 node name.
+ * @param[out] out Matching node handle at port zero.
+ * @return AE_OK on success, AE_ENODE if absent, AE_EPARAM for an invalid name or pointer, or
+ * AE_TOOLARGE for an oversized name.
+ */
+AE_API ae_status ae_find_node(const ae_center *audio, const char *name, ae_node *out);
+
+/**
+ * @brief Select a port without checking the node layout.
+ * @param node Node or port handle. Any previous port selection is replaced.
+ * @param index Zero-based port index, e.g. 1 for the second mixer input.
+ * @return A handle for the selected port, zero for an invalid node base, or a handle with invalid
+ * port 65535 on overflow.
+ */
 static inline ae_node ae_port(ae_node node, size_t index)
 {
     const ae_node base = node & ~0xFFFFULL;
@@ -96,142 +191,520 @@ static inline ae_node ae_port(ae_node node, size_t index)
     return base | (index < 0xFFFFu ? (uint64_t)index : 0xFFFFULL);
 }
 
-ae_status ae_output_spec(const ae_center *audio, ae_node output, ae_spec *out);
+/**
+ * @brief Query the graph-side specification of an output port.
+ * @param audio Audio center returned by ae_create().
+ * @param output Source output selected with ae_port().
+ * @param[out] out Graph-side sample rate, channels and format.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_output_spec(const ae_center *audio, ae_node output, ae_spec *out);
 
-/* Edit the draft. Connect requires matching port specifications. Disconnect
- * takes the input. Remove and pause take port 0. Removing an endpoint also
- * unbinds it immediately. */
-ae_status ae_connect(ae_center *audio, ae_node from, ae_node to);
-ae_status ae_disconnect(ae_center *audio, ae_node input);
-ae_status ae_remove(ae_center *audio, ae_node node);
-ae_status ae_set_paused(ae_center *audio, ae_node node, bool paused);
+/**
+ * @brief Stage a connection between ports of the same rate, channel count and format.
+ * @param audio Audio center returned by ae_create().
+ * @param from Source output port.
+ * @param to Destination input port.
+ * @return AE_OK on success, AE_INVFMT for incompatible ports, AE_INPUTBUSY for an occupied input,
+ * or another graph error.
+ */
+AE_API ae_status ae_connect(ae_center *audio, ae_node from, ae_node to);
 
-/* Mixing, routing and conversion */
+/**
+ * @brief Stage removal of the connection at a destination input.
+ * @param audio Audio center returned by ae_create().
+ * @param input Destination input port.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_disconnect(ae_center *audio, ae_node input);
 
-/* Weights are copied at creation, one row of input weights per output.
- * NULL weights select identity when inputs == outputs, e.g. {2, 2, NULL}. */
+/**
+ * @brief Remove a draft node and all of its connections.
+ * @note Endpoints unbind immediately, even before the next commit.
+ * @param audio Audio center returned by ae_create().
+ * @param node Node handle with port index zero.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_remove(ae_center *audio, ae_node node);
+
+/**
+ * @brief Stage a pause or resume for the next commit.
+ * @param audio Audio center returned by ae_create().
+ * @param node Node handle with port index zero.
+ * @param paused True to pause the node, false to resume it.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_set_paused(ae_center *audio, ae_node node, bool paused);
+
+/** @} */
+
+/** @name Mixing, routing and conversion
+ *  @{ */
+
+/**
+ * @brief Channel mapping copied at node creation.
+ * Each output row contains one coefficient per input. The coefficient at row o and column i is
+ * weights[o * inputs + i].
+ */
 typedef struct ae_map
 {
-    size_t inputs;
-    size_t outputs;
-    const float *weights;
+    size_t inputs;                ///< Number of input channels.
+    size_t outputs;               ///< Number of output channels.
+    const float *weights;         ///< Row-major coefficients, or NULL for a square identity map.
 } ae_map;
 
-/* A mixer has 1 to 64 inputs and one output. Use ae_port to select an input. */
-ae_status ae_create_mixer(ae_center *audio, uint32_t rate, size_t channels, size_t inputs, ae_node *out);
-ae_status ae_create_matrix(ae_center *audio, uint32_t rate, ae_map map, float gain, ae_node *out);
-ae_status ae_create_convert(ae_center *audio, uint32_t from_rate, uint32_t to_rate,
-                            size_t channels, ae_node *out);
-/* An NLMS adaptive filter has input port 0 (primary signal) and input port 1
- * (reference signal), and outputs the cleaned residual on port 0.
- * filter_length is 1..4096 taps per channel. The processing limit is
- * rate * channels * max(64, filter_length) <= 48000 * 4096 (AE_TOOLARGE). */
-ae_status ae_create_nlms(ae_center *audio, uint32_t rate, size_t channels,
-                         size_t filter_length, ae_node *out);
+/**
+ * @brief Create a mixer with one output and multiple input ports.
+ * @param audio Audio center returned by ae_create().
+ * @param rate Sample rate in Hz.
+ * @param channels Number of channels per frame.
+ * @param inputs Number of inputs from 1 to 64. Select each input with ae_port().
+ * @param[out] out Handle of the new node, owned by the center.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_create_mixer(ae_center *audio, uint32_t rate, size_t channels, size_t inputs, ae_node *out);
 
-ae_status ae_set_gain(ae_center *audio, ae_node matrix, float gain);
-ae_status ae_set_imute(ae_center *audio, ae_node input, bool muted);
-ae_status ae_set_omute(ae_center *audio, ae_node output, bool muted);
-ae_status ae_set_high_priority(ae_center *audio, ae_node mixer_input, bool high);
+/**
+ * @brief Create a weighted channel map followed by linear gain.
+ * @param audio Audio center returned by ae_create().
+ * @param rate Sample rate in Hz.
+ * @param map Channel weights and input/output dimensions.
+ * @param gain Finite linear gain, with 1.0f for unity.
+ * @param[out] out Handle of the new node, owned by the center.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_create_matrix(ae_center *audio, uint32_t rate, ae_map map, float gain, ae_node *out);
 
-/* Hardware devices */
+/**
+ * @brief Create a sample rate converter that preserves the channel count.
+ * @param audio Audio center returned by ae_create().
+ * @param from_rate Input rate in Hz.
+ * @param to_rate Output rate in Hz.
+ * @param channels Number of channels per frame.
+ * @param[out] out Handle of the new node, owned by the center.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_create_convert(ae_center *audio, uint32_t from_rate, uint32_t to_rate,
+                                   size_t channels, ae_node *out);
 
-/* Choose at most one recovery mode: RECOVERSOFT, RECOVERHARD or HOTPLUG. */
+/**
+ * @brief Create an adaptive NLMS filter with a separate filter per channel.
+ * @note Connect the primary signal to input 0 and the reference to input 1. Output 0 supplies the
+ * residual.
+ * @param audio Audio center returned by ae_create().
+ * @param rate Sample rate in Hz.
+ * @param channels Number of channels per frame.
+ * @param filter_length Number of FIR taps per channel, from 1 to 4096.
+ * @param[out] out Handle of the new node, owned by the center.
+ * @return AE_OK on success, AE_TOOLARGE if rate * channels * max(64, filter_length) exceeds 48000
+ * * 4096 or the tap limit is exceeded, or a validation error.
+ */
+AE_API ae_status ae_create_nlms(ae_center *audio, uint32_t rate, size_t channels,
+                                size_t filter_length, ae_node *out);
+
+/**
+ * @brief Update the matrix gain target without a graph commit.
+ * @param audio Audio center returned by ae_create().
+ * @param matrix Matrix node handle.
+ * @param gain Finite linear gain, with 1.0f for unity.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_set_gain(ae_center *audio, ae_node matrix, float gain);
+
+/**
+ * @brief Update the input mute state without a graph commit.
+ * @param audio Audio center returned by ae_create().
+ * @param input Selected input port.
+ * @param muted True to silence this port, false to restore audio.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_set_imute(ae_center *audio, ae_node input, bool muted);
+
+/**
+ * @brief Update the output mute state without a graph commit.
+ * @param audio Audio center returned by ae_create().
+ * @param output Selected output port.
+ * @param muted True to silence this port, false to restore audio.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_set_omute(ae_center *audio, ae_node output, bool muted);
+
+/**
+ * @brief Change the priority of one mixer input.
+ * @param audio Audio center returned by ae_create().
+ * @param mixer_input Mixer input selected with ae_port().
+ * @param high True for high priority, false for normal priority.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_set_high_priority(ae_center *audio, ae_node mixer_input, bool high);
+
+/** @} */
+
+/** @name Hardware devices
+ *  @{ */
+
+/// @brief Device flags. Choose at most one of AE_RECOVERSOFT, AE_RECOVERHARD and AE_HOTPLUG.
 enum
 {
-    AE_RECOVERSOFT = 1u << 0, /* Retry unavailable devices and I/O failures. */
-    AE_RECOVERHARD = 1u << 1, /* Also recover on timeouts and reopen periodically. */
-    AE_MEMCPY = 1u << 2,      /* Force read/write access on ALSA. */
-    AE_HOTPLUG = 1u << 3      /* Follow USB arrivals. Requires an empty name. */
+    AE_RECOVERSOFT = 1u << 0, ///< Retry unavailable devices and I/O failures.
+    AE_RECOVERHARD = 1u << 1, ///< Also recover on timeouts and reopen periodically.
+    AE_MEMCPY = 1u << 2,      ///< Use ALSA read/write instead of mmap. Ignored on Windows.
+    AE_HOTPLUG = 1u << 3      ///< Follow compatible USB arrivals. Requires an empty device name.
 };
 
-/* NULL config or {0} selects the default device at 48000 Hz, stereo.
- * Zero channels uses the primary map's graph side, or stereo if unset.
- * Capture maps hardware to graph. Playback maps graph to hardware.
- * With format zero (AE_F32P), ALSA tries S16LE, S24LE, S24_3LE, S32LE, then F32LE.
- * An interleaved PCM format requires that exact format. WASAPI ignores format. */
+/**
+ * @brief Hardware endpoint settings. Zero initialization selects the default device at 48000 Hz in
+ * stereo.
+ * Capture maps hardware to graph. Playback maps graph to hardware. An unset primary map uses the
+ * graph channel count without remapping.
+ * ALSA accepts a PCM selector or bare card name. WASAPI accepts a UTF-8 endpoint ID or friendly
+ * name.
+ * Automatic ALSA format negotiation tries AE_S16LE, AE_S24LE, AE_S24_3LE, AE_S32LE and AE_F32LE in
+ * order. WASAPI uses its shared-mode mix format.
+ */
 typedef struct ae_dev_config
 {
-    const char *name;
-    uint32_t rate;
-    size_t channels;
-    uint32_t flags;
-    const ae_map *primary_map;
-    const ae_map *secondary_map;
-    uint32_t format;
+    const char *name;             ///< Device selector. NULL, empty or "default" selects the system default.
+    uint32_t rate;                ///< Graph sample rate in Hz. Zero selects 48000.
+    size_t channels;              ///< Graph channels. Zero uses the primary map or stereo.
+    uint32_t flags;               ///< Bitwise combination of device flags.
+    const ae_map *primary_map;    ///< Preferred map, or NULL for pass-through.
+    const ae_map *secondary_map;  ///< Optional fallback with a different hardware channel count.
+    uint32_t format;              ///< Exact ALSA PCM format, or AE_F32P (zero) for automatic selection.
 } ae_dev_config;
 
-ae_status ae_create_idev(ae_center *audio, const ae_dev_config *config, ae_node *out);
-ae_status ae_create_odev(ae_center *audio, const ae_dev_config *config, ae_node *out);
+/**
+ * @brief Create a hardware capture endpoint with a planar float graph output.
+ * @note An unavailable fixed device can start offline. Offline capture supplies silence. Each
+ * center permits one USB slot per direction.
+ * @param audio Audio center returned by ae_create().
+ * @param config Device settings copied during creation, or NULL for defaults.
+ * @param[out] out Handle of the new node, owned by the center.
+ * @return AE_OK on creation, AE_EPARAM for invalid settings, AE_BUSY for a duplicate hotplug slot,
+ * AE_IOFAILED if the required backend is unavailable, or another error.
+ */
+AE_API ae_status ae_create_idev(ae_center *audio, const ae_dev_config *config, ae_node *out);
 
-/* Enumeration calls the visitor synchronously. Copy any strings you want to keep. */
+/**
+ * @brief Create a hardware playback endpoint with a planar float graph input.
+ * @note An unavailable fixed device can start offline. Offline playback discards audio. Each
+ * center permits one USB slot per direction.
+ * @param audio Audio center returned by ae_create().
+ * @param config Device settings copied during creation, or NULL for defaults.
+ * @param[out] out Handle of the new node, owned by the center.
+ * @return AE_OK on creation, AE_EPARAM for invalid settings, AE_BUSY for a duplicate hotplug slot,
+ * AE_IOFAILED if the required backend is unavailable, or another error.
+ */
+AE_API ae_status ae_create_odev(ae_center *audio, const ae_dev_config *config, ae_node *out);
+
+/**
+ * @brief Receive a hardware device during synchronous enumeration.
+ * @param name Borrowed selector accepted by ae_dev_config. Copy it before returning to retain it.
+ * @param description Borrowed display name, possibly empty.
+ * @param capture True if capture is available.
+ * @param playback True if playback is available.
+ * @param user Application context forwarded to the callback.
+ */
 typedef void (*ae_device_visitor)(const char *name, const char *description,
                                   bool capture, bool playback, void *user);
-ae_status ae_enumerate_devices(ae_device_visitor visit, void *user);
 
-/* Notifications run on the control thread. Return promptly without calling
- * control functions. Pass NULL to clear. Keep user valid until replacement,
- * clearing or destruction. Device names are callback-local. */
+/**
+ * @brief List hardware devices synchronously without opening streams.
+ * @param visit Non-NULL visitor called once per device.
+ * @param user Application context forwarded to the callback.
+ * @return AE_OK even for an empty list, AE_EPARAM for a NULL visitor, or an error such as
+ * AE_IOFAILED when enumeration is unavailable.
+ */
+AE_API ae_status ae_enumerate_devices(ae_device_visitor visit, void *user);
+
+/**
+ * @brief Observe a hardware status change on the center control thread.
+ * @note Return promptly. Do not call control functions or throw across this callback.
+ * @param node Hardware endpoint handle.
+ * @param name Active, configured or last device name. Valid only during the call.
+ * @param online True if open and running.
+ * @param error AE_OK when online, otherwise the reason for being offline.
+ * @param user Application context forwarded to the callback.
+ */
 typedef void (*ae_device_callback)(ae_node node, const char *name, bool online, ae_status error, void *user);
-ae_status ae_set_device_callback(ae_center *audio, ae_device_callback callback, void *user);
 
-/* Application PCM */
+/**
+ * @brief Register, replace or clear the device notification callback.
+ * @note Successful starts, reconnections, switches and failures are reported. Planned stops do not
+ * emit offline events.
+ * @param audio Audio center returned by ae_create().
+ * @param callback Callback function, or NULL to clear it.
+ * @param user Context kept valid until successful replacement, clearing or center destruction.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_set_device_callback(ae_center *audio, ae_device_callback callback, void *user);
 
-/* These endpoints take an interleaved PCM specification. */
-ae_status ae_create_ipush(ae_center *audio, ae_spec spec, ae_node *out);
-ae_status ae_create_opull(ae_center *audio, ae_spec spec, ae_node *out);
+/** @} */
 
-/* Return the frames transferred without waiting for audio or queue space.
- * A short transfer, including zero, is valid. Each frame includes all channels. */
-size_t ae_push(ae_center *audio, ae_node node, const void *data, size_t frames);
-size_t ae_pull(ae_center *audio, ae_node node, void *data, size_t frames);
+/** @name Application PCM streams
+ *  @{ */
 
-/* PCM callbacks run on worker threads. A batch of 0 selects the largest block
- * at the engine period. The input endpoint receives a zeroed buffer to fill.
- * Buffers are borrowed for the call. Keep user valid until removal or
- * destruction. Return without calling control functions. */
+/**
+ * @brief Create a PCM source fed by ae_push() with a planar float graph output.
+ * @param audio Audio center returned by ae_create().
+ * @param spec Interleaved PCM format on the application side.
+ * @param[out] out Handle of the new node, owned by the center.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_create_ipush(ae_center *audio, ae_spec spec, ae_node *out);
+
+/**
+ * @brief Create a PCM sink read by ae_pull() with a planar float graph input.
+ * @note Stopping or committing a pause discards buffered frames.
+ * @param audio Audio center returned by ae_create().
+ * @param spec Interleaved PCM format on the application side.
+ * @param[out] out Handle of the new node, owned by the center.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_create_opull(ae_center *audio, ae_spec spec, ae_node *out);
+
+/**
+ * @brief Offer interleaved PCM without waiting for queue space.
+ * @note Transfers serialize per node with other transfers and lifecycle changes.
+ * @param audio Audio center returned by ae_create().
+ * @param node Source created with ae_create_ipush().
+ * @param data Borrowed input buffer in the declared PCM format. May be NULL for zero frames.
+ * @param frames Frames to offer, including all channels per frame.
+ * @return Frames accepted. A full queue, inactive endpoint or invalid argument returns zero.
+ * Resume a short write at the returned frame offset.
+ */
+AE_API size_t ae_push(ae_center *audio, ae_node node, const void *data, size_t frames);
+
+/**
+ * @brief Read interleaved PCM without waiting for audio.
+ * @note Transfers serialize per node with other transfers and lifecycle changes.
+ * @param audio Audio center returned by ae_create().
+ * @param node Sink created with ae_create_opull().
+ * @param[out] data Writable buffer in the declared PCM format. May be NULL for zero frames.
+ * @param frames Buffer capacity in frames, including all channels per frame.
+ * @return Frames copied. An empty queue, inactive endpoint or invalid argument returns zero. The
+ * unwritten suffix is unchanged.
+ */
+AE_API size_t ae_pull(ae_center *audio, ae_node node, void *data, size_t frames);
+
+/**
+ * @brief Fill one PCM batch on the source worker.
+ * @note The buffer is valid only during this call. Do not call control functions or throw across
+ * the callback.
+ * @param[out] output Zeroed, writable interleaved PCM buffer.
+ * @param frames Frame count in this batch, including all channels per frame.
+ * @param spec Interleaved PCM format on the application side.
+ * @param user Application context forwarded to the callback.
+ */
 typedef void (*ae_icallback)(void *output, size_t frames, ae_spec spec, void *user);
+
+/**
+ * @brief Consume one PCM batch on the sink worker.
+ * @note The buffer is valid only during this call. Do not call control functions or throw across
+ * the callback.
+ * @param input Read-only interleaved PCM buffer.
+ * @param frames Frame count in this batch, including all channels per frame.
+ * @param spec Interleaved PCM format on the application side.
+ * @param user Application context forwarded to the callback.
+ */
 typedef void (*ae_ocallback)(const void *input, size_t frames, ae_spec spec, void *user);
-ae_status ae_create_icallback(ae_center *audio, ae_spec spec, ae_icallback callback, void *user,
-                              size_t batch, ae_node *out);
-ae_status ae_create_ocallback(ae_center *audio, ae_spec spec, ae_ocallback callback, void *user,
-                              size_t batch, ae_node *out);
 
-/* WAV files and players */
+/**
+ * @brief Create a worker-driven PCM source with a planar float graph port.
+ * @param audio Audio center returned by ae_create().
+ * @param spec Interleaved PCM format on the application side.
+ * @param callback Non-NULL worker callback.
+ * @param user Application context kept valid until node removal or center destruction.
+ * @param batch Frames per callback, or zero for the largest block at the engine period.
+ * @param[out] out Handle of the new node, owned by the center.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_create_icallback(ae_center *audio, ae_spec spec, ae_icallback callback, void *user,
+                                     size_t batch, ae_node *out);
 
-/* Repeat counts extra passes, 0 plays once and negative loops forever.
- * Zero segment_seconds overwrites one file. Positive values create numbered
- * segments. WAV output supports S16LE, S24_3LE, S32LE and F32LE. */
-ae_status ae_create_iwav(ae_center *audio, const char *path, int repeat, ae_node *out);
-ae_status ae_create_owav(ae_center *audio, const char *path, ae_spec spec,
-                         uint32_t segment_seconds, ae_node *out);
+/**
+ * @brief Create a worker-driven PCM sink with a planar float graph port.
+ * @note Stop and committed pause drain buffered audio. The final batch may be shorter.
+ * @param audio Audio center returned by ae_create().
+ * @param spec Interleaved PCM format on the application side.
+ * @param callback Non-NULL worker callback.
+ * @param user Application context kept valid until node removal or center destruction.
+ * @param batch Frames per callback, or zero for the largest block at the engine period.
+ * @param[out] out Handle of the new node, owned by the center.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_create_ocallback(ae_center *audio, ae_spec spec, ae_ocallback callback, void *user,
+                                     size_t batch, ae_node *out);
 
-/* Route player output 0 (normal) or 1 (high) before starting. Play after
- * start. A gain of 1 is unity. A NULL or empty stop path stops all voices. */
-ae_status ae_create_player(ae_center *audio, uint32_t rate, size_t channels, ae_node *out);
-ae_status ae_play(ae_center *audio, ae_node player, const char *path, int repeat, bool high, float gain);
-ae_status ae_stop_play(ae_center *audio, ae_node player, const char *path);
+/** @} */
 
-/* Network audio */
+/** @name WAV files and players
+ *  @{ */
 
-enum { AE_PCM, AE_OPUS };
+/**
+ * @brief Probe a WAV and create a source at its sample rate and channel count.
+ * @note Restart resumes at the next frame. Recreate the node to rewind.
+ * @param audio Audio center returned by ae_create().
+ * @param path Path to a readable WAV file.
+ * @param repeat Extra passes, zero for one play or negative for an infinite loop.
+ * @param[out] out Handle of the new node, owned by the center.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_create_iwav(ae_center *audio, const char *path, int repeat, ae_node *out);
 
-/* Configure IPv4 before creating network endpoints. Port 0 selects a free
- * port. Pass NULL for bound_port if the caller does not need the selected port. */
-ae_status ae_configure_network(ae_center *audio, uint16_t port, const char *session_ip, uint16_t *bound_port);
-ae_status ae_create_onet(ae_center *audio, uint8_t send_token, uint32_t rate,
-                         size_t channels, uint8_t codec, ae_node *out);
-/* A receiver has output 0 for normal and output 1 for high priority. */
-ae_status ae_create_inet(ae_center *audio, uint8_t recv_token, uint32_t rate, size_t channels, ae_node *out);
+/**
+ * @brief Create a WAV recorder and open its output file.
+ * @note Stop drains buffered audio. Removal or destruction finalizes the file.
+ * @param audio Audio center returned by ae_create().
+ * @param path Target file or base path for numbered segments.
+ * @param spec Output rate, channels and format (AE_S16LE, AE_S24_3LE, AE_S32LE or AE_F32LE).
+ * @param segment_seconds Zero overwrites one file. Positive values create numbered segments of
+ *     this duration and skip existing files.
+ * @param[out] out Handle of the new node, owned by the center.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_create_owav(ae_center *audio, const char *path, ae_spec spec,
+                                uint32_t segment_seconds, ae_node *out);
 
-ae_status ae_add_net_destination(ae_center *audio, ae_node sender, const char *ip, uint16_t port, uint8_t recv_token);
-ae_status ae_remove_net_destination(ae_center *audio, ae_node sender, const char *ip, uint16_t port, uint8_t recv_token);
-ae_status ae_clear_net_destinations(ae_center *audio, ae_node sender);
-ae_status ae_set_net_priority(ae_center *audio, ae_node sender, bool high);
+/**
+ * @brief Create a WAV player with normal output 0 and high-priority output 1.
+ * @note Route the desired outputs before starting. Set downstream mixer input priority separately.
+ * @param audio Audio center returned by ae_create().
+ * @param rate Sample rate in Hz.
+ * @param channels Number of channels per frame.
+ * @param[out] out Handle of the new node, owned by the center.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_create_player(ae_center *audio, uint32_t rate, size_t channels, ae_node *out);
 
-/* NULL or empty addresses are wildcards. The sender token is always exact. */
-ae_status ae_set_net_muted(ae_center *audio, ae_node receiver, const char *session_ip,
-                           const char *gateway_ip, uint8_t send_token, bool muted);
+/**
+ * @brief Schedule a WAV voice on a running player.
+ * @note Mono audio is copied to every output channel. Later read errors are logged.
+ * @param audio Audio center returned by ae_create().
+ * @param player Player node handle.
+ * @param path Readable WAV path on the audio service host.
+ * @param repeat Extra passes, zero for one play or negative for an infinite loop.
+ * @param high True to route to output 1, false for output 0.
+ * @param gain Finite nonnegative linear gain. Use 1.0f for unity.
+ * @return AE_OK when accepted, AE_ESTATE outside the running plan, AE_BUSY for an active path or
+ * full player, or a file, format or control error.
+ */
+AE_API ae_status ae_play(ae_center *audio, ae_node player, const char *path, int repeat, bool high, float gain);
+
+/**
+ * @brief Stop one path or all voices on a player.
+ * @param audio Audio center returned by ae_create().
+ * @param player Player node handle.
+ * @param path Original playback path, or NULL or empty to stop all voices.
+ * @return AE_OK even for an idle path, or a control error.
+ */
+AE_API ae_status ae_stop_play(ae_center *audio, ae_node player, const char *path);
+
+/** @} */
+
+/** @name Network audio
+ *  @{ */
+
+/// @brief Network sender codecs.
+enum
+{
+    AE_PCM,                   ///< Uncompressed PCM.
+    AE_OPUS                   ///< Opus, when enabled at build time.
+};
+
+/**
+ * @brief Bind the UDP service before creating network endpoints.
+ * @note The same address with port zero or the bound port reuses the binding.
+ * @param audio Audio center returned by ae_create().
+ * @param port Local UDP port. Zero requests a free port.
+ * @param session_ip Unicast IPv4 address placed in outgoing packet headers.
+ * @param[out] bound_port Actual bound port, or NULL to omit it.
+ * @return AE_OK on success, AE_EPARAM for an invalid address, AE_IOFAILED on bind failure, AE_BUSY
+ * for a conflicting configuration, or another error.
+ */
+AE_API ae_status ae_configure_network(ae_center *audio, uint16_t port, const char *session_ip, uint16_t *bound_port);
+
+/**
+ * @brief Create a network sender with one planar float input.
+ * @param audio Audio center returned by ae_create().
+ * @param send_token Sender token unique among senders in this center.
+ * @param rate Sample rate in Hz.
+ * @param channels One for mono or two for stereo.
+ * @param codec AE_PCM or AE_OPUS. Opus accepts 8000, 16000, 24000 or 48000 Hz.
+ * @param[out] out Handle of the new node, owned by the center.
+ * @return AE_OK on success, AE_ESTATE before network setup, AE_BUSY for a token conflict,
+ * AE_INVFMT for an unavailable or incompatible codec, or another error.
+ */
+AE_API ae_status ae_create_onet(ae_center *audio, uint8_t send_token, uint32_t rate,
+                                size_t channels, uint8_t codec, ae_node *out);
+
+/**
+ * @brief Create a receiver with normal output 0 and high-priority output 1.
+ * @note For ducking, connect output 1 to a high-priority mixer input.
+ * @param audio Audio center returned by ae_create().
+ * @param recv_token Receiver token unique among receivers in this center.
+ * @param rate Sample rate in Hz.
+ * @param channels One for mono or two for stereo.
+ * @param[out] out Handle of the new node, owned by the center.
+ * @return AE_OK on success, AE_ESTATE before network setup, AE_BUSY for a token conflict, or
+ * another error.
+ */
+AE_API ae_status ae_create_inet(ae_center *audio, uint8_t recv_token, uint32_t rate, size_t channels, ae_node *out);
+
+/**
+ * @brief Add a UDP destination identified by IP, port and receive token.
+ * @param audio Audio center returned by ae_create().
+ * @param sender Network sender handle.
+ * @param ip Destination unicast IPv4 address in dotted decimal.
+ * @param port Nonzero destination UDP port.
+ * @param recv_token Receive token at the destination.
+ * @return AE_OK on success, AE_DUPLICATE for an existing destination, or a control error.
+ */
+AE_API ae_status ae_add_net_destination(ae_center *audio, ae_node sender, const char *ip, uint16_t port, uint8_t recv_token);
+
+/**
+ * @brief Remove one exact UDP destination.
+ * @param audio Audio center returned by ae_create().
+ * @param sender Network sender handle.
+ * @param ip Destination unicast IPv4 address in dotted decimal.
+ * @param port Nonzero destination UDP port.
+ * @param recv_token Receive token at the destination.
+ * @return AE_OK on success, AE_ECONN if absent, or a control error.
+ */
+AE_API ae_status ae_remove_net_destination(ae_center *audio, ae_node sender, const char *ip, uint16_t port, uint8_t recv_token);
+
+/**
+ * @brief End outgoing streams and clear all destinations.
+ * @param audio Audio center returned by ae_create().
+ * @param sender Network sender handle.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_clear_net_destinations(ae_center *audio, ae_node sender);
+
+/**
+ * @brief Change the priority flag on outgoing packets.
+ * @param audio Audio center returned by ae_create().
+ * @param sender Network sender handle.
+ * @param high True for high priority, false for normal priority.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_set_net_priority(ae_center *audio, ae_node sender, bool high);
+
+/**
+ * @brief Add or remove a receiver mute rule.
+ * @note Any matching rule keeps a source muted. Removing a rule leaves other rules intact.
+ * @param audio Audio center returned by ae_create().
+ * @param receiver Network receiver handle.
+ * @param session_ip Source IPv4 in the packet header, or NULL or empty to match any.
+ * @param gateway_ip UDP peer IPv4, or NULL or empty to match any.
+ * @param send_token Exact sender token, including zero.
+ * @param muted True to add the rule, false to remove it.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_set_net_muted(ae_center *audio, ae_node receiver, const char *session_ip,
+                                  const char *gateway_ip, uint8_t send_token, bool muted);
+
+/** @} */
 
 #ifdef __cplusplus
 }

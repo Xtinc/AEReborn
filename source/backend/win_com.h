@@ -64,6 +64,8 @@ struct PropertyValue
     PROPVARIANT value{};
 };
 
+bool read_friendly_name(IMMDevice &device, PropertyValue &friendly) noexcept;
+
 inline ComPtr<IMMDeviceEnumerator> make_enumerator(HRESULT *result = nullptr) noexcept
 {
     IMMDeviceEnumerator *enumerator = nullptr;

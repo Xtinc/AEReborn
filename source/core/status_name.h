@@ -1,7 +1,7 @@
 #ifndef AEREBORN_CORE_STATUS_NAME_H
 #define AEREBORN_CORE_STATUS_NAME_H
 
-#include "aereborn_cpp.h"
+#include "core/audio_types.h"
 
 namespace aereborn
 {

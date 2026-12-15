@@ -2,8 +2,9 @@
 #define AEREBORN_BACKEND_ALSA_BACKEND_H
 
 #include "backend.h"
+#include "core/platform.h"
 
-#ifdef AEREBORN_HAS_ALSA
+#if AEREBORN_OS_LINUX
 #include <poll.h>
 #include <string>
 #include <vector>
@@ -12,8 +13,6 @@ struct _snd_pcm;
 
 namespace aereborn
 {
-
-struct DeviceInfo;
 
 /// @brief External-clock Linux ALSA backend supporting both Capture and Playback.
 /// @note An empty card name or "default" selects the ALSA default PCM. PCM names such as hw: or plug:
@@ -47,8 +46,6 @@ class AlsaBackend final : public ActiveBackend
     /// @brief Use the conservative I/O period for USB cards or when the bus cannot be identified.
     static bool needs_usb_period_floor(const std::string &pcm_name);
 
-    static std::vector<DeviceInfo> enumerate_devices();
-
     struct PcmDirections
     {
         bool capture = false;
@@ -61,6 +58,7 @@ class AlsaBackend final : public ActiveBackend
     static PcmDirections probe_directions(const std::string &pcm_name, PcmDirections requested = {true, true}) noexcept;
 
   private:
+    static bool is_usb_or_unknown_card(int card) noexcept;
     int io_thread_priority() const noexcept override
     {
         return is_usb_ ? AUDIO_THREAD_PRIO_BG_IO : AUDIO_THREAD_PRIO_RT_IO;

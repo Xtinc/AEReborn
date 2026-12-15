@@ -4,7 +4,7 @@
 #include "core/platform.h"
 #include "graph_service.h"
 #include "plugins/endpoint.h"
-#if defined(AEREBORN_HAS_ALSA)
+#if AEREBORN_OS_LINUX
 #include "backend/alsa_backend.h"
 #elif AEREBORN_OS_WINDOWS
 #include "backend/wasapi_backend.h"
@@ -28,10 +28,10 @@ constexpr auto no_deadline = CommandQueue::Clock::time_point::max();
 
 std::unique_ptr<ActiveBackend> make_driver(const std::string &name, const DevConfig &config)
 {
-#if defined(AEREBORN_HAS_ALSA) || AEREBORN_OS_WINDOWS
+#if AEREBORN_OS_LINUX || AEREBORN_OS_WINDOWS
     const auto flags = config.flags;
     const auto fail_on_timeout = (flags & (DevFlags::RECOVERSOFT | DevFlags::HOTPLUG)) == DevFlags::NONE;
-#if defined(AEREBORN_HAS_ALSA)
+#if AEREBORN_OS_LINUX
     return std::make_unique<AlsaBackend>(name, !has_flag(flags, DevFlags::MEMCPY), fail_on_timeout, config.format);
 #else
     return std::make_unique<WasapiBackend>(name, fail_on_timeout);
@@ -70,11 +70,11 @@ DevFlags device_mode(const DevConfig &config)
 
 std::size_t device_channels(const DevConfig &config, bool capture)
 {
-    const auto graph_side = [capture](const ChannelMap &map) {
-        return capture ? map.output_channels() : map.input_channels();
+    const auto graph_side = [capture](const DeviceMap &map) {
+        return capture ? map.outputs : map.inputs;
     };
-    const auto hardware_side = [capture](const ChannelMap &map) {
-        return capture ? map.input_channels() : map.output_channels();
+    const auto hardware_side = [capture](const DeviceMap &map) {
+        return capture ? map.inputs : map.outputs;
     };
 
     const auto &primary = config.primary_map;
@@ -97,7 +97,7 @@ std::size_t device_channels(const DevConfig &config, bool capture)
 
 bool matches_name(const std::string &name, const std::string &id) noexcept
 {
-#if defined(AEREBORN_HAS_ALSA)
+#if AEREBORN_OS_LINUX
     if (name.compare(0, 7, "plughw:") == 0 && id.compare(0, 3, "hw:") == 0)
         return name.compare(7, std::string::npos, id, 3, std::string::npos) == 0;
 #endif
@@ -131,7 +131,7 @@ void resolve_live_device_name(const ActiveBackend &driver, std::string &name)
 std::chrono::milliseconds device_io_period(DevConfig &config, std::chrono::milliseconds period, bool hotplug)
 {
     constexpr std::chrono::milliseconds floor{10};
-#if defined(AEREBORN_HAS_ALSA)
+#if AEREBORN_OS_LINUX
     if (!hotplug)
     {
         config.name = AlsaBackend::normalize_device_name(std::move(config.name));
@@ -145,17 +145,6 @@ std::chrono::milliseconds device_io_period(DevConfig &config, std::chrono::milli
 }
 
 } // namespace
-
-std::vector<DeviceInfo> aereborn::enumerate_devices()
-{
-#if defined(AEREBORN_HAS_ALSA)
-    return AlsaBackend::enumerate_devices();
-#elif AEREBORN_OS_WINDOWS
-    return WasapiBackend::enumerate_devices();
-#else
-    throw Error(RetCode::IOFAILED, "Hardware audio enumeration is unavailable in this build");
-#endif
-}
 
 struct DeviceService::DeviceBinding final : NodeBinding
 {
@@ -394,8 +383,8 @@ struct DeviceService::DeviceBinding final : NodeBinding
         auto driver = make_driver(name, config_);
         driver->set_exit_signal([](void *context) noexcept { static_cast<CommandQueue *>(context)->wake(); },
                                 &service_.commands_);
-        const auto bind = [&](const ChannelMap &map) {
-            const auto &weights = map.coefficients();
+        const auto bind = [&](const DeviceMap &map) {
+            const auto &weights = map.weights;
             const View<const float> coefficients(weights.data(), weights.size());
             driver->bind(*endpoint_, coefficients);
         };
@@ -497,7 +486,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
         else
             AUDIO_ERROR_PRINT("node=%llu offline device=\"%s\" err=%s", node, device_.c_str(), last_error_.what());
         if (service_.notify_cb_)
-            service_.notify_cb_(id_, device_.c_str(), online, last_error_, service_.notify_user_data_);
+            service_.notify_cb_(id_.raw, device_.c_str(), online, last_error_.code(), service_.notify_user_data_);
     }
 
     DeviceService &service_;
@@ -527,16 +516,14 @@ void DeviceService::ensure_monitor()
 {
     if (monitor_attempted_)
         return;
-#if defined(AEREBORN_HAS_UDEV) || AEREBORN_OS_WINDOWS
     auto monitor = std::make_unique<DeviceMonitor>();
     if (monitor->start(commands_, [this](const RawDeviceEvent &event) noexcept { route_event(event); }))
         monitor_ = std::move(monitor);
-#endif
     monitor_attempted_ = true;
 }
 
 template <class Endpoint>
-NodeId DeviceService::create_device(GraphService &graph, const DevConfig &config)
+NodeId DeviceService::create_device(GraphService &graph, DevConfig &&config)
 {
     assert(commands_.on_thread());
     constexpr auto capture = std::is_same<Endpoint, Capture>::value;
@@ -545,14 +532,13 @@ NodeId DeviceService::create_device(GraphService &graph, const DevConfig &config
         throw Error(RetCode::EPARAM, "DevConfig.format is unsupported");
     const auto graph_channels = device_channels(config, capture);
     const bool hotplug = mode == DevFlags::HOTPLUG;
-    auto device_config = config;
-    const auto io_period = device_io_period(device_config, graph.block_duration(), hotplug);
+    const auto io_period = device_io_period(config, graph.block_duration(), hotplug);
     auto endpoint = std::make_unique<Endpoint>(config.bandwidth, graph_channels, io_period);
     if (hotplug && hotplug_[capture].binding)
         throw Error(RetCode::BUSY, capture ? "A HOTPLUG capture endpoint already exists"
                                           : "A HOTPLUG playback endpoint already exists");
 
-#if !defined(AEREBORN_HAS_ALSA) && !AEREBORN_OS_WINDOWS
+#if !AEREBORN_OS_LINUX && !AEREBORN_OS_WINDOWS
     throw Error(RetCode::IOFAILED, "Hardware audio is unavailable in this build");
 #else
     if (mode != DevFlags::NONE)
@@ -560,19 +546,19 @@ NodeId DeviceService::create_device(GraphService &graph, const DevConfig &config
     if (hotplug && !monitor_)
         throw Error(RetCode::IOFAILED, "USB hotplug requires a device event subscription");
 
-    auto binding = std::make_unique<DeviceBinding>(*this, std::move(device_config));
+    auto binding = std::make_unique<DeviceBinding>(*this, std::move(config));
     return graph.add_endpoint(std::move(endpoint), std::move(binding));
 #endif
 }
 
-NodeId DeviceService::create_idev(GraphService &graph, const DevConfig &config)
+NodeId DeviceService::create_idev(GraphService &graph, DevConfig &&config)
 {
-    return create_device<Capture>(graph, config);
+    return create_device<Capture>(graph, std::move(config));
 }
 
-NodeId DeviceService::create_odev(GraphService &graph, const DevConfig &config)
+NodeId DeviceService::create_odev(GraphService &graph, DevConfig &&config)
 {
-    return create_device<Playback>(graph, config);
+    return create_device<Playback>(graph, std::move(config));
 }
 
 bool DeviceService::claimed_by_fixed(const std::string &name, bool capture) const
@@ -642,7 +628,7 @@ void DeviceService::route_event(const RawDeviceEvent &event) noexcept
         }
 }
 
-void DeviceService::set_callback(DeviceNotifyCallback callback, void *user_data)
+void DeviceService::set_callback(ae_device_callback callback, void *user_data)
 {
     assert(commands_.on_thread());
     notify_cb_ = callback;

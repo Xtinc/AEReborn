@@ -1,7 +1,7 @@
 #ifndef AEREBORN_CORE_NODE_NAME_H
 #define AEREBORN_CORE_NODE_NAME_H
 
-#include "aereborn_cpp.h"
+#include "core/audio_types.h"
 #include "utf8.h"
 
 namespace aereborn

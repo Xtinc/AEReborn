@@ -1,8 +1,8 @@
 #include "app/diag_meters.h"
 #include "app/graph_service.h"
 #include "tests/support/test_center.h"
-#include "aereborn_cpp.h"
-#include "aereborn_ctl_cpp.h"
+#include "app/audio_center.h"
+#include "ctl/control_client.h"
 #include "backend/pcm_backend.h"
 #include "backend/wav_backend.h"
 #include "core/command_queue.h"
@@ -162,16 +162,16 @@ void channel_map_allocation_failure()
               check(config.primary_map.empty() && config.secondary_map.empty(), "Both default maps are unset");
           }), "Default device configuration requires no allocation");
     const std::vector<float> coefficients{1.0f, 0.0f};
-    check(allocation_fails(0, [] { ChannelMap(2, 1); }), "Construction propagates bad_alloc");
-    check(allocation_fails(0, [&] { ChannelMap::dense(2, 1, coefficients); }),
-          "Dense construction propagates bad_alloc when copying coefficients");
-    auto map = ChannelMap::identity(1);
-    const auto larger = ChannelMap::dense(2, 1, coefficients);
+    check(allocation_fails(0, [] { DeviceMap({1, 1, nullptr}); }), "Identity allocation propagates bad_alloc");
+    check(allocation_fails(0, [&] { DeviceMap({2, 1, coefficients.data()}); }),
+          "Copying caller weights propagates bad_alloc");
+    DeviceMap map({1, 1, nullptr});
+    const DeviceMap larger({2, 1, coefficients.data()});
     check(allocation_fails(0, [&] { map = larger; }), "Copy assignment propagates bad_alloc");
-    check(map.input_channels() == 1 && map.output_channels() == 1 && map.weight(0, 0) == 1.0f,
+    check(map.inputs == 1 && map.outputs == 1 && map.weights.at(0) == 1.0f,
           "A failed copy leaves the original dimensions and coefficients intact");
     map = larger;
-    check(map.input_channels() == 2 && map.output_channels() == 1 && map.coefficients() == coefficients,
+    check(map.inputs == 2 && map.outputs == 1 && map.weights == coefficients,
           "The same copy succeeds after allocation failure");
 }
 
@@ -266,11 +266,11 @@ void audio_center_stop_without_heap()
 
     AudioCenter audio(0);
     // Exercise synchronous dispatch to the live NetIO worker as well as the command queue.
-    configure_network(audio, 0, "127.0.0.1");
+    audio.configure_network(0, "127.0.0.1");
     const auto sender = create_onet(audio, 1);
     audio.connect(create_player(audio), sender);
     const auto source = create_ipush(audio, pcm);
-    const auto sink = create_ocallback(audio, pcm, [](const void *, std::size_t, PortSpec, void *) {});
+    const auto sink = create_ocallback(audio, pcm, [](const void *, std::size_t, ae_spec, void *) {});
     audio.connect(source, sink);
     audio.start();
     float frame = 0.5f;
@@ -303,7 +303,7 @@ void audio_center_destroy_without_heap()
 {
     auto audio = std::make_unique<AudioCenter>(0);
     check(audio->diag_port() != 0, "Exercise shutdown with a running diagnostics worker");
-    configure_network(*audio, 0, "127.0.0.1");
+    audio->configure_network(0, "127.0.0.1");
     const auto source = create_ipush(*audio);
     const auto sink = create_opull(*audio);
     const auto player = create_player(*audio);
@@ -326,7 +326,7 @@ void audio_center_diag_startup_rollback()
         allocation_fails(failure, [&] { audio = std::make_unique<AudioCenter>(0); });
         if (audio && audio->diag_port() == 0)
         {
-            const auto matrix = create_matrix(*audio, rate, ChannelMap::identity(1));
+            const auto matrix = create_matrix(*audio, rate, ae_map{1, 1, nullptr});
             check_status(set_gain(*audio, matrix, 0.5f));
             audio->commit();
             check(center_snapshot(*audio).find("\"gain\":0.5") != std::string::npos,

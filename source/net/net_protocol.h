@@ -1,13 +1,31 @@
 #ifndef AEREBORN_NET_NET_PROTOCOL_H
 #define AEREBORN_NET_NET_PROTOCOL_H
 
-#include "aereborn_cpp.h"
 #include "core/audio_primitives.h"
 #include <chrono>
 #include <tuple>
 
 namespace aereborn
 {
+
+/// @brief Wire audio codec for a network sender.
+enum class NetCodec : std::uint8_t { Pcm = 0, Opus = 1 };
+
+/// @brief IPv4 unicast destination for a network sender.
+struct NetDestination
+{
+    std::string ip;
+    std::uint16_t port = 0;
+    std::uint8_t recv_token = 0;
+};
+
+/// @brief Remote sender selector. An empty IPv4 string matches any address in that field.
+struct NetSourceId
+{
+    std::string session_ip;      ///< Header IPv4 in dotted decimal.
+    std::string gateway_ip;      ///< UDP peer IPv4 in dotted decimal.
+    std::uint8_t send_token = 0; ///< Exact sender token.
+};
 
 using NetClock = std::chrono::steady_clock;
 using NetTimePoint = NetClock::time_point;

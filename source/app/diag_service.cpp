@@ -1,4 +1,5 @@
 #include "diag_service.h"
+#include "audio_center.h"
 
 #include "core/audio_message.h"
 #include "diag/diag_commands.h"
@@ -166,7 +167,7 @@ struct DiagService::Session : std::enable_shared_from_this<Session>
     std::uint64_t deadline_ = 0;
 };
 
-DiagService::DiagService(CenterAccess::State &center, std::uint16_t port)
+DiagService::DiagService(AudioCenter &center, std::uint16_t port)
     : center_(center), meters_(*center.graph), io_(1),
       acceptor_(io_, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), port), reuse_address),
       accept_retry_timer_(io_), port_(acceptor_.local_endpoint().port())

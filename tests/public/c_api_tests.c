@@ -2,6 +2,9 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "aereborn.h"
+#ifdef AEREBORN_CTL_H
+#error The engine header must not depend on the control client.
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

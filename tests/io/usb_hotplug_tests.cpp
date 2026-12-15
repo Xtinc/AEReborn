@@ -1,4 +1,4 @@
-#include "aereborn_cpp.h"
+#include "app/audio_center.h"
 #include "tests/support/test_center.h"
 #include "core/platform.h"
 #include "tests/support/test_common.h"
@@ -13,6 +13,8 @@
 
 namespace
 {
+constexpr float duplicate[] = {1, 1};
+
 using namespace aereborn;
 using namespace aereborn::test;
 using namespace std::chrono_literals;
@@ -30,11 +32,11 @@ class DeviceLog
   public:
     void subscribe(AudioCenter &audio)
     {
-        set_device_callback(audio, [](NodeId node, const char *device, bool online, RetCode error, void *data) {
+        set_device_callback(audio, [](ae_node node, const char *device, bool online, ae_status error, void *data) {
             auto &log = *static_cast<DeviceLog *>(data);
             {
                 const std::lock_guard<std::mutex> lock(log.mutex_);
-                log.events_.push_back({node, device, online, error});
+                log.events_.push_back({NodeId{node}, device, online, RetCode::Code(error)});
             }
             log.ready_.notify_one();
         }, this);
@@ -71,7 +73,7 @@ NodeId start_slot(AudioCenter &audio, DevConfig config, bool capture, double &ph
     }
     else
     {
-        const auto source = create_icallback(audio, pcm, [](void *output, std::size_t frames, PortSpec spec,
+        const auto source = create_icallback(audio, pcm, [](void *output, std::size_t frames, ae_spec spec,
                                                           void *data) {
             auto &phase = *static_cast<double *>(data);
             auto *samples = static_cast<float *>(output);
@@ -179,7 +181,7 @@ void exercise_cold_map()
     audio.connect(fixed, sink);
     DevConfig stereo;
     stereo.channels = 2;
-    stereo.secondary_map = ChannelMap::from_mono(2);
+    stereo.secondary_map = DeviceMap({1, 2, duplicate});
     const auto slot = start_slot(audio, stereo, true, phase);
     const auto fixed_name = log.expect(fixed, true, "The fixed capture endpoint did not start");
     const auto usb = log.expect(slot, true, "Cold start did not discover the mono USB microphone");

@@ -97,7 +97,7 @@ struct Engine::RenderPlan
             {
                 const auto i = step.first_input + port;
                 const auto src = input_sources[i];
-                const bool enabled = output_active[src] && !input_mutes[port];
+                const std::uint8_t enabled = (output_active[src] && !input_mutes[port]) ? 1 : 0;
                 active |= enabled;
                 // Inputs start on silence. Rebind only when the effective activity changes.
                 if (input_active[i] != enabled)

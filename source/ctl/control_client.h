@@ -1,12 +1,17 @@
-#ifndef AEREBORN_CTL_CPP_H
-#define AEREBORN_CTL_CPP_H
+#ifndef AEREBORN_CTL_CONTROL_CLIENT_H
+#define AEREBORN_CTL_CONTROL_CLIENT_H
 
-#include "aereborn_cpp.h"
+#include "diag/diag_transport.h"
+#include "net/net_protocol.h"
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
-#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 
-// AEReborn C++14 remote control SDK. Link against aereborn::ctl.
+// Internal loopback control client.
 // Connects exclusively over local loopback (127.0.0.1) to a running AudioCenter
 // and automatically reconnects in the background if the connection drops.
 namespace aereborn
@@ -19,7 +24,7 @@ class ControlClient
 {
   public:
     /// @brief Construct a disconnected control client.
-    ControlClient();
+    ControlClient() = default;
 
     /// @brief Stop background reconnection, close the socket, and release resources.
     /// @pre All external calls on this instance have returned.
@@ -27,8 +32,6 @@ class ControlClient
 
     ControlClient(const ControlClient &) = delete;
     ControlClient &operator=(const ControlClient &) = delete;
-    ControlClient(ControlClient &&other) noexcept;
-    ControlClient &operator=(ControlClient &&other) noexcept;
 
     /// @brief Connect to 127.0.0.1:port and enable background auto-reconnect.
     /// @param port Nonzero loopback TCP port bound by the target AudioCenter.
@@ -64,10 +67,21 @@ class ControlClient
     RetCode stop_play(const std::string &player, const std::string &path = {});
 
   private:
-    struct State;
-    std::unique_ptr<State> state_;
+    RetCode try_connect() noexcept;
+    void monitor();
+    RetCode execute(const std::string &name, const std::string &command);
+    RetCode set_port_mute(const char *verb, const std::string &name, std::size_t port, bool muted);
+    RetCode update_destination(const char *verb, const std::string &sender, const NetDestination &dest);
+
+    std::mutex mutex_;
+    std::condition_variable wake_;
+    DiagTransport transport_;
+    std::atomic<std::uint16_t> target_{0};
+    std::chrono::milliseconds delay_{0}; // Set by connect() before releasing the worker.
+    bool stopping_ = false;
+    std::thread worker_;
 };
 
 } // namespace aereborn
 
-#endif // AEREBORN_CTL_CPP_H
+#endif // AEREBORN_CTL_CONTROL_CLIENT_H

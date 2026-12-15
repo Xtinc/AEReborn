@@ -1,4 +1,4 @@
-#include "aereborn_cpp.h"
+#include "app/audio_center.h"
 #include "plugins/dsp_nodes.h"
 #include "tests/support/test_center.h"
 #include "tests/support/test_common.h"
@@ -47,7 +47,7 @@ void custom_node()
     AudioCenter audio(0);
     const auto source = add_test_node<TestSource>(audio, 1);
     const auto mix = create_mixer(audio, BandWidth::Full, 1, 1);
-    const auto matrix = create_matrix(audio, BandWidth::Full, ChannelMap::identity(1), 0.5f);
+    const auto matrix = create_matrix(audio, BandWidth::Full, ae_map{1, 1, nullptr}, 0.5f);
     const auto sink = create_opull(audio, {BandWidth::Full, 1, SampleFormat::S16LE});
     audio.connect(source, mix);
     audio.connect(mix, matrix);
@@ -87,7 +87,7 @@ void meter_levels()
 {
     AudioCenter audio(0, BlockPeriod::INR_05MS);
     const auto source = add_test_node<TestSource>(audio, 1);
-    const auto matrix = create_matrix(audio, BandWidth::Full, ChannelMap::identity(1));
+    const auto matrix = create_matrix(audio, BandWidth::Full, ae_map{1, 1, nullptr});
     const auto meter = add_test_node<Meter>(audio, BandWidth::Full, 1);
     const auto read_meter = [&](NodeId id) {
         return with_test_node<Meter>(audio, id, [](const Meter &probe) { return probe.stats(); });

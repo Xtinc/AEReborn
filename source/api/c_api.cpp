@@ -1,8 +1,7 @@
 #include "aereborn.h"
-#include "aereborn_cpp.h"
-#include "core/c_api_guard.h"
-#include "audio_io.h"
-#include "center_access.h"
+#include "app/audio_center.h"
+#include "c_api_guard.h"
+#include "backend/devices.h"
 
 using namespace aereborn;
 
@@ -10,9 +9,6 @@ struct ae_center
 {
     ae_center(uint16_t diag_port, BlockPeriod period) : audio(diag_port, period) {}
 
-    // Both updates and notifications run on the center's control thread.
-    ae_device_callback notify = nullptr;
-    void *user = nullptr;
     AudioCenter audio;
 };
 
@@ -49,26 +45,6 @@ PortSpec pcm(ae_spec spec)
     return {BandWidth(spec.rate), spec.channels, SampleFormat(spec.format)};
 }
 
-ae_spec describe(PortSpec spec)
-{
-    return {uint32_t(spec.bandwidth), spec.channels, uint32_t(spec.format)};
-}
-
-ChannelMap channel_map(ae_map map)
-{
-    if (!map.weights)
-    {
-        if (map.inputs != map.outputs)
-            throw Error(RetCode::EPARAM);
-        return ChannelMap::identity(map.inputs);
-    }
-    ChannelMap result(map.inputs, map.outputs);
-    for (size_t to = 0; to < map.outputs; ++to)
-        for (size_t from = 0; from < map.inputs; ++from)
-            result.route(from, to, map.weights[to * map.inputs + from]);
-    return result;
-}
-
 DevConfig device_config(const ae_dev_config *config)
 {
     DevConfig result;
@@ -81,26 +57,11 @@ DevConfig device_config(const ae_dev_config *config)
     result.channels = config->channels;
     result.flags = DevFlags(config->flags);
     if (config->primary_map)
-        result.primary_map = channel_map(*config->primary_map);
+        result.primary_map = DeviceMap(*config->primary_map);
     if (config->secondary_map)
-        result.secondary_map = channel_map(*config->secondary_map);
+        result.secondary_map = DeviceMap(*config->secondary_map);
     result.format = SampleFormat(config->format);
     return result;
-}
-
-void notify_device(NodeId id, const char *name, bool online, RetCode error, void *context)
-{
-    const auto &audio = *static_cast<ae_center *>(context);
-    audio.notify(id.raw, name, online, error.code(), audio.user);
-}
-
-template <class Callback> auto transfer(Callback callback, void *user)
-{
-    if (!callback)
-        throw Error(RetCode::EPARAM);
-    return [callback, user](auto block) noexcept {
-        callback(block.byte_view().data(), block.frames(), describe(block.spec()), user);
-    };
 }
 
 const char *optional(const char *value) noexcept
@@ -233,7 +194,7 @@ ae_status ae_create_mixer(ae_center *audio, uint32_t rate, size_t channels, size
 
 ae_status ae_create_matrix(ae_center *audio, uint32_t rate, ae_map map, float gain, ae_node *out)
 {
-    return create_node(audio, out, [&](AudioCenter &a) { return create_matrix(a, BandWidth(rate), channel_map(map), gain); });
+    return create_node(audio, out, [&](AudioCenter &a) { return create_matrix(a, BandWidth(rate), map, gain); });
 }
 
 ae_status ae_create_convert(ae_center *audio, uint32_t from_rate, uint32_t to_rate, size_t channels, ae_node *out)
@@ -298,11 +259,7 @@ ae_status ae_enumerate_devices(ae_device_visitor visit, void *user)
 ae_status ae_set_device_callback(ae_center *audio, ae_device_callback callback, void *user)
 {
     return control(audio, [&](AudioCenter &a) {
-        CenterAccess::sync(a, [&](auto &state) {
-            audio->notify = callback;
-            audio->user = user;
-            state.devices->set_callback(callback ? notify_device : nullptr, audio);
-        });
+        set_device_callback(a, callback, user);
         return RetCode::OK;
     });
 }
@@ -331,7 +288,7 @@ ae_status ae_create_icallback(ae_center *audio, ae_spec spec, ae_icallback callb
                               size_t batch, ae_node *out)
 {
     return create_node(audio, out, [&](AudioCenter &a) {
-        return add_icallback(a, pcm(spec), transfer(callback, user), batch);
+        return create_icallback(a, pcm(spec), callback, user, batch);
     });
 }
 
@@ -339,7 +296,7 @@ ae_status ae_create_ocallback(ae_center *audio, ae_spec spec, ae_ocallback callb
                               size_t batch, ae_node *out)
 {
     return create_node(audio, out, [&](AudioCenter &a) {
-        return add_ocallback(a, pcm(spec), transfer(callback, user), batch);
+        return create_ocallback(a, pcm(spec), callback, user, batch);
     });
 }
 
@@ -375,7 +332,7 @@ ae_status ae_stop_play(ae_center *audio, ae_node player, const char *path)
 ae_status ae_configure_network(ae_center *audio, uint16_t port, const char *session_ip, uint16_t *bound_port)
 {
     return control(audio, [&](AudioCenter &a) {
-        const auto bound = configure_network(a, port, required(session_ip));
+        const auto bound = a.configure_network(port, required(session_ip));
         if (bound_port)
             *bound_port = bound;
         return RetCode::OK;
