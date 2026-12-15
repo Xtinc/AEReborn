@@ -234,6 +234,19 @@ Engine::PreparedPlan Engine::prepare()
     return graph_.dirty() ? PreparedPlan(graph_.resolve(), period_) : PreparedPlan{};
 }
 
+void Engine::publish(PreparedPlan plan) noexcept
+{
+    assert(clock_engine != this);
+    assert(plan);
+    runner_.publish(std::move(plan.plan_), state_ == State::Running ? &clock_ : nullptr);
+    ++plan_generation_;
+    graph_.mark_clean();
+    if (state_ == State::Unprepared)
+        state_ = State::Ready;
+    AUDIO_INFO_PRINT("plan=%llu nodes=%zu conns=%zu", static_cast<unsigned long long>(plan_generation_),
+                     runner_.nodes().size(), runner_.connections().size());
+}
+
 void Engine::commit()
 {
     if (auto plan = prepare())

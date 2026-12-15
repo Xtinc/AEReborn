@@ -147,7 +147,9 @@ enum
 
 /* NULL config or {0} selects the default device at 48000 Hz, stereo.
  * Zero channels uses the primary map's graph side, or stereo if unset.
- * Capture maps hardware to graph. Playback maps graph to hardware. */
+ * Capture maps hardware to graph. Playback maps graph to hardware.
+ * With format zero (AE_F32P), ALSA tries S16LE, S24LE, S24_3LE, S32LE, then F32LE.
+ * An interleaved PCM format requires that exact format. WASAPI ignores format. */
 typedef struct ae_dev_config
 {
     const char *name;
@@ -156,6 +158,7 @@ typedef struct ae_dev_config
     uint32_t flags;
     const ae_map *primary_map;
     const ae_map *secondary_map;
+    uint32_t format;
 } ae_dev_config;
 
 ae_status ae_create_idev(ae_center *audio, const ae_dev_config *config, ae_node *out);

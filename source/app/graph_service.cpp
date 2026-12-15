@@ -162,27 +162,27 @@ void GraphService::apply_plan(bool start_clock)
         return;
 
     // Finish all allocations before a backend can start doing I/O.
-    std::vector<NodeId> joining;
+    std::vector<std::pair<NodeId, NodeBinding *>> joining;
     std::vector<NodeBinding *> leaving;
-    const auto next = plan ? View<const NodeId>{plan.order().ids.data(), plan.order().ids.size()}
-                           : engine_.plan_nodes();
+    const auto next = plan ? plan.nodes() : engine_.plan_nodes();
     for (auto id : next)
-        if ((start_clock || !engine_.in_plan(id)) && find_binding(id))
-            joining.push_back(id);
+        if (start_clock || !engine_.in_plan(id))
+            if (auto *binding = find_binding(id))
+                joining.emplace_back(id, binding);
     if (!start_clock)
         for (auto id : engine_.plan_nodes())
-            if (!plan.order().contains(id))
+            if (!plan.contains(id))
                 if (auto *binding = find_binding(id))
                     leaving.push_back(binding);
 
     std::size_t attempted = 0;
     auto rollback = make_scope_exit([&]() noexcept {
         while (attempted)
-            find_binding(joining[--attempted])->stop();
+            joining[--attempted].second->stop();
     });
     // Include a partially started endpoint in the rollback.
     while (attempted < joining.size())
-        find_binding(joining[attempted++])->start();
+        joining[attempted++].second->start();
     if (plan)
         engine_.publish(std::move(plan));
     if (start_clock)
@@ -192,8 +192,8 @@ void GraphService::apply_plan(bool start_clock)
     for (auto it = leaving.rbegin(); it != leaving.rend(); ++it)
         (*it)->stop();
     std::sort(joining.begin(), joining.end());
-    for (auto id : joining)
-        find_binding(id)->on_started();
+    for (const auto &entry : joining)
+        entry.second->on_started();
 }
 
 void GraphService::stop() noexcept

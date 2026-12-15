@@ -66,6 +66,10 @@ void device_parameters()
     }
     named.name = std::string("default\0suffix", 14);
     expect_error(RetCode::EPARAM, [&] { create_idev(audio, named); }, {"DevConfig.name contains NUL"});
+    invalid = config;
+    invalid.format = static_cast<SampleFormat>(99);
+    expect_error(RetCode::EPARAM, [&] { create_idev(audio, invalid); }, {"DevConfig.format"});
+    expect_error(RetCode::EPARAM, [&] { create_odev(audio, invalid); }, {"DevConfig.format"});
 #if !defined(AEREBORN_HAS_ALSA) && !AEREBORN_OS_WINDOWS
     expect_error(RetCode::IOFAILED, [&] { create_idev(audio, config); });
     expect_error(RetCode::IOFAILED, [&] { create_odev(audio, with_flags(config, DevFlags::RECOVERHARD)); });
@@ -274,6 +278,40 @@ void device_format_failure()
     check(device_has_state(audio, recovering, "failed", "INVFMT"), "Soft recovery does not retry an incompatible format");
 }
 
+void alsa_device_format_selection()
+{
+    VirtualPcm pcm(true);
+    const auto check_format = [](SampleFormat requested, const char *expected, const char *message) {
+        AudioCenter audio(0);
+        DevConfig device{"default", BandWidth::Full, 2, DevFlags::MEMCPY};
+        device.format = requested;
+        const auto output = create_odev(audio, device);
+        audio.start();
+        const auto json = center_snapshot(audio);
+        if (expected)
+            check(device_status_error(json, output, "online") == "OK" &&
+                      json.find(std::string("\"format\":\"") + expected + '"') != std::string::npos, message);
+        else
+            check(device_status_error(json, output, "failed") == "INVFMT", message);
+    };
+
+    check_format(SampleFormat::F32P, "S16LE", "Auto negotiation prefers S16LE first");
+    check_format(SampleFormat::S32LE, "S32LE", "Explicit format overrides the default");
+
+    pcm.configure(R"(
+pcm.default {
+    type lfloat
+    slave {
+        pcm { type null }
+        format S16_LE
+    }
+}
+)");
+    check_format(SampleFormat::F32P, "F32LE", "Auto negotiation skips unsupported formats");
+    check_format(SampleFormat::S16LE, nullptr, "Explicit format fails with INVFMT without fallback");
+    check_format(SampleFormat::F32LE, "F32LE", "Explicit format succeeds when supported");
+}
+
 void device_offline_recovery()
 {
     VirtualPcm pcm(false);
@@ -458,6 +496,7 @@ int main(int argc, char **argv)
                                  {"alsa_device_channel_maps", alsa_device_channel_maps},
                                  {"device_default_offline", device_default_offline},
                                  {"device_format_failure", device_format_failure},
+                                 {"alsa_device_format_selection", alsa_device_format_selection},
                                  {"device_offline_recovery", device_offline_recovery},
                                  {"device_callback_registration", device_callback_registration},
                                  {"device_manual_restart", device_manual_restart},

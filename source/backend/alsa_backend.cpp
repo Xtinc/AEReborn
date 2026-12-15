@@ -142,8 +142,8 @@ std::vector<DeviceInfo> AlsaBackend::enumerate_devices()
     return devices;
 }
 
-AlsaBackend::AlsaBackend(std::string device, bool use_mmap, bool fail_on_timeout)
-    : ActiveBackend(true, fail_on_timeout), device_(std::move(device)), use_mmap_(use_mmap)
+AlsaBackend::AlsaBackend(std::string device, bool use_mmap, bool fail_on_timeout, SampleFormat format)
+    : ActiveBackend(true, fail_on_timeout), device_(std::move(device)), use_mmap_(use_mmap), format_(format)
 {
 }
 
@@ -226,13 +226,15 @@ Result<AlsaPcmConfig> configure_pcm(snd_pcm_t *handle, PortSpec requested,
         return RetCode::INVFMT;
 
     const std::pair<snd_pcm_format_t, SampleFormat> formats[] = {
-        {SND_PCM_FORMAT_FLOAT_LE, SampleFormat::F32LE}, {SND_PCM_FORMAT_S32_LE, SampleFormat::S32LE},
-        {SND_PCM_FORMAT_S24_3LE, SampleFormat::S24_3LE}, {SND_PCM_FORMAT_S24_LE, SampleFormat::S24LE},
-        {SND_PCM_FORMAT_S16_LE, SampleFormat::S16LE}};
+        {SND_PCM_FORMAT_S16_LE, SampleFormat::S16LE}, {SND_PCM_FORMAT_S24_LE, SampleFormat::S24LE},
+        {SND_PCM_FORMAT_S24_3LE, SampleFormat::S24_3LE}, {SND_PCM_FORMAT_S32_LE, SampleFormat::S32LE},
+        {SND_PCM_FORMAT_FLOAT_LE, SampleFormat::F32LE}};
     snd_pcm_hw_params_t *format_params;
     snd_pcm_hw_params_alloca(&format_params);
     for (const auto &entry : formats)
     {
+        if (requested.format != SampleFormat::F32P && entry.second != requested.format)
+            continue;
         snd_pcm_hw_params_copy(format_params, hw);
         if (snd_pcm_hw_params_set_format(handle, format_params, entry.first) < 0)
             continue;
@@ -260,6 +262,7 @@ Result<OpenConfig> AlsaBackend::on_open(bool capture, PortSpec requested, std::c
     snd_pcm_info_t *info;
     snd_pcm_info_alloca(&info);
     is_usb_ = snd_pcm_info(handle, info) < 0 || is_usb_or_unknown_card(snd_pcm_info_get_card(info));
+    requested.format = format_;
     const auto config = configure_pcm(handle, requested, duration, use_mmap_, is_usb_);
     if (!config)
         return config.ret_code();

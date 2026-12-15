@@ -571,13 +571,18 @@ void AeCtl::net_mute_command(std::istream &input)
 }
 
 // Treat backslashes literally, including the leading pair of a UNC path.
-static bool read_path(std::istream &input, std::string &path)
+static bool read_path(std::istream &input, std::string &path, bool optional = false)
 {
     input >> std::ws;
+    if (input.eof())
+        return optional;
     if (input.peek() != '"')
         return static_cast<bool>(input >> path);
     input.get();
-    return std::getline(input, path, '"') && !input.eof() && !path.empty();
+    if (!std::getline(input, path, '"') || input.eof() || path.empty())
+        return false;
+    const auto next = input.peek();
+    return next == std::char_traits<char>::eof() || std::isspace(static_cast<unsigned char>(next));
 }
 
 void AeCtl::play_command(std::istream &input)
@@ -631,20 +636,11 @@ void AeCtl::stop_play_command(std::istream &input)
 {
     constexpr auto usage = "Usage: stop <player_id> [path]";
     const auto target = read_target(input);
-    if (!target)
+    std::string path, extra;
+    if (!target || !read_path(input, path, true) || (input >> extra))
     {
         error(usage);
         return;
-    }
-    std::string path, extra;
-    input >> std::ws;
-    if (!input.eof())
-    {
-        if (!read_path(input, path) || (input >> extra))
-        {
-            error(usage);
-            return;
-        }
     }
     if (!send_control(target, "stop", control::stop_play_request(path, target.id)))
         return;

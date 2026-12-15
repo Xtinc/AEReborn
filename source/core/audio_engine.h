@@ -173,7 +173,8 @@ class Engine
         PreparedPlan(PreparedPlan &&) noexcept;
         ~PreparedPlan();
         explicit operator bool() const noexcept { return static_cast<bool>(plan_); }
-        const PlanOrder &order() const noexcept;
+        View<const NodeId> nodes() const noexcept;
+        bool contains(NodeId id) const noexcept;
 
       private:
         friend class Engine;
@@ -303,7 +304,7 @@ class Engine
       public:
         Runner() noexcept;
         ~Runner();
-        void publish(std::unique_ptr<RenderPlan> plan, Clock *live_clock) noexcept;
+        void publish(std::unique_ptr<RenderPlan> &&plan, Clock *live_clock) noexcept;
         View<const NodeId> nodes() const noexcept;
         View<const Connection> connections() const noexcept;
         const NodeEntry &entry_at(std::size_t index) const noexcept;

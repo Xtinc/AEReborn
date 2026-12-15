@@ -403,6 +403,11 @@ void binding_transitions()
         graph.connect(source, sink);
         graph.commit();
         check(events.empty(), "Publishing a stopped plan does not start endpoints");
+        graph.binding<Probe>(sink).fail = true;
+        expect_error(RetCode::FAILED, [&] { graph.start(); });
+        check(events == "ab-b-a", "Start failure rolls back attempted endpoints in reverse order");
+        graph.binding<Probe>(sink).fail = false;
+        events.clear();
         graph.start();
         check(events == "abBA", "Start in plan order and notify in node ID order");
         events.clear();

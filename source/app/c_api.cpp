@@ -84,6 +84,7 @@ DevConfig device_config(const ae_dev_config *config)
         result.primary_map = channel_map(*config->primary_map);
     if (config->secondary_map)
         result.secondary_map = channel_map(*config->secondary_map);
+    result.format = SampleFormat(config->format);
     return result;
 }
 

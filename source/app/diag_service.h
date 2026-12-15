@@ -15,7 +15,7 @@ namespace aereborn
 {
 
 /// @brief Loopback TCP server exposing live diagnostics on its own network thread.
-/// @note The borrowed graph and command queue must outlive this service.
+/// @note The borrowed center state must outlive this service.
 class DiagService
 {
   public:

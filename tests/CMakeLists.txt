@@ -42,7 +42,8 @@ aereborn_test_group(public custom_node_tests.cpp aereborn::aereborn custom_node 
 set(device_tests device_parameters)
 set(device_test_definitions)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ALSA_FOUND)
-    list(APPEND device_tests alsa_device_channel_defaults alsa_device_channel_maps device_offline_recovery
+    list(APPEND device_tests alsa_device_channel_defaults alsa_device_channel_maps alsa_device_format_selection
+        device_offline_recovery
         device_callback_registration device_manual_restart device_default_offline device_format_failure)
     list(APPEND device_test_definitions AEREBORN_HAS_ALSA=1)
     if(UDEV_INCLUDE_DIR AND UDEV_LIBRARY)

@@ -887,9 +887,11 @@ def control_commands():
         b"netmute", b"netmute 11 * 10.0.0.1 3", b"netmute 11:0 * 10.0.0.1 3 on",
         b"netmute 11 bad 10.0.0.1 3 on", b"netmute 11 * 10.0.0.1 256 on",
         b"netmute 11 * 10.0.0.1 3 maybe", b"netmute 11 * 10.0.0.1 3 on extra",
-        b"play", b"play 4", b'play 4 ""', b"play 4 /tmp/a.wav bad", b"play 4 /tmp/a.wav high high",
+        b"play", b"play 4", b'play 4 ""', b'play 4 "/tmp/a.wav', b'play 4 "/tmp/a.wav"high',
+        b"play 4 /tmp/a.wav bad", b"play 4 /tmp/a.wav high high",
         b"play 4 /tmp/a.wav gain=-1", b"play 4 /tmp/a.wav repeat=abc",
-        b"stop", b"stop bad", b'stop 4 ""', b"stop 4 /tmp/a.wav extra",
+        b"stop", b"stop bad", b'stop 4 ""', b'stop 4 "/tmp/a.wav', b'stop 4 "/tmp/a.wav"extra',
+        b"stop 4 /tmp/a.wav extra",
         b"help", b"q",
     ]
     out, err = run_peer(responses, b"\n".join(commands) + b"\n", requests)
@@ -915,8 +917,8 @@ def control_commands():
     assert err.count(b"Usage: imute <node_id>[:<input_port>] on|off") == 7, err
     assert err.count(b"Usage: omute <node_id>[:<output_port>] on|off") == 4, err
     assert err.count(b"Usage: netmute <netrx_id> <session_ip|*> <gateway_ip|*> <send_token> on|off") == 7, err
-    assert err.count(b"Usage: play <player_id> <path> [repeat=<n>] [high] [gain=<linear|dB>]") == 7, err
-    assert err.count(b"Usage: stop <player_id> [path]") == 4, err
+    assert err.count(b"Usage: play <player_id> <path> [repeat=<n>] [high] [gain=<linear|dB>]") == 9, err
+    assert err.count(b"Usage: stop <player_id> [path]") == 6, err
 
 
 def network_views():

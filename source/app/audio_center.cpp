@@ -3,6 +3,7 @@
 #include "core/audio_message.h"
 #include "diag_service.h"
 #include "net_service.h"
+#include <cassert>
 #include <cstdlib>
 #include <exception>
 #include <functional>
@@ -85,6 +86,7 @@ AudioCenter::State::~State() noexcept
 
 std::string AudioCenter::State::dump_json()
 {
+    assert(commands.on_thread());
     if (network_)
         network_->capture_snapshot();
     return graph->dump_json();

@@ -465,15 +465,18 @@ constexpr bool has_flag(DevFlags flags, DevFlags flag) noexcept
 ///       stream falls back to the secondary map if it requests a different channel count.
 /// @note When channels is zero, the graph channel count comes from the primary map if set, or defaults to two.
 /// @note ALSA hw: applies the stream channel count to the hardware. ALSA PCM plugins can convert below
-///       the stream. WASAPI uses the shared-mode mix format.
+///       the stream. When format is F32P (default), ALSA negotiates interleaved PCM from S16LE upward
+///       (S16LE, S24LE, S24_3LE, S32LE, F32LE); setting an interleaved PCM format requests that exact
+///       ALSA format without fallback. WASAPI always uses the shared-mode mix format and ignores format.
 struct DevConfig
 {
-    std::string name;                       ///< Platform device selector.
-    BandWidth bandwidth = BandWidth::Full;  ///< Graph-side sample rate.
-    std::size_t channels = 0;               ///< Graph-side channel count, or zero to select it automatically.
-    DevFlags flags = DevFlags::NONE;        ///< Recovery and ALSA access mode flags.
-    ChannelMap primary_map{};               ///< Preferred stream channel map.
-    ChannelMap secondary_map{};             ///< Alternate stream channel map with a distinct hardware channel count.
+    std::string name;                         ///< Platform device selector.
+    BandWidth bandwidth = BandWidth::Full;    ///< Graph-side sample rate.
+    std::size_t channels = 0;                 ///< Graph-side channel count, or zero to select it automatically.
+    DevFlags flags = DevFlags::NONE;          ///< Recovery and ALSA access mode flags.
+    ChannelMap primary_map{};                 ///< Preferred stream channel map.
+    ChannelMap secondary_map{};               ///< Alternate stream channel map with a distinct hardware channel count.
+    SampleFormat format = SampleFormat::F32P; ///< Hardware PCM format on ALSA, or F32P to negotiate automatically.
 };
 
 /// @brief A hardware PCM device or an active WASAPI endpoint.

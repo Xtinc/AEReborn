@@ -177,6 +177,10 @@ static void device_test(void)
     CHECK(ae_set_device_callback(audio, device_event, &events) == AE_OK);
     CHECK(ae_create_idev(audio, &device, &input) == AE_EPARAM);
     device.flags = AE_MEMCPY;
+    device.format = 99;
+    CHECK(ae_create_idev(audio, &device, &input) == AE_EPARAM);
+    CHECK(ae_create_odev(audio, &device, &output) == AE_EPARAM);
+    device.format = AE_S16LE;
     const ae_status result = ae_create_idev(audio, &device, &input);
     if (result == AE_IOFAILED)
         CHECK(ae_create_odev(audio, &device, &output) == AE_IOFAILED);

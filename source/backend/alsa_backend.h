@@ -33,7 +33,9 @@ class AlsaBackend final : public ActiveBackend
     /// @param device Resolved PCM name, including "default".
     /// @param use_mmap Select MMAP_INTERLEAVED when true or RW_INTERLEAVED otherwise.
     /// @param fail_on_timeout Stop the worker when PCM I/O times out.
-    explicit AlsaBackend(std::string device, bool use_mmap, bool fail_on_timeout = true);
+    /// @param format Interleaved PCM format to require, or F32P to negotiate from S16LE upward.
+    explicit AlsaBackend(std::string device, bool use_mmap, bool fail_on_timeout = true,
+                         SampleFormat format = SampleFormat::F32P);
     ~AlsaBackend() override
     {
         unbind();
@@ -79,6 +81,7 @@ class AlsaBackend final : public ActiveBackend
 
     std::string device_;
     const bool use_mmap_;
+    const SampleFormat format_;
     bool is_usb_ = false;
     _snd_pcm *pcm_ = nullptr;
     std::vector<pollfd> poll_;

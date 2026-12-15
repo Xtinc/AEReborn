@@ -2,13 +2,13 @@
 #include "core/audio_message.h"
 #include "core/audio_primitives.h"
 #include "backend/wav_file.h"
+#include "core/playback.h"
 #include "core/sinc_resampler.h"
 #include "graph_service.h"
 #include "plugins/stream_nodes.h"
 #include <algorithm>
 #include <bitset>
 #include <chrono>
-#include <cmath>
 #include <deque>
 #include <utility>
 #include <vector>
@@ -307,7 +307,7 @@ NodeId PlayerService::create_player(GraphService &graph, BandWidth bandwidth, st
 void PlayerService::play(GraphService &graph, NodeId player, const std::string &path, int repeat, bool high_priority,
                          float gain)
 {
-    if (path.empty() || path.find('\0') != std::string::npos || !std::isfinite(gain) || gain < 0.0f)
+    if (!valid_play_args(path, gain))
         throw Error(RetCode::EPARAM);
     auto &binding = graph.binding<PlayerBinding>(player);
     if (!binding.online)

@@ -26,18 +26,19 @@ constexpr std::chrono::seconds retry_interval{1};
 constexpr std::chrono::minutes reopen_interval{30};
 constexpr auto no_deadline = CommandQueue::Clock::time_point::max();
 
-std::unique_ptr<ActiveBackend> make_driver(const std::string &name, DevFlags flags)
+std::unique_ptr<ActiveBackend> make_driver(const std::string &name, const DevConfig &config)
 {
 #if defined(AEREBORN_HAS_ALSA) || AEREBORN_OS_WINDOWS
+    const auto flags = config.flags;
     const auto fail_on_timeout = (flags & (DevFlags::RECOVERSOFT | DevFlags::HOTPLUG)) == DevFlags::NONE;
 #if defined(AEREBORN_HAS_ALSA)
-    return std::make_unique<AlsaBackend>(name, !has_flag(flags, DevFlags::MEMCPY), fail_on_timeout);
+    return std::make_unique<AlsaBackend>(name, !has_flag(flags, DevFlags::MEMCPY), fail_on_timeout, config.format);
 #else
     return std::make_unique<WasapiBackend>(name, fail_on_timeout);
 #endif
 #else
     (void)name;
-    (void)flags;
+    (void)config;
     throw Error(RetCode::IOFAILED);
 #endif
 }
@@ -390,7 +391,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     void open_driver(std::string name, bool start)
     {
-        auto driver = make_driver(name, config_.flags);
+        auto driver = make_driver(name, config_);
         driver->set_exit_signal([](void *context) noexcept { static_cast<CommandQueue *>(context)->wake(); },
                                 &service_.commands_);
         const auto bind = [&](const ChannelMap &map) {
@@ -540,6 +541,8 @@ NodeId DeviceService::create_device(GraphService &graph, const DevConfig &config
     assert(commands_.on_thread());
     constexpr auto capture = std::is_same<Endpoint, Capture>::value;
     const auto mode = device_mode(config);
+    if (!sample_bytes(config.format))
+        throw Error(RetCode::EPARAM, "DevConfig.format is unsupported");
     const auto graph_channels = device_channels(config, capture);
     const bool hotplug = mode == DevFlags::HOTPLUG;
     auto device_config = config;

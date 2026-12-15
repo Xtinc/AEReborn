@@ -137,8 +137,12 @@ struct Engine::RenderPlan
     std::vector<std::size_t> input_sources;
     std::vector<Step> steps;
     std::vector<std::shared_ptr<NodeEntry>> owners;
-    PlanOrder order;
+    std::vector<NodeId> node_ids;
+    NodeIndex node_index;
     std::vector<Connection> connections;
+
+    View<const NodeId> nodes() const noexcept { return {node_ids.data(), node_ids.size()}; }
+    bool contains(NodeId id) const noexcept { return node_index.count(id.base()) != 0; }
 
     /// @brief Measure buffer capacity and record each node's port offsets.
     /// @param plan Plan receiving the execution steps and fractional-frame flag.
@@ -158,12 +162,14 @@ struct Engine::RenderPlan
                                           plan.input_sources.max_size()});
         const auto max_outputs = std::min(plan.outputs.max_size(), plan.output_active.max_size() - 1);
         plan.steps.reserve(topology.nodes.size());
+        plan.node_ids.reserve(topology.nodes.size());
         for (const auto &entry : topology.nodes)
         {
             const auto inputs = entry->inputs;
             const auto outputs = entry->outputs;
             if (inputs.size() > max_inputs - layout.input_count || outputs.size() > max_outputs - layout.output_count)
                 throw Error(RetCode::TOOLARGE);
+            plan.node_ids.push_back(entry->id);
             plan.steps.push_back({entry.get(), layout.input_count, inputs.size(), layout.output_count, outputs.size()});
 
             for (const auto spec : outputs)
@@ -229,16 +235,21 @@ Engine::Runner::~Runner() = default;
 
 bool Engine::Runner::contains(NodeId id) const noexcept
 {
-    return current_ && current_->order.contains(id);
+    return current_ && current_->contains(id);
 }
 
 Engine::PreparedPlan::PreparedPlan() noexcept = default;
 Engine::PreparedPlan::PreparedPlan(PreparedPlan &&) noexcept = default;
 Engine::PreparedPlan::~PreparedPlan() = default;
 
-const PlanOrder &Engine::PreparedPlan::order() const noexcept
+View<const NodeId> Engine::PreparedPlan::nodes() const noexcept
 {
-    return plan_->order;
+    return plan_ ? plan_->nodes() : View<const NodeId>{};
+}
+
+bool Engine::PreparedPlan::contains(NodeId id) const noexcept
+{
+    return plan_ && plan_->contains(id);
 }
 
 Engine::PreparedPlan::PreparedPlan(Topology topology, BlockPeriod period)
@@ -255,10 +266,7 @@ Engine::PreparedPlan::PreparedPlan(Topology topology, BlockPeriod period)
     RenderPlan::measure_layout(*plan_, topology, period, layout);
     RenderPlan::bind_blocks(*plan_, topology, period, layout);
 
-    plan_->order.index.swap(topology.index);
-    plan_->order.ids.reserve(topology.nodes.size());
-    for (const auto &entry : topology.nodes)
-        plan_->order.ids.push_back(entry->id);
+    plan_->node_index.swap(topology.index);
     plan_->connections = std::move(topology.connections);
     plan_->owners = std::move(topology.nodes);
 
@@ -269,16 +277,7 @@ Engine::PreparedPlan::PreparedPlan(Topology topology, BlockPeriod period)
             entry->node->reset();
 }
 
-void Engine::publish(PreparedPlan plan) noexcept
-{
-    runner_.publish(std::move(plan.plan_), state_ == State::Running ? &clock_ : nullptr);
-    ++plan_generation_;
-    graph_.mark_clean();
-    if (state_ == State::Unprepared)
-        state_ = State::Ready;
-}
-
-void Engine::Runner::publish(std::unique_ptr<RenderPlan> plan, Clock *live_clock) noexcept
+void Engine::Runner::publish(std::unique_ptr<RenderPlan> &&plan, Clock *live_clock) noexcept
 {
     if (live_clock)
         live_clock->submit_and_wait(submitted_, plan.get());
@@ -295,9 +294,7 @@ void Engine::Runner::publish(std::unique_ptr<RenderPlan> plan, Clock *live_clock
 
 View<const NodeId> Engine::Runner::nodes() const noexcept
 {
-    if (!current_)
-        return {};
-    return {current_->order.ids.data(), current_->order.ids.size()};
+    return current_ ? current_->nodes() : View<const NodeId>{};
 }
 
 View<const Connection> Engine::Runner::connections() const noexcept

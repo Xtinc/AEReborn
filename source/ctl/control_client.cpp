@@ -1,5 +1,6 @@
 #include "aereborn_ctl_cpp.h"
 
+#include "core/playback.h"
 #include "diag/diag_commands.h"
 #include "diag/diag_transport.h"
 #include "net/ip_address.h"
@@ -214,7 +215,7 @@ RetCode ControlClient::play(const std::string &player, const std::string &path,
 {
     if (!state_)
         return RetCode::ESTATE;
-    if (path.empty() || path.find('\0') != std::string::npos || !std::isfinite(gain) || gain < 0.0f)
+    if (!valid_play_args(path, gain))
         return RetCode::EPARAM;
     return state_->execute(player, control::play_request(repeat, high_priority, gain, path));
 }

@@ -53,14 +53,6 @@ struct Link
 
 using NodeIndex = std::map<NodeId, std::size_t>;
 
-/// @brief Execution order and its inverse, retained for control-side plan changes.
-struct PlanOrder
-{
-    std::vector<NodeId> ids;
-    NodeIndex index;
-    bool contains(NodeId id) const noexcept { return index.count(id.base()) != 0; }
-};
-
 struct Topology
 {
     std::vector<std::shared_ptr<NodeEntry>> nodes;
