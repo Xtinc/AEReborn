@@ -262,6 +262,8 @@ struct DeviceService::DeviceBinding final : NodeBinding
             if (!last_error_)
                 notify(false);
         }
+        else
+            usb_open_failed(id, last_error_);
     }
 
   private:
@@ -290,12 +292,18 @@ struct DeviceService::DeviceBinding final : NodeBinding
     void start_hotplug()
     {
         last_error_ = {};
+        const auto attempt = [&](const std::string &candidate) {
+            const auto result = try_start_usb(candidate);
+            if (!result && result != RetCode::BUSY)
+                usb_open_failed(candidate, result);
+            return static_cast<bool>(result);
+        };
         auto &target = service_.hotplug_[is_capture()].target;
-        if (!target.empty() && try_start_usb(target))
+        if (!target.empty() && attempt(target))
             return;
         const auto tried = std::exchange(target, std::string{});
         for (const auto &candidate : DeviceMonitor::enumerate_usb(is_capture()))
-            if (candidate != tried && try_start_usb(candidate))
+            if (candidate != tried && attempt(candidate))
                 return;
         status_ = Status::Waiting;
     }
@@ -304,6 +312,11 @@ struct DeviceService::DeviceBinding final : NodeBinding
     {
         service_.journal_.record(JournalLevel::Warn, "device", id_, RetCode::BUSY,
                                  "usb skipped (claimed by fixed) %s", id.c_str());
+    }
+
+    void usb_open_failed(const std::string &id, RetCode error) const noexcept
+    {
+        service_.journal_.record(JournalLevel::Warn, "device", id_, error, "usb open failed %s", id.c_str());
     }
 
     RetCode try_start_usb(const std::string &id)

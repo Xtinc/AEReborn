@@ -162,7 +162,9 @@ void DiagView::render_status(UiWriter &ui, bool detailed) const
 
     append_network_alerts(alerts, net);
     if (const auto errors = number(snapshot_.doc["engine"], "journal_errors"))
-        add_alert(alerts, "journal", std::to_string(errors) + " errors recorded (run 'log err' to inspect)");
+        add_alert(alerts, "journal",
+                  std::to_string(errors) + (errors == 1 ? " error recorded (run 'log err' to inspect)"
+                                                        : " errors recorded (run 'log err' to inspect)"));
     if (!detailed)
     {
         if (alerts.size())

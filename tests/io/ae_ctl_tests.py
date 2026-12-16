@@ -123,10 +123,10 @@ def live():
         cli.send("LS MATRIX")
         report = cli.until(prompt(port))
         assert b"Matrix" in report and b"Mixer" not in report and b"gain=0.50" in report, report
-        for empty_path in ('""', "''"):
+        for empty_path in ('""', "''", "--with-log"):
             cli.send(f"dump {empty_path}")
             report = cli.until(prompt(port))
-            assert b"Usage: dump [file_path]" in report and original_bytes not in report, report
+            assert b"Usage: dump [file_path] [--with-log]" in report and original_bytes not in report, report
         cli.send(f'dump "{saved}"')
         assert b"Wrote" in cli.until(prompt(port))
         assert saved.read_bytes() == original_bytes
@@ -181,18 +181,19 @@ def live():
         assert b"No meters attached." in cli.until(prompt(port))
         if sys.platform.startswith("linux"):
             once("log clear")
-            follower = stack.enter_context(Process(CLI, str(port), "-c", "log follow"))
+            follower = stack.enter_context(Process(CLI, str(port), "-c", "log follow err"))
             follower.until(b"showing 0")
         first.send("change")
         first.until(b"CHANGED")
         if sys.platform.startswith("linux"):
-            assert b"plan=" not in follower.until(b"fixture offline")
+            followed = follower.until(b"fixture offline")
+            assert b"plan=" not in followed and b"Journal (" not in followed, followed
             follower.send("q")
             follower.finish()
         assert b"fixture offline" in once("log err")
         assert b"fixture offline" in once(f"log #{matrix}")
         assert b"fixture offline" in once(f"node {matrix}")
-        assert b"log err" in once("status")
+        assert b"1 error recorded (run 'log err' to inspect)" in once("status")
         cli.send("ls matrix")
         assert b"gain=0.25" in cli.until(prompt(port))
         first.finish()
@@ -365,11 +366,12 @@ def views():
                             max_frames=441, fir=True, file="intro.wav", error="EOS"),
                        dict(node=25, type="PullSink", state="Stopped", device=converted, max_frames=110)]
 
-    # Direct and node-detail queries must both reject damaged journal replies.
+    # Direct, clear, and node-detail queries must reject damaged journal replies.
     raw = frame(json.dumps(dict(doc, engine=dict(doc["engine"], journal_seq=1))).encode())
-    _, err = run_peer([raw, frame(b"{"), raw, frame(b'{"entries":[]}')], b"log\nnode 3\nq\n",
-                      [frame(b"", 1), frame(b"log", 2)] * 2)
-    assert err.count(b"Invalid journal response") == 2, err
+    _, err = run_peer([raw, frame(b"{"), raw, frame(b'{"entries":[]}'), frame(b"unexpected")],
+                      b"log\nnode 3\nlog clear\nq\n",
+                      [frame(b"", 1), frame(b"log", 2), frame(b"", 1), frame(b"log", 2), frame(b"log-clear", 2)])
+    assert err.count(b"Invalid journal response") == 2 and b"Invalid log clear response" in err, err
 
     status, nodes, mixer, matrix, player_view, playback, capture, convert_view, passthrough, backends, graph = render(
         doc, "st", "ls", "n 3", "n 4", "n 5", "n 6", "n 2", "n 10", "n 16", "b", "g")
@@ -515,8 +517,9 @@ def views():
             dict(node=5, type="UsrCapture", state="Running", active=True, **{"async": True},
                  device=spec, max_frames=441, drift_ppm=1700.0, error="OK"),
             dict(node=6, type="AlsaCapture", state="Running", active=True, **{"async": True},
-                 device=dict(spec, format="F32LE"), max_frames=441, drift_ppm=1499.9, error="OK")])
+                 device=dict(spec, format="F32LE"), max_frames=441, drift_ppm=1499.9, error="OK", recoveries=3)])
     status, nodes, backends, hardware, wav = render(drift_fixture, "st", "ls", "b", "n 6", "n 3")
+    assert b"Recoveries" in hardware and b"3" in hardware, hardware
     assert b"Alerts (2)" in status and b'#2 Playback  drift=-1500.0ppm  dev="' + short_guid + b'"' in status
     assert b'dev="' + capture_id + b'"' in status
     for overview in (status, nodes, backends):

@@ -230,7 +230,7 @@ ae:12345> quit
 | `log err` | 查看警告和错误。可用 `log err 10` 限制数量 |
 | `log #2` | 查看节点 2 的记录。`node 2` 也会附上最近 5 条 |
 | `log device` | 按模块筛选，支持 graph、device、net、player、wav、diag |
-| `log follow` | 每 500 毫秒增量查询，按 q 或 Ctrl+C 退出 |
+| `log follow [err\|#id\|module]` | 每 500 毫秒增量流式输出（支持过滤），按 q 或 Ctrl+C 退出 |
 | `log clear` | 清空该实例的记录和计数，保留递增序号 |
 | `dump graph.json --with-log` | 分两次请求保存快照和同目录的 `graph.log.json` |
 

@@ -603,6 +603,8 @@ static void render_endpoint_node(UiWriter &ui, const Json &value, const Json &dr
         if (drift.is_number())
             detail("Drift", StyledText(fmt_drift(drift),
                 hardware_drift_alert(drift, fmt_backend_family(text(driver, "type"))) ? Style::Warn : Style::Plain));
+        if (const auto recoveries = number(driver, "recoveries"))
+            detail("Recoveries", StyledText(std::to_string(recoveries), Style::Warn));
     }
     details.render(ui, 2);
 }

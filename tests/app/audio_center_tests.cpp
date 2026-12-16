@@ -1,6 +1,7 @@
 
 #include "tests/support/test_common.h"
 #include "tests/support/test_center.h"
+#include "diag/graph_diagnostics.h"
 #if defined(__linux__)
 #include <unistd.h>
 #endif
@@ -943,7 +944,10 @@ void wav_routing_and_conversion()
         audio.stop();
         check(audio.journal.summary().errors == 0, "Flushing the pipe succeeds");
         audio.remove(sink);
-        check(audio.journal.summary().errors == 1, "Finalization reports a single seek failure");
+        const auto log = journal_json(audio.journal);
+        check(audio.journal.summary().errors == 1 &&
+                  log.find("write failed: " + std::to_string(ends[1])) != std::string::npos,
+              "Finalization reports a single seek failure with the file name");
     }
 #endif
     const std::string input = AEREBORN_TEST_DATA "/dukou_excerpt.wav";

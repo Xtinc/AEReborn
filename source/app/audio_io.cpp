@@ -43,7 +43,7 @@ struct ActiveBinding : NodeBinding
 struct WavOutputBinding final : ActiveBinding<Playback, WavPlayback>
 {
     WavOutputBinding(DiagJournal &journal, const std::string &path, SampleFormat format, std::chrono::seconds duration)
-        : ActiveBinding(path, format, duration), journal(journal) {}
+        : ActiveBinding(path, format, duration), journal(journal), file(path.substr(file_name_offset(path))) {}
 
     void bind(NodeId node, Node &endpoint) override
     {
@@ -77,12 +77,13 @@ struct WavOutputBinding final : ActiveBinding<Playback, WavPlayback>
         const auto error = driver.last_error();
         if (!reported && !error)
         {
-            journal.record(JournalLevel::Error, "wav", id, error, "write failed: %s", error.what());
+            journal.record(JournalLevel::Error, "wav", id, error, "write failed: %s", file.c_str());
             reported = true;
         }
     }
 
     DiagJournal &journal;
+    std::string file;
     NodeId id;
     bool reported = false; // Read on the control thread only after joining the worker.
 };

@@ -269,39 +269,104 @@ bool AeCtl::render_view(UiWriter &target, const DiagView &view, Command command,
     }
 }
 
+static constexpr const char *journal_modules[] = {"graph", "device", "net", "player", "wav", "diag"};
+
+static std::string format_uptime(std::uint64_t ms)
+{
+    std::ostringstream uptime;
+    uptime.imbue(std::locale::classic());
+    uptime << '+' << std::setfill('0') << std::setw(2) << ms / 60000 << ':' << std::setw(2) << ms / 1000 % 60
+           << '.' << std::setw(3) << ms % 1000;
+    return uptime.str();
+}
+
+static bool matches_journal_filter(const Json &entry, const std::string &filter)
+{
+    return filter.empty() || (filter == "err" && text(entry, "level") != "info") ||
+           filter == text(entry, "module") || filter == "#" + std::to_string(number(entry, "node"));
+}
+
+static StyledText styled_journal_level(const std::string &level)
+{
+    return level == "error" ? StyledText("ERR", Style::Error)
+         : level == "warn"  ? StyledText("WRN", Style::Warn)
+                            : StyledText("INF", Style::Dim);
+}
+
+static Style journal_code_style(const std::string &code, const std::string &level)
+{
+    if (code == "OK")
+        return Style::Dim;
+    return level == "error" ? Style::Error : level == "warn" ? Style::Warn : Style::Plain;
+}
+
+static bool parse_journal_filter(std::string &filter)
+{
+    if (filter.empty() || filter == "err")
+        return true;
+    if (filter.front() == '#')
+    {
+        const auto id = parse_diag_node_id(filter.substr(1));
+        if (!id)
+            return false;
+        filter = "#" + std::to_string(id.node());
+        return true;
+    }
+    for (const auto *module : journal_modules)
+        if (filter == module)
+            return true;
+    return false;
+}
+
 static void render_journal(UiWriter &ui, const Json &doc, const std::string &filter, std::uint64_t limit,
                            bool hide_empty = false)
 {
     const auto &entries = array_field(doc, "entries");
     std::vector<const Json *> matches;
     for (const auto &entry : entries)
-    {
-        if (filter.empty() || (filter == "err" && text(entry, "level") != "info") ||
-            filter == text(entry, "module") || filter == "#" + std::to_string(number(entry, "node")))
+        if (matches_journal_filter(entry, filter))
             matches.push_back(&entry);
-    }
     if (hide_empty && matches.empty())
         return;
     const auto skip = matches.size() > limit ? matches.size() - limit : 0;
     ui.section("Journal", "(showing " + std::to_string(matches.size() - skip) + " of " +
                std::to_string(matches.size()) + ", dropped=" + std::to_string(number(doc, "dropped")) +
                ", cap=" + std::to_string(number(doc, "capacity")) + ")");
-    Table table({{"SEQ", Table::Numeric}, "UPTIME", "LVL", "MODULE", {"NODE", Table::Numeric}, "CODE", "DETAIL"});
+    Table table({{"SEQ", Table::Numeric}, {"UPTIME", Table::Fixed}, {"LVL", Table::Fixed},
+                 {"MODULE", Table::Fixed}, {"NODE", Table::Numeric}, {"CODE", Table::Fixed}, "DETAIL"});
     for (auto i = skip; i < matches.size(); ++i)
     {
         const auto &e = *matches[i];
-        const auto ms = number(e, "uptime_ms");
-        std::ostringstream uptime;
-        uptime << '+' << std::setfill('0') << std::setw(2) << ms / 60000 << ':' << std::setw(2) << ms / 1000 % 60
-               << '.' << std::setw(3) << ms % 1000;
         const auto node = number(e, "node");
         const auto level = text(e, "level");
-        table.add_row({std::to_string(number(e, "seq")), uptime.str(),
-                       level == "error" ? "ERR" : level == "warn" ? "WRN" : "INF", text(e, "module"),
-                       node ? "#" + std::to_string(node) : "-", text(e, "code"), text(e, "detail")});
+        const auto code = text(e, "code");
+        table.add_row({std::to_string(number(e, "seq")), format_uptime(number(e, "uptime_ms")),
+                       styled_journal_level(level), text(e, "module"),
+                       node ? StyledText("#" + std::to_string(node), Style::Accent) : StyledText("-", Style::Dim),
+                       StyledText(code, journal_code_style(code, level)), text(e, "detail")});
     }
     if (table.size())
         table.render(ui, 2);
+}
+
+static void render_journal_stream_row(UiWriter &ui, const Json &e)
+{
+    const auto pad = [](const std::string &value, std::size_t width, bool right) {
+        if (value.size() >= width)
+            return value;
+        const std::string spaces(width - value.size(), ' ');
+        return right ? value + spaces : spaces + value;
+    };
+    const auto level = text(e, "level");
+    const auto node = number(e, "node");
+    const auto code = text(e, "code");
+    auto line = StyledText("  " + pad(std::to_string(number(e, "seq")), 4, false) + "  " +
+                           format_uptime(number(e, "uptime_ms")) + "  ") +
+                styled_journal_level(level) + "  " + pad(text(e, "module"), 6, true) + "  " +
+                StyledText(pad(node ? "#" + std::to_string(node) : "-", 4, false), node ? Style::Accent : Style::Dim) +
+                "  " + StyledText(pad(code, 9, true), journal_code_style(code, level)) +
+                "  " + text(e, "detail");
+    ui.wrapped(line, 2);
 }
 
 bool AeCtl::read_journal(Json &doc, std::string &err, const std::string &command)
@@ -318,35 +383,33 @@ bool AeCtl::read_journal(Json &doc, std::string &err, const std::string &command
 
 void AeCtl::log_command(std::istream &input)
 {
-    constexpr auto usage = "Usage: log [err|#id|module] [count] | log follow | log clear";
-    std::string filter, count_arg, extra;
-    input >> filter >> count_arg >> extra;
+    constexpr auto usage = "Usage: log [err|#id|module] [count] | log follow [err|#id|module] | log clear";
+    std::string filter, second, extra;
+    input >> filter >> second >> extra;
     filter = lower(filter);
-    const bool follow = filter == "follow";
-    if (!extra.empty() || ((follow || filter == "clear") && !count_arg.empty()))
+    if (!extra.empty())
         return error(usage);
     if (filter == "clear")
     {
+        if (!second.empty())
+            return error(usage);
         std::string reply;
-        if (request(reply, control::log_clear))
+        if (!request(reply, control::log_clear))
+            return;
+        if (reply == control::ok)
             ui_.line("Journal cleared");
+        else
+            error("Invalid log clear response");
         return;
     }
 
+    const bool follow = filter == "follow";
     std::uint64_t limit = 50;
-    if (follow || (count_arg.empty() && parse_diag_decimal(filter, limit)))
+    if (follow)
+        filter = lower(second);
+    else if (second.empty() && parse_diag_decimal(filter, limit))
         filter.clear();
-    else if (!filter.empty() && filter.front() == '#')
-    {
-        const auto id = parse_diag_node_id(filter.substr(1));
-        if (!id)
-            return error(usage);
-        filter = "#" + std::to_string(id.node());
-    }
-    else if (!filter.empty() && filter != "err" && filter != "graph" && filter != "device" &&
-             filter != "net" && filter != "wav" && filter != "player" && filter != "diag")
-        return error(usage);
-    if ((!count_arg.empty() && !parse_diag_decimal(count_arg, limit)) || !limit)
+    if (!parse_journal_filter(filter) || (!follow && !second.empty() && !parse_diag_decimal(second, limit)) || !limit)
         return error(usage);
 
     Json doc;
@@ -367,10 +430,21 @@ void AeCtl::log_command(std::istream &input)
         const auto &entries = array_field(doc, "entries");
         if (entries.empty())
             continue;
+        bool emitted = false;
         if (number(entries.front(), "seq") > next)
-            ui_.line("Journal gap (entries cleared or overwritten)");
-        render_journal(ui_, doc, {}, entries.size());
-        ui_.flush();
+        {
+            ui_.line(StyledText("  Journal gap (entries cleared or overwritten)", Style::Warn));
+            emitted = true;
+        }
+        for (const auto &entry : entries)
+        {
+            if (!matches_journal_filter(entry, filter))
+                continue;
+            render_journal_stream_row(ui_, entry);
+            emitted = true;
+        }
+        if (emitted)
+            ui_.flush();
     }
 }
 
@@ -1016,6 +1090,13 @@ LineEditor::Completion AeCtl::complete(const std::string &prefix)
         add_match("reset");
     else if (cmd == Command::Unmeter)
         add_match("all");
+    else if (cmd == Command::Log)
+    {
+        for (const auto *option : {"err", "follow", "clear"})
+            add_match(option);
+        for (const auto *module : journal_modules)
+            add_match(module);
+    }
     else if (cmd == Command::Watch)
     {
         for (const auto &entry : commands_)
@@ -1050,22 +1131,30 @@ bool AeCtl::dispatch(const std::string &line, bool allow_empty)
     }
     if (command == Command::Dump)
     {
+        const auto trim_right = [](std::string &text, const char *chars) {
+            const auto last = text.find_last_not_of(chars);
+            text.resize(last == std::string::npos ? 0 : last + 1);
+        };
         bool with_log = false;
         std::getline(input >> std::ws, arg);
         if (!arg.empty())
         {
-            arg.resize(arg.find_last_not_of(" \t\r\n") + 1);
-            if (arg == "--with-log" || (arg.size() >= 11 && arg.compare(arg.size() - 11, 11, " --with-log") == 0))
+            trim_right(arg, " \t\r\n");
+            constexpr char with_log_flag[] = "--with-log";
+            constexpr std::size_t flag_size = sizeof(with_log_flag) - 1;
+            if (arg == with_log_flag ||
+                (arg.size() > flag_size && arg.compare(arg.size() - flag_size, flag_size, with_log_flag) == 0 &&
+                 (arg[arg.size() - flag_size - 1] == ' ' || arg[arg.size() - flag_size - 1] == '\t')))
             {
                 with_log = true;
-                arg.resize(arg.size() - 10);
-                arg.resize(arg.find_last_not_of(" \t") + 1);
+                arg.resize(arg.size() - flag_size);
+                trim_right(arg, " \t");
             }
             if (arg.size() >= 2 && (arg.front() == '"' || arg.front() == '\'') && arg.back() == arg.front())
                 arg = arg.substr(1, arg.size() - 2);
             if (arg.empty())
             {
-                error("Usage: dump [file_path]");
+                error("Usage: dump [file_path] [--with-log]");
                 return true;
             }
         }

@@ -189,6 +189,7 @@ Result<OpenConfig> AlsaBackend::on_open(bool capture, PortSpec requested, std::c
     descriptors.back() = {wake, POLLIN, 0};
     poll_ = std::move(descriptors);
     pcm_ = pcm.release();
+    recoveries_.store(0, std::memory_order_relaxed);
     return config.value().open;
 }
 

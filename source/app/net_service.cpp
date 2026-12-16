@@ -573,7 +573,7 @@ void NetService::RxBinding::receive_datagram(View<const std::uint8_t> datagram, 
     if (!accepted)
         return;
     if (created || eos)
-        service_.journal_.record(JournalLevel::Info, "net", id_, {},
+        service_.journal_.record(JournalLevel::Info, "net", id_, eos ? RetCode::EOS : RetCode::OK,
                                  "%s session_ip=%s gateway_ip=%s send_token=%u codec=%s rate=%u",
                                  eos ? "EOS" : "connected", format_source_address(source.session_ip).data(),
                                  format_source_address(source.gateway_ip).data(), static_cast<unsigned>(source.send_token),
@@ -599,7 +599,7 @@ void NetService::RxBinding::service(NetTimePoint now, bool poll_due) noexcept
         if (session->standby() && now >= session->idle_deadline())
         {
             const auto &key = session->key;
-            service_.journal_.record(JournalLevel::Info, "net", id_, {},
+            service_.journal_.record(JournalLevel::Info, "net", id_, RetCode::TIMEOUT,
                                      "idle_timeout session_ip=%s gateway_ip=%s send_token=%u",
                                      format_source_address(key.session_ip).data(), format_source_address(key.gateway_ip).data(),
                                      static_cast<unsigned>(key.send_token));
