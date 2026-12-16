@@ -220,6 +220,22 @@ ae:12345> quit
 
 回到终端后运行 `./build/tools/render_graph/render_graph graph.json`，生成 `graph.svg`。导出后可关闭音频程序，随时重新渲染。在交互界面中单独输入 `dump` 可直接查看原始 JSON。
 
+### 内存诊断日志
+
+库自身不向控制台打印运行日志。宿主通过 `ae_diag_port(audio)` 获取端口，通过 `ae_status` 处理同步调用失败。每个实例保留最近 256 条事件，实例销毁后日志随之释放。系统音频驱动可能自行输出错误。
+
+| ae-ctl 命令 | 用途 |
+| --- | --- |
+| `log` 或 `lg 100` | 默认显示最近 50 条，也可指定数量 |
+| `log err` | 查看警告和错误。可用 `log err 10` 限制数量 |
+| `log #2` | 查看节点 2 的记录。`node 2` 也会附上最近 5 条 |
+| `log device` | 按模块筛选，支持 graph、device、net、player、wav、diag |
+| `log follow` | 每 500 毫秒增量查询，按 q 或 Ctrl+C 退出 |
+| `log clear` | 清空该实例的记录和计数，保留递增序号 |
+| `dump graph.json --with-log` | 分两次请求保存快照和同目录的 `graph.log.json` |
+
+快照中的 `engine.journal_seq` 是最后写入的序号，`journal_errors` 是仍保留的错误数。诊断协议的 `REQ_EXEC` 支持 `log [since_seq]` 和 `log-clear`。查询只返回序号大于游标的记录，下一次使用 `next_seq - 1` 作为游标。`dropped` 表示上次清空以来因容量不足而覆盖的条数。
+
 ### ae-ctl
 
 用 `cmake --build build --config Release --target ae-ctl` 构建。启动时只需指定可选的端口、显示模式或单次执行命令（`-c`/`--cmd`），例如 `ae-ctl 12345 -c "dump graph.json"`。也可以直接启动 `ae-ctl`，再输入 `connect <port>`。输入 `help` 或用 `ae-ctl -h` / `--help` 查看命令和简写。交互终端下支持命令历史（上下键）、行内光标编辑与 `Tab` 补全，命令名不区分大小写，节点编号支持可选 `#` 前缀（如 `node #6`）。
@@ -317,7 +333,7 @@ cmake --build build --target render_graph
 
 ### 错误处理与资源管理
 
-- 内部服务通过 `aereborn::Error` 报告操作失败。C 接口在统一的异常处理入口返回对应的 `ae_status`，其他异常返回 `AE_FAILED`。`ae_play()` 返回 `AE_OK` 表示请求已接受，后续读盘失败写入播放器日志。
+- 内部服务通过 `aereborn::Error` 报告操作失败。C 接口在统一的异常处理入口返回对应的 `ae_status`，其他异常返回 `AE_FAILED`。`ae_play()` 返回 `AE_OK` 表示请求已接受，后续读盘失败写入实例的诊断日志。
 - 后端驱动用 `RetCode` 或 `Result<T>` 报告状态，确认成功后再读 `value()`。绑定和启动的控制边界用 `throw_if_error()` 或 `value_or_throw()` 转换错误，工作线程通过 `last_error()` 报告终止原因。`on_open()` 在控制侧运行，资源准备异常可向上抛出。
 - 工作线程 I/O 钩子、实时渲染、DSP、后端停止和解绑使用 `noexcept`。I/O 返回设备错误，DSP 和队列返回处理结果，内部前置条件用断言检查。`push()` 和 `pull()` 同样使用 `noexcept`，返回实际传输的帧数，无法传输时返回零。设备通知和诊断保留异步状态码，回调必须正常返回。公开停机和析构使用 `noexcept`，停机的同步派发无需堆分配。
 - 在建立约束的入口校验数据，例如连接时检查完整端口规格与输入占用，Matrix 构造时检查矩阵尺寸，绑定时检查设备缓冲长度和占用状态。资源准备成功后再发布可用状态。失败时通过资源所有权和作用域清理回滚，保留调用方可以重试的状态。

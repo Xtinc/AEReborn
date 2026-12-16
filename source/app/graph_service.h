@@ -1,6 +1,7 @@
 #ifndef AEREBORN_APP_GRAPH_SERVICE_H
 #define AEREBORN_APP_GRAPH_SERVICE_H
 
+#include "diag/diag_journal.h"
 #include "core/audio_engine.h"
 #include <chrono>
 #include <map>
@@ -42,9 +43,10 @@ struct NodeBinding
 class GraphService
 {
   public:
-    GraphService(CommandQueue &commands, BlockPeriod period);
+    GraphService(CommandQueue &commands, BlockPeriod period, DiagJournal &journal);
     /// @brief Unbind backends and stop the engine on the control thread.
     ~GraphService();
+    DiagJournal &journal() noexcept { return journal_; }
 
     /// @brief Prepare, bind, and publish an endpoint on the control thread.
     /// @param binding The initially unbound backend binding to publish on success.
@@ -147,8 +149,10 @@ class GraphService
     NodeId bind_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding, bool transfer);
     void assert_on_thread() const noexcept;
     NodeBinding *find_binding(NodeId node) const noexcept;
+    void record_plan() const noexcept;
     void apply_plan(bool start_clock);
 
+    DiagJournal &journal_;
     CommandQueue &commands_;
     Engine engine_;
     // Only the control worker mutates the map. Lock writes and caller-thread lookups,

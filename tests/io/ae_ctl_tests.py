@@ -67,7 +67,7 @@ class Process:
 
 def host_port(host):
     log = host.until(b"READY")
-    match = re.search(rb"diag server listening on 127\.0\.0\.1:(\d+)", log)
+    match = re.fullmatch(rb"PORT=(\d+) READY", log)
     assert match, log
     return int(match[1])
 
@@ -103,6 +103,19 @@ def live():
         assert one_dump.stdout == original_bytes and not one_dump.stderr, one_dump
         one_status = subprocess.run([CLI, "--cmd", "STATUS", str(port)], capture_output=True, timeout=5, check=True)
         assert b"Engine  [READY]" in one_status.stdout and b"ae:" not in one_status.stdout and not one_status.stderr
+        def once(command):
+            return subprocess.run([CLI, str(port), "-c", command], capture_output=True, timeout=5, check=True).stdout
+
+        assert b"plan=1" in once("log")
+        assert b"plan=1" in once("lg graph 1")
+        assert b"showing 0" in once("log err")
+        assert b"showing 0" in once("log #2")
+        once(f'dump "{path / "with journal.json"}" --with-log')
+        assert (path / "with journal.json").read_bytes() == original_bytes
+        journal = json.loads((path / "with journal.log.json").read_bytes())
+        assert journal["entries"][0]["module"] == "graph"
+        assert b"cleared" in once("log clear")
+        assert b"showing 0" in once("log")
         saved = path / "snapshot with spaces.json"
         cli = stack.enter_context(Process(CLI, str(port)))
         report = cli.until(prompt(port))
@@ -166,8 +179,20 @@ def live():
         assert b"Removed 1 meter(s)" in cli.until(prompt(port))
         cli.send("ms")
         assert b"No meters attached." in cli.until(prompt(port))
+        if sys.platform.startswith("linux"):
+            once("log clear")
+            follower = stack.enter_context(Process(CLI, str(port), "-c", "log follow"))
+            follower.until(b"showing 0")
         first.send("change")
         first.until(b"CHANGED")
+        if sys.platform.startswith("linux"):
+            assert b"plan=" not in follower.until(b"fixture offline")
+            follower.send("q")
+            follower.finish()
+        assert b"fixture offline" in once("log err")
+        assert b"fixture offline" in once(f"log #{matrix}")
+        assert b"fixture offline" in once(f"node {matrix}")
+        assert b"log err" in once("status")
         cli.send("ls matrix")
         assert b"gain=0.25" in cli.until(prompt(port))
         first.finish()
@@ -339,6 +364,12 @@ def views():
                        dict(node=None, type="WavCapture", state="Stopped", active=True, device=spec,
                             max_frames=441, fir=True, file="intro.wav", error="EOS"),
                        dict(node=25, type="PullSink", state="Stopped", device=converted, max_frames=110)]
+
+    # Direct and node-detail queries must both reject damaged journal replies.
+    raw = frame(json.dumps(dict(doc, engine=dict(doc["engine"], journal_seq=1))).encode())
+    _, err = run_peer([raw, frame(b"{"), raw, frame(b'{"entries":[]}')], b"log\nnode 3\nq\n",
+                      [frame(b"", 1), frame(b"log", 2)] * 2)
+    assert err.count(b"Invalid journal response") == 2, err
 
     status, nodes, mixer, matrix, player_view, playback, capture, convert_view, passthrough, backends, graph = render(
         doc, "st", "ls", "n 3", "n 4", "n 5", "n 6", "n 2", "n 10", "n 16", "b", "g")
@@ -1037,7 +1068,7 @@ def network_loopback():
         send_port, receive_port = first.getsockname()[1], second.getsockname()[1]
     with Process(HOST, "--network", str(send_port), str(receive_port)) as host:
         log = host.until(b"READY")
-        send_diag, receive_diag = re.findall(rb"diag server listening on 127\.0\.0\.1:(\d+)", log)
+        send_diag, receive_diag = re.findall(rb"PORT=(\d+)", log)
         tx_id, rx_id = re.search(rb"TX_NODE=(\d+) RX_NODE=(\d+)", log).groups()
         for port, node_id, command, node_marker in ((send_diag, tx_id, b"net", b"Destinations (1)"),
                                                     (receive_diag, rx_id, b"net", b"Mute Rules (1)")):

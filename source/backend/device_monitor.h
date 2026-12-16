@@ -45,7 +45,6 @@ class DeviceMonitor
     class NotificationClient;
     bool subscribe();
     void dispatch(RawDeviceEvent event);
-    void log_stopped() const noexcept;
 
     CommandQueue *commands_ = nullptr;
     std::shared_ptr<EventSink> sink_;

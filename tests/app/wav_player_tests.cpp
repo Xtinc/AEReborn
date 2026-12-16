@@ -1,5 +1,6 @@
 #include "tests/support/test_center.h"
 #include "core/sinc_resampler.h"
+#include "diag/graph_diagnostics.h"
 #include "tests/support/io_fixture.h"
 #include <array>
 #include <fstream>
@@ -506,6 +507,17 @@ void player_recycles_files()
         check(std::rename(path.c_str(), renamed.c_str()) == 0 && std::rename(renamed.c_str(), path.c_str()) == 0,
               "An already played file can be renamed immediately");
     }
+#if defined(__linux__)
+    write_level(renamed, 48000 * 3, 0.25f);
+    check_status(play(audio, player, renamed));
+    std::ofstream(renamed, std::ios::trunc).close();
+    wait_for([&] { return audio.journal.summary().errors != 0; }, "Truncation interrupts background playback");
+    check_status(stop_play(audio, player));
+    const auto log = journal_json(audio.journal);
+    check(audio.journal.summary().errors == 1 &&
+          log.find("\"module\":\"player\",\"node\":" + std::to_string(player.node())) != std::string::npos &&
+          log.find("read failed: ") != std::string::npos, "Report one read failure for the affected player");
+#endif
 }
 
 } // namespace

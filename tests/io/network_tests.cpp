@@ -1,3 +1,4 @@
+#include "diag/graph_diagnostics.h"
 #include "tests/support/test_center.h"
 #include "app/net_service.h"
 #include "net/jitter.h"
@@ -1212,6 +1213,7 @@ void network_rx_eos()
         }
         return second && center_snapshot(center).find("\"phase\":\"standby\"") != std::string::npos;
     }, "Both short utterances play their final samples and drain across sequence wrap");
+    check(journal_json(center.journal).find("EOS session_ip=") != std::string::npos, "Journal records accepted EOS");
     const auto clean = center_snapshot(center);
     check(clean.find("\"send_token\":6,") == std::string::npos &&
           clean.find("\"concealed_packets\":0,") != std::string::npos &&
@@ -2154,6 +2156,12 @@ void network_standby_lru()
                state.find("\"send_token\":0,") != std::string::npos &&
                state.find("\"send_token\":1,") == std::string::npos;
     }, "Recycle the least recently active standby source");
+    const auto before = journal_json(center.journal);
+    check(before.find("connected session_ip=0.0.0.0 gateway_ip=127.0.0.1 send_token=8") != std::string::npos,
+          "Journal records the newly admitted source");
+    std::this_thread::sleep_for(net_idle_timeout);
+    wait_for([&] { return journal_json(center.journal).find("idle_timeout") != std::string::npos; },
+             "Journal records silent session reclamation");
 }
 
 void network_legacy_receive()

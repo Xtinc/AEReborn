@@ -141,6 +141,53 @@ void check_snapshot(Client &client, TestCenter &center)
           "Network snapshot must equal the stable public snapshot");
 }
 
+void diag_journal()
+{
+    TestServer server;
+    Client client(server.port);
+    auto &journal = server.center->journal;
+    const auto exec = [&](const std::string &command) {
+        client.request(DiagOpcode::REQ_EXEC, command);
+        const auto response = client.response();
+        check(response.opcode == DiagOpcode::RESP_OK, "Journal request accepted");
+        return response.body;
+    };
+    journal.record(JournalLevel::Error, "wav", NodeId::make(9), RetCode::IOFAILED, "failed %d", 7);
+    check(center_snapshot(*server.center).find("\"journal_errors\":1") != std::string::npos &&
+          exec("log").find("\"node\":9,\"code\":\"IOFAILED\"") != std::string::npos, "Report retained errors");
+    std::array<std::thread, 4> workers;
+    for (auto &worker : workers)
+        worker = std::thread([&] {
+            for (int i = 0; i < 100; ++i)
+                journal.record(JournalLevel::Info, "graph", {}, {}, "event %d", i);
+        });
+    for (auto &worker : workers)
+        worker.join();
+
+    const auto full = exec("log");
+    check(full.find("\"next_seq\":402,\"dropped\":145,\"entries\":[{\"seq\":146,") != std::string::npos &&
+          journal.summary().errors == 0, "Concurrent writes evict the oldest 145 entries and the old error");
+    std::size_t pos = 0;
+    for (int seq = 146; seq <= 401; ++seq)
+    {
+        pos = full.find("\"seq\":" + std::to_string(seq) + ",", pos);
+        check(pos != std::string::npos, "Retained sequences must be contiguous and ordered");
+    }
+    check(exec("log 1") == full && exec("log 145") == full, "Old cursors resume at the oldest retained entry");
+    check(exec("log 401").find("\"entries\":[]") != std::string::npos, "No entries after the newest sequence");
+    check(exec("log 400").find("\"entries\":[{\"seq\":401,") != std::string::npos &&
+          exec("log 18446744073709551615").find("\"entries\":[]") != std::string::npos, "Exclusive cursor");
+    for (const auto *invalid : {"log -1", "log 18446744073709551616", "log 1 2", "log-clear 1"})
+    {
+        client.request(DiagOpcode::REQ_EXEC, invalid);
+        check(client.response().opcode == DiagOpcode::RESP_ERR, "Reject invalid journal arguments");
+    }
+    check(exec("log-clear") == "ok" && exec("log").find("\"next_seq\":402,\"dropped\":0,\"entries\":[]") !=
+          std::string::npos, "Clearing resets counters but preserves the cursor");
+    journal.record(JournalLevel::Warn, "device", {}, RetCode::BUSY, "busy");
+    check(exec("log 401").find("\"seq\":402,") != std::string::npos, "Follow survives a clear");
+}
+
 void diag_protocol()
 {
     std::array<std::uint8_t, diag_header_size> encoded{};
@@ -831,6 +878,7 @@ void diag_shutdown_stress()
 int main(int argc, char **argv)
 {
     return run_tests(argc, argv, {{"diag_protocol", diag_protocol},
+                                 {"diag_journal", diag_journal},
                                 {"diag_snapshots", diag_snapshots},
                                 {"diag_request_errors", diag_request_errors},
                                 {"diag_meters", diag_meters},

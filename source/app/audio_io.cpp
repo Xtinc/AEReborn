@@ -26,7 +26,7 @@ template <class Endpoint, class Driver> void bind_driver(Driver &driver, Node &n
 }
 
 template <class Endpoint, class Driver>
-struct ActiveBinding final : NodeBinding
+struct ActiveBinding : NodeBinding
 {
     template <class... Args>
     explicit ActiveBinding(Args &&...args) : driver(std::forward<Args>(args)...) {}
@@ -38,6 +38,53 @@ struct ActiveBinding final : NodeBinding
     void unbind() noexcept override { driver.unbind(); }
 
     Driver driver;
+};
+
+struct WavOutputBinding final : ActiveBinding<Playback, WavPlayback>
+{
+    WavOutputBinding(DiagJournal &journal, const std::string &path, SampleFormat format, std::chrono::seconds duration)
+        : ActiveBinding(path, format, duration), journal(journal) {}
+
+    void bind(NodeId node, Node &endpoint) override
+    {
+        ActiveBinding::bind(node, endpoint);
+        id = node;
+        driver.set_exit_signal([](void *context) noexcept {
+            static_cast<WavOutputBinding *>(context)->report_failure();
+        }, this);
+    }
+
+    void start() override
+    {
+        reported = false;
+        driver.start();
+    }
+
+    void stop() noexcept override
+    {
+        driver.stop();
+        report_failure(); // Flushing may fail on an explicit stop.
+    }
+
+    void unbind() noexcept override
+    {
+        driver.unbind();
+        report_failure(); // Finalizing the WAV header may also fail.
+    }
+
+    void report_failure() noexcept
+    {
+        const auto error = driver.last_error();
+        if (!reported && !error)
+        {
+            journal.record(JournalLevel::Error, "wav", id, error, "write failed: %s", error.what());
+            reported = true;
+        }
+    }
+
+    DiagJournal &journal;
+    NodeId id;
+    bool reported = false; // Read on the control thread only after joining the worker.
 };
 
 template <class Endpoint, class Driver>
@@ -158,7 +205,7 @@ NodeId create_owav(GraphService &graph, const std::string &path, PortSpec spec, 
     {
         throw_if_error(WavFile::max_write_frames(spec).ret_code());
         auto endpoint = std::make_unique<Playback>(spec.bandwidth, spec.channels, wav_io_period, 0, EndpointClock::Graph);
-        auto binding = std::make_unique<ActiveBinding<Playback, WavPlayback>>(path, spec.format, segment_duration);
+        auto binding = std::make_unique<WavOutputBinding>(graph.journal(), path, spec.format, segment_duration);
         return graph.add_endpoint(std::move(endpoint), std::move(binding));
     }
     catch (const Error &error)

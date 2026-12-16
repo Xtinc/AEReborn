@@ -99,7 +99,7 @@ if(AEREBORN_ENABLE_OPUS)
     target_compile_definitions(aereborn_io_network_tests PRIVATE AEREBORN_TEST_OPUS=1)
 endif()
 aereborn_test_group(io diag_service_tests.cpp
-    diag_protocol diag_snapshots diag_request_errors diag_meters diag_controls diag_invalid_frames diag_frame_timeouts
+    diag_protocol diag_journal diag_snapshots diag_request_errors diag_meters diag_controls diag_invalid_frames diag_frame_timeouts
     diag_session_limit diag_dump_failures diag_write_timeout diag_inflight_shutdown diag_shutdown_stress)
 
 if(TARGET ae-ctl)

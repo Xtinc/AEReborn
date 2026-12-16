@@ -150,6 +150,8 @@ inline bool reply_number(const std::string &reply, const std::string &prefix, st
 
 namespace control_command
 {
+constexpr char log[] = "log";
+constexpr char log_clear[] = "log-clear";
 constexpr char find_prefix[] = "find ";
 
 inline std::string find_request(const std::string &name)

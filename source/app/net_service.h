@@ -1,6 +1,7 @@
 #ifndef AEREBORN_APP_NET_SERVICE_H
 #define AEREBORN_APP_NET_SERVICE_H
 
+#include "diag/diag_journal.h"
 #include "net/rx_session.h"
 #include "net/tx_session.h"
 #include <asio/executor_work_guard.hpp>
@@ -25,7 +26,7 @@ class GraphService;
 class NetService
 {
   public:
-    NetService(std::uint16_t port, const std::string &session_ip, BlockPeriod period);
+    NetService(std::uint16_t port, const std::string &session_ip, BlockPeriod period, DiagJournal &journal);
     ~NetService() noexcept;
     void require_configuration(std::uint16_t port, const std::string &session_ip) const;
     std::uint16_t listen_port() const noexcept { return listen_port_; }
@@ -56,10 +57,12 @@ class NetService
     static constexpr std::size_t token_count = std::numeric_limits<std::uint8_t>::max() + 1;
 
     template <class Fn> void sync(Fn &&fn);
+    template <class T> void record_receive_error(const char *format, T detail) noexcept;
     void start_receive();
     void route_datagram(std::size_t size);
     void sync_timer();
 
+    DiagJournal &journal_;
     std::uint16_t listen_port_;
     const std::uint32_t session_ip_;
     const BlockPeriod period_;

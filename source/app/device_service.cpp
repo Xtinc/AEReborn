@@ -1,6 +1,9 @@
 #include "device_service.h"
 #include "backend/backend.h"
-#include "core/audio_message.h"
+#include "core/platform.h"
+#if AEREBORN_OS_WINDOWS
+#include "backend/wasapi_backend.h"
+#endif
 #include "graph_service.h"
 #include "plugins/endpoint.h"
 #include <algorithm>
@@ -141,16 +144,8 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     void stop() noexcept override
     {
+        stop_driver(/*keep_fixed=*/true);
         status_ = Status::Stopped;
-        if (driver_)
-        {
-            driver_->stop();
-            const auto error = driver_->last_error();
-            if (!error)
-                last_error_ = error;
-            if (!error || hotplug() || uses_default())
-                driver_.reset();
-        }
         service_.schedule();
     }
 
@@ -159,7 +154,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
         if (!endpoint_)
             return;
         const bool scheduled = reset_deadline() != no_deadline || waiting_to_retry();
-        driver_.reset();
+        stop_driver();
         auto &bindings = service_.bindings_;
         const auto entry = std::find(bindings.begin(), bindings.end(), this);
         if (entry != bindings.end())
@@ -185,7 +180,8 @@ struct DeviceService::DeviceBinding final : NodeBinding
                 go_offline(worker_error());
             else if (now >= reset_at_)
             {
-                driver_.reset();
+                service_.journal_.record(JournalLevel::Info, "device", id_, {}, "periodic reopen %s", device_.c_str());
+                stop_driver();
                 if (!start_driver(config_.name))
                     notify(false);
                 return;
@@ -252,13 +248,17 @@ struct DeviceService::DeviceBinding final : NodeBinding
         }
 
         const auto was_online = online();
-        driver_.reset();
+        stop_driver();
         if (start_driver(id))
             notify(true);
         else if (was_online)
         {
             if (device_ != id)
+            {
+                service_.journal_.record(JournalLevel::Warn, "device", id_, last_error_,
+                                         "usb open failed %s, fallback to %s", id.c_str(), device_.c_str());
                 last_error_ = try_start_usb(device_);
+            }
             if (!last_error_)
                 notify(false);
         }
@@ -282,7 +282,8 @@ struct DeviceService::DeviceBinding final : NodeBinding
             if (error.code() == RetCode::EPARAM)
                 throw;
             last_error_ = error.code();
-            AUDIO_INFO_PRINT("device=\"%s\" initially offline: %s", config_.name.c_str(), error.what());
+            service_.journal_.record(JournalLevel::Warn, "device", id_, last_error_, "initially offline %s: %s",
+                                     config_.name.c_str(), error.what());
         }
     }
 
@@ -299,16 +300,32 @@ struct DeviceService::DeviceBinding final : NodeBinding
         status_ = Status::Waiting;
     }
 
+    void usb_busy(const std::string &id) const noexcept
+    {
+        service_.journal_.record(JournalLevel::Warn, "device", id_, RetCode::BUSY,
+                                 "usb skipped (claimed by fixed) %s", id.c_str());
+    }
+
     RetCode try_start_usb(const std::string &id)
     {
         if (service_.claimed_by_fixed(id, is_capture()))
+        {
+            usb_busy(id);
             return RetCode::BUSY;
+        }
         return start_driver(id);
     }
 
     void open_driver(std::string name, bool start)
     {
         auto driver = make_driver(name, config_);
+#if AEREBORN_OS_WINDOWS
+        // Failed opens never reach driver_. Preserve their native detail for the next notification.
+        const auto capture_failure = make_scope_exit([&]() noexcept {
+            if (driver)
+                failure_ = static_cast<WasapiBackend &>(*driver).last_failure();
+        });
+#endif
         driver->set_exit_signal([](void *context) noexcept { static_cast<CommandQueue *>(context)->wake(); },
                                 &service_.commands_);
         const auto bind = [&](const DeviceMap &map) {
@@ -343,6 +360,9 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     RetCode start_driver(const std::string &name) noexcept
     {
+#if AEREBORN_OS_WINDOWS
+        failure_ = {};
+#endif
         RetCode error;
         try
         {
@@ -391,11 +411,30 @@ struct DeviceService::DeviceBinding final : NodeBinding
         return hotplug() || (recovers() && recoverable) ? Status::Waiting : Status::Failed;
     }
 
+    void stop_driver(bool keep_fixed = false) noexcept
+    {
+        if (!driver_)
+            return;
+        driver_->stop();
+        const auto error = driver_->last_error();
+#if AEREBORN_OS_WINDOWS
+        failure_ = static_cast<WasapiBackend &>(*driver_).last_failure();
+#endif
+        // A stop or switch can beat the worker's queued failure notification.
+        if (!error && online())
+        {
+            last_error_ = error;
+            record_offline();
+        }
+        if (!keep_fixed || !error || hotplug() || uses_default())
+            driver_.reset();
+    }
+
     void set_offline(RetCode error, Status status) noexcept
     {
-        driver_.reset();
-        last_error_ = error;
         status_ = status;
+        last_error_ = error;
+        stop_driver();
     }
 
     void go_offline(RetCode error) noexcept
@@ -406,13 +445,27 @@ struct DeviceService::DeviceBinding final : NodeBinding
             notify(false);
     }
 
+    void record_offline() const noexcept
+    {
+#if AEREBORN_OS_WINDOWS
+        if (failure_.operation)
+        {
+            service_.journal_.record(JournalLevel::Error, "device", id_, last_error_,
+                                     "offline op=%s hresult=0x%08lX device=%s", failure_.operation,
+                                     static_cast<unsigned long>(failure_.hresult), device_.c_str());
+            return;
+        }
+#endif
+        service_.journal_.record(JournalLevel::Error, "device", id_, last_error_, "offline device=%s err=%s",
+                                 device_.c_str(), last_error_.what());
+    }
+
     void notify(bool online) const noexcept
     {
-        const auto node = static_cast<unsigned long long>(id_.node());
         if (online)
-            AUDIO_INFO_PRINT("node=%llu online device=\"%s\"", node, device_.c_str());
+            service_.journal_.record(JournalLevel::Info, "device", id_, {}, "online device=%s", device_.c_str());
         else
-            AUDIO_ERROR_PRINT("node=%llu offline device=\"%s\" err=%s", node, device_.c_str(), last_error_.what());
+            record_offline();
         if (service_.notify_cb_)
             service_.notify_cb_(id_.raw, device_.c_str(), online, last_error_.code(), service_.notify_user_data_);
     }
@@ -424,12 +477,15 @@ struct DeviceService::DeviceBinding final : NodeBinding
     Endpoint *endpoint_ = nullptr;
     std::unique_ptr<ActiveBackend> driver_;
     RetCode last_error_;
+#if AEREBORN_OS_WINDOWS
+    WasapiBackend::Failure failure_;
+#endif
     Status status_ = Status::Stopped;
     Clock::time_point reset_at_ = no_deadline;
 };
 
-DeviceService::DeviceService(CommandQueue &commands)
-    : commands_(commands)
+DeviceService::DeviceService(CommandQueue &commands, DiagJournal &journal)
+    : journal_(journal), commands_(commands)
 {
     commands_.set_wake_handler([](void *owner) noexcept { static_cast<DeviceService *>(owner)->service_devices(); }, this);
 }
@@ -447,6 +503,8 @@ void DeviceService::ensure_monitor()
     auto monitor = std::make_unique<DeviceMonitor>();
     if (monitor->start(commands_, [this](const RawDeviceEvent &event) noexcept { route_event(event); }))
         monitor_ = std::move(monitor);
+    else
+        journal_.record(JournalLevel::Warn, "device", {}, RetCode::IOFAILED, "monitor subscription unavailable");
     monitor_attempted_ = true;
 }
 
@@ -495,6 +553,11 @@ bool DeviceService::claimed_by_fixed(const std::string &name, bool capture) cons
 void DeviceService::route_event(const RawDeviceEvent &event) noexcept
 {
     assert(commands_.on_thread() && !event.device_id.empty());
+    constexpr const char *actions[] = {"added", "changed", "removed", "default"};
+    constexpr const char *directions[] = {"any", "capture", "playback"};
+    journal_.record(JournalLevel::Info, "device", {}, {}, "%s %s dir=%s id=%s", event.is_usb ? "usb" : "fixed",
+                    actions[static_cast<unsigned>(event.action)], directions[static_cast<unsigned>(event.direction)],
+                    event.device_id.c_str());
     auto reschedule = make_scope_exit([this]() noexcept { schedule(); });
     const auto matches_direction = [&](const DeviceBinding &device) {
         return event.direction == RawDeviceDirection::Any ||
@@ -526,8 +589,11 @@ void DeviceService::route_event(const RawDeviceEvent &event) noexcept
         auto &candidate = candidates[device->is_capture()];
         try
         {
-            if (device->fixed_arrival(event, candidate != nullptr))
+            if (device->fixed_arrival(event, candidate != nullptr) && candidate)
+            {
+                candidate->usb_busy(event.device_id);
                 candidate = nullptr;
+            }
         }
         catch (...)
         {

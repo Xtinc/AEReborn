@@ -67,6 +67,7 @@ class DiagService
     AudioCenter &center_;
     DiagMeters meters_;
     // Pending operations release their sessions during io_context destruction.
+    bool accept_failed_ = false;
     std::size_t session_count_ = 0;
     asio::io_context io_;
     asio::ip::tcp::acceptor acceptor_;

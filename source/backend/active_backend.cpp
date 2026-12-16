@@ -1,5 +1,4 @@
 #include "backend.h"
-#include "core/audio_message.h"
 
 #include "core/audio_types.h"
 #include "core/audio_primitives.h"
@@ -66,10 +65,6 @@ void ActiveBackend::bind(Endpoint &endpoint, View<const float> coefficients)
     complete_binding(device, frames);
     last_error_.store({}, std::memory_order_release);
     rollback.dismiss();
-    AUDIO_INFO_PRINT("type=%s logical=%uHz/%zuch dev=%uHz/%zuch/fmt=%u max_frames=%zu async=%d fir=%d map=%d",
-                     type_name(), static_cast<unsigned>(logical.bandwidth), logical.channels,
-                     static_cast<unsigned>(device.bandwidth), device.channels, static_cast<unsigned>(device.format),
-                     frames, async_, uses_resampler(), uses_channel_map());
 }
 
 bool ActiveBackend::running() const noexcept
@@ -155,7 +150,6 @@ void ActiveBackend::start()
     if (!start_result)
     {
         worker_.join();
-        AUDIO_ERROR_PRINT("type=%s start failed: %s", type_name(), start_result.what());
         throw Error(start_result);
     }
 }
@@ -201,15 +195,7 @@ void ActiveBackend::record_io_error(RetCode error) noexcept
     if (error || error == RetCode::CANCELLED)
         return;
 
-    // Finalization can report the same failure as the transfer that ended the stream.
-    const auto previous = last_error_.exchange(error, std::memory_order_release);
-    if (previous == error)
-        return;
-
-    if (error == RetCode::EOS)
-        AUDIO_INFO_PRINT("type=%s end of stream", type_name());
-    else
-        AUDIO_ERROR_PRINT("type=%s I/O failed: %s", type_name(), error.what());
+    last_error_.store(error, std::memory_order_release);
 }
 
 Result<std::size_t> ActiveBackend::on_read(OBBlock) noexcept

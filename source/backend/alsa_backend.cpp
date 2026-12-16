@@ -1,5 +1,4 @@
 #include "alsa_backend.h"
-#include "core/audio_message.h"
 
 #include <alsa/asoundlib.h>
 #include <sys/eventfd.h>
@@ -254,7 +253,7 @@ RetCode AlsaBackend::recover(int error) noexcept
             const auto resumed = snd_pcm_resume(pcm_);
             if (resumed >= 0)
             {
-                AUDIO_ERROR_PRINT("device=\"%s\" alsa recover: %s", device_.c_str(), snd_strerror(error));
+                recoveries_.fetch_add(1, std::memory_order_relaxed);
                 return {};
             }
             if (resumed == -ENODEV || resumed == -ENXIO)
@@ -278,7 +277,7 @@ RetCode AlsaBackend::recover(int error) noexcept
         return alsa_error(error);
     const auto prepared = prepare_stream();
     if (prepared)
-        AUDIO_ERROR_PRINT("device=\"%s\" alsa recover: %s", device_.c_str(), snd_strerror(error));
+        recoveries_.fetch_add(1, std::memory_order_relaxed);
     return prepared;
 }
 

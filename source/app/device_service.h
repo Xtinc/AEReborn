@@ -1,6 +1,7 @@
 #ifndef AEREBORN_APP_DEVICE_SERVICE_H
 #define AEREBORN_APP_DEVICE_SERVICE_H
 
+#include "diag/diag_journal.h"
 #include "backend/backend.h"
 #include "core/command_queue.h"
 #include "backend/device_monitor.h"
@@ -17,7 +18,7 @@ class GraphService;
 class DeviceService
 {
   public:
-    explicit DeviceService(CommandQueue &commands);
+    explicit DeviceService(CommandQueue &commands, DiagJournal &journal);
     ~DeviceService();
 
     NodeId create_idev(GraphService &graph, DevConfig &&config);
@@ -39,6 +40,7 @@ class DeviceService
     void schedule() noexcept;
     void service_devices() noexcept;
 
+    DiagJournal &journal_;
     CommandQueue &commands_;
     std::vector<DeviceBinding *> bindings_;
     struct HotplugSlot

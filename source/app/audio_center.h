@@ -27,6 +27,7 @@ class AudioCenter
 
     // Graph and device bindings are created and released on the command worker.
     // Only caller-driven PCM transfers may look up a binding off that thread.
+    DiagJournal journal;
     mutable CommandQueue commands;
     PlayerService player;
     std::unique_ptr<DeviceService> devices;

@@ -49,6 +49,7 @@ int network_host(std::uint16_t send_port, std::uint16_t receive_port)
         while (running)
             feed();
     });
+    std::cout << "PORT=" << sender.diag_port() << " PORT=" << receiver.diag_port() << ' ';
     std::cout << "TX_NODE=" << tx.node() << " RX_NODE=" << rx.node() << " READY" << std::endl;
     std::string command;
     std::getline(std::cin, command);
@@ -83,12 +84,13 @@ int main(int argc, char **argv)
     snapshot.close();
     if (!snapshot)
         return 1;
-    std::cout << "READY" << std::endl;
+    std::cout << "PORT=" << center.diag_port() << " READY" << std::endl;
 
     std::string command;
     while (std::getline(std::cin, command) && command == "change")
     {
         test::check_status(set_gain(center, matrix, 0.25f));
+        center.journal.record(JournalLevel::Error, "device", matrix, RetCode::DEVLOST, "fixture offline");
         std::cout << "CHANGED" << std::endl;
     }
 }

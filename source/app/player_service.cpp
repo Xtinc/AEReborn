@@ -1,5 +1,4 @@
 #include "player_service.h"
-#include "core/audio_message.h"
 #include "core/audio_primitives.h"
 #include "backend/wav_file.h"
 #include "core/sinc_resampler.h"
@@ -39,7 +38,7 @@ void apply_gain(OFBlock block, float gain) noexcept
 
 struct PlayerService::Voice
 {
-    Voice(const Player &player, Player::Slot &slot) noexcept : player(player), slot(slot) {}
+    Voice(PlayerBinding &binding, Player::Slot &slot) noexcept : binding(binding), slot(slot) {}
 
     enum class Phase { Idle, Priming, Playing, Draining };
 
@@ -50,7 +49,7 @@ struct PlayerService::Voice
     void finish_slice(bool finished) noexcept;
     void close_stream() noexcept;
 
-    const Player &player;
+    PlayerBinding &binding;
     Player::Slot &slot;
     // The reader mutex protects phase and path transitions across the reader and control threads.
     Phase phase = Phase::Idle;
@@ -69,16 +68,149 @@ struct PlayerService::Voice
     std::size_t refill_threshold = 0;
 };
 
+struct PlayerService::PlayerBinding final : NodeBinding
+{
+    PlayerBinding(PlayerService &service, DiagJournal &journal) : service(service), journal(journal) {}
+
+    void bind(NodeId node_id, Node &node) override
+    {
+        assert(dynamic_cast<Player *>(&node));
+        id = node_id;
+        auto &endpoint = static_cast<Player &>(node);
+        for (std::size_t i = 0; i < endpoint.voice_count(); ++i)
+            voices.emplace_back(*this, endpoint.slot(i));
+        const std::lock_guard<std::mutex> lock(service.reader_mutex_);
+        service.players_.push_back(this);
+        endpoint.attach_producer();
+        player = &endpoint;
+    }
+
+    void inspect(DiagWriter &out) const override
+    {
+        constexpr const char *phases[] = {"idle", "priming", "playing", "draining"};
+        const std::lock_guard<std::mutex> lock(service.reader_mutex_);
+        out.begin_object("player_status");
+        out.field_bool("online", online);
+        out.begin_array("voices");
+        for (const auto &voice : voices)
+        {
+            const bool active = voice.phase != Voice::Phase::Idle;
+            out.begin_object();
+            out.field_string("phase", phases[static_cast<unsigned>(voice.phase)]);
+            if (active)
+                out.field_string("file", voice.path.c_str() + file_name_offset(voice.path));
+            else
+                out.field_null("file");
+            out.field_bool("high", active && voice.high_priority);
+            if (active)
+                out.field_double("gain", voice.gain);
+            else
+                out.field_null("gain");
+            out.end_object();
+        }
+        out.end_array();
+        out.end_object();
+    }
+
+    void start() noexcept override
+    {
+        const std::lock_guard<std::mutex> lock(service.reader_mutex_);
+        online = true;
+    }
+
+    void stop() noexcept override
+    {
+        std::unique_lock<std::mutex> lock(service.reader_mutex_);
+        online = false;
+        stop_voices(lock);
+    }
+
+    void stop_voices(std::unique_lock<std::mutex> &lock) noexcept
+    {
+        using Phase = Voice::Phase;
+        for (auto &voice : voices)
+            voice.phase = Phase::Idle;
+        service.reader_cv_.wait(lock, [&] { return !service.reading_ || &service.reading_->binding != this; });
+        std::bitset<Player::max_voices> active;
+        for (std::size_t i = 0; i < voices.size(); ++i)
+            if (!voices[i].path.empty())
+            {
+                voices[i].path.clear();
+                active[i] = true;
+            }
+        lock.unlock();
+        for (std::size_t i = 0; i < voices.size(); ++i)
+            if (active[i])
+                voices[i].close_stream();
+    }
+
+    void unbind() noexcept override
+    {
+        if (!player)
+            return;
+        std::unique_lock<std::mutex> lock(service.reader_mutex_);
+        auto &players = service.players_;
+        auto &next = service.next_player_;
+        const auto entry = std::find(players.begin(), players.end(), this);
+        if (static_cast<std::size_t>(entry - players.begin()) < next)
+            --next;
+        players.erase(entry);
+        if (next == players.size())
+            next = 0;
+        online = false;
+        // Only the reader's current operation can still borrow this player's voices.
+        stop_voices(lock);
+        voices.clear();
+        player->detach_producer();
+        player = nullptr;
+    }
+
+    Voice &find_free_voice(const std::string &path);
+    void reclaim_voice(std::unique_lock<std::mutex> &lock, Voice &voice) noexcept;
+
+    Voice *next_readable(std::chrono::milliseconds &wait) noexcept
+    {
+        if (!online)
+            return nullptr;
+        const auto rate = player->spec().bandwidth;
+        const auto start_voice = next_voice;
+        do
+        {
+            auto &voice = voices[next_voice];
+            if (++next_voice == voices.size())
+                next_voice = 0;
+            if (voice.phase == Voice::Phase::Idle)
+                continue;
+            const auto queued = voice.slot.available();
+            const auto threshold = voice.phase == Voice::Phase::Draining ? 0 : voice.refill_threshold;
+            if (queued <= threshold)
+                return &voice;
+            const auto duration = frame_duration(rate, queued - threshold);
+            wait = std::min(wait, std::chrono::duration_cast<std::chrono::milliseconds>(duration));
+        } while (next_voice != start_voice);
+        return nullptr;
+    }
+
+    PlayerService &service;
+    DiagJournal &journal;
+    NodeId id;
+    Player *player = nullptr;
+    std::deque<Voice> voices;
+    std::size_t next_voice = 0; // Reader's round-robin position for this binding.
+    // The control thread writes under reader_mutex_; the reader scans voices while online.
+    bool online = false;
+};
+
 void PlayerService::Voice::prepare_stream(PortSpec source)
 {
-    const auto dest = player.spec();
+    const auto dest = binding.player->spec();
     chunk_input = static_cast<std::size_t>(frames_floor(source.bandwidth, read_batch_period));
     chunk_output = SincResampler::max_output_frames(source.bandwidth, dest.bandwidth, chunk_input);
     resampler.prepare(source.channels, source.bandwidth, dest.bandwidth);
     if (resampler.needs_fir())
         input.resize(source.channels, chunk_input);
     output.resize(dest.channels, chunk_output);
-    const auto capacity = player.capacity();
+    const auto capacity = binding.player->capacity();
     assert(chunk_output <= capacity);
     refill_threshold = capacity - chunk_output;
     const auto bytes = chunk_input * frame_bytes(source);
@@ -102,7 +234,8 @@ Result<std::size_t> PlayerService::Voice::read_frames() noexcept
     const auto read = file.read_looping({pcm.data(), spec, chunk_input}, repeat);
     if (!read)
     {
-        AUDIO_ERROR_PRINT("path=\"%s\" read failed: %s", path.c_str(), read.ret_code().what());
+        binding.journal.record(JournalLevel::Error, "player", binding.id, read.ret_code(), "read failed: %s",
+                               path.c_str() + file_name_offset(path));
         return read;
     }
     const auto frames = read.value();
@@ -167,140 +300,10 @@ void PlayerService::Voice::close_stream() noexcept
     slot.close();
 }
 
-struct PlayerService::PlayerBinding final : NodeBinding
-{
-    explicit PlayerBinding(PlayerService &service) : service(service) {}
-
-    void bind(NodeId, Node &node) override
-    {
-        assert(dynamic_cast<Player *>(&node));
-        auto &endpoint = static_cast<Player &>(node);
-        for (std::size_t i = 0; i < endpoint.voice_count(); ++i)
-            voices.emplace_back(endpoint, endpoint.slot(i));
-        const std::lock_guard<std::mutex> lock(service.reader_mutex_);
-        service.players_.push_back(this);
-        endpoint.attach_producer();
-        player = &endpoint;
-    }
-
-    void inspect(DiagWriter &out) const override
-    {
-        constexpr const char *phases[] = {"idle", "priming", "playing", "draining"};
-        const std::lock_guard<std::mutex> lock(service.reader_mutex_);
-        out.begin_object("player_status");
-        out.field_bool("online", online);
-        out.begin_array("voices");
-        for (const auto &voice : voices)
-        {
-            const bool active = voice.phase != Voice::Phase::Idle;
-            out.begin_object();
-            out.field_string("phase", phases[static_cast<unsigned>(voice.phase)]);
-            if (active)
-                out.field_string("file", voice.path.c_str() + file_name_offset(voice.path));
-            else
-                out.field_null("file");
-            out.field_bool("high", active && voice.high_priority);
-            if (active)
-                out.field_double("gain", voice.gain);
-            else
-                out.field_null("gain");
-            out.end_object();
-        }
-        out.end_array();
-        out.end_object();
-    }
-
-    void start() noexcept override
-    {
-        const std::lock_guard<std::mutex> lock(service.reader_mutex_);
-        online = true;
-    }
-
-    void stop() noexcept override
-    {
-        std::unique_lock<std::mutex> lock(service.reader_mutex_);
-        online = false;
-        stop_voices(lock);
-    }
-
-    void stop_voices(std::unique_lock<std::mutex> &lock) noexcept
-    {
-        using Phase = Voice::Phase;
-        for (auto &voice : voices)
-            voice.phase = Phase::Idle;
-        service.reader_cv_.wait(lock, [&] { return !service.reading_ || &service.reading_->player != player; });
-        std::bitset<Player::max_voices> active;
-        for (std::size_t i = 0; i < voices.size(); ++i)
-            if (!voices[i].path.empty())
-            {
-                voices[i].path.clear();
-                active[i] = true;
-            }
-        lock.unlock();
-        for (std::size_t i = 0; i < voices.size(); ++i)
-            if (active[i])
-                voices[i].close_stream();
-    }
-
-    void unbind() noexcept override
-    {
-        if (!player)
-            return;
-        std::unique_lock<std::mutex> lock(service.reader_mutex_);
-        auto &players = service.players_;
-        auto &next = service.next_player_;
-        const auto entry = std::find(players.begin(), players.end(), this);
-        if (static_cast<std::size_t>(entry - players.begin()) < next)
-            --next;
-        players.erase(entry);
-        if (next == players.size())
-            next = 0;
-        online = false;
-        // Only the reader's current operation can still borrow this player's voices.
-        stop_voices(lock);
-        voices.clear();
-        player->detach_producer();
-        player = nullptr;
-    }
-
-    Voice &find_free_voice(const std::string &path);
-    void reclaim_voice(std::unique_lock<std::mutex> &lock, Voice &voice) noexcept;
-
-    Voice *next_readable(std::chrono::milliseconds &wait) noexcept
-    {
-        if (!online)
-            return nullptr;
-        const auto rate = player->spec().bandwidth;
-        const auto start_voice = next_voice;
-        do
-        {
-            auto &voice = voices[next_voice];
-            if (++next_voice == voices.size())
-                next_voice = 0;
-            if (voice.phase == Voice::Phase::Idle)
-                continue;
-            const auto queued = voice.slot.available();
-            const auto threshold = voice.phase == Voice::Phase::Draining ? 0 : voice.refill_threshold;
-            if (queued <= threshold)
-                return &voice;
-            const auto duration = frame_duration(rate, queued - threshold);
-            wait = std::min(wait, std::chrono::duration_cast<std::chrono::milliseconds>(duration));
-        } while (next_voice != start_voice);
-        return nullptr;
-    }
-
-    PlayerService &service;
-    Player *player = nullptr;
-    std::deque<Voice> voices;
-    std::size_t next_voice = 0; // Reader's round-robin position for this binding.
-    // The control thread writes under reader_mutex_; the reader scans voices while online.
-    bool online = false;
-};
-
 NodeId PlayerService::create_player(GraphService &graph, BandWidth bandwidth, std::size_t channels)
 {
     return graph.add_endpoint(std::make_unique<Player>(bandwidth, channels, Player::default_voices, read_batch_period),
-                              std::make_unique<PlayerBinding>(*this));
+                              std::make_unique<PlayerBinding>(*this, graph.journal()));
 }
 
 void PlayerService::play(GraphService &graph, NodeId player, const std::string &path, int repeat, bool high_priority,
@@ -338,7 +341,6 @@ void PlayerService::play(GraphService &graph, NodeId player, const std::string &
         voice.phase = Voice::Phase::Priming;
     }
     rollback.dismiss();
-    AUDIO_INFO_PRINT("path=\"%s\" repeat=%d high=%d", path.c_str(), repeat, high_priority);
     service.reader_cv_.notify_one();
 }
 

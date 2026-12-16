@@ -594,7 +594,7 @@ AE_API ae_status ae_create_player(ae_center *audio, uint32_t rate, size_t channe
 
 /**
  * @brief Schedule a WAV voice on a running player.
- * @note Mono audio is copied to every output channel. Later read errors are logged.
+ * @note Mono audio is copied to every output channel. Later read errors are recorded in the diagnostic journal.
  * @param audio Audio center returned by ae_create().
  * @param player Player node handle.
  * @param path Readable WAV path on the audio service host.

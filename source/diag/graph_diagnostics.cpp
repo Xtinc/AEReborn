@@ -182,8 +182,18 @@ void write_json_port(JsonDiagWriter &out, const char *key, NodeId port)
 
 } // namespace
 
+std::string aereborn::journal_json(const DiagJournal &journal, std::uint64_t since)
+{
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    JsonDiagWriter writer(out);
+    journal.dump_json(writer, since);
+    return out.str();
+}
+
 std::string aereborn::dump_json(const Engine &engine, View<const Backend *const> backends,
-                               DiagScope scope, NodeInspectHook inspect_node, void *context)
+                               DiagScope scope, NodeInspectHook inspect_node, void *context,
+                               DiagJournal::Summary journal)
 {
     const bool draft = scope == DiagScope::Draft;
     const auto plan = engine.plan_nodes();
@@ -211,6 +221,8 @@ std::string aereborn::dump_json(const Engine &engine, View<const Backend *const>
     writer.field_uint("tick_us", engine.last_tick_us());
     writer.field_uint("missed_periods", engine.missed_periods());
     writer.field_bool("dirty", engine.dirty());
+    writer.field_uint("journal_seq", journal.seq);
+    writer.field_uint("journal_errors", journal.errors);
     writer.end_object();
 
     writer.begin_array("plan_order");

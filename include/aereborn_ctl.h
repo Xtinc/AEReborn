@@ -153,7 +153,7 @@ AE_API ae_status ae_ctl_clear_net_destinations(ae_ctl *ctl, const char *sender);
 
 /**
  * @brief Schedule a WAV voice on a running player.
- * @note Mono audio is copied to every output channel. Later read errors are logged.
+ * @note Mono audio is copied to every output channel. Later read errors are recorded in the diagnostic journal.
  * @param ctl Control client returned by ae_ctl_create() or ae_ctl_open().
  * @param player Exact UTF-8 name of the player.
  * @param path Readable WAV path on the audio service host.

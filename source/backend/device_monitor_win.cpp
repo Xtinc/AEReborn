@@ -300,11 +300,7 @@ struct DeviceMonitor::Subscription
 
 DeviceMonitor::DeviceMonitor() = default;
 
-DeviceMonitor::~DeviceMonitor()
-{
-    subscription_.reset();
-    log_stopped();
-}
+DeviceMonitor::~DeviceMonitor() = default;
 
 bool DeviceMonitor::subscribe()
 {

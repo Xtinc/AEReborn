@@ -21,6 +21,8 @@ class DiagView
         return 0;
     }
 
+    bool has_journal() const { return number(snapshot_.doc["engine"], "journal_seq") != 0; }
+
     void render_status(UiWriter &ui, bool detailed = true) const;
     void render_net(UiWriter &ui) const;
     void render_nodes(UiWriter &ui, const std::string &type_filter = {}) const;

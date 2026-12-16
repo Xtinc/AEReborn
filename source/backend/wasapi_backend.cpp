@@ -1,5 +1,4 @@
 #include "wasapi_backend.h"
-#include "core/audio_message.h"
 
 #if !AEREBORN_OS_WINDOWS
 #error "WASAPI requires a Windows Vista or later SDK target (_WIN32_WINNT >= 0x0600)"
@@ -374,8 +373,6 @@ RetCode WasapiBackend::on_start() noexcept
 
 void WasapiBackend::on_stop() noexcept
 {
-    if (failure_.operation && state() == State::Running)
-        AUDIO_ERROR_PRINT("op=%s hresult=0x%08lX", failure_.operation, static_cast<unsigned long>(failure_.hresult));
     client_->Stop();
     if (capture_)
         capture_->Release();

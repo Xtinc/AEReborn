@@ -8,8 +8,8 @@
 
 using namespace aereborn;
 
-GraphService::GraphService(CommandQueue &commands, BlockPeriod period)
-    : commands_(commands), engine_(period)
+GraphService::GraphService(CommandQueue &commands, BlockPeriod period, DiagJournal &journal)
+    : journal_(journal), commands_(commands), engine_(period)
 {
 }
 
@@ -142,7 +142,12 @@ void GraphService::commit()
 {
     assert_on_thread();
     if (engine_.state() != Engine::State::Running)
+    {
+        const auto before = engine_.plan_generation();
         engine_.commit();
+        if (before != engine_.plan_generation())
+            record_plan();
+    }
     else
         apply_plan(false);
 }
@@ -153,6 +158,13 @@ void GraphService::start()
     if (engine_.state() == Engine::State::Running)
         throw Error(RetCode::BUSY);
     apply_plan(true);
+}
+
+void GraphService::record_plan() const noexcept
+{
+    journal_.record(JournalLevel::Info, "graph", {}, {}, "plan=%llu nodes=%zu conns=%zu",
+                    static_cast<unsigned long long>(engine_.plan_generation()), engine_.plan_nodes().size(),
+                    engine_.plan_connections().size());
 }
 
 void GraphService::apply_plan(bool start_clock)
@@ -184,9 +196,15 @@ void GraphService::apply_plan(bool start_clock)
     while (attempted < joining.size())
         joining[attempted++].second->start();
     if (plan)
+    {
         engine_.publish(std::move(plan));
+        record_plan();
+    }
     if (start_clock)
+    {
         engine_.start();
+        journal_.record(JournalLevel::Info, "graph", {}, {}, "engine started");
+    }
     rollback.dismiss();
 
     for (auto it = leaving.rbegin(); it != leaving.rend(); ++it)
@@ -201,7 +219,11 @@ void GraphService::stop() noexcept
     assert_on_thread();
     for (auto it = bindings_.rbegin(); it != bindings_.rend(); ++it)
         it->second.get()->stop();
+    const bool running = engine_.state() == Engine::State::Running;
     engine_.stop();
+    if (running)
+        journal_.record(JournalLevel::Info, "graph", {}, {}, "engine stopped missed=%llu",
+                        static_cast<unsigned long long>(engine_.missed_periods()));
 }
 
 void GraphService::set_paused(NodeId node, bool paused)
@@ -236,5 +258,5 @@ std::string GraphService::dump_json()
             binding->inspect(out);
     };
     return aereborn::dump_json(engine_, {drivers.data(), drivers.size()},
-                              DiagScope::Draft, inspect_binding, this);
+                              DiagScope::Draft, inspect_binding, this, journal_.summary());
 }

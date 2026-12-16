@@ -57,7 +57,13 @@ class AlsaBackend final : public ActiveBackend
     /// @param requested Directions to query.
     static PcmDirections probe_directions(const std::string &pcm_name, PcmDirections requested = {true, true}) noexcept;
 
+    void inspect(DiagWriter &out) const override
+    {
+        out.field_uint("recoveries", recoveries_.load(std::memory_order_relaxed));
+    }
+
   private:
+    std::atomic<std::uint64_t> recoveries_{0};
     static bool is_usb_or_unknown_card(int card) noexcept;
     int io_thread_priority() const noexcept override
     {

@@ -176,6 +176,11 @@ void channel_map_allocation_failure()
 
 void command_queue_sync_without_heap()
 {
+    DiagJournal journal;
+    check(!allocation_fails(0, [&] {
+        for (int i = 0; i < 300; ++i)
+            journal.record(JournalLevel::Error, "net", {}, RetCode::IOFAILED, "packet %d", i);
+    }), "Recording and overwriting journal entries does not allocate");
     CommandQueue queue;
     int result = 0;
     bool invoked = false;
@@ -222,7 +227,8 @@ void passive_registry_allocation_rollback()
     CommandQueue queue;
     queue.sync([&] {
         bool bound, unbound;
-        GraphService graph(queue, period);
+        DiagJournal journal;
+        GraphService graph(queue, period, journal);
         graph.commit();
         bool failed_registration = false;
         for (int at = 0; at < 128; ++at)
@@ -393,7 +399,8 @@ void binding_transitions()
     queue.sync([&] {
         std::string events;
         events.reserve(64);
-        GraphService graph(queue, period);
+        DiagJournal journal;
+        GraphService graph(queue, period, journal);
         const auto sink = graph.add_endpoint(std::make_unique<PacketSink>(planar), std::make_unique<Probe>(events, 'b'));
         const auto source = graph.add_endpoint(std::make_unique<Matrix>(rate, 1), std::make_unique<Probe>(events, 'a'));
         graph.connect(source, sink);
@@ -444,7 +451,8 @@ void meter_edit_rollback()
 {
     CommandQueue queue;
     queue.sync([&] {
-        GraphService graph(queue, period);
+        DiagJournal journal;
+        GraphService graph(queue, period, journal);
         DiagMeters meters(graph);
         const auto source = graph.add_node(std::make_unique<Matrix>(rate, 1));
         graph.connect(source, graph.add_node(std::make_unique<PacketSink>(planar)));
@@ -477,7 +485,8 @@ void graph_service_binding_rollback()
     TempWave files("graph-binding-rollback");
     CommandQueue queue;
     queue.sync([&] {
-        GraphService graph(queue, period);
+        DiagJournal journal;
+        GraphService graph(queue, period, journal);
         graph.commit();
         const auto path = files.path();
         const auto make_binding = [&] { return std::make_unique<WavOutputBinding>(path, pcm.format); };
@@ -514,7 +523,8 @@ void graph_service_allocation_rollback()
     const auto path = files.path();
     CommandQueue queue;
     queue.sync([&] {
-        GraphService graph(queue, period);
+        DiagJournal journal;
+        GraphService graph(queue, period, journal);
         NodeId sink;
         const PortSpec target(BandWidth::Full, 2, SampleFormat::S16LE);
         for (int at = 0; at < 128; ++at)
@@ -568,7 +578,8 @@ void graph_service_live_commit_failure()
         const auto second_path = files.path("-second.wav");
         const auto third_path = files.path("-third.wav");
         const auto failed = queue.sync([&] {
-            GraphService graph(queue, period);
+            DiagJournal journal;
+            GraphService graph(queue, period, journal);
             const auto first = add_wav_output(graph, first_path, pcm);
             const auto second = add_wav_output(graph, second_path, pcm);
             const auto third = add_wav_output(graph, third_path, pcm);

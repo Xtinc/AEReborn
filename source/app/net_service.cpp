@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -60,9 +61,14 @@ std::uint32_t parse_source_address(const std::string &ip)
     return ip.empty() ? 0 : parse_ipv4(ip).to_uint();
 }
 
-std::string format_source_address(std::uint32_t address, bool any = false)
+// Empty addresses represent wildcard mute rules. No allocation on the network worker.
+std::array<char, 16> format_source_address(std::uint32_t ip, bool any = false) noexcept
 {
-    return any ? std::string{} : asio::ip::address_v4(address).to_string();
+    std::array<char, 16> value{};
+    if (!any)
+        std::snprintf(value.data(), value.size(), "%u.%u.%u.%u",
+                      ip >> 24, (ip >> 16) & 255u, (ip >> 8) & 255u, ip & 255u);
+    return value;
 }
 
 struct MuteRule
@@ -178,8 +184,9 @@ class NetService::EndpointBinding : public NetBinding
     {
     }
 
-    void bind(NodeId, Node &node) final
+    void bind(NodeId id, Node &node) final
     {
+        id_ = id;
         service_.sync([&] {
             claim_token();
             try
@@ -219,6 +226,7 @@ class NetService::EndpointBinding : public NetBinding
     virtual void close_endpoint() noexcept = 0;
 
     NetService &service_;
+    NodeId id_;
     const std::uint8_t token_;
     Endpoint *endpoint_ = nullptr;
 
@@ -381,7 +389,14 @@ void NetService::TxBinding::send_datagram(NetTimePoint now, std::size_t payload_
         asio::error_code error;
         service_.socket_.send_to(asio::buffer(packet, size), destination.endpoint, 0, error);
         if (error)
-            ++send_errors_;
+        {
+            if (send_errors_++ == 0)
+                service_.journal_.record(JournalLevel::Error, "net", id_, RetCode::IOFAILED,
+                                         "send to %s:%u failed %s=%d",
+                                         format_source_address(destination.endpoint.address().to_v4().to_uint()).data(),
+                                         static_cast<unsigned>(destination.endpoint.port()), error.category().name(),
+                                         error.value());
+        }
         else if (payload_bytes)
             ++packets_sent_;
     }
@@ -400,7 +415,7 @@ void NetService::TxBinding::inspect(DiagWriter &out) const
     out.field_uint("send_token", token_);
     out.field_bool("high_priority", high);
     out.field_uint("listen_port", service_.listen_port_);
-    out.field_string("session_ip", format_source_address(service_.session_ip_).c_str());
+    out.field_string("session_ip", format_source_address(service_.session_ip_).data());
     out.field_uint("packet_period_ms", static_cast<std::uint32_t>(endpoint_->packet_period()));
     out.field_string("codec", net_codec_name(session_.codec()));
     out.field_uint("packets_sent", snap.sent);
@@ -408,9 +423,9 @@ void NetService::TxBinding::inspect(DiagWriter &out) const
     out.begin_array("destinations");
     for (const auto &destination : destinations_)
     {
-        const auto ip = destination.endpoint.address().to_string();
+        const auto ip = format_source_address(destination.endpoint.address().to_v4().to_uint());
         out.begin_object();
-        out.field_string("ip", ip.c_str());
+        out.field_string("ip", ip.data());
         out.field_uint("port", destination.endpoint.port());
         out.field_uint("recv_token", destination.token);
         out.end_object();
@@ -501,10 +516,12 @@ void NetService::RxBinding::receive_datagram(View<const std::uint8_t> datagram, 
     switch (parsed)
     {
     case ParseResult::Invalid:
-        ++invalid_;
+        if (invalid_++ == 0)
+            service_.journal_.record(JournalLevel::Warn, "net", id_, RetCode::INVFMT, "invalid packet");
         return;
     case ParseResult::UnsupportedCodec:
-        ++unsupported_;
+        if (unsupported_++ == 0)
+            service_.journal_.record(JournalLevel::Warn, "net", id_, RetCode::INVFMT, "unsupported codec");
         return;
     case ParseResult::Audio:
     case ParseResult::Eos:
@@ -542,7 +559,8 @@ void NetService::RxBinding::receive_datagram(View<const std::uint8_t> datagram, 
             available = standby_slot;
         if (available == sessions_.size())
         {
-            ++source_drops_;
+            if (source_drops_++ == 0)
+                service_.journal_.record(JournalLevel::Warn, "net", id_, RetCode::BUSY, "source slots full");
             return;
         }
         created = std::make_unique<SourceSession>(source, *endpoint_, service_.rx_scratch_, available, service_.period_,
@@ -554,6 +572,12 @@ void NetService::RxBinding::receive_datagram(View<const std::uint8_t> datagram, 
     const auto accepted = eos ? target->receive_eos(packet.header, now) : target->receive(packet, now);
     if (!accepted)
         return;
+    if (created || eos)
+        service_.journal_.record(JournalLevel::Info, "net", id_, {},
+                                 "%s session_ip=%s gateway_ip=%s send_token=%u codec=%s rate=%u",
+                                 eos ? "EOS" : "connected", format_source_address(source.session_ip).data(),
+                                 format_source_address(source.gateway_ip).data(), static_cast<unsigned>(source.send_token),
+                                 net_codec_name(packet.header.codec), static_cast<unsigned>(packet.header.rate));
     if (created)
         sessions_[available] = std::move(created);
     const auto current = target->wakeup();
@@ -573,7 +597,14 @@ void NetService::RxBinding::service(NetTimePoint now, bool poll_due) noexcept
         if (wakeup.periodic)
             session->pump(now);
         if (session->standby() && now >= session->idle_deadline())
+        {
+            const auto &key = session->key;
+            service_.journal_.record(JournalLevel::Info, "net", id_, {},
+                                     "idle_timeout session_ip=%s gateway_ip=%s send_token=%u",
+                                     format_source_address(key.session_ip).data(), format_source_address(key.gateway_ip).data(),
+                                     static_cast<unsigned>(key.send_token));
             session.reset();
+        }
     }
 }
 
@@ -626,8 +657,8 @@ void NetService::RxBinding::inspect(DiagWriter &out) const
     for (const auto &rule : mute_rules_)
     {
         out.begin_object();
-        out.field_string("session_ip", format_source_address(rule.session_ip, rule.any_session).c_str());
-        out.field_string("gateway_ip", format_source_address(rule.gateway_ip, rule.any_gateway).c_str());
+        out.field_string("session_ip", format_source_address(rule.session_ip, rule.any_session).data());
+        out.field_string("gateway_ip", format_source_address(rule.gateway_ip, rule.any_gateway).data());
         out.field_uint("send_token", rule.send_token);
         out.end_object();
     }
@@ -637,8 +668,8 @@ void NetService::RxBinding::inspect(DiagWriter &out) const
     {
         const auto &source = snap.sources[i];
         out.begin_object();
-        out.field_string("session_ip", format_source_address(source.key.session_ip).c_str());
-        out.field_string("gateway_ip", format_source_address(source.key.gateway_ip).c_str());
+        out.field_string("session_ip", format_source_address(source.key.session_ip).data());
+        out.field_string("gateway_ip", format_source_address(source.key.gateway_ip).data());
         out.field_uint("send_token", source.key.send_token);
         out.field_string("phase", source.phase);
         out.field_bool("high", source.high);
@@ -666,8 +697,8 @@ void NetService::RxBinding::inspect(DiagWriter &out) const
     out.end_object();
 }
 
-NetService::NetService(std::uint16_t port, const std::string &session_ip, BlockPeriod period)
-    : listen_port_(port), session_ip_(parse_unicast_address(session_ip).to_uint()), period_(period),
+NetService::NetService(std::uint16_t port, const std::string &session_ip, BlockPeriod period, DiagJournal &journal)
+    : journal_(journal), listen_port_(port), session_ip_(parse_unicast_address(session_ip).to_uint()), period_(period),
       poll_interval_(net_poll_interval(period))
 {
     try
@@ -698,9 +729,9 @@ NetService::NetService(std::uint16_t port, const std::string &session_ip, BlockP
                 sync_timer();
                 io_.run();
             }
-            catch (const std::exception &)
+            catch (const std::exception &error)
             {
-                ++receive_errors_;
+                record_receive_error("receive: %s", error.what());
             }
         }
     });
@@ -730,6 +761,12 @@ void NetService::capture_snapshot()
     });
 }
 
+template <class T> void NetService::record_receive_error(const char *format, T detail) noexcept
+{
+    if (receive_errors_++ == 0)
+        journal_.record(JournalLevel::Warn, "net", {}, RetCode::IOFAILED, format, detail);
+}
+
 void NetService::start_receive()
 {
     socket_.async_receive_from(asio::buffer(rx_buffer_), peer_, [this](const asio::error_code &error, std::size_t size) {
@@ -737,7 +774,7 @@ void NetService::start_receive()
         if (error == asio::error::operation_aborted)
             return;
         if (error)
-            ++receive_errors_;
+            record_receive_error("receive failed: %d", error.value());
         else
             route_datagram(size);
         start_receive();

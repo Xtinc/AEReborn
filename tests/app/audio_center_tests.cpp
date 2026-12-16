@@ -1,6 +1,9 @@
 
 #include "tests/support/test_common.h"
 #include "tests/support/test_center.h"
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -921,6 +924,28 @@ void channel_map()
 
 void wav_routing_and_conversion()
 {
+#if defined(__linux__)
+    {
+        // A pipe accepts audio but cannot seek back to finalize a WAV header.
+        int ends[2];
+        check(::pipe(ends) == 0, "Create a non-seekable WAV destination");
+        const auto cleanup = make_scope_exit([&]() noexcept {
+            ::close(ends[0]);
+            ::close(ends[1]);
+        });
+        TestCenter audio(0);
+        const PortSpec mono{BandWidth::Narrow, 1, SampleFormat::S16LE};
+        const auto source = create_ipush(audio, mono);
+        const auto sink = create_owav(audio, "/proc/self/fd/" + std::to_string(ends[1]), mono);
+        audio.connect(source, sink);
+        audio.start();
+        advance(audio, 4);
+        audio.stop();
+        check(audio.journal.summary().errors == 0, "Flushing the pipe succeeds");
+        audio.remove(sink);
+        check(audio.journal.summary().errors == 1, "Finalization reports a single seek failure");
+    }
+#endif
     const std::string input = AEREBORN_TEST_DATA "/dukou_excerpt.wav";
     TempWave files("audio-center-routing");
     const auto stereo = files.path("-stereo.wav");

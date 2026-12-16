@@ -1,5 +1,4 @@
 #include "app/audio_center.h"
-#include "core/audio_message.h"
 #include "diag_service.h"
 #include "net_service.h"
 #include <cassert>
@@ -12,8 +11,8 @@ AudioCenter::AudioCenter(BlockPeriod period)
 {
     commands.sync([&] {
         // Keep the graph local until both services can be published.
-        auto initial_graph = std::make_unique<GraphService>(commands, period);
-        devices = std::make_unique<DeviceService>(commands);
+        auto initial_graph = std::make_unique<GraphService>(commands, period, journal);
+        devices = std::make_unique<DeviceService>(commands, journal);
         graph = std::move(initial_graph);
     });
 }
@@ -22,7 +21,6 @@ AudioCenter::AudioCenter(BlockPeriod period)
 AudioCenter::AudioCenter(std::uint16_t diag_port, BlockPeriod period) : AudioCenter(period)
 {
     diag_ = std::make_unique<DiagService>(*this, diag_port);
-    AUDIO_INFO_PRINT("audio center created period=%ums", static_cast<unsigned>(period));
 }
 
 AudioCenter::~AudioCenter() noexcept
@@ -35,7 +33,6 @@ AudioCenter::~AudioCenter() noexcept
             network_->shutdown();
         graph.reset(); // Unbind while the device, network and player services are still alive.
         devices.reset();
-        AUDIO_INFO_PRINT("audio center shutdown");
     };
     commands.stop(std::cref(shutdown)); // stop() joins before the borrowed callable goes out of scope.
 }
@@ -61,7 +58,7 @@ std::uint16_t AudioCenter::configure_network(std::uint16_t port, const std::stri
     if (network_)
         network_->require_configuration(port, session_ip);
     else
-        network_ = std::make_unique<NetService>(port, session_ip, graph->block_period());
+        network_ = std::make_unique<NetService>(port, session_ip, graph->block_period(), journal);
     return network_->listen_port();
 }
 

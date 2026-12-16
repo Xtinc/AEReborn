@@ -2,6 +2,7 @@
 #define AEREBORN_DIAG_GRAPH_DIAGNOSTICS_H
 
 #include "core/audio_engine.h"
+#include "diag_journal.h"
 #include "backend/backend.h"
 #include <string>
 
@@ -25,7 +26,10 @@ using NodeInspectHook = void (*)(NodeId id, DiagWriter &out, void *context);
 /// @note In Draft scope, plan_order may contain IDs removed from the draft before commit.
 std::string dump_json(const Engine &engine, View<const Backend *const> backends = {},
                       DiagScope scope = DiagScope::Plan,
-                      NodeInspectHook inspect_node = nullptr, void *context = nullptr);
+                      NodeInspectHook inspect_node = nullptr, void *context = nullptr,
+                      DiagJournal::Summary journal = {});
+
+std::string journal_json(const DiagJournal &journal, std::uint64_t since = 0);
 
 } // namespace aereborn
 

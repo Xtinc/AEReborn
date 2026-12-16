@@ -146,7 +146,8 @@ void diagnostic_scopes()
 
     CommandQueue commands;
     commands.sync([&] {
-        GraphService graph(commands, period);
+        DiagJournal journal;
+        GraphService graph(commands, period, journal);
         const auto endpoint = graph.add_endpoint(std::make_unique<InspectedSink>(), std::make_unique<InspectedBinding>());
         const auto snapshot = graph.dump_json();
         check(snapshot.find(node_prefix(endpoint)) != std::string::npos &&

@@ -341,6 +341,9 @@ void device_offline_recovery()
     check(device_has_state(audio, input, "waiting", "DEVLOST") &&
               device_has_state(audio, output, "waiting", "DEVLOST"),
           "Both offline placeholders report the bind failure");
+    check(audio.journal.summary().errors == 2, "Each offline endpoint reports one failure");
+    std::this_thread::sleep_for(1100ms);
+    check(audio.journal.summary().errors == 2, "Retrying an offline device does not flood the journal");
     check(status.missing == 2, "Both recovery modes report their initial failure");
     check(center_snapshot(audio).find("\"device\":\"default\"") != std::string::npos,
           "An empty fixed name reports default in diagnostics while waiting");

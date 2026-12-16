@@ -3,6 +3,7 @@
 
 #include "app/audio_center.h"
 #include "app/audio_io.h"
+#include "net/net_protocol.h"
 #include <memory>
 #include <string>
 #include <type_traits>

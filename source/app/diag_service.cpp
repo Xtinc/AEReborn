@@ -1,8 +1,8 @@
 #include "diag_service.h"
 #include "audio_center.h"
 
-#include "core/audio_message.h"
 #include "diag/diag_commands.h"
+#include "diag/graph_diagnostics.h"
 #include "diag/diag_transport.h"
 #include "graph_service.h"
 #include "net_service.h"
@@ -170,7 +170,6 @@ try
 {
     start_accept();
     worker_ = std::thread(&DiagService::run, this);
-    AUDIO_INFO_PRINT("diag server listening on 127.0.0.1:%u", static_cast<unsigned>(port_));
 }
 catch (const asio::system_error &error)
 {
@@ -195,7 +194,7 @@ void DiagService::run() noexcept
         }
         catch (const std::exception &error)
         {
-            AUDIO_ERROR_PRINT("diag handler failed: %s", error.what());
+            center_.journal.record(JournalLevel::Error, "diag", {}, RetCode::FAILED, "handler: %s", error.what());
         }
     }
 }
@@ -208,6 +207,8 @@ void DiagService::start_accept()
         if (!error || error == asio::error::connection_aborted || error == asio::error::try_again ||
             error == asio::error::would_block || error == asio::error::interrupted)
         {
+            if (!error)
+                accept_failed_ = false;
             // Keep accepting even if the new session fails to allocate.
             start_accept();
             if (!error && session_count_ < max_sessions)
@@ -217,10 +218,12 @@ void DiagService::start_accept()
         if (error == asio::error::bad_descriptor || error == asio::error::invalid_argument ||
             error == asio::error::not_socket)
         {
-            AUDIO_ERROR_PRINT("diag accept stopped: %s", error.message().c_str());
+            center_.journal.record(JournalLevel::Error, "diag", {}, RetCode::IOFAILED, "accept stopped: %d", error.value());
             return;
         }
-        AUDIO_ERROR_PRINT("diag accept failed: %s", error.message().c_str());
+        if (!accept_failed_)
+            center_.journal.record(JournalLevel::Error, "diag", {}, RetCode::IOFAILED, "accept failed: %d", error.value());
+        accept_failed_ = true;
         accept_retry_timer_.expires_after(accept_retry_delay);
         accept_retry_timer_.async_wait([this](const asio::error_code &timer_error) {
             if (!timer_error && acceptor_.is_open())
@@ -254,6 +257,18 @@ std::string DiagService::execute_control(const std::string &command, NodeId name
     std::string verb;
     if (!(input >> verb))
         throw Error(RetCode::EPARAM, "unknown control command");
+
+    if (!named && (verb == control::log || verb == control::log_clear))
+    {
+        std::string token, extra;
+        std::uint64_t since = 0;
+        if (input >> token && (verb == control::log_clear || !parse_diag_decimal(token, since) || input >> extra))
+            throw Error(RetCode::EPARAM, "expected log [since_seq] or log-clear");
+        if (verb == control::log)
+            return journal_json(center_.journal, since);
+        center_.journal.clear();
+        return control::ok;
+    }
 
     std::string target;
     if (!named)
