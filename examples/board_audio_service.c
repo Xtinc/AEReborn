@@ -34,7 +34,7 @@ int main(int argc, char **argv)
 
     ae_center *audio = NULL;
     ae_status status;
-    ae_node ape_in, ape_out, fsc_in, fsc_out, capture, gain, tx, rx, player, playback;
+    ae_node ape_in, ape_out, fsc_in, fsc_out, capture, gain, tx, rx, player, playback, playback_gain;
     const float weights[] = {1, 1};
     const ae_map mono = {1, 2, weights}, stereo = {2, 2, NULL};
     ae_dev_config dev = {0};
@@ -67,10 +67,12 @@ int main(int argc, char **argv)
     CHECK(ae_create_inet(audio, 88, 48000, 2, &rx));
     CHECK(ae_create_player(audio, 48000, 2, &player));
     CHECK(ae_create_mixer(audio, 48000, 2, 2, &playback));
+    CHECK(ae_create_matrix(audio, 48000, stereo, 1.0f, &playback_gain));
     CHECK(ae_connect(audio, rx, playback));
     CHECK(ae_connect(audio, player, ae_port(playback, 1)));
-    CHECK(ae_connect(audio, playback, ape_out));
-    CHECK(ae_connect(audio, playback, fsc_out));
+    CHECK(ae_connect(audio, playback, playback_gain));
+    CHECK(ae_connect(audio, playback_gain, ape_out));
+    CHECK(ae_connect(audio, playback_gain, fsc_out));
 
     CHECK(ae_set_name(audio, ape_in, "APE.in"));
     CHECK(ae_set_name(audio, ape_out, "APE.out"));
@@ -80,6 +82,7 @@ int main(int argc, char **argv)
     CHECK(ae_set_name(audio, capture, "capture"));
     CHECK(ae_set_name(audio, gain, "tx_gain"));
     CHECK(ae_set_name(audio, playback, "playback"));
+    CHECK(ae_set_name(audio, playback_gain, "playback_gain"));
     CHECK(ae_set_name(audio, rx, "rx"));
     CHECK(ae_set_name(audio, tx, "tx"));
     CHECK(ae_start(audio));

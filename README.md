@@ -112,7 +112,7 @@ cmake --build build/examples-static
 [板卡服务](examples/board_audio_service.c) 同时打开 `hw:APE,0` 和 `hw:FSCBT1104QI,0` 的采集和播放端点，使用 48 kHz 双声道音频图和 10 ms 处理周期。ALSA 后端协商硬件采样格式。
 
 - 发送时，APE 采集双声道，FSCBT1104QI 采集单声道并复制到左右声道。两路相加后乘以 0.5，送到 PCM 发送节点 `tx`（发送令牌 66）。启动时目标列表为空。
-- 接收时，`rx` 在 UDP 19000 接收令牌为 88 的音频。播放混音器 `playback` 的输入 0 接 `rx[0]`，输入 1 接本地 `player[0]`。两路普通音频同时混音并送到两张声卡，高优先级端口未接入。本地 WAV 不送入网络发送节点。
+- 接收时，`rx` 在 UDP 19000 接收令牌为 88 的音频。播放混音器 `playback` 的输入 0 接 `rx[0]`，输入 1 接本地 `player[0]`，经 `playback_gain` 矩阵（初始增益 1.0）后送到两张声卡，高优先级端口未接入。本地 WAV 不送入网络发送节点。
 
 在 Linux 环境中先构建 `libaereborn.so`，再独立构建 `examples/`。以下假设本板 IPv4 地址为 `192.168.1.10`，对端运行同样的服务，地址为 `192.168.1.20`。
 
@@ -126,11 +126,28 @@ cmake --build build/examples --target board_audio_service
 
 服务支持 Ctrl+C 和 SIGTERM 停止。声卡离线时会自动重试，可用 `./build/bin/ae-ctl 17900 -c backends` 检查四个端点的实际状态。重启服务后需要重新下发目标。
 
+### 板卡用户 SDK（`sdk/`）
+
+[板卡用户 SDK](sdk/board_audio_sdk.h) 是基于 `aereborn.h` 与 `aereborn_ctl.h` 封装的独立 C11 库，面向同机业务进程对接后台 `board_audio_service`。SDK 预定义了网络令牌、回环控制端口（17900）和音频端口（19000），内部自动建立本地网络收发节点，对外提供：
+
+- `ba_create` / `ba_destroy` / `ba_connected`：传 `NULL` 或零初始化配置即可使用默认值（48 kHz 双声道 S16LE），按需设置 `on_capture` 回调及自定义采样率/声道/格式。
+- `ba_start_capture` / `ba_stop_capture`：控制后台服务将采集音频推流到 SDK 接收端并经 `on_capture` 回调交付；销毁时自动取消订阅。
+- `ba_push`：将本地 PCM 推入 SDK 发送节点，发送到后台服务的 `rx` 播放。
+- `ba_play_file` / `ba_stop_file`：控制后台 `player` 播放/停止板卡上的 WAV 文件。
+- `ba_set_mute` / `ba_set_gain`：控制采集、播放、网络输入、本地播放器及单路声卡的静音，以及采集（`tx_gain`）和播放（`playback_gain`）增益。
+
+```sh
+cmake -S sdk -B build/board-sdk -DAEREBORN_LIB_DIR="$PWD/build/release/bin"
+cmake --build build/board-sdk
+./build/board-sdk/board_audio_sdk_test tests/data/dukou_excerpt.wav
+```
+
 ## 项目结构
 
 | 路径 | 内容 |
 | --- | --- |
 | `include/` | 仅包含音频服务与控制客户端的两个公共 C 头文件。 |
+| `sdk/` | 面向板卡业务进程的独立 C11 封装 SDK、示例及端到端测试。 |
 | `cmake/` | 第三方依赖声明（Asio、Opus、nlohmann/json）。 |
 | `source/api/` | 两套 C 接口的实现、错误码与异常转换。 |
 | `source/ctl/` | 本机控制客户端与自动重连。 |
