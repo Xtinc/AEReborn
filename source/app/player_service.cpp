@@ -2,7 +2,6 @@
 #include "core/audio_message.h"
 #include "core/audio_primitives.h"
 #include "backend/wav_file.h"
-#include "core/playback.h"
 #include "core/sinc_resampler.h"
 #include "graph_service.h"
 #include "plugins/stream_nodes.h"

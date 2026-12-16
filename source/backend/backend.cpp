@@ -1,6 +1,6 @@
 #include "backend.h"
 
-#include "core/error_handling.h"
+#include "core/audio_types.h"
 #include "core/audio_primitives.h"
 #include <algorithm>
 #include <cassert>
@@ -8,6 +8,11 @@
 #include <limits>
 
 using namespace aereborn;
+
+DeviceMap::DeviceMap(ae_map map)
+    : weights(channel_weights(map)), inputs(map.inputs), outputs(map.outputs)
+{
+}
 
 Backend::~Backend()
 {

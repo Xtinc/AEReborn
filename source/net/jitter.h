@@ -1,7 +1,6 @@
 #ifndef AEREBORN_NET_JITTER_H
 #define AEREBORN_NET_JITTER_H
 
-#include "net_policy.h"
 #include "net_protocol.h"
 #include <array>
 #include <bitset>

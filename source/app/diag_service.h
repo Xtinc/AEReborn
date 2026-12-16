@@ -1,17 +1,40 @@
 #ifndef AEREBORN_APP_DIAG_SERVICE_H
 #define AEREBORN_APP_DIAG_SERVICE_H
 
-#include "diag_meters.h"
+#include "core/audio_types.h"
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/steady_timer.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <set>
 #include <string>
 #include <thread>
 
 namespace aereborn
 {
+
+class GraphService;
+
+/// @brief Control-thread owner of diagnostic probes shared across client sessions.
+class DiagMeters
+{
+  public:
+    explicit DiagMeters(GraphService &graph) : graph_(graph) {}
+    std::string attach(NodeId from);
+    std::string detach(NodeId id);
+    std::string detach_all();
+
+  private:
+    using MeterSet = std::set<NodeId>;
+    std::string remove_meters(MeterSet::iterator first, MeterSet::iterator last);
+    // Remove stale IDs in the selected range and return its first remaining entry.
+    MeterSet::iterator prune_meters(MeterSet::iterator first, MeterSet::iterator last);
+    void require_clean_draft() const;
+
+    GraphService &graph_;
+    MeterSet diag_meters_;
+};
 
 class AudioCenter;
 
@@ -21,7 +44,7 @@ class DiagService
 {
   public:
     /// @brief Bind 127.0.0.1:port with SO_REUSEADDR on Linux and launch the network worker thread.
-    /// @note Startup exceptions propagate to the owner, which logs the error and leaves the server unavailable.
+    /// @note Binding or listening failure throws Error(RetCode::IOFAILED).
     DiagService(AudioCenter &center, std::uint16_t port);
 
     /// @brief Stop the network worker and close the listener and sessions.

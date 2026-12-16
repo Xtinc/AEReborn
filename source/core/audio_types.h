@@ -1,10 +1,13 @@
 #ifndef AEREBORN_CORE_AUDIO_TYPES_H
 #define AEREBORN_CORE_AUDIO_TYPES_H
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 namespace aereborn
 {
@@ -167,11 +170,12 @@ struct PortSpec
 
 /// @brief Unified 64-bit node and port handle.
 /// @note High 48 bits identify the node (0 = empty/invalid). Low 16 bits select the zero-based port
-///       (default 0; 0xFFFF is reserved as an out-of-range sentinel to prevent wraparound).
+///       (default 0, 0xFFFE selects a free input, 0xFFFF indicates overflow).
 struct NodeId
 {
     static constexpr std::uint64_t port_mask = 0xFFFFu;
     static constexpr std::uint64_t max_node = 0xFFFFFFFFFFFFull;
+    static constexpr std::size_t auto_port = port_mask - 1;
     static constexpr std::size_t invalid_port = static_cast<std::size_t>(port_mask); ///< Out-of-range port sentinel.
 
     std::uint64_t raw = 0;
@@ -210,6 +214,180 @@ struct NodeId
 };
 
 static_assert(sizeof(NodeId) == 8, "NodeId must remain an 8-byte value");
+
+/// @brief Return the short symbolic name of a status code for diagnostics.
+constexpr const char *ret_code_name(RetCode::Code code) noexcept
+{
+    switch (code)
+    {
+    case RetCode::OK:
+        return "OK";
+    case RetCode::FAILED:
+        return "FAILED";
+    case RetCode::EPARAM:
+        return "EPARAM";
+    case RetCode::EPORT:
+        return "EPORT";
+    case RetCode::ETYPE:
+        return "ETYPE";
+    case RetCode::ESTATE:
+        return "ESTATE";
+    case RetCode::BUSY:
+        return "BUSY";
+    case RetCode::INPUTBUSY:
+        return "INPUTBUSY";
+    case RetCode::ENODE:
+        return "ENODE";
+    case RetCode::ECONN:
+        return "ECONN";
+    case RetCode::IOFAILED:
+        return "IOFAILED";
+    case RetCode::INVFMT:
+        return "INVFMT";
+    case RetCode::TOOLARGE:
+        return "TOOLARGE";
+    case RetCode::DUPLICATE:
+        return "DUPLICATE";
+    case RetCode::CYCLE:
+        return "CYCLE";
+    case RetCode::DEVLOST:
+        return "DEVLOST";
+    case RetCode::EOS:
+        return "EOS";
+    case RetCode::CANCELLED:
+        return "CANCELLED";
+    case RetCode::TIMEOUT:
+        return "TIMEOUT";
+    }
+    return "Unknown";
+}
+
+inline RetCode parse_error_code(const std::string &name) noexcept
+{
+    // RESP_ERR can never mean success, even if the peer sends "OK".
+    for (int i = RetCode::FAILED; i < RetCode::OK; ++i)
+    {
+        const auto code = static_cast<RetCode::Code>(i);
+        if (name == ret_code_name(code))
+            return code;
+    }
+    return RetCode::FAILED;
+}
+
+// Translate exceptions at non-throwing API boundaries.
+template <class Fn> RetCode::Code guarded(Fn fn) noexcept
+{
+    try
+    {
+        const RetCode result = fn();
+        return result.code();
+    }
+    catch (const Error &error)
+    {
+        return error.code();
+    }
+    catch (...)
+    {
+        return RetCode::FAILED;
+    }
+}
+
+/// @brief Throw Error if the operation did not return OK.
+inline void throw_if_error(RetCode code)
+{
+    if (!code)
+        throw Error(code);
+}
+
+/// @brief Status or value for backend operations. Check the status before reading the value.
+template <class T> class Result
+{
+  public:
+    Result(T value) noexcept(std::is_nothrow_move_constructible<T>::value) : value_(std::move(value))
+    {
+    }
+    Result(RetCode code) noexcept(std::is_nothrow_default_constructible<T>::value) : ret_code_(code)
+    {
+        assert(!code);
+    }
+    Result(RetCode::Code code) noexcept(std::is_nothrow_default_constructible<T>::value) : Result(RetCode(code))
+    {
+    }
+    RetCode ret_code() const noexcept
+    {
+        return ret_code_;
+    }
+    explicit operator bool() const noexcept
+    {
+        return static_cast<bool>(ret_code_);
+    }
+    T &value() & noexcept
+    {
+        assert(ret_code_);
+        return value_;
+    }
+    const T &value() const & noexcept
+    {
+        assert(ret_code_);
+        return value_;
+    }
+    T value() && noexcept(std::is_nothrow_move_constructible<T>::value)
+    {
+        assert(ret_code_);
+        return std::move(value_);
+    }
+
+    /// @brief Move out the result or throw Error on failure.
+    T value_or_throw() &&
+    {
+        throw_if_error(ret_code_);
+        return std::move(value_);
+    }
+
+  private:
+    RetCode ret_code_;
+    T value_{};
+};
+
+/// @brief Run a non-throwing cleanup when leaving scope unless dismissed.
+template <class Cleanup> class ScopeExit
+{
+    static_assert(std::is_nothrow_move_constructible<Cleanup>::value, "Cleanup must be nothrow movable");
+
+  public:
+    explicit ScopeExit(Cleanup cleanup) noexcept : cleanup_(std::move(cleanup))
+    {
+    }
+    ScopeExit(const ScopeExit &) = delete;
+    ScopeExit &operator=(const ScopeExit &) = delete;
+
+    /// @brief Transfer cleanup responsibility to this guard.
+    ScopeExit(ScopeExit &&other) noexcept : cleanup_(std::move(other.cleanup_)), active_(other.active_)
+    {
+        other.dismiss();
+    }
+
+    ~ScopeExit()
+    {
+        if (active_)
+            cleanup_();
+    }
+
+    void dismiss() noexcept { active_ = false; }
+
+  private:
+    Cleanup cleanup_;
+    bool active_ = true;
+};
+
+/// @brief Create a scope guard for a non-throwing cleanup.
+template <class Cleanup>
+auto make_scope_exit(Cleanup &&cleanup) noexcept(std::is_nothrow_constructible<
+                                                typename std::decay<Cleanup>::type, Cleanup &&>::value)
+    -> ScopeExit<typename std::decay<Cleanup>::type>
+{
+    return ScopeExit<typename std::decay<Cleanup>::type>(std::forward<Cleanup>(cleanup));
+}
 
 } // namespace aereborn
 

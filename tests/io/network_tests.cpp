@@ -1,8 +1,7 @@
-#include "app/audio_center.h"
 #include "tests/support/test_center.h"
 #include "app/net_service.h"
 #include "net/jitter.h"
-#include "net/net_policy.h"
+#include "net/net_protocol.h"
 #include "net/net_codec.h"
 #include "net/rx_session.h"
 #include "core/sinc_resampler.h"
@@ -35,7 +34,7 @@ std::uint16_t unused_udp_port()
     return socket.local_endpoint().port();
 }
 
-udp::endpoint configure_loopback(AudioCenter &center)
+udp::endpoint configure_loopback(TestCenter &center)
 {
     const auto port = center.configure_network(0, "127.0.0.1");
     return {asio::ip::address_v4::loopback(), port};
@@ -155,14 +154,14 @@ void network_protocol()
     expect_error(RetCode::EPARAM, [&] { receiver.prepare(invalid_period); });
 
     for (const auto duration : {2u, 3u, 40u})
-        expect_error(RetCode::EPARAM, [=] { AudioCenter invalid(0, static_cast<BlockPeriod>(duration)); });
+        expect_error(RetCode::EPARAM, [=] { TestCenter invalid(0, static_cast<BlockPeriod>(duration)); });
     for (const auto period : {BlockPeriod::INR_05MS, BlockPeriod::INR_10MS, BlockPeriod::INR_20MS})
     {
-        AudioCenter supported(0, period);
+        TestCenter supported(0, period);
         supported.start();
     }
 
-    AudioCenter center(0, BlockPeriod::INR_10MS);
+    TestCenter center(0, BlockPeriod::INR_10MS);
     configure_loopback(center);
     for (const auto rate : retired_rates)
     {
@@ -661,7 +660,7 @@ void network_clock_drift()
     }
 }
 
-bool saw_signal(AudioCenter &center, NodeId sink, unsigned channels, bool both)
+bool saw_signal(TestCenter &center, NodeId sink, unsigned channels, bool both)
 {
     std::array<std::uint8_t, 4096> bytes{};
     const auto frames = pull(center, sink, bytes.data(), bytes.size() / (2 * channels));
@@ -679,8 +678,8 @@ void network_loopback()
 {
     const PortSpec mono{BandWidth::Full, 1, SampleFormat::S16LE};
     const PortSpec stereo{BandWidth::Wide, 2, SampleFormat::S16LE};
-    AudioCenter send(0, BlockPeriod::INR_05MS);
-    AudioCenter receive(0, BlockPeriod::INR_05MS);
+    TestCenter send(0, BlockPeriod::INR_05MS);
+    TestCenter receive(0, BlockPeriod::INR_05MS);
     expect_error(RetCode::EPARAM, [&] { create_onet(send, 9, BandWidth::Unknown, 1); });
     expect_error(RetCode::EPARAM, [&] { create_inet(receive, 9, BandWidth::Wide, 3); });
     expect_error(RetCode::ESTATE, [&] { create_onet(send, 9, BandWidth::Full, 2); });
@@ -705,7 +704,7 @@ void network_loopback()
     check(send.configure_network(send_port, "127.0.0.1") == send_port, "The assigned port matches explicitly");
     expect_error(RetCode::BUSY, [&] { receive.configure_network(send_port, "127.0.0.1"); });
     {
-        AudioCenter collision(0);
+        TestCenter collision(0);
         expect_error(RetCode::IOFAILED, [&] { collision.configure_network(port, "127.0.0.1"); });
         expect_error(RetCode::ESTATE, [&] { create_inet(collision, 9, BandWidth::Full, 2); });
         const auto retry_port = collision.configure_network(0, "127.0.0.1");
@@ -812,7 +811,7 @@ void network_shared_rx_scratch()
 {
     asio::io_context io;
     udp::socket socket(io, udp::endpoint(udp::v4(), 0));
-    AudioCenter center(0);
+    TestCenter center(0);
     const auto destination = configure_loopback(center);
     const auto rate = BandWidth::Full;
     const PortSpec mono_spec{BandWidth::Narrow, 1, SampleFormat::S16LE};
@@ -892,7 +891,7 @@ void network_tx_periods()
         asio::io_context io;
         udp::socket socket(io, udp::endpoint(udp::v4(), 0));
         socket.non_blocking(true);
-        AudioCenter center(0, period);
+        TestCenter center(0, period);
         configure_loopback(center);
         const auto source = create_ipush(center, spec);
         const auto tx = create_onet(center, 14, spec.bandwidth, spec.channels);
@@ -935,7 +934,7 @@ void network_tx_pacing()
 
     // 20 ms graph with 48 kHz stereo splits each block into four 5 ms packets, finer than the 10 ms poll interval.
     const PortSpec spec{BandWidth::Full, 2, SampleFormat::S16LE};
-    AudioCenter center(0, BlockPeriod::INR_20MS);
+    TestCenter center(0, BlockPeriod::INR_20MS);
     configure_loopback(center);
     const auto source = create_ipush(center, spec);
     const auto tx = create_onet(center, 14, spec.bandwidth, spec.channels);
@@ -1029,7 +1028,7 @@ void network_tx_grid_lock()
 
     // 10 ms graph with 32 kHz stereo PCM sends one 10 ms packet per tick (poll interval is 5 ms).
     const PortSpec spec{BandWidth::SuperWideband, 2, SampleFormat::S16LE};
-    AudioCenter center(0, BlockPeriod::INR_10MS);
+    TestCenter center(0, BlockPeriod::INR_10MS);
     configure_loopback(center);
     const auto source = create_icallback(
         center, spec,
@@ -1106,7 +1105,7 @@ void network_tx_eos()
     asio::io_context io;
     udp::socket socket(io, udp::endpoint(udp::v4(), 0));
     socket.non_blocking(true);
-    AudioCenter center(0, BlockPeriod::INR_20MS);
+    TestCenter center(0, BlockPeriod::INR_20MS);
     const auto sender = configure_loopback(center);
     const PortSpec spec{BandWidth::SuperWideband, 2, SampleFormat::S16LE};
     const auto source = create_ipush(center, spec);
@@ -1175,7 +1174,7 @@ void network_rx_eos()
 {
     asio::io_context io;
     udp::socket socket(io, udp::endpoint(udp::v4(), 0));
-    AudioCenter center(0, BlockPeriod::INR_20MS);
+    TestCenter center(0, BlockPeriod::INR_20MS);
     const auto destination = configure_loopback(center);
     const auto rx = create_inet(center, 7, BandWidth::Full, 1);
     const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
@@ -1282,7 +1281,7 @@ void network_rx_periodic_refill()
     {
         asio::io_context io;
         udp::socket socket(io, udp::endpoint(udp::v4(), 0));
-        AudioCenter center(0, period);
+        TestCenter center(0, period);
         const auto destination = configure_loopback(center);
         const auto receiver = create_inet(center, 7, BandWidth::Full, 1);
         const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
@@ -1319,7 +1318,7 @@ void network_rx_priority_change()
 {
     asio::io_context io;
     udp::socket socket(io, udp::endpoint(udp::v4(), 0));
-    AudioCenter center(0, BlockPeriod::INR_10MS);
+    TestCenter center(0, BlockPeriod::INR_10MS);
     const auto destination = configure_loopback(center);
     const auto rx = create_inet(center, 7, BandWidth::Full, 1);
     const PortSpec spec{BandWidth::Full, 1, SampleFormat::S16LE};
@@ -1354,7 +1353,7 @@ void network_rx_deadline()
 {
     asio::io_context io;
     udp::socket socket(io, udp::endpoint(udp::v4(), 0));
-    AudioCenter center(0, BlockPeriod::INR_05MS);
+    TestCenter center(0, BlockPeriod::INR_05MS);
     const auto destination = configure_loopback(center);
     const auto rx = create_inet(center, 7, BandWidth::Full, 1);
     const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
@@ -1392,7 +1391,7 @@ void network_rx_window_recovery()
 {
     asio::io_context io;
     udp::socket socket(io, udp::endpoint(udp::v4(), 0));
-    AudioCenter center(0, BlockPeriod::INR_05MS);
+    TestCenter center(0, BlockPeriod::INR_05MS);
     const auto destination = configure_loopback(center);
     const auto rx = create_inet(center, 7, BandWidth::Full, 1);
     const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
@@ -1472,7 +1471,7 @@ void network_rx_overflow()
 {
     asio::io_context io;
     udp::socket socket(io, udp::endpoint(udp::v4(), 0));
-    AudioCenter center(0, BlockPeriod::INR_10MS);
+    TestCenter center(0, BlockPeriod::INR_10MS);
     const auto destination = configure_loopback(center);
     const auto rx = create_inet(center, 7, BandWidth::Full, 1);
     const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
@@ -1607,7 +1606,7 @@ void network_rx_wsola_burst_recovery()
 {
     asio::io_context io;
     udp::socket socket(io, udp::endpoint(udp::v4(), 0));
-    AudioCenter center(0, BlockPeriod::INR_10MS);
+    TestCenter center(0, BlockPeriod::INR_10MS);
     const auto destination = configure_loopback(center);
     const auto rx = create_inet(center, 7, BandWidth::Full, 1);
     const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
@@ -1695,7 +1694,7 @@ void network_rx_delay_step_no_starvation()
 {
     asio::io_context io;
     udp::socket socket(io, udp::endpoint(udp::v4(), 0));
-    AudioCenter center(0, BlockPeriod::INR_10MS);
+    TestCenter center(0, BlockPeriod::INR_10MS);
     const auto destination = configure_loopback(center);
     const auto rx = create_inet(center, 7, BandWidth::Full, 1);
     const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
@@ -1839,7 +1838,7 @@ void network_rx_gap_early_plc()
     {
         asio::io_context io;
         udp::socket socket(io, udp::endpoint(udp::v4(), 0));
-        AudioCenter center(0, period);
+        TestCenter center(0, period);
         const auto destination = configure_loopback(center);
         const auto rx = create_inet(center, 7, BandWidth::Full, 1);
         const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
@@ -1882,7 +1881,7 @@ void network_rx_low_latency_steady()
 {
     asio::io_context io;
     udp::socket socket(io, udp::endpoint(udp::v4(), 0));
-    AudioCenter center(0, BlockPeriod::INR_05MS);
+    TestCenter center(0, BlockPeriod::INR_05MS);
     const auto destination = configure_loopback(center);
     const auto rx = create_inet(center, 7, BandWidth::Full, 1);
     const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
@@ -1937,7 +1936,7 @@ void network_rx_pending_fade()
 {
     asio::io_context io;
     udp::socket socket(io, udp::endpoint(udp::v4(), 0));
-    AudioCenter center(0, BlockPeriod::INR_20MS);
+    TestCenter center(0, BlockPeriod::INR_20MS);
     const auto destination = configure_loopback(center);
     const auto rx = create_inet(center, 7, BandWidth::Full, 1);
     const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::F32LE});
@@ -2007,7 +2006,7 @@ void network_rx_steady_jitter()
     {
         asio::io_context io;
         udp::socket socket(io, udp::endpoint(udp::v4(), 0));
-        AudioCenter center(0, period);
+        TestCenter center(0, period);
         const auto destination = configure_loopback(center);
         const auto rx = create_inet(center, 7, BandWidth::Full, 1);
         const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
@@ -2054,7 +2053,7 @@ void network_mute_window()
 {
     asio::io_context io;
     udp::socket socket(io, udp::endpoint(udp::v4(), 0));
-    AudioCenter center(0, BlockPeriod::INR_10MS);
+    TestCenter center(0, BlockPeriod::INR_10MS);
     const auto destination = configure_loopback(center);
     const auto rx = create_inet(center, 7);
     const auto sink = create_opull(center, {BandWidth::Full, 2, SampleFormat::S16LE});
@@ -2126,7 +2125,7 @@ void network_standby_lru()
 {
     asio::io_context io;
     udp::socket socket(io, udp::endpoint(udp::v4(), 0));
-    AudioCenter center(0, BlockPeriod::INR_10MS);
+    TestCenter center(0, BlockPeriod::INR_10MS);
     const auto destination = configure_loopback(center);
     const auto rx = create_inet(center, 7, BandWidth::Full, 1);
     const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
@@ -2161,7 +2160,7 @@ void network_legacy_receive()
 {
     asio::io_context io;
     udp::socket socket(io, udp::endpoint(udp::v4(), 0));
-    AudioCenter center(0, BlockPeriod::INR_10MS);
+    TestCenter center(0, BlockPeriod::INR_10MS);
     const auto destination = configure_loopback(center);
     const auto rx = create_inet(center, 17, BandWidth::Full, 1);
     const auto sink = create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE});
@@ -2361,7 +2360,7 @@ void network_opus_tx()
         asio::io_context io;
         udp::socket socket(io, udp::endpoint(udp::v4(), 0));
         socket.non_blocking(true);
-        AudioCenter center(0, period);
+        TestCenter center(0, period);
         const auto endpoint = configure_loopback(center);
         const bool accumulate = period < BlockPeriod::INR_10MS;
         const auto block = max_block_frames(BandWidth::Full, period);
@@ -2413,7 +2412,7 @@ void network_opus_receive()
 {
     asio::io_context io;
     udp::socket socket(io, udp::endpoint(udp::v4(), 0));
-    AudioCenter center(0, BlockPeriod::INR_10MS);
+    TestCenter center(0, BlockPeriod::INR_10MS);
     const auto destination = configure_loopback(center);
     const auto rx = create_inet(center, 17, BandWidth::Full, 1);
     const PortSpec spec{BandWidth::Full, 1, SampleFormat::S16LE};
@@ -2478,7 +2477,7 @@ void network_opus_loss()
     {
         asio::io_context io;
         udp::socket socket(io, udp::endpoint(udp::v4(), 0));
-        AudioCenter center(0, period);
+        TestCenter center(0, period);
         const auto destination = configure_loopback(center);
         const auto rx = create_inet(center, 7, BandWidth::Full, 2);
         const auto sink = create_opull(center, {BandWidth::Full, 2, SampleFormat::S16LE});

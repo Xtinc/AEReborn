@@ -1,5 +1,4 @@
-#include "app/audio_center.h"
-#include "ctl/control_client.h"
+#include "diag/control_client.h"
 #include "tests/support/test_center.h"
 #include "tests/support/test_common.h"
 #include "plugins/dsp_nodes.h"
@@ -33,7 +32,7 @@ using namespace std::chrono_literals;
 std::uint16_t pick_unused_loopback_port()
 {
     // Bind and immediately release an ephemeral port with no client connections (so no TIME_WAIT).
-    AudioCenter probe(0);
+    TestCenter probe(0);
     const auto port = probe.diag_port();
     check(port != 0, "Probe AudioCenter must obtain an ephemeral loopback port");
     return port;
@@ -41,7 +40,7 @@ std::uint16_t pick_unused_loopback_port()
 
 void control_node_names()
 {
-    AudioCenter center(0), other(0);
+    TestCenter center(0), other(0);
     ControlClient client;
     check_status(client.connect(center.diag_port()));
     const std::string name = u8" 主音量 \"A\" ";
@@ -113,14 +112,10 @@ void control_node_names()
 void control_client_validation_and_controls()
 {
     const auto fixed_port = pick_unused_loopback_port();
-    AudioCenter center(fixed_port, BlockPeriod::INR_10MS);
+    TestCenter center(fixed_port, BlockPeriod::INR_10MS);
     check(center.diag_port() == fixed_port, "AudioCenter must bind the requested fixed loopback port");
 
-    {
-        AudioCenter conflict(fixed_port, BlockPeriod::INR_10MS);
-        check(conflict.diag_port() == 0,
-              "A conflicting fixed port must leave the second center's diagnostics unavailable");
-    }
+    expect_error(RetCode::IOFAILED, [&] { TestCenter conflict(fixed_port); });
 
     center.configure_network(0, "127.0.0.1");
     const auto mixer = create_mixer(center, BandWidth::Full, 1, 2);
@@ -290,12 +285,12 @@ void control_client_live_audio_and_reconnect()
     check(sender_ctl.set_gain("gain", 1.0f) == RetCode::IOFAILED,
           "Calls while reconnecting fail fast with IOFAILED");
 
-    auto sender = std::make_unique<AudioCenter>(sender_diag_port, BlockPeriod::INR_05MS);
+    auto sender = std::make_unique<TestCenter>(sender_diag_port, BlockPeriod::INR_05MS);
     check(sender->diag_port() == sender_diag_port, "Sender binds the fixed loopback port");
     wait_for([&] { return sender_ctl.connected(); },
              "Background auto-reconnect connects automatically once server starts");
 
-    AudioCenter receiver(0, BlockPeriod::INR_05MS);
+    TestCenter receiver(0, BlockPeriod::INR_05MS);
     sender->configure_network(0, "127.0.0.2");
     const auto rx_udp_port = receiver.configure_network(0, "127.0.0.1");
 
@@ -378,7 +373,7 @@ void control_client_live_audio_and_reconnect()
     check(sender_ctl.set_gain("gain", 1.0f) == RetCode::IOFAILED,
           "Call while server is down returns IOFAILED");
 #if defined(__linux__)
-    AudioCenter restarted(sender_diag_port);
+    TestCenter restarted(sender_diag_port);
     check(restarted.diag_port() == sender_diag_port, "Linux rebinds immediately after active shutdown");
     const auto new_mix = create_mixer(restarted, BandWidth::Full, 1, 2);
     restarted.set_name(new_mix, "restarted");
@@ -427,7 +422,7 @@ void control_process_restart()
     if (!child)
     {
         close(sync[0]);
-        AudioCenter first(0);
+        TestCenter first(0);
         const auto master = create_matrix(first, BandWidth::Full, ae_map{1, 1, nullptr});
         first.set_name(master, "master");
         const auto port = first.diag_port();
@@ -448,7 +443,7 @@ void control_process_restart()
     check(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status), "First host completed");
     wait_for([&] { return !client.connected(); }, "Detect process exit");
 
-    AudioCenter second(port);
+    TestCenter second(port);
     const auto other = create_matrix(second, BandWidth::Full, ae_map{1, 1, nullptr});
     second.set_name(other, "other");
     wait_for([&] { return client.connected(); }, "Reconnect to second host");

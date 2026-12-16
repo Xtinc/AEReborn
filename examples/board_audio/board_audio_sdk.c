@@ -1,4 +1,4 @@
-#include "board_audio_sdk.h"
+#include "board_audio_graph.h"
 #include "aereborn_ctl.h"
 
 #include <stdlib.h>
@@ -16,27 +16,6 @@ typedef bool ba_flag;
 #define BA_FLAG_STORE(f, v) ((f) = (v))
 #endif
 
-/* Predefined protocol constants matching examples/board_audio_service.c. */
-#define BA_LOOPBACK_IP "127.0.0.1"
-#define BA_ENGINE_PERIOD_MS 10u
-#define BA_DEFAULT_RATE 48000u
-#define BA_DEFAULT_CHANNELS 2u
-#define BA_DEFAULT_FORMAT AE_S16LE
-
-#define BA_BOARD_RX_TOKEN 88u
-#define BA_SDK_TX_TOKEN 66u
-#define BA_SDK_RX_TOKEN 88u
-
-#define BA_NODE_TX "tx"
-#define BA_NODE_RX "rx"
-#define BA_NODE_PLAYER "player"
-#define BA_NODE_TX_GAIN "tx_gain"
-#define BA_NODE_PLAYBACK_GAIN "playback_gain"
-#define BA_NODE_APE_IN "APE.in"
-#define BA_NODE_APE_OUT "APE.out"
-#define BA_NODE_FSC_IN "FSCBT1104QI.in"
-#define BA_NODE_FSC_OUT "FSCBT1104QI.out"
-
 struct ba_client
 {
     ae_center *audio;
@@ -46,15 +25,6 @@ struct ba_client
     bool has_capture_cb;
     ba_flag capturing;
 };
-
-static ae_spec resolve_spec(ae_spec spec)
-{
-    ae_spec resolved;
-    resolved.rate = spec.rate ? spec.rate : BA_DEFAULT_RATE;
-    resolved.channels = spec.channels ? spec.channels : BA_DEFAULT_CHANNELS;
-    resolved.format = spec.format ? spec.format : BA_DEFAULT_FORMAT;
-    return resolved;
-}
 
 const char *ba_strerror(ae_status status)
 {
@@ -71,72 +41,46 @@ ae_status ba_create(const ba_config *config, ba_client **out)
     const uint16_t control_port = cfg->control_port ? cfg->control_port : (uint16_t)BA_DEFAULT_CONTROL_PORT;
     const uint16_t service_udp_port =
         cfg->service_udp_port ? cfg->service_udp_port : (uint16_t)BA_DEFAULT_SERVICE_UDP_PORT;
-    const ae_spec capture_spec = resolve_spec(cfg->capture_spec);
-    const ae_spec playback_spec = resolve_spec(cfg->playback_spec);
+    const ae_spec playback_spec = cfg->playback_spec;
 
     ba_client *client = (ba_client *)calloc(1, sizeof(*client));
     if (!client)
         return AE_FAILED;
     BA_FLAG_INIT(client->capturing, false);
 
-    ae_status status = ae_create(0, BA_ENGINE_PERIOD_MS, &client->audio);
-    if (status != AE_OK)
-        goto cleanup;
+    ae_status status;
+    AE_TRY(ae_create(0, 0, &client->audio));
 
-    status = ae_configure_network(client->audio, cfg->local_udp_port, BA_LOOPBACK_IP, &client->local_udp_port);
-    if (status != AE_OK)
-        goto cleanup;
+    AE_TRY(ae_configure_network(client->audio, cfg->local_udp_port, BA_LOOPBACK_IP, &client->local_udp_port));
 
     /* Write path: ba_push() -> NetTx -> board_audio_service rx. */
     ae_node tx_node = 0;
-    status = ae_create_ipush(client->audio, playback_spec, &client->push_node);
-    if (status != AE_OK)
-        goto cleanup;
-    status = ae_create_onet(client->audio, BA_SDK_TX_TOKEN, playback_spec.rate, playback_spec.channels, AE_PCM,
-                            &tx_node);
-    if (status != AE_OK)
-        goto cleanup;
-    status = ae_connect(client->audio, client->push_node, tx_node);
-    if (status != AE_OK)
-        goto cleanup;
-    status = ae_add_net_destination(client->audio, tx_node, BA_LOOPBACK_IP, service_udp_port, BA_BOARD_RX_TOKEN);
-    if (status != AE_OK)
-        goto cleanup;
+    AE_TRY(ae_create_ipush(client->audio, playback_spec, &client->push_node));
+    AE_TRY(ae_create_onet(client->audio, BA_TX_TOKEN, playback_spec.rate, playback_spec.channels, AE_PCM,
+                            &tx_node));
+    AE_TRY(ae_connect(client->audio, client->push_node, tx_node));
+    AE_TRY(ae_add_net_destination(client->audio, tx_node, BA_LOOPBACK_IP, service_udp_port, BA_RX_TOKEN));
 
     /* Read path: board_audio_service tx -> NetRx -> on_capture callback. */
-    ae_node rx_node = 0;
-    status = ae_create_inet(client->audio, BA_SDK_RX_TOKEN, capture_spec.rate, capture_spec.channels, &rx_node);
-    if (status != AE_OK)
-        goto cleanup;
-
     if (cfg->on_capture)
     {
-        ae_node cb_node = 0;
-        status = ae_create_ocallback(client->audio, capture_spec, cfg->on_capture, cfg->on_capture_user,
-                                     cfg->callback_frames, &cb_node);
-        if (status != AE_OK)
-            goto cleanup;
-        status = ae_connect(client->audio, rx_node, cb_node);
-        if (status != AE_OK)
-            goto cleanup;
+        const ae_spec capture_spec = cfg->capture_spec;
+        ae_node rx_node, cb_node;
+        AE_TRY(ae_create_inet(client->audio, BA_RX_TOKEN, capture_spec.rate, capture_spec.channels, &rx_node));
+        (void)ae_set_name(client->audio, rx_node, "sdk.rx");
+        AE_TRY(ae_create_ocallback(client->audio, capture_spec, cfg->on_capture, cfg->on_capture_user,
+                                     cfg->callback_frames, &cb_node));
+        AE_TRY(ae_connect(client->audio, rx_node, cb_node));
         (void)ae_set_name(client->audio, cb_node, "sdk.callback");
         client->has_capture_cb = true;
     }
 
     (void)ae_set_name(client->audio, client->push_node, "sdk.push");
     (void)ae_set_name(client->audio, tx_node, "sdk.tx");
-    (void)ae_set_name(client->audio, rx_node, "sdk.rx");
 
-    status = ae_start(client->audio);
-    if (status != AE_OK)
-        goto cleanup;
+    AE_TRY(ae_start(client->audio));
 
-    status = ae_ctl_create(&client->ctl);
-    if (status != AE_OK)
-        goto cleanup;
-    status = ae_ctl_connect(client->ctl, control_port);
-    if (status != AE_OK)
-        goto cleanup;
+    AE_TRY(ae_ctl_open(control_port, &client->ctl));
 
     *out = client;
     return AE_OK;
@@ -151,12 +95,8 @@ void ba_destroy(ba_client *client)
     if (!client)
         return;
 
-    if (BA_FLAG_LOAD(client->capturing) && client->ctl && ae_ctl_connected(client->ctl))
-    {
-        (void)ae_ctl_remove_net_destination(client->ctl, BA_NODE_TX, BA_LOOPBACK_IP, client->local_udp_port,
-                                            BA_SDK_RX_TOKEN);
-        BA_FLAG_STORE(client->capturing, false);
-    }
+    if (BA_FLAG_LOAD(client->capturing) && ba_connected(client))
+        (void)ba_stop_capture(client);
 
     ae_ctl_destroy(client->ctl);
     ae_destroy(client->audio);
@@ -176,7 +116,7 @@ ae_status ba_start_capture(ba_client *client)
         return AE_ESTATE;
 
     ae_status status = ae_ctl_add_net_destination(client->ctl, BA_NODE_TX, BA_LOOPBACK_IP, client->local_udp_port,
-                                                  BA_SDK_RX_TOKEN);
+                                                  BA_RX_TOKEN);
     if (status == AE_OK || status == AE_DUPLICATE)
     {
         BA_FLAG_STORE(client->capturing, true);
@@ -191,7 +131,7 @@ ae_status ba_stop_capture(ba_client *client)
         return AE_EPARAM;
 
     ae_status status = ae_ctl_remove_net_destination(client->ctl, BA_NODE_TX, BA_LOOPBACK_IP, client->local_udp_port,
-                                                     BA_SDK_RX_TOKEN);
+                                                     BA_RX_TOKEN);
     if (status == AE_OK || status == AE_ECONN)
     {
         BA_FLAG_STORE(client->capturing, false);

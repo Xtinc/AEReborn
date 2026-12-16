@@ -84,6 +84,8 @@ enum
 
 /**
  * @brief Audio stream or graph port specification.
+ * For interleaved PCM inputs (including WAV output), zero fields independently select
+ * 48000 Hz, two channels and AE_S16LE. Graph outputs still report AE_F32P for planar float.
  * Supported rates in Hz are 8000, 11025, 16000, 22050, 24000, 32000, 44100 and 48000.
  */
 typedef struct ae_spec
@@ -106,8 +108,7 @@ typedef struct ae_center ae_center;
 
 /**
  * @brief Create a stopped audio graph with a loopback diagnostic service.
- * @note A failed diagnostic bind does not prevent audio processing. Check ae_diag_port() for
- * availability. Set AEREBORN_DIAG=0 to disable the service.
+ * @note The service is mandatory. Failure to bind or listen returns AE_IOFAILED.
  * @param diag_port TCP port on 127.0.0.1, or zero to request a free port.
  * @param period_ms Processing period in milliseconds (5, 10 or 20). Zero selects 10.
  * @param[out] out New center. Release with ae_destroy().
@@ -126,7 +127,7 @@ AE_API void ae_destroy(ae_center *audio);
 /**
  * @brief Query the bound loopback diagnostic port.
  * @param audio Audio center returned by ae_create().
- * @return The TCP port, or zero if disabled, unavailable or audio is NULL.
+ * @return The TCP port, or zero only if audio is NULL.
  */
 AE_API uint16_t ae_diag_port(const ae_center *audio);
 
@@ -191,6 +192,14 @@ static inline ae_node ae_port(ae_node node, size_t index)
     return base | (index < 0xFFFFu ? (uint64_t)index : 0xFFFFULL);
 }
 
+/// @brief Select the first free destination input in ae_connect(). Reserved for this operation.
+#define AE_PORT_AUTO ((size_t)0xFFFEu)
+
+static inline ae_node ae_port_auto(ae_node node)
+{
+    return ae_port(node, AE_PORT_AUTO);
+}
+
 /**
  * @brief Query the graph-side specification of an output port.
  * @param audio Audio center returned by ae_create().
@@ -204,7 +213,7 @@ AE_API ae_status ae_output_spec(const ae_center *audio, ae_node output, ae_spec 
  * @brief Stage a connection between ports of the same rate, channel count and format.
  * @param audio Audio center returned by ae_create().
  * @param from Source output port.
- * @param to Destination input port.
+ * @param to Destination input port or ae_port_auto(node). A full node returns AE_INPUTBUSY.
  * @return AE_OK on success, AE_INVFMT for incompatible ports, AE_INPUTBUSY for an occupied input,
  * or another graph error.
  */
@@ -256,9 +265,9 @@ typedef struct ae_map
 /**
  * @brief Create a mixer with one output and multiple input ports.
  * @param audio Audio center returned by ae_create().
- * @param rate Sample rate in Hz.
- * @param channels Number of channels per frame.
- * @param inputs Number of inputs from 1 to 64. Select each input with ae_port().
+ * @param rate Sample rate in Hz, or zero for 48000.
+ * @param channels Number of channels per frame, or zero for stereo.
+ * @param inputs Number of inputs from 1 to 64, or zero for 8.
  * @param[out] out Handle of the new node, owned by the center.
  * @return AE_OK on success, or a negative ae_status on failure.
  */
@@ -267,20 +276,23 @@ AE_API ae_status ae_create_mixer(ae_center *audio, uint32_t rate, size_t channel
 /**
  * @brief Create a weighted channel map followed by linear gain.
  * @param audio Audio center returned by ae_create().
- * @param rate Sample rate in Hz.
- * @param map Channel weights and input/output dimensions.
+ * @param rate Sample rate in Hz, or zero for 48000.
+ * @param map Channel weights and dimensions, or NULL for stereo identity.
  * @param gain Finite linear gain, with 1.0f for unity.
  * @param[out] out Handle of the new node, owned by the center.
  * @return AE_OK on success, or a negative ae_status on failure.
  */
-AE_API ae_status ae_create_matrix(ae_center *audio, uint32_t rate, ae_map map, float gain, ae_node *out);
+AE_API ae_status ae_create_matrix(ae_center *audio, uint32_t rate, const ae_map *map, float gain, ae_node *out);
+
+/// @brief Create an identity matrix with linear gain. Zero rate and channels select 48000 Hz and stereo.
+AE_API ae_status ae_create_gain(ae_center *audio, uint32_t rate, size_t channels, float gain, ae_node *out);
 
 /**
  * @brief Create a sample rate converter that preserves the channel count.
  * @param audio Audio center returned by ae_create().
- * @param from_rate Input rate in Hz.
- * @param to_rate Output rate in Hz.
- * @param channels Number of channels per frame.
+ * @param from_rate Input rate in Hz, or zero for 48000.
+ * @param to_rate Output rate in Hz, or zero for 48000.
+ * @param channels Number of channels per frame, or zero for stereo.
  * @param[out] out Handle of the new node, owned by the center.
  * @return AE_OK on success, or a negative ae_status on failure.
  */
@@ -292,8 +304,8 @@ AE_API ae_status ae_create_convert(ae_center *audio, uint32_t from_rate, uint32_
  * @note Connect the primary signal to input 0 and the reference to input 1. Output 0 supplies the
  * residual.
  * @param audio Audio center returned by ae_create().
- * @param rate Sample rate in Hz.
- * @param channels Number of channels per frame.
+ * @param rate Sample rate in Hz, or zero for 48000.
+ * @param channels Number of channels per frame, or zero for stereo.
  * @param filter_length Number of FIR taps per channel, from 1 to 4096.
  * @param[out] out Handle of the new node, owned by the center.
  * @return AE_OK on success, AE_TOOLARGE if rate * channels * max(64, filter_length) exceeds 48000
@@ -570,8 +582,8 @@ AE_API ae_status ae_create_owav(ae_center *audio, const char *path, ae_spec spec
  * @brief Create a WAV player with normal output 0 and high-priority output 1.
  * @note Route the desired outputs before starting. Set downstream mixer input priority separately.
  * @param audio Audio center returned by ae_create().
- * @param rate Sample rate in Hz.
- * @param channels Number of channels per frame.
+ * @param rate Sample rate in Hz, or zero for 48000.
+ * @param channels Number of channels per frame, or zero for stereo.
  * @param[out] out Handle of the new node, owned by the center.
  * @return AE_OK on success, or a negative ae_status on failure.
  */
@@ -628,8 +640,8 @@ AE_API ae_status ae_configure_network(ae_center *audio, uint16_t port, const cha
  * @brief Create a network sender with one planar float input.
  * @param audio Audio center returned by ae_create().
  * @param send_token Sender token unique among senders in this center.
- * @param rate Sample rate in Hz.
- * @param channels One for mono or two for stereo.
+ * @param rate Sample rate in Hz, or zero for 48000.
+ * @param channels One for mono, two or zero for stereo.
  * @param codec AE_PCM or AE_OPUS. Opus accepts 8000, 16000, 24000 or 48000 Hz.
  * @param[out] out Handle of the new node, owned by the center.
  * @return AE_OK on success, AE_ESTATE before network setup, AE_BUSY for a token conflict,
@@ -643,8 +655,8 @@ AE_API ae_status ae_create_onet(ae_center *audio, uint8_t send_token, uint32_t r
  * @note For ducking, connect output 1 to a high-priority mixer input.
  * @param audio Audio center returned by ae_create().
  * @param recv_token Receiver token unique among receivers in this center.
- * @param rate Sample rate in Hz.
- * @param channels One for mono or two for stereo.
+ * @param rate Sample rate in Hz, or zero for 48000.
+ * @param channels One for mono, two or zero for stereo.
  * @param[out] out Handle of the new node, owned by the center.
  * @return AE_OK on success, AE_ESTATE before network setup, AE_BUSY for a token conflict, or
  * another error.

@@ -1,7 +1,7 @@
 #include "backend.h"
 #include "core/audio_message.h"
 
-#include "core/error_handling.h"
+#include "core/audio_types.h"
 #include "core/audio_primitives.h"
 #include <algorithm>
 #include <cassert>

@@ -3,7 +3,7 @@
 
 #include "core/audio_message.h"
 #include "diag/diag_commands.h"
-#include "diag/diag_protocol.h"
+#include "diag/diag_transport.h"
 #include "graph_service.h"
 #include "net_service.h"
 #include "player_service.h"
@@ -15,6 +15,7 @@
 #include <cassert>
 #include <chrono>
 #include <exception>
+#include <iterator>
 #include <locale>
 #include <memory>
 #include <sstream>
@@ -24,12 +25,6 @@
 using namespace aereborn;
 namespace meter = aereborn::meter_command;
 namespace control = aereborn::control_command;
-
-#if defined(__linux__)
-constexpr bool reuse_address = true;
-#else
-constexpr bool reuse_address = false;
-#endif
 
 constexpr std::size_t max_sessions = 8;
 constexpr auto accept_retry_delay = std::chrono::milliseconds(100);
@@ -168,13 +163,18 @@ struct DiagService::Session : std::enable_shared_from_this<Session>
 };
 
 DiagService::DiagService(AudioCenter &center, std::uint16_t port)
+try
     : center_(center), meters_(*center.graph), io_(1),
-      acceptor_(io_, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), port), reuse_address),
+      acceptor_(io_, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), port), diag_reuse_address),
       accept_retry_timer_(io_), port_(acceptor_.local_endpoint().port())
 {
     start_accept();
     worker_ = std::thread(&DiagService::run, this);
     AUDIO_INFO_PRINT("diag server listening on 127.0.0.1:%u", static_cast<unsigned>(port_));
+}
+catch (const asio::system_error &error)
+{
+    throw Error(RetCode::IOFAILED, error.what());
 }
 
 DiagService::~DiagService() noexcept
@@ -404,4 +404,89 @@ std::string DiagService::execute_control(const std::string &command, NodeId name
     }
 
     throw Error(RetCode::EPARAM, "unknown control command");
+}
+
+constexpr std::size_t max_diag_meters = 16;
+
+void DiagMeters::require_clean_draft() const
+{
+    if (graph_.dirty())
+        throw Error(RetCode::ESTATE, "draft has uncommitted changes");
+}
+
+DiagMeters::MeterSet::iterator DiagMeters::prune_meters(MeterSet::iterator first, MeterSet::iterator last)
+{
+    auto live = last;
+    for (auto it = first; it != last;)
+    {
+        if (!graph_.find_node<Meter>(*it))
+            it = diag_meters_.erase(it);
+        else
+        {
+            if (live == last)
+                live = it;
+            ++it;
+        }
+    }
+    return live;
+}
+
+std::string DiagMeters::attach(NodeId from)
+{
+    require_clean_draft();
+    const auto spec = graph_.output_spec(from);
+    if (!graph_.in_plan(from))
+        throw Error(RetCode::ESTATE, "source node is not in the current plan");
+    if (spec.format != SampleFormat::F32P)
+        throw Error(RetCode::INVFMT, "meter requires an F32P output");
+    if (diag_meters_.size() >= max_diag_meters)
+    {
+        prune_meters(diag_meters_.begin(), diag_meters_.end());
+        if (diag_meters_.size() >= max_diag_meters)
+            throw Error(RetCode::TOOLARGE,
+                        "at most " + std::to_string(max_diag_meters) + " diagnostic meters can be attached");
+    }
+
+    NodeId id;
+    std::string reply;
+    auto rollback = make_scope_exit([&]() noexcept { diag_meters_.erase(id); });
+    graph_.edit_nodes([&] {
+        id = graph_.add_node(std::make_unique<Meter>(spec.bandwidth, spec.channels));
+        diag_meters_.insert(id);
+        reply = id_reply(id);
+        graph_.connect(from, id);
+    });
+    rollback.dismiss();
+    return reply;
+}
+
+std::string DiagMeters::detach(NodeId id)
+{
+    require_clean_draft();
+    const auto first = diag_meters_.find(id);
+    if (first == diag_meters_.end())
+        throw Error(RetCode::EPARAM, "node is not a diagnostic meter");
+    return remove_meters(first, std::next(first));
+}
+
+std::string DiagMeters::detach_all()
+{
+    require_clean_draft();
+    return remove_meters(diag_meters_.begin(), diag_meters_.end());
+}
+
+std::string DiagMeters::remove_meters(MeterSet::iterator first, MeterSet::iterator last)
+{
+    first = prune_meters(first, last);
+    const auto count = std::distance(first, last);
+    auto reply = meter::count_prefix + std::to_string(count);
+    if (!count)
+        return reply;
+
+    graph_.edit_nodes([&] {
+        for (auto it = first; it != last; ++it)
+            graph_.remove(*it);
+    });
+    diag_meters_.erase(first, last);
+    return reply;
 }

@@ -1,4 +1,3 @@
-#include "app/audio_center.h"
 #include "tests/support/test_center.h"
 #include "core/platform.h"
 #include "tests/support/io_fixture.h"
@@ -33,7 +32,7 @@ DevConfig with_flags(DevConfig device, DevFlags flags)
 
 void device_parameters()
 {
-    AudioCenter audio(0);
+    TestCenter audio(0);
     auto invalid = config;
     invalid.bandwidth = BandWidth::Unknown;
     expect_error(RetCode::EPARAM, [&] { create_idev(audio, invalid); });
@@ -142,7 +141,7 @@ pcm.default {
     bool had_previous_path_ = false;
 };
 
-bool device_has_state(AudioCenter &audio, NodeId device, const char *state, const char *error = "OK")
+bool device_has_state(TestCenter &audio, NodeId device, const char *state, const char *error = "OK")
 {
     return device_status_error(center_snapshot(audio), device, state) == error;
 }
@@ -151,7 +150,7 @@ void alsa_device_channel_defaults()
 {
     VirtualPcm pcm(true);
     const auto check_channels = [](const DevConfig &input, const DevConfig &output, std::size_t channels) {
-        AudioCenter audio(0);
+        TestCenter audio(0);
         const auto capture = create_idev(audio, input);
         const auto playback = create_odev(audio, output);
         check(audio.output_spec(capture).channels == channels, "Capture exposes the expected graph channel count");
@@ -175,7 +174,7 @@ void alsa_device_channel_maps()
     auto output = input;
     output.secondary_map = DeviceMap({2, 1, average});
 
-    AudioCenter audio(0, BlockPeriod::INR_05MS);
+    TestCenter audio(0, BlockPeriod::INR_05MS);
     auto capture = create_idev(audio, input);
     auto playback = create_odev(audio, output);
     audio.connect(capture, playback);
@@ -222,7 +221,7 @@ void device_default_offline()
         int playback_offline = 0;
         int events = 0;
     } status;
-    AudioCenter audio(0, BlockPeriod::INR_05MS);
+    TestCenter audio(0, BlockPeriod::INR_05MS);
     set_device_callback(audio, [](ae_node id, const char *, bool online, ae_status error, void *data) {
         auto &status = *static_cast<Status *>(data);
         ++status.events;
@@ -265,7 +264,7 @@ void device_format_failure()
 {
     VirtualPcm pcm(false);
     pcm.set_mono();
-    AudioCenter audio(0);
+    TestCenter audio(0);
     const auto fixed = create_odev(audio, {"default", BandWidth::Full, 2, DevFlags::MEMCPY});
     const auto recovering = create_odev(audio, {"default", BandWidth::Full, 2, DevFlags::RECOVERSOFT | DevFlags::MEMCPY});
     check(device_has_state(audio, fixed, "stopped", "INVFMT") && device_has_state(audio, recovering, "stopped", "INVFMT"),
@@ -282,7 +281,7 @@ void alsa_device_format_selection()
 {
     VirtualPcm pcm(true);
     const auto check_format = [](SampleFormat requested, const char *expected, const char *message) {
-        AudioCenter audio(0);
+        TestCenter audio(0);
         DevConfig device{"default", BandWidth::Full, 2, DevFlags::MEMCPY};
         device.format = requested;
         const auto output = create_odev(audio, device);
@@ -320,7 +319,7 @@ void device_offline_recovery()
         std::atomic<bool> default_reported{false};
         std::atomic<int> missing{0};
     } status;
-    AudioCenter audio(0, BlockPeriod::INR_05MS);
+    TestCenter audio(0, BlockPeriod::INR_05MS);
     set_device_callback(audio, [](ae_node, const char *name, bool online, ae_status error, void *data) {
         auto &status = *static_cast<Status *>(data);
         if (online)
@@ -374,7 +373,7 @@ void device_callback_registration()
     std::atomic<int> first{0};
     std::atomic<int> second{0};
     {
-        AudioCenter audio(0);
+        TestCenter audio(0);
         const auto output = create_odev(audio, with_flags(named, DevFlags::MEMCPY));
         set_device_callback(audio, count_status, &first);
         audio.start();
@@ -416,7 +415,7 @@ void device_manual_restart()
     for (const auto recovery : {DevFlags::NONE, DevFlags::RECOVERSOFT, DevFlags::RECOVERHARD})
     {
         pcm.configure(faulty);
-        AudioCenter audio(0);
+        TestCenter audio(0);
         const auto output = create_odev(audio, with_flags(named, recovery | DevFlags::MEMCPY));
         audio.start();
         const auto state = recovery == DevFlags::NONE ? "failed" : "waiting";
@@ -432,7 +431,7 @@ void device_manual_restart()
 
     pcm.set_available(true);
     std::atomic<int> failed_commits{0};
-    AudioCenter audio(0);
+    TestCenter audio(0);
     auto defaults = config;
     defaults.name = "default";
     const auto output = create_odev(audio, with_flags(defaults, DevFlags::MEMCPY));
@@ -473,7 +472,7 @@ void device_hotplug_waiting()
 {
     VirtualPcm pcm(false);
     std::atomic<int> events{0};
-    AudioCenter audio(0);
+    TestCenter audio(0);
     set_device_callback(audio, count_status, &events);
     const auto slot = create_odev(audio, with_flags(config, DevFlags::HOTPLUG));
     expect_error(RetCode::BUSY, [&] { create_odev(audio, with_flags(config, DevFlags::HOTPLUG)); });

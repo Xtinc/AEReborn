@@ -23,18 +23,15 @@ int main(int argc, char **argv)
     const uint16_t port = ae_diag_port(audio);
     CHECK(port != 0);
 
-    /* Conflicting fixed port logs an error and leaves the second server unavailable. */
     ae_center *conflict = NULL;
-    CHECK(ae_create(port, 10, &conflict) == AE_OK && conflict != NULL);
-    CHECK(ae_diag_port(conflict) == 0);
-    ae_destroy(conflict);
+    CHECK(ae_create(port, 0, &conflict) == AE_IOFAILED && conflict == NULL);
 
     CHECK(ae_configure_network(audio, 0, "127.0.0.1", NULL) == AE_OK);
     ae_node mixer = 0, matrix = 0, player = 0, player_sink = 0, tx = 0, rx = 0, found = 0;
     const ae_map mono = {1, 1, NULL};
     const ae_spec stereo_pcm = {48000, 2, AE_S16LE};
     CHECK(ae_create_mixer(audio, 48000, 1, 2, &mixer) == AE_OK);
-    CHECK(ae_create_matrix(audio, 48000, mono, 1.0f, &matrix) == AE_OK);
+    CHECK(ae_create_matrix(audio, 48000, &mono, 1.0f, &matrix) == AE_OK);
     CHECK(ae_create_player(audio, 48000, 2, &player) == AE_OK);
     CHECK(ae_create_opull(audio, stereo_pcm, &player_sink) == AE_OK);
     CHECK(ae_create_onet(audio, 5, 48000, 1, AE_PCM, &tx) == AE_OK);
@@ -58,9 +55,14 @@ int main(int argc, char **argv)
     CHECK(!ae_ctl_connected(NULL));
     CHECK(ae_ctl_connect(NULL, port) == AE_EPARAM);
     CHECK(ae_ctl_set_gain(NULL, "master", 0.5f) == AE_EPARAM);
-    CHECK(ae_ctl_strerror(AE_OK) != NULL && ae_ctl_strerror(AE_ECONN) != NULL);
+    CHECK(ae_strerror(AE_OK) != NULL && ae_strerror(AE_ECONN) != NULL);
 
     ae_ctl *ctl = NULL;
+    CHECK(ae_ctl_open(port, NULL) == AE_EPARAM);
+    CHECK(ae_ctl_open(0, &ctl) == AE_EPARAM && !ctl);
+    CHECK(ae_ctl_open(port, &ctl) == AE_OK && ae_ctl_connected(ctl));
+    ae_ctl_destroy(ctl);
+    ctl = NULL;
     CHECK(ae_ctl_create(&ctl) == AE_OK && ctl != NULL);
     CHECK(!ae_ctl_connected(ctl));
     CHECK(ae_ctl_set_gain(ctl, "master", 0.5f) == AE_ESTATE);
@@ -109,5 +111,7 @@ int main(int argc, char **argv)
     ae_ctl_destroy(ctl);
     ae_ctl_destroy(NULL);
     ae_destroy(audio);
+    ctl = NULL;
+    CHECK(ae_ctl_open(port, &ctl) == AE_IOFAILED && !ctl);
     return 0;
 }

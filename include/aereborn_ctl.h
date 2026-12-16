@@ -23,12 +23,8 @@ extern "C" {
 /// @brief Opaque client owning a loopback connection and its reconnect worker.
 typedef struct ae_ctl ae_ctl;
 
-/**
- * @brief Describe a control status code.
- * @param status Status code to describe.
- * @return A static message valid for the lifetime of the library. Do not free it.
- */
-AE_API const char *ae_ctl_strerror(ae_status status);
+/// @brief Create and connect to 127.0.0.1:port. On failure, leave *out unchanged and stop retrying.
+AE_API ae_status ae_ctl_open(uint16_t port, ae_ctl **out);
 
 /**
  * @brief Create a disconnected control client.
@@ -47,7 +43,7 @@ AE_API void ae_ctl_destroy(ae_ctl *ctl);
 /**
  * @brief Connect to the audio service on 127.0.0.1 and enable background reconnection.
  * @note The client keeps retrying after connection failure until disconnected or destroyed.
- * @param ctl Control client returned by ae_ctl_create().
+ * @param ctl Control client returned by ae_ctl_create() or ae_ctl_open().
  * @param port Nonzero TCP port returned by ae_diag_port() on the service.
  * @return AE_OK if connected, AE_EPARAM for a NULL client or zero port, AE_IOFAILED or AE_TIMEOUT
  * if the initial connection fails, or another error.
@@ -62,7 +58,7 @@ AE_API void ae_ctl_disconnect(ae_ctl *ctl);
 
 /**
  * @brief Check the current connection state.
- * @param ctl Control client returned by ae_ctl_create().
+ * @param ctl Control client returned by ae_ctl_create() or ae_ctl_open().
  * @return True for an open connection. A NULL or disconnected client returns false.
  */
 AE_API bool ae_ctl_connected(const ae_ctl *ctl);
@@ -74,7 +70,7 @@ AE_API bool ae_ctl_connected(const ae_ctl *ctl);
 
 /**
  * @brief Set the gain target of a named matrix.
- * @param ctl Control client returned by ae_ctl_create().
+ * @param ctl Control client returned by ae_ctl_create() or ae_ctl_open().
  * @param matrix Exact UTF-8 name of the matrix.
  * @param gain Finite linear gain, with 1.0f for unity.
  * @return AE_OK on success, or a negative ae_status on failure.
@@ -83,7 +79,7 @@ AE_API ae_status ae_ctl_set_gain(ae_ctl *ctl, const char *matrix, float gain);
 
 /**
  * @brief Update the mute state of a named node input.
- * @param ctl Control client returned by ae_ctl_create().
+ * @param ctl Control client returned by ae_ctl_create() or ae_ctl_open().
  * @param name Exact nonempty UTF-8 node name.
  * @param port Zero-based input port index.
  * @param muted True to mute, false to unmute.
@@ -93,7 +89,7 @@ AE_API ae_status ae_ctl_set_imute(ae_ctl *ctl, const char *name, size_t port, bo
 
 /**
  * @brief Update the mute state of a named node output.
- * @param ctl Control client returned by ae_ctl_create().
+ * @param ctl Control client returned by ae_ctl_create() or ae_ctl_open().
  * @param name Exact nonempty UTF-8 node name.
  * @param port Zero-based output port index.
  * @param muted True to mute, false to unmute.
@@ -104,7 +100,7 @@ AE_API ae_status ae_ctl_set_omute(ae_ctl *ctl, const char *name, size_t port, bo
 /**
  * @brief Add or remove a receiver mute rule.
  * @note Any matching rule keeps a source muted. Removing a rule leaves other rules intact.
- * @param ctl Control client returned by ae_ctl_create().
+ * @param ctl Control client returned by ae_ctl_create() or ae_ctl_open().
  * @param receiver Exact UTF-8 name of the network receiver.
  * @param session_ip Source IPv4 in the packet header, or NULL or empty to match any.
  * @param gateway_ip UDP peer IPv4, or NULL or empty to match any.
@@ -117,7 +113,7 @@ AE_API ae_status ae_ctl_set_net_muted(ae_ctl *ctl, const char *receiver, const c
 
 /**
  * @brief Add a UDP destination identified by IP, port and receive token.
- * @param ctl Control client returned by ae_ctl_create().
+ * @param ctl Control client returned by ae_ctl_create() or ae_ctl_open().
  * @param sender Exact UTF-8 name of the network sender.
  * @param ip Destination unicast IPv4 address in dotted decimal.
  * @param port Nonzero destination UDP port.
@@ -129,7 +125,7 @@ AE_API ae_status ae_ctl_add_net_destination(ae_ctl *ctl, const char *sender, con
 
 /**
  * @brief Remove one exact UDP destination.
- * @param ctl Control client returned by ae_ctl_create().
+ * @param ctl Control client returned by ae_ctl_create() or ae_ctl_open().
  * @param sender Exact UTF-8 name of the network sender.
  * @param ip Destination unicast IPv4 address in dotted decimal.
  * @param port Nonzero destination UDP port.
@@ -141,7 +137,7 @@ AE_API ae_status ae_ctl_remove_net_destination(ae_ctl *ctl, const char *sender, 
 
 /**
  * @brief End outgoing streams and clear all destinations.
- * @param ctl Control client returned by ae_ctl_create().
+ * @param ctl Control client returned by ae_ctl_create() or ae_ctl_open().
  * @param sender Exact UTF-8 name of the network sender.
  * @return AE_OK on success, or a negative ae_status on failure.
  */
@@ -150,7 +146,7 @@ AE_API ae_status ae_ctl_clear_net_destinations(ae_ctl *ctl, const char *sender);
 /**
  * @brief Schedule a WAV voice on a running player.
  * @note Mono audio is copied to every output channel. Later read errors are logged.
- * @param ctl Control client returned by ae_ctl_create().
+ * @param ctl Control client returned by ae_ctl_create() or ae_ctl_open().
  * @param player Exact UTF-8 name of the player.
  * @param path Readable WAV path on the audio service host.
  * @param repeat Extra passes, zero for one play or negative for an infinite loop.
@@ -164,7 +160,7 @@ AE_API ae_status ae_ctl_play(ae_ctl *ctl, const char *player, const char *path,
 
 /**
  * @brief Stop one path or all voices on a player.
- * @param ctl Control client returned by ae_ctl_create().
+ * @param ctl Control client returned by ae_ctl_create() or ae_ctl_open().
  * @param player Exact UTF-8 name of the player.
  * @param path Original playback path, or NULL or empty to stop all voices.
  * @return AE_OK even for an idle path, or a control error.

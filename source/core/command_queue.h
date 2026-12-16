@@ -1,7 +1,7 @@
 #ifndef AEREBORN_CORE_COMMAND_QUEUE_H
 #define AEREBORN_CORE_COMMAND_QUEUE_H
 
-#include "error_handling.h"
+#include "audio_types.h"
 #include <chrono>
 #include <condition_variable>
 #include <exception>

@@ -4,6 +4,12 @@
 #include "core/audio_primitives.h"
 #include <chrono>
 #include <tuple>
+#include <algorithm>
+#include <asio/ip/udp.hpp>
+#if defined(_WIN32)
+#include <mstcpip.h>
+#endif
+#include <string>
 
 namespace aereborn
 {
@@ -49,6 +55,18 @@ constexpr std::size_t net_recv_token_offset = 2;
 constexpr std::size_t net_max_tx_bytes = 1400;
 constexpr std::size_t net_max_rx_bytes = 16384;
 constexpr std::size_t net_max_channels = 2;
+
+inline bool valid_net_format(BandWidth rate, std::size_t channels) noexcept
+{
+    return is_bandwidth(rate) && channels > 0 && channels <= net_max_channels;
+}
+
+inline PortSpec net_spec(BandWidth bandwidth, std::size_t channels)
+{
+    if (!valid_net_format(bandwidth, channels))
+        throw Error(RetCode::EPARAM);
+    return {bandwidth, channels, SampleFormat::F32P};
+}
 
 struct SourceKey
 {
@@ -126,6 +144,113 @@ ParseResult parse_net_packet(View<const std::uint8_t> datagram, AudioPacket &pac
 inline bool net_sequence_before(std::uint32_t seq, std::uint32_t reference) noexcept
 {
     return (seq - reference) >= (std::uint32_t{1} << 31);
+}
+
+struct Wakeup
+{
+    void include(Wakeup other) noexcept
+    {
+        deadline = std::min(deadline, other.deadline);
+        periodic = periodic || other.periodic;
+    }
+
+    NetTimePoint deadline = NetTimePoint::max();
+    bool periodic = false;
+};
+
+// Receive timing policy. Each source applies these thresholds in SourceSession.
+
+/// Headroom added to half a packet plus half a graph block for the minimum playout target.
+constexpr double net_floor_margin_ms = 4.0;
+/// Budget for scheduling and processing variation beyond the nominal refill interval.
+constexpr std::chrono::milliseconds net_refill_slack{6};
+/// Maximum lead time before the next audio tick when scheduling concealment for a missing or empty queue.
+constexpr double net_plc_lead_ms = 2.0;
+/// A source in standby for this long releases its session.
+constexpr std::chrono::milliseconds net_idle_timeout{10000};
+/// A sequence jump larger than this in either direction means the sender restarted.
+constexpr std::int32_t net_restart_gap = 10000;
+/// Total rate correction for network playout, including the clock estimate.
+constexpr std::uint64_t net_asrc_max_ppm = 6000;
+/// One frame inserted or removed per eight input frames on average during coarse recovery.
+constexpr std::size_t net_stretch_interval = 8;
+constexpr double net_target_ceiling_ms = 400.0;
+constexpr double net_trim_headroom_ms = 300.0;
+/// Buffer error magnitude above which WSOLA takes over from ASRC for fast convergence.
+constexpr double net_wsola_enter_ms = 32.0;
+/// Buffer error magnitude at which WSOLA hands back fine tracking to ASRC.
+constexpr double net_wsola_exit_ms = 12.0;
+
+/// Playout target ceiling required by the packet and engine periods.
+constexpr double net_scaled_target_ms(double packet_ms, double engine_ms) noexcept
+{
+    return 2.0 * (packet_ms + engine_ms) + 40.0;
+}
+
+/// Adaptive playout target ceiling.
+constexpr double net_max_target_ms(double packet_ms, double engine_ms) noexcept
+{
+    return std::max(net_target_ceiling_ms, net_scaled_target_ms(packet_ms, engine_ms));
+}
+
+constexpr std::size_t net_jitter_slots = 256; // 1280 ms at 5 ms per packet.
+
+/// Upper bound of jitter plus playout buffering before trimming at standard packet periods.
+constexpr double net_max_buffer_ms(double packet_ms, double engine_ms) noexcept
+{
+    const auto target_max = net_max_target_ms(packet_ms, engine_ms);
+    const auto desired = 2.0 * target_max;
+    return std::min(desired, (net_jitter_slots - 2) * packet_ms);
+}
+
+/// A gap that lasts this long stops concealment and primes the source again.
+constexpr double net_rebuffer_delay_ms(double packet_ms, double engine_ms) noexcept
+{
+    return std::max(300.0, net_scaled_target_ms(packet_ms, engine_ms) + 2.0 * packet_ms);
+}
+
+/// Silence after which a source without an end marker enters standby.
+constexpr double net_standby_delay_ms(double packet_ms, double engine_ms) noexcept
+{
+    const auto drain_budget = net_max_target_ms(packet_ms, engine_ms) + net_rebuffer_delay_ms(packet_ms, engine_ms);
+    return std::max(850.0, drain_budget + 150.0);
+}
+
+inline NetClock::duration net_duration_from_ms(double ms) noexcept
+{
+    return std::chrono::duration_cast<NetClock::duration>(FractionalMilliseconds(ms));
+}
+
+inline void configure_udp_socket(asio::ip::udp::socket &socket) noexcept
+{
+    asio::error_code error;
+    socket.set_option(asio::socket_base::receive_buffer_size(256 * 1024), error);
+    socket.set_option(asio::socket_base::send_buffer_size(256 * 1024), error);
+#if defined(_WIN32)
+    BOOL reset = FALSE;
+    DWORD bytes = 0;
+    ::WSAIoctl(socket.native_handle(), SIO_UDP_CONNRESET, &reset, sizeof(reset), nullptr, 0, &bytes, nullptr, nullptr);
+#endif
+}
+
+inline bool parse_ipv4(const std::string &ip, asio::ip::address_v4 &address) noexcept
+{
+    if (ip.empty() || ip.find('\0') != std::string::npos)
+        return false;
+    asio::error_code error;
+    address = asio::ip::make_address_v4(ip, error);
+    return !error;
+}
+
+inline bool valid_source_ipv4(const std::string &ip, const char *wildcard = "") noexcept
+{
+    asio::ip::address_v4 address;
+    return ip == wildcard || parse_ipv4(ip, address);
+}
+
+inline bool is_unicast(const asio::ip::address_v4 &address) noexcept
+{
+    return !address.is_unspecified() && !address.is_multicast() && address != asio::ip::address_v4::broadcast();
 }
 
 } // namespace aereborn

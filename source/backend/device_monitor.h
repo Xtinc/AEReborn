@@ -1,5 +1,5 @@
-#ifndef AEREBORN_APP_DEVICE_MONITOR_H
-#define AEREBORN_APP_DEVICE_MONITOR_H
+#ifndef AEREBORN_BACKEND_DEVICE_MONITOR_H
+#define AEREBORN_BACKEND_DEVICE_MONITOR_H
 
 #include <functional>
 #include <memory>
@@ -54,4 +54,4 @@ class DeviceMonitor
 
 } // namespace aereborn
 
-#endif // AEREBORN_APP_DEVICE_MONITOR_H
+#endif // AEREBORN_BACKEND_DEVICE_MONITOR_H

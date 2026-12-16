@@ -23,11 +23,6 @@ static_assert(net_header_size + max_block_frames(BandWidth::Full, BlockPeriod::I
               "A 5 ms PCM packet must fit at the highest rate and channel count");
 using LastSamples = std::array<float, net_max_channels>;
 
-bool valid_format(BandWidth rate, std::size_t channels) noexcept
-{
-    return is_bandwidth(rate) && channels > 0 && channels <= net_max_channels;
-}
-
 void remember_last(IFBlock block, LastSamples &last) noexcept
 {
     for (std::size_t ch = 0; ch < block.channels(); ++ch)
@@ -78,7 +73,7 @@ std::size_t aereborn::net_initial_slot_bytes(NetCodec codec, BandWidth rate, std
 NetEncoder::NetEncoder(NetCodec codec, PortSpec spec)
     : spec_(spec.bandwidth, spec.channels, SampleFormat::S16LE)
 {
-    assert(valid_format(spec.bandwidth, spec.channels) && spec.format == SampleFormat::F32P);
+    assert(valid_net_format(spec.bandwidth, spec.channels) && spec.format == SampleFormat::F32P);
     if (codec == NetCodec::Pcm)
         return;
 #ifdef AEREBORN_HAS_OPUS
@@ -149,7 +144,7 @@ void NetEncoder::reset() noexcept
 NetDecoder::NetDecoder(NetCodec codec, BandWidth rate, std::size_t channels)
     : spec_(rate, channels, SampleFormat::S16LE)
 {
-    assert(valid_format(rate, channels));
+    assert(valid_net_format(rate, channels));
     if (codec == NetCodec::Pcm)
         return;
 #ifdef AEREBORN_HAS_OPUS
@@ -244,7 +239,7 @@ ParseResult NetDecoder::inspect_payload(NetCodec codec, BandWidth rate, std::siz
                                         View<const std::uint8_t> payload, std::size_t &frames) noexcept
 {
     frames = 0;
-    if (!valid_format(rate, channels))
+    if (!valid_net_format(rate, channels))
         return ParseResult::Invalid;
     if (codec == NetCodec::Pcm)
     {

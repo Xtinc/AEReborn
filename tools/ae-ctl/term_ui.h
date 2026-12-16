@@ -1,7 +1,7 @@
 #ifndef AEREBORN_AE_CTL_TERM_UI_H
 #define AEREBORN_AE_CTL_TERM_UI_H
 
-#include "core/utf8.h"
+#include "core/audio_primitives.h"
 #include <cstddef>
 #include <initializer_list>
 #include <iosfwd>

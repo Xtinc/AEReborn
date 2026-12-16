@@ -31,6 +31,44 @@ static void wait_ms(unsigned ms)
 static const ae_spec mono = {48000, 1, AE_S16LE};
 static const ae_spec stereo = {48000, 2, AE_S16LE};
 
+static void defaults_and_auto_ports(void)
+{
+    ae_center *audio;
+    ae_node source, mixer, matrix, gain, sink, wav, nlms;
+    ae_spec spec = {0};
+    CHECK(ae_create(0, 0, &audio) == AE_OK && ae_diag_port(audio));
+    CHECK(ae_create_ipush(audio, spec, &source) == AE_OK);
+    CHECK(ae_create_opull(audio, spec, &sink) == AE_OK);
+    const char *path = "aereborn-c-api-defaults.wav";
+    FILE *file = fopen(path, "wbx");
+    CHECK(file && fclose(file) == 0);
+    CHECK(ae_create_owav(audio, path, spec, 0, &wav) == AE_OK);
+    CHECK(ae_create_mixer(audio, 0, 0, 0, &mixer) == AE_OK);
+    CHECK(ae_create_matrix(audio, 0, NULL, 1, &matrix) == AE_OK);
+    CHECK(ae_create_gain(audio, 0, 0, 0.5f, &gain) == AE_OK);
+    CHECK(ae_create_nlms(audio, 0, 0, 64, &nlms) == AE_OK);
+    CHECK(ae_output_spec(audio, source, &spec) == AE_OK);
+    CHECK(spec.rate == 48000 && spec.channels == 2 && spec.format == AE_F32P);
+    CHECK(ae_connect(audio, ae_port_auto(source), mixer) == AE_EPORT);
+    for (size_t i = 0; i < 8; ++i)
+    {
+        CHECK(ae_connect(audio, source, ae_port_auto(mixer)) == AE_OK);
+        CHECK(ae_connect(audio, source, ae_port(mixer, i)) == AE_DUPLICATE);
+    }
+    CHECK(ae_connect(audio, source, ae_port_auto(mixer)) == AE_INPUTBUSY);
+    CHECK(ae_disconnect(audio, ae_port(mixer, 3)) == AE_OK);
+    CHECK(ae_connect(audio, source, ae_port_auto(mixer)) == AE_OK);
+    CHECK(ae_connect(audio, source, ae_port(mixer, 3)) == AE_DUPLICATE);
+    CHECK(ae_connect(audio, mixer, matrix) == AE_OK);
+    CHECK(ae_connect(audio, matrix, gain) == AE_OK);
+    CHECK(ae_set_gain(audio, gain, 1) == AE_OK);
+    CHECK(ae_connect(audio, gain, sink) == AE_OK);
+    CHECK(ae_connect(audio, gain, wav) == AE_OK);
+    CHECK(ae_connect(audio, gain, nlms) == AE_OK);
+    ae_destroy(audio);
+    CHECK(remove(path) == 0);
+}
+
 static void graph_test(void)
 {
     ae_center *audio = NULL;
@@ -50,11 +88,11 @@ static void graph_test(void)
     CHECK(ae_create(0, 0, &audio) == AE_OK);
     CHECK(ae_create_ipush(audio, stereo, &source) == AE_OK);
     CHECK(ae_create_mixer(audio, 48000, 2, 2, &mixer) == AE_OK);
-    CHECK(ae_create_matrix(audio, 48000, right, 1.0f, &matrix) == AE_OK);
+    CHECK(ae_create_matrix(audio, 0, &right, 1.0f, &matrix) == AE_OK);
     weights[1] = 0.0f; /* The matrix must own its weights. */
     CHECK(ae_create_opull(audio, mono, &sink) == AE_OK);
     CHECK(ae_create_opull(audio, mono, NULL) == AE_EPARAM);
-    CHECK(ae_create_ipush(audio, (ae_spec){48000, 2, AE_F32P}, &other) == AE_EPARAM && !other);
+    CHECK(ae_create_ipush(audio, (ae_spec){48000, 2, UINT32_MAX}, &other) == AE_EPARAM && !other);
     CHECK(ae_create_convert(audio, 48000, 44100, 1, &other) == AE_OK);
     CHECK(ae_output_spec(audio, other, &spec) == AE_OK && spec.rate == 44100);
     CHECK(ae_remove(audio, other) == AE_OK);
@@ -122,8 +160,8 @@ static void callback_test(void)
     unsigned read = 0, written = 0;
     CHECK(ae_create(0, 10, &audio) == AE_OK);
     CHECK(ae_create_icallback(audio, mono, NULL, NULL, 0, &input) == AE_EPARAM);
-    CHECK(ae_create_icallback(audio, mono, supply, &read, 240, &input) == AE_OK);
-    CHECK(ae_create_ocallback(audio, mono, consume, &written, 0, &output) == AE_OK);
+    CHECK(ae_create_icallback(audio, (ae_spec){0, 1, 0}, supply, &read, 240, &input) == AE_OK);
+    CHECK(ae_create_ocallback(audio, (ae_spec){0, 1, 0}, consume, &written, 0, &output) == AE_OK);
     CHECK(ae_connect(audio, input, output) == AE_OK);
     CHECK(ae_start(audio) == AE_OK);
     wait_ms(200);
@@ -147,7 +185,7 @@ static void file_test(const char *path)
     CHECK(ae_set_name(audio, wav, NULL) == AE_OK);
     CHECK(ae_find_node(audio, "intro", &found) == AE_ENODE);
     CHECK(ae_output_spec(audio, wav, &spec) == AE_OK && spec.rate == 48000 && spec.channels == 2);
-    CHECK(ae_create_player(audio, spec.rate, spec.channels, &player) == AE_OK);
+    CHECK(ae_create_player(audio, 0, 0, &player) == AE_OK);
     CHECK(ae_create_opull(audio, stereo, &sink) == AE_OK);
     CHECK(ae_connect(audio, ae_port(player, 1), sink) == AE_OK);
     CHECK(ae_play(audio, player, path, 0, true, 1) == AE_ESTATE);
@@ -214,12 +252,12 @@ static void network_test(void)
     ae_node tx, rx;
     uint16_t port = 0;
     CHECK(ae_create(0, 0, &audio) == AE_OK);
-    CHECK(ae_create_inet(audio, 2, 48000, 2, &rx) == AE_ESTATE);
+    CHECK(ae_create_inet(audio, 2, 0, 0, &rx) == AE_ESTATE);
     CHECK(ae_configure_network(audio, 0, NULL, &port) == AE_EPARAM && !port);
     CHECK(ae_configure_network(audio, 0, "127.0.0.1", &port) == AE_OK && port);
     CHECK(ae_configure_network(audio, port, "127.0.0.1", NULL) == AE_OK);
-    CHECK(ae_create_inet(audio, 2, 48000, 2, &rx) == AE_OK);
-    CHECK(ae_create_onet(audio, 1, 48000, 2, AE_PCM, &tx) == AE_OK);
+    CHECK(ae_create_inet(audio, 2, 0, 0, &rx) == AE_OK);
+    CHECK(ae_create_onet(audio, 1, 0, 0, AE_PCM, &tx) == AE_OK);
     CHECK(ae_set_net_priority(audio, tx, true) == AE_OK);
     CHECK(ae_add_net_destination(audio, tx, "127.0.0.1", port, 2) == AE_OK);
     CHECK(ae_remove_net_destination(audio, tx, "127.0.0.1", port, 2) == AE_OK);
@@ -253,6 +291,7 @@ static void nlms_test(void)
 int main(int argc, char **argv)
 {
     CHECK(argc == 2);
+    defaults_and_auto_ports();
     graph_test();
     callback_test();
     file_test(argv[1]);

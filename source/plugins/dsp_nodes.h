@@ -68,20 +68,10 @@ class Matrix final : public NodeT<1, 1>
     /// @throws Error RetCode::TOOLARGE If the matrix exceeds the supported storage size.
     Matrix(BandWidth rate, std::size_t channels, float gain = 1.0f);
 
-    /// @brief Construct a channel map from a row-major matrix.
-    /// @param rate Sample rate of both ports.
-    /// @param input_channels Number of columns.
-    /// @param output_channels Number of rows.
-    /// @param coefficients Finite coefficients in output-channel order, one row per output.
-    /// @param gain Initial finite linear gain.
-    /// @note The constructor copies the coefficients. Keep the view valid until it returns.
-    /// @throws Error RetCode::EPARAM For invalid port specs, mismatched dimensions, or nonfinite coefficients or gain.
-    /// @throws Error RetCode::TOOLARGE If the matrix exceeds the supported storage size.
-    Matrix(BandWidth rate, std::size_t input_channels, std::size_t output_channels, View<const float> coefficients,
-           float gain = 1.0f);
+    /// @brief Copy a row-major channel map, or use identity for null weights on a square map.
+    Matrix(BandWidth rate, ae_map map, float gain = 1.0f);
 
     /// @brief Construct a row-major channel map from an initializer list.
-    /// @note Uses the same dimensions, validation, and copying rules as the view overload.
     Matrix(BandWidth rate, std::size_t input_channels, std::size_t output_channels,
            std::initializer_list<float> coefficients, float gain = 1.0f);
 

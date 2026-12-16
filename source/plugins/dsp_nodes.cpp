@@ -117,39 +117,32 @@ void accumulate_ramp(float *dst, const float *src, std::size_t frames, float coe
 } // namespace
 
 Matrix::Matrix(BandWidth rate, std::size_t channels, float gain)
-    : NodeT({PortSpec(rate, channels, SampleFormat::F32P)}, {PortSpec(rate, channels, SampleFormat::F32P)}),
-      target_(gain), applied_gain_(gain)
+    : Matrix(rate, ae_map{channels, channels, nullptr}, gain)
 {
-    if (!inputs()[0].valid() || !std::isfinite(gain))
-        throw Error(RetCode::EPARAM, "Invalid matrix specification");
-    if (channels > coefficients_.max_size() / channels)
-        throw Error(RetCode::TOOLARGE, "Channel matrix exceeds supported size");
-    coefficients_.resize(channels * channels, 0.0f);
-    for (std::size_t ch = 0; ch < channels; ++ch)
-        coefficients_[ch * channels + ch] = 1.0f;
 }
-Matrix::Matrix(BandWidth rate, std::size_t input_channels, std::size_t output_channels, View<const float> coefficients,
-               float gain)
-    : NodeT({PortSpec(rate, input_channels, SampleFormat::F32P)},
-            {PortSpec(rate, output_channels, SampleFormat::F32P)}),
+
+Matrix::Matrix(BandWidth rate, ae_map map, float gain)
+    : NodeT({PortSpec(rate, map.inputs, SampleFormat::F32P)}, {PortSpec(rate, map.outputs, SampleFormat::F32P)}),
       target_(gain), applied_gain_(gain)
 {
-    if (!inputs()[0].valid() || !outputs()[0].valid() || !std::isfinite(gain))
+    if (!is_bandwidth(rate) || !std::isfinite(gain))
         throw Error(RetCode::EPARAM, "Invalid matrix specification");
-    if (output_channels > coefficients_.max_size() / input_channels)
-        throw Error(RetCode::TOOLARGE, "Channel matrix exceeds supported size");
-    if (coefficients.size() != input_channels * output_channels)
+    coefficients_ = channel_weights(map);
+}
+
+static ae_map checked_map(std::size_t inputs, std::size_t outputs, std::initializer_list<float> weights)
+{
+    if (!inputs || weights.size() / inputs != outputs || weights.size() % inputs)
         throw Error(RetCode::EPARAM, "Channel matrix dimensions do not match coefficients");
-    for (const auto value : coefficients)
-        if (!std::isfinite(value))
-            throw Error(RetCode::EPARAM, "Matrix coefficients must be finite");
-    coefficients_.assign(coefficients.begin(), coefficients.end());
+    return {inputs, outputs, weights.begin()};
 }
-Matrix::Matrix(BandWidth rate, std::size_t input_channels, std::size_t output_channels,
+
+Matrix::Matrix(BandWidth rate, std::size_t inputs, std::size_t outputs,
                std::initializer_list<float> coefficients, float gain)
-    : Matrix(rate, input_channels, output_channels, {coefficients.begin(), coefficients.size()}, gain)
+    : Matrix(rate, checked_map(inputs, outputs, coefficients), gain)
 {
 }
+
 void Matrix::set_gain(float gain)
 {
     if (!std::isfinite(gain))

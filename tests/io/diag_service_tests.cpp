@@ -1,4 +1,3 @@
-#include "app/audio_center.h"
 #include "diag/diag_protocol.h"
 #include "plugins/dsp_nodes.h"
 #include "tests/support/audio_fixture.h"
@@ -128,13 +127,13 @@ class Client
     tcp::socket socket_;
 };
 
-struct TestCenter
+struct TestServer
 {
-    std::unique_ptr<AudioCenter> center = std::make_unique<AudioCenter>(0);
+    std::unique_ptr<TestCenter> center = std::make_unique<TestCenter>(0);
     const std::uint16_t port = center->diag_port();
 };
 
-void check_snapshot(Client &client, AudioCenter &center)
+void check_snapshot(Client &client, TestCenter &center)
 {
     client.request();
     const auto result = client.response();
@@ -170,15 +169,11 @@ void diag_protocol()
 
 void diag_snapshots()
 {
-    TestCenter server;
+    TestServer server;
     auto &center = *server.center;
     check(server.port != 0,
           "AudioCenter::diag_port() reports the bound diagnostics port");
-    {
-        AudioCenter conflict(server.port, BlockPeriod::INR_10MS);
-        check(conflict.diag_port() == 0,
-              "A conflicting fixed diagnostics port logs an error and leaves diag_port() at zero");
-    }
+    expect_error(RetCode::IOFAILED, [&] { TestCenter conflict(server.port); });
     const auto mixer = create_mixer(center, BandWidth::CDQuality, 2, 2);
     const auto matrix = create_matrix(center, BandWidth::CDQuality, ae_map{2, 2, nullptr});
     center.connect(mixer, matrix);
@@ -208,7 +203,7 @@ void diag_snapshots()
 
 void diag_request_errors()
 {
-    TestCenter server;
+    TestServer server;
     Client client(server.port);
     const auto expect = [&](DiagOpcode opcode, const std::string &payload, const char *message) {
         client.request(opcode, payload);
@@ -264,7 +259,7 @@ void diag_request_errors()
 
 void diag_meters()
 {
-    TestCenter server;
+    TestServer server;
     auto &center = *server.center;
     const PortSpec f32{BandWidth::Full, 1, SampleFormat::F32P};
     const PortSpec s16{BandWidth::Full, 1, SampleFormat::S16LE};
@@ -397,7 +392,7 @@ void diag_meters()
 
 void diag_controls()
 {
-    TestCenter server;
+    TestServer server;
     auto &center = *server.center;
     center.configure_network(0, "127.0.0.1");
     const auto mixer = create_mixer(center, BandWidth::Full, 1, 2);
@@ -572,7 +567,7 @@ void diag_controls()
 
 void diag_invalid_frames()
 {
-    TestCenter server;
+    TestServer server;
     const auto port = server.port;
     {
         Client client(port);
@@ -628,7 +623,7 @@ class InspectNode final : public NodeT<0, 1>
 
 void diag_frame_timeouts()
 {
-    TestCenter server;
+    TestServer server;
     const auto node = add_test_node<InspectNode>(*server.center);
     const auto inspections = [&] {
         return with_test_node<InspectNode>(*server.center, node, [](const InspectNode &n) { return n.inspections; });
@@ -661,7 +656,7 @@ void diag_frame_timeouts()
 
 void diag_session_limit()
 {
-    TestCenter server;
+    TestServer server;
     auto &center = *server.center;
     const auto port = server.port;
     std::array<std::unique_ptr<Client>, 8> clients;
@@ -685,7 +680,7 @@ void diag_session_limit()
 
 void diag_dump_failures()
 {
-    TestCenter server;
+    TestServer server;
     auto &center = *server.center;
     const auto node = add_test_node<InspectNode>(center);
     center.commit();
@@ -726,7 +721,7 @@ void diag_dump_failures()
 
 void diag_write_timeout()
 {
-    TestCenter server;
+    TestServer server;
     auto &center = *server.center;
     center.commands.sync([&] {
         auto node = std::make_unique<InspectNode>();
@@ -772,7 +767,7 @@ void diag_inflight_shutdown()
     std::promise<void> entered, release;
     auto started = entered.get_future();
     auto released = release.get_future().share();
-    TestCenter server;
+    TestServer server;
     auto &center = *server.center;
     center.commands.sync([&] {
         center.graph->add_node(std::make_unique<BlockingNode>(entered, released));
@@ -798,7 +793,7 @@ void diag_shutdown_stress()
 {
     for (int i = 0; i < 12; ++i)
     {
-        TestCenter server;
+        TestServer server;
         std::atomic<unsigned> responses{0};
         auto traffic = std::async(std::launch::async, [&] {
             try
@@ -824,7 +819,7 @@ void diag_shutdown_stress()
         check(traffic.wait_for(3s) == std::future_status::ready, "Shutdown must close active clients");
         traffic.get();
     }
-    TestCenter server;
+    TestServer server;
     Client idle(server.port);
     server.center.reset();
     idle.expect_closed();

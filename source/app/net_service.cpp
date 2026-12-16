@@ -1,12 +1,9 @@
 #include "net_service.h"
-#include "net/ip_address.h"
+#include "net/net_protocol.h"
 #include "graph_service.h"
 
 #include <asio/bind_allocator.hpp>
 #include <asio/post.hpp>
-#if defined(_WIN32)
-#include <mstcpip.h>
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -687,14 +684,7 @@ NetService::NetService(std::uint16_t port, const std::string &session_ip, BlockP
         throw Error(RetCode::IOFAILED, error.what());
     }
 
-    asio::error_code error;
-    socket_.set_option(asio::socket_base::receive_buffer_size(256 * 1024), error);
-    socket_.set_option(asio::socket_base::send_buffer_size(256 * 1024), error);
-#if defined(_WIN32)
-    BOOL reset = FALSE;
-    DWORD bytes = 0;
-    ::WSAIoctl(socket_.native_handle(), SIO_UDP_CONNRESET, &reset, sizeof(reset), nullptr, 0, &bytes, nullptr, nullptr);
-#endif
+    configure_udp_socket(socket_);
 
     worker_ = std::thread([this] {
         configure_audio_thread("ae-netio", AUDIO_THREAD_PRIO_NET_IO);

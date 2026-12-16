@@ -1,8 +1,8 @@
-#include "ctl/control_client.h"
+#include "control_client.h"
 
-#include "core/playback.h"
+#include "core/audio_primitives.h"
 #include "diag/diag_commands.h"
-#include "net/ip_address.h"
+#include "net/net_protocol.h"
 #include <algorithm>
 #include <cmath>
 

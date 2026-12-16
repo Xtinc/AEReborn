@@ -1,15 +1,13 @@
 #define _POSIX_C_SOURCE 200809L
-#include "board_audio_sdk.h"
-#include "aereborn.h"
+#include "board_audio_graph.h"
 
-#include <math.h>
+#include "board_audio_samples.h"
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #define CHECK(cond)                                                                  \
     do                                                                               \
@@ -21,15 +19,7 @@
         }                                                                            \
     } while (0)
 
-static void sleep_ms(long ms)
-{
-    struct timespec ts;
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (ms % 1000) * 1000000L;
-    nanosleep(&ts, NULL);
-}
-
-/* Mock of examples/board_audio_service.c with identical node names & topology using ipush/opull. */
+/* Mock of board_audio_service.c with identical node names & topology using ipush/opull. */
 typedef struct mock_board
 {
     ae_center *audio;
@@ -39,84 +29,35 @@ typedef struct mock_board
     ae_node ape_out;
     ae_node fsc_in;
     ae_node fsc_out;
-    ae_node tx;
-    ae_node rx;
 } mock_board;
 
 static void mock_board_start(mock_board *b)
 {
     memset(b, 0, sizeof(*b));
-    CHECK(ae_create(0, 10, &b->audio) == AE_OK);
+    CHECK(ae_create(0, 0, &b->audio) == AE_OK);
     b->diag_port = ae_diag_port(b->audio);
     CHECK(b->diag_port != 0);
     CHECK(ae_configure_network(b->audio, 0, "127.0.0.1", &b->udp_port) == AE_OK);
     CHECK(b->udp_port != 0);
 
-    const ae_spec stereo_pcm = {48000, 2, AE_S16LE};
-    const ae_spec mono_pcm = {48000, 1, AE_S16LE};
-    const float mono_to_stereo_w[] = {1.0f, 1.0f};
-    const ae_map mono_to_stereo = {1, 2, mono_to_stereo_w};
-    const ae_map stereo = {2, 2, NULL};
-
-    ae_node fsc_map = 0, capture = 0, tx_gain = 0, player = 0, playback = 0, playback_gain = 0;
-
-    CHECK(ae_create_ipush(b->audio, stereo_pcm, &b->ape_in) == AE_OK);
-    CHECK(ae_create_opull(b->audio, stereo_pcm, &b->ape_out) == AE_OK);
-    CHECK(ae_create_ipush(b->audio, mono_pcm, &b->fsc_in) == AE_OK);
-    CHECK(ae_create_matrix(b->audio, 48000, mono_to_stereo, 1.0f, &fsc_map) == AE_OK);
-    CHECK(ae_create_opull(b->audio, stereo_pcm, &b->fsc_out) == AE_OK);
-
-    CHECK(ae_create_mixer(b->audio, 48000, 2, 2, &capture) == AE_OK);
-    CHECK(ae_create_matrix(b->audio, 48000, stereo, 0.5f, &tx_gain) == AE_OK);
-    CHECK(ae_create_onet(b->audio, 66, 48000, 2, AE_PCM, &b->tx) == AE_OK);
-    CHECK(ae_connect(b->audio, b->ape_in, capture) == AE_OK);
+    const ae_spec stereo = {0};
+    const ae_spec mono = {0, 1, 0};
+    const float weights[] = {1, 1};
+    const ae_map duplicate = {1, 2, weights};
+    ae_node fsc_map;
+    CHECK(ae_create_ipush(b->audio, stereo, &b->ape_in) == AE_OK);
+    CHECK(ae_create_opull(b->audio, stereo, &b->ape_out) == AE_OK);
+    CHECK(ae_create_ipush(b->audio, mono, &b->fsc_in) == AE_OK);
+    CHECK(ae_create_matrix(b->audio, 0, &duplicate, 1.0f, &fsc_map) == AE_OK);
     CHECK(ae_connect(b->audio, b->fsc_in, fsc_map) == AE_OK);
-    CHECK(ae_connect(b->audio, fsc_map, ae_port(capture, 1)) == AE_OK);
-    CHECK(ae_connect(b->audio, capture, tx_gain) == AE_OK);
-    CHECK(ae_connect(b->audio, tx_gain, b->tx) == AE_OK);
-
-    CHECK(ae_create_inet(b->audio, 88, 48000, 2, &b->rx) == AE_OK);
-    CHECK(ae_create_player(b->audio, 48000, 2, &player) == AE_OK);
-    CHECK(ae_create_mixer(b->audio, 48000, 2, 2, &playback) == AE_OK);
-    CHECK(ae_create_matrix(b->audio, 48000, stereo, 1.0f, &playback_gain) == AE_OK);
-    CHECK(ae_connect(b->audio, b->rx, playback) == AE_OK);
-    CHECK(ae_connect(b->audio, player, ae_port(playback, 1)) == AE_OK);
-    CHECK(ae_connect(b->audio, playback, playback_gain) == AE_OK);
-    CHECK(ae_connect(b->audio, playback_gain, b->ape_out) == AE_OK);
-    CHECK(ae_connect(b->audio, playback_gain, b->fsc_out) == AE_OK);
-
-    CHECK(ae_set_name(b->audio, b->ape_in, "APE.in") == AE_OK);
-    CHECK(ae_set_name(b->audio, b->ape_out, "APE.out") == AE_OK);
-    CHECK(ae_set_name(b->audio, b->fsc_in, "FSCBT1104QI.in") == AE_OK);
-    CHECK(ae_set_name(b->audio, b->fsc_out, "FSCBT1104QI.out") == AE_OK);
-    CHECK(ae_set_name(b->audio, player, "player") == AE_OK);
-    CHECK(ae_set_name(b->audio, capture, "capture") == AE_OK);
-    CHECK(ae_set_name(b->audio, tx_gain, "tx_gain") == AE_OK);
-    CHECK(ae_set_name(b->audio, playback, "playback") == AE_OK);
-    CHECK(ae_set_name(b->audio, playback_gain, "playback_gain") == AE_OK);
-    CHECK(ae_set_name(b->audio, b->rx, "rx") == AE_OK);
-    CHECK(ae_set_name(b->audio, b->tx, "tx") == AE_OK);
-
-    CHECK(ae_start(b->audio) == AE_OK);
+    CHECK(ae_create_opull(b->audio, stereo, &b->fsc_out) == AE_OK);
+    CHECK(start_board_graph(b->audio, b->ape_in, b->ape_out, fsc_map, b->fsc_out) == AE_OK);
 }
 
 static void mock_board_stop(mock_board *b)
 {
     ae_destroy(b->audio);
     b->audio = NULL;
-}
-
-static void fill_sine_s16(int16_t *buf, size_t frames, size_t channels, uint32_t rate,
-                          double freq, double amp, double *phase)
-{
-    const double step = 2.0 * 3.14159265358979323846 * freq / (double)rate;
-    for (size_t i = 0; i < frames; ++i)
-    {
-        const int16_t s = (int16_t)(amp * sin(*phase));
-        for (size_t ch = 0; ch < channels; ++ch)
-            buf[i * channels + ch] = s;
-        *phase += step;
-    }
 }
 
 static double peak_s16(const int16_t *buf, size_t samples)

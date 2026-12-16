@@ -1,6 +1,5 @@
 #include "aereborn_ctl.h"
-#include "ctl/control_client.h"
-#include "c_api_guard.h"
+#include "diag/control_client.h"
 
 using namespace aereborn;
 
@@ -23,9 +22,20 @@ template <class Fn> ae_status call_ctl(ae_ctl *ctl, const char *name, Fn fn) noe
 
 extern "C" {
 
-const char *ae_ctl_strerror(ae_status status)
+ae_status ae_ctl_open(uint16_t port, ae_ctl **out)
 {
-    return ae_strerror(status);
+    if (!out)
+        return AE_EPARAM;
+    ae_ctl *ctl;
+    const auto created = ae_ctl_create(&ctl);
+    if (created != AE_OK)
+        return created;
+    const auto status = ae_ctl_connect(ctl, port);
+    if (status == AE_OK)
+        *out = ctl;
+    else
+        ae_ctl_destroy(ctl);
+    return status;
 }
 
 ae_status ae_ctl_create(ae_ctl **out)
@@ -45,7 +55,9 @@ void ae_ctl_destroy(ae_ctl *ctl)
 
 ae_status ae_ctl_connect(ae_ctl *ctl, uint16_t port)
 {
-    return ctl ? guarded([&] { return ctl->client.connect(port); }) : AE_EPARAM;
+    if (!ctl)
+        return AE_EPARAM;
+    return guarded([&] { return ctl->client.connect(port); });
 }
 
 void ae_ctl_disconnect(ae_ctl *ctl)

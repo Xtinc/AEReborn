@@ -2,6 +2,7 @@
 #define AEREBORN_DIAG_DIAG_TRANSPORT_H
 
 #include "core/audio_types.h"
+#include "core/platform.h"
 #include "diag_protocol.h"
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
@@ -12,6 +13,9 @@
 
 namespace aereborn
 {
+
+// Linux permits immediate rebind after an active close. Windows must retain exclusive ownership.
+constexpr bool diag_reuse_address = AEREBORN_OS_LINUX;
 
 /// @brief Synchronous loopback TCP transport for the AE v1 frame protocol.
 class DiagTransport

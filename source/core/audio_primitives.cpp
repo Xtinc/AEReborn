@@ -20,6 +20,30 @@
 
 using namespace aereborn;
 
+std::vector<float> aereborn::channel_weights(ae_map map)
+{
+    if (!map.inputs || !map.outputs || (!map.weights && map.inputs != map.outputs))
+        throw Error(RetCode::EPARAM);
+    std::vector<float> weights;
+    if (map.outputs > weights.max_size() / map.inputs)
+        throw Error(RetCode::TOOLARGE);
+    const auto count = map.inputs * map.outputs;
+    if (map.weights)
+    {
+        weights.assign(map.weights, map.weights + count);
+        for (const auto value : weights)
+            if (!std::isfinite(value))
+                throw Error(RetCode::EPARAM, "Matrix coefficients must be finite");
+    }
+    else
+    {
+        weights.resize(count);
+        for (std::size_t i = 0; i < map.inputs; ++i)
+            weights[i * map.inputs + i] = 1.0f;
+    }
+    return weights;
+}
+
 static std::size_t find_unity_source(const float *row, std::size_t input_channels, float gain) noexcept
 {
     auto found = input_channels;
@@ -134,6 +158,7 @@ void Buffer::clear() noexcept
 
 constexpr std::uint64_t NodeId::port_mask;
 constexpr std::uint64_t NodeId::max_node;
+constexpr std::size_t NodeId::auto_port;
 constexpr std::size_t NodeId::invalid_port;
 
 bool PortSpec::valid() const noexcept

@@ -1,14 +1,8 @@
 #include "device_service.h"
 #include "backend/backend.h"
 #include "core/audio_message.h"
-#include "core/platform.h"
 #include "graph_service.h"
 #include "plugins/endpoint.h"
-#if AEREBORN_OS_LINUX
-#include "backend/alsa_backend.h"
-#elif AEREBORN_OS_WINDOWS
-#include "backend/wasapi_backend.h"
-#endif
 #include <algorithm>
 #include <cassert>
 #include <new>
@@ -25,23 +19,6 @@ constexpr auto managed_flags = recovery_flags | DevFlags::HOTPLUG;
 constexpr std::chrono::seconds retry_interval{1};
 constexpr std::chrono::minutes reopen_interval{30};
 constexpr auto no_deadline = CommandQueue::Clock::time_point::max();
-
-std::unique_ptr<ActiveBackend> make_driver(const std::string &name, const DevConfig &config)
-{
-#if AEREBORN_OS_LINUX || AEREBORN_OS_WINDOWS
-    const auto flags = config.flags;
-    const auto fail_on_timeout = (flags & (DevFlags::RECOVERSOFT | DevFlags::HOTPLUG)) == DevFlags::NONE;
-#if AEREBORN_OS_LINUX
-    return std::make_unique<AlsaBackend>(name, !has_flag(flags, DevFlags::MEMCPY), fail_on_timeout, config.format);
-#else
-    return std::make_unique<WasapiBackend>(name, fail_on_timeout);
-#endif
-#else
-    (void)name;
-    (void)config;
-    throw Error(RetCode::IOFAILED);
-#endif
-}
 
 DevFlags device_mode(const DevConfig &config)
 {
@@ -93,55 +70,6 @@ std::size_t device_channels(const DevConfig &config, bool capture)
             throw Error(RetCode::EPARAM, "DevConfig.secondary_map must request a different hardware channel count");
     }
     return channels;
-}
-
-bool matches_name(const std::string &name, const std::string &id) noexcept
-{
-#if AEREBORN_OS_LINUX
-    if (name.compare(0, 7, "plughw:") == 0 && id.compare(0, 3, "hw:") == 0)
-        return name.compare(7, std::string::npos, id, 3, std::string::npos) == 0;
-#endif
-    return name == id;
-}
-
-bool matches_fixed_device(const std::string &name, const std::string &id, bool capture)
-{
-    if (matches_name(name, id))
-        return true;
-#if AEREBORN_OS_WINDOWS
-    return WasapiBackend::resolve_device_id(name, capture) == id;
-#else
-    (void)capture;
-    return false;
-#endif
-}
-
-void resolve_live_device_name(const ActiveBackend &driver, std::string &name)
-{
-#if AEREBORN_OS_WINDOWS
-    auto id = static_cast<const WasapiBackend &>(driver).endpoint_id();
-    if (!id.empty())
-        name = std::move(id);
-#else
-    (void)driver;
-    (void)name;
-#endif
-}
-
-std::chrono::milliseconds device_io_period(DevConfig &config, std::chrono::milliseconds period, bool hotplug)
-{
-    constexpr std::chrono::milliseconds floor{10};
-#if AEREBORN_OS_LINUX
-    if (!hotplug)
-    {
-        config.name = AlsaBackend::normalize_device_name(std::move(config.name));
-        if (period < floor && (config.name == "default" || AlsaBackend::needs_usb_period_floor(config.name)))
-            return floor;
-    }
-#else
-    (void)config;
-#endif
-    return AEREBORN_OS_WINDOWS || hotplug ? std::max(period, floor) : period;
 }
 
 } // namespace
@@ -293,7 +221,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
         if ((!reconnect && !check_claim) || !selects(event.device_id))
             return false;
         if (reconnect)
-            retry(AEREBORN_OS_WINDOWS ? event.device_id : config_.name);
+            retry(reopen_name(config_.name, event.device_id));
         // The fixed endpoint keeps its claim even when reopening fails.
         return true;
     }
@@ -538,9 +466,6 @@ NodeId DeviceService::create_device(GraphService &graph, DevConfig &&config)
         throw Error(RetCode::BUSY, capture ? "A HOTPLUG capture endpoint already exists"
                                           : "A HOTPLUG playback endpoint already exists");
 
-#if !AEREBORN_OS_LINUX && !AEREBORN_OS_WINDOWS
-    throw Error(RetCode::IOFAILED, "Hardware audio is unavailable in this build");
-#else
     if (mode != DevFlags::NONE)
         ensure_monitor();
     if (hotplug && !monitor_)
@@ -548,7 +473,6 @@ NodeId DeviceService::create_device(GraphService &graph, DevConfig &&config)
 
     auto binding = std::make_unique<DeviceBinding>(*this, std::move(config));
     return graph.add_endpoint(std::move(endpoint), std::move(binding));
-#endif
 }
 
 NodeId DeviceService::create_idev(GraphService &graph, DevConfig &&config)

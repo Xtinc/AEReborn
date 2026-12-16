@@ -1,19 +1,24 @@
 #ifndef AEREBORN_CORE_AUDIO_PRIMITIVES_H
 #define AEREBORN_CORE_AUDIO_PRIMITIVES_H
 
+#include "aereborn.h"
 #include "audio_block.h"
 #include "core/audio_types.h"
 #include "platform.h"
-#include "status_name.h"
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 namespace aereborn
 {
+
+// Own the caller's row-major coefficients, expanding a null square map to identity.
+std::vector<float> channel_weights(ae_map map);
 
 constexpr std::uint64_t micros_per_second = 1000000;
 
@@ -375,6 +380,84 @@ struct ProcessContext
             std::memset(bytes.data(), 0, bytes.size());
     }
 };
+
+constexpr std::size_t utf8_sequence_length(unsigned char lead) noexcept
+{
+    if (lead < 0x80)
+        return 1;
+    if (lead >= 0xC2 && lead <= 0xDF)
+        return 2;
+    if (lead >= 0xE0 && lead <= 0xEF)
+        return 3;
+    if (lead >= 0xF0 && lead <= 0xF4)
+        return 4;
+    return 0;
+}
+
+inline bool decode_utf8(const std::string &text, std::size_t pos, std::uint32_t &cp, std::size_t &len) noexcept
+{
+    if (pos >= text.size())
+        return false;
+    const auto lead = static_cast<unsigned char>(text[pos]);
+    const auto length = utf8_sequence_length(lead);
+    if (length == 0 || length > text.size() - pos)
+        return false;
+    if (length == 1)
+    {
+        cp = lead;
+        len = length;
+        return true;
+    }
+
+    auto value = static_cast<std::uint32_t>(lead & (0x7F >> length));
+    for (std::size_t i = 1; i < length; ++i)
+    {
+        const auto byte = static_cast<unsigned char>(text[pos + i]);
+        if ((byte & 0xC0) != 0x80)
+            return false;
+        value = (value << 6) | (byte & 0x3F);
+    }
+    constexpr std::uint32_t minimum[] = {0, 0, 0x80, 0x800, 0x10000};
+    if (value < minimum[length] || (value >= 0xD800 && value <= 0xDFFF) || value > 0x10FFFF)
+        return false;
+
+    cp = value;
+    len = length;
+    return true;
+}
+
+inline bool is_unsafe_codepoint(std::uint32_t cp) noexcept
+{
+    if (cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F))
+        return true;
+    if ((cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069))
+        return true;
+    return false;
+}
+
+constexpr std::size_t max_node_name_bytes = 4091; // Leave room for "find " in a legacy request.
+
+inline RetCode validate_node_name(const std::string &name) noexcept
+{
+    if (name.empty())
+        return RetCode::EPARAM;
+    if (name.size() > max_node_name_bytes)
+        return RetCode::TOOLARGE;
+    for (std::size_t pos = 0; pos < name.size();)
+    {
+        std::uint32_t cp;
+        std::size_t length;
+        if (!decode_utf8(name, pos, cp, length) || is_unsafe_codepoint(cp))
+            return RetCode::EPARAM;
+        pos += length;
+    }
+    return RetCode::OK;
+}
+
+inline bool valid_play_args(const std::string &path, float gain) noexcept
+{
+    return !path.empty() && path.find('\0') == std::string::npos && std::isfinite(gain) && gain >= 0.0f;
+}
 
 } // namespace aereborn
 

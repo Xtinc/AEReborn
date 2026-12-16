@@ -3,7 +3,7 @@
 
 #include "net_codec.h"
 #include "net_nodes.h"
-#include "net_policy.h"
+#include "net_protocol.h"
 
 namespace aereborn
 {

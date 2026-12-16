@@ -1,7 +1,7 @@
 #ifndef AEREBORN_CORE_AUDIO_BLOCK_H
 #define AEREBORN_CORE_AUDIO_BLOCK_H
 
-#include "error_handling.h"
+#include "audio_types.h"
 #include <algorithm>
 #include <cassert>
 #include <cstddef>

@@ -1,7 +1,7 @@
 #include "diag_transport.h"
 
-#include "core/node_name.h"
-#include "core/status_name.h"
+#include "core/audio_primitives.h"
+#include "core/audio_types.h"
 #include <asio/read.hpp>
 #include <asio/write.hpp>
 #include <array>

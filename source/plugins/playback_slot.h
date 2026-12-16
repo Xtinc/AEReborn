@@ -2,7 +2,6 @@
 #define AEREBORN_PLUGINS_PLAYBACK_SLOT_H
 
 #include "core/frame_ring.h"
-#include "core/graph_gate.h"
 #include "core/graph_node.h"
 #include <array>
 #include <atomic>

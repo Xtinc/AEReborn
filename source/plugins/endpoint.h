@@ -3,7 +3,6 @@
 
 #include "core/frame_ring.h"
 #include "core/graph_node.h"
-#include "core/graph_gate.h"
 #include <atomic>
 #include <chrono>
 #include <cstddef>

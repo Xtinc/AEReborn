@@ -1,4 +1,3 @@
-#include "app/audio_center.h"
 #include "../support/test_center.h"
 #include "../support/test_common.h"
 #include <array>
@@ -14,8 +13,8 @@ int network_host(std::uint16_t send_port, std::uint16_t receive_port)
 {
     using namespace aereborn;
     using namespace std::chrono_literals;
-    AudioCenter sender(0, BlockPeriod::INR_05MS);
-    AudioCenter receiver(0, BlockPeriod::INR_05MS);
+    TestCenter sender(0, BlockPeriod::INR_05MS);
+    TestCenter receiver(0, BlockPeriod::INR_05MS);
     sender.configure_network(send_port, "127.0.0.2");
     receiver.configure_network(receive_port, "127.0.0.1");
     const PortSpec pcm{BandWidth::Full, 2, SampleFormat::S16LE};
@@ -67,7 +66,7 @@ int main(int argc, char **argv)
     if (argc != 2)
         return 1;
     using namespace aereborn;
-    AudioCenter center(0);
+    TestCenter center(0);
     const auto source = create_ipush(center, {BandWidth::Full, 1, SampleFormat::S16LE});
     const auto mixer = create_mixer(center, BandWidth::Full, 1, 1);
     const auto matrix = create_matrix(center, BandWidth::Full, ae_map{1, 1, nullptr}, 0.5f);

@@ -46,7 +46,7 @@ cmake --build build/examples
 也可以直接用编译器链接：
 
 ```sh
-cc -std=c11 examples/board_audio_service.c -Iinclude -Lbuild/release/bin -laereborn -lpthread -o build/board_audio_service
+cc -std=c11 examples/board_audio/board_audio_service.c -Iinclude -Lbuild/release/bin -laereborn -lpthread -o build/board_audio_service
 LD_LIBRARY_PATH="$PWD/build/release/bin" ./build/board_audio_service 192.168.1.10
 ```
 
@@ -79,7 +79,7 @@ C 程序只需包含 [`aereborn.h`](include/aereborn.h)。`ae_center *` 管理�
 
 ae_status start_stream(ae_center *audio, ae_node *input, ae_node *output)
 {
-    const ae_spec pcm = {48000, 2, AE_S16LE};
+    const ae_spec pcm = {0};
     ae_status rc = ae_create_ipush(audio, pcm, input);
     if (rc != AE_OK) return rc;
     rc = ae_create_opull(audio, pcm, output);
@@ -90,12 +90,15 @@ ae_status start_stream(ae_center *audio, ae_node *input, ae_node *output)
 }
 ```
 
+- 交错 PCM 的 `ae_spec` 各字段独立取默认值。全零表示 48000 Hz、双声道、S16LE。图端口仍使用 F32P，硬件配置中的零格式仍表示自动协商。
+- 混音器、增益、转换器、NLMS、播放器和网络节点的采样率和声道数传零时使用 48000 Hz 和双声道。`ae_create_mixer(audio, 0, 0, 0, &mix)` 创建 8 路输入。用 `ae_connect(audio, source, ae_port_auto(mix))` 选择首个空闲输入，满时返回 `AE_INPUTBUSY`。
+- 升级后需要重新编译调用方。`ae_create_matrix` 改为接收 `const ae_map *`，传 `&map` 使用自定义映射，传 `NULL` 使用双声道单位映射。纯增益可用 `ae_create_gain(audio, 0, 0, 0.5f, &gain)`。引擎和控制客户端统一使用 `ae_strerror`。
 - 用 `ae_create(17900, 0, &audio)` 创建监听 `127.0.0.1:17900`、默认 10 ms 周期的宿主（端口传 `0` 由系统分配临时端口）。`ae_start` 自动提交草稿，运行中修改路由后调用 `ae_commit`。结束所有外部调用后用 `ae_destroy(audio)` 停止并释放宿主。
 - 建图和控制返回 `ae_status`，成功为 `AE_OK`。错误码与 C++ 的 `RetCode` 一致，`ae_strerror(rc)` 返回静态错误说明。创建函数仅在成功时写入末尾的输出参数。
 - `ae_push` 和 `ae_pull` 返回实际传输的帧数，可能小于请求值。`ae_spec` 中的采样率直接填写 Hz，帧数不乘声道数。
 - 默认输出设备用 `ae_create_odev(audio, NULL, &speaker)`。需要指定设备时，先把 `ae_dev_config` 零初始化，再填写需要的字段。设备离线时图仍可启动，可以用 `ae_set_device_callback` 接收通知。
 
-独立示例工程位于 `examples/`，包含 C++ 的[对讲发送](examples/intercom_sender.cpp)和[对讲接收](examples/intercom_receiver.cpp)，以及 Linux 下的 C [板卡服务](examples/board_audio_service.c)。可使用预编译动态库或源码子项目两种方式构建：
+独立示例工程位于 `examples/`，包含 C11 的[对讲发送](examples/intercom_sender.c)和[对讲接收](examples/intercom_receiver.c)，以及 Linux 下的 C [板卡服务](examples/board_audio/board_audio_service.c)。可使用预编译动态库或源码子项目两种方式构建：
 
 ```sh
 # 方式一：链接已编译好的动态库
@@ -109,7 +112,7 @@ cmake --build build/examples-static
 
 ### Linux 板卡双声卡音频服务
 
-[板卡服务](examples/board_audio_service.c) 同时打开 `hw:APE,0` 和 `hw:FSCBT1104QI,0` 的采集和播放端点，使用 48 kHz 双声道音频图和 10 ms 处理周期。ALSA 后端协商硬件采样格式。
+[板卡服务](examples/board_audio/board_audio_service.c) 同时打开 `hw:APE,0` 和 `hw:FSCBT1104QI,0` 的采集和播放端点，使用 48 kHz 双声道音频图和 10 ms 处理周期。ALSA 后端协商硬件采样格式。
 
 - 发送时，APE 采集双声道，FSCBT1104QI 采集单声道并复制到左右声道。两路相加后乘以 0.5，送到 PCM 发送节点 `tx`（发送令牌 66）。启动时目标列表为空。
 - 接收时，`rx` 在 UDP 19000 接收令牌为 88 的音频。播放混音器 `playback` 的输入 0 接 `rx[0]`，输入 1 接本地 `player[0]`，经 `playback_gain` 矩阵（初始增益 1.0）后送到两张声卡，高优先级端口未接入。本地 WAV 不送入网络发送节点。
@@ -126,9 +129,9 @@ cmake --build build/examples --target board_audio_service
 
 服务支持 Ctrl+C 和 SIGTERM 停止。声卡离线时会自动重试，可用 `./build/bin/ae-ctl 17900 -c backends` 检查四个端点的实际状态。重启服务后需要重新下发目标。
 
-### 板卡用户 SDK（`sdk/`）
+### 板卡示例 SDK（`examples/board_audio/`）
 
-[板卡用户 SDK](sdk/board_audio_sdk.h) 是基于 `aereborn.h` 与 `aereborn_ctl.h` 封装的独立 C11 库，面向同机业务进程对接后台 `board_audio_service`。SDK 预定义了网络令牌、回环控制端口（17900）和音频端口（19000），内部自动建立本地网络收发节点，对外提供：
+[板卡用户 SDK](examples/board_audio/board_audio_sdk.h) 是基于 `aereborn.h` 与 `aereborn_ctl.h` 封装的独立 C11 库，面向同机业务进程对接后台 `board_audio_service`。SDK 预定义了网络令牌、回环控制端口（17900）和音频端口（19000），内部自动建立本地网络收发节点，对外提供：
 
 - `ba_create` / `ba_destroy` / `ba_connected`：传 `NULL` 或零初始化配置即可使用默认值（48 kHz 双声道 S16LE），按需设置 `on_capture` 回调及自定义采样率/声道/格式。
 - `ba_start_capture` / `ba_stop_capture`：控制后台服务将采集音频推流到 SDK 接收端并经 `on_capture` 回调交付；销毁时自动取消订阅。
@@ -137,9 +140,9 @@ cmake --build build/examples --target board_audio_service
 - `ba_set_mute` / `ba_set_gain`：控制采集、播放、网络输入、本地播放器及单路声卡的静音，以及采集（`tx_gain`）和播放（`playback_gain`）增益。
 
 ```sh
-cmake -S sdk -B build/board-sdk -DAEREBORN_LIB_DIR="$PWD/build/release/bin"
-cmake --build build/board-sdk
-./build/board-sdk/board_audio_sdk_test tests/data/dukou_excerpt.wav
+cmake -S examples -B build/examples -DAEREBORN_LIB_DIR="$PWD/build/release/bin"
+cmake --build build/examples
+./build/examples/board_audio_sdk_test tests/data/dukou_excerpt.wav
 ```
 
 ## 项目结构
@@ -147,16 +150,14 @@ cmake --build build/board-sdk
 | 路径 | 内容 |
 | --- | --- |
 | `include/` | 仅包含音频服务与控制客户端的两个公共 C 头文件。 |
-| `sdk/` | 面向板卡业务进程的独立 C11 封装 SDK、示例及端到端测试。 |
+| `examples/board_audio/` | 面向板卡业务进程的独立 C11 封装 SDK、示例及端到端测试。 |
 | `cmake/` | 第三方依赖声明（Asio、Opus、nlohmann/json）。 |
-| `source/api/` | 两套 C 接口的实现、错误码与异常转换。 |
-| `source/ctl/` | 本机控制客户端与自动重连。 |
-| `source/app/` | 音频引擎、图、设备、播放器和诊断服务。 |
+| `source/app/` | C 接口、宿主生命周期、图、设备、网络、播放器和诊断服务。 |
 | `source/core/` | 音频基础类型、图草稿、渲染计划、软件时钟、节点接口、控制队列、帧环和重采样。 |
 | `source/net/` | 网络节点、收发会话、编解码和音频包协议。 |
 | `source/plugins/` | Convert、Matrix、Mixer、Player 和图侧端点。 |
-| `source/backend/` | 设备枚举、ALSA、WASAPI、WAV、Null、PCM 推拉及回调后端。 |
-| `source/diag/` | 图快照和诊断协议。 |
+| `source/backend/` | 设备枚举与热插拔监听、ALSA、WASAPI、WAV、Null、PCM 推拉及回调后端。 |
+| `source/diag/` | 图快照、诊断协议、本机控制客户端与自动重连。 |
 | `tools/ae-ctl/` | 查看运行中引擎的命令行工具。 |
 | `tools/render_graph/` | 将 JSON 快照渲染为 SVG 的工具及其布局测试。 |
 | `examples/`、`tests/` | 示例、自动化测试、实机测试和测试素材。 |
@@ -174,9 +175,9 @@ cmake --build build/board-sdk
 
 ### 本机诊断和控制服务
 
-`ae_create()` 在 `127.0.0.1` 监听 TCP。端口传 0 时由系统分配，用 `ae_diag_port(audio)` 查询实际端口。监听失败时只记录日志，返回的端口为 0，音频功能仍可使用。
+`ae_create()` 在 `127.0.0.1` 监听 TCP。端口传 0 时由系统分配，用 `ae_diag_port(audio)` 查询实际端口。绑定或监听失败时，`ae_create()` 返回 `AE_IOFAILED`，输出指针保持不变。创建成功的实例始终有非零诊断端口。
 
-设置环境变量 `AEREBORN_DIAG=0` 可禁用诊断/控制服务。服务只监听回环地址，没有客户端身份验证。能连接该端口的本机进程可以修改音量、静音状态和网络音频发送目标，也可以控制宿主可读取的 WAV 文件播放。
+服务只监听回环地址，没有客户端身份验证。能连接该端口的本机进程可以修改音量、静音状态和网络音频发送目标，也可以控制宿主可读取的 WAV 文件播放。
 
 ### 按名称控制
 
@@ -190,8 +191,7 @@ cmake --build build/board-sdk
 ae_status adjust(void)
 {
     ae_ctl *ctl = NULL;
-    ae_status rc = ae_ctl_create(&ctl);
-    if (rc == AE_OK) rc = ae_ctl_connect(ctl, 17900);
+    ae_status rc = ae_ctl_open(17900, &ctl);
     if (rc == AE_OK) rc = ae_ctl_set_gain(ctl, "master", 0.5f);
     ae_ctl_destroy(ctl);
     return rc;
@@ -200,7 +200,7 @@ ae_status adjust(void)
 
 需要持续控制时，保留客户端直到应用退出。每次请求在服务端查找当前名称并执行命令，端口从 0 开始编号。
 
-- 首次连接失败会返回 `AE_IOFAILED` 或 `AE_TIMEOUT`。客户端在后台自动重连，退避间隔从 200 毫秒逐步增加至 2 秒。调用 `ae_ctl_disconnect()` 或销毁客户端即可停止重连。
+- `ae_ctl_open` 首次连接失败时释放客户端。需要在首次失败后继续重试时，用 `ae_ctl_create` 创建客户端，再调用 `ae_ctl_connect`。连接成功后断线或分步连接失败时，客户端在后台自动重连，退避间隔从 200 毫秒逐步增加至 2 秒。调用 `ae_ctl_disconnect()` 或销毁客户端即可停止重连。
 - 连接可以长期空闲。连接和单次请求的超时均为 5 秒。重连期间的控制调用返回 `AE_IOFAILED`，客户端不会缓存或重放命令。主动断开后调用返回 `AE_ESTATE`。
 - 每次调用都按当前名称匹配。节点删除或改名后，旧名称返回 `AE_ENODE`。同名节点重建后，下一次调用会控制新节点。宿主重启时应为相同用途的节点恢复原名。
 
@@ -314,7 +314,7 @@ cmake --build build --target render_graph
 
 ### 错误处理与资源管理
 
-- 构造、节点创建、网络初始化、图编辑、提交和启动用 `aereborn::Error` 报告失败，调用方通过 `Error::code()` 取得状态码。`play()`、`stop_play()`、增益、静音、优先级和网络目的地控制返回 `RetCode`。用 `if (!status)` 检查失败，用 `status.what()` 获取通用原因。`play()` 返回 `OK` 表示请求已接受，后续读盘失败写入播放器日志。分配、线程创建以及自定义节点抛出的异常直接传播给调用方。
+- 内部服务通过 `aereborn::Error` 报告操作失败。C 接口在统一的异常处理入口返回对应的 `ae_status`，其他异常返回 `AE_FAILED`。`ae_play()` 返回 `AE_OK` 表示请求已接受，后续读盘失败写入播放器日志。
 - 后端驱动用 `RetCode` 或 `Result<T>` 报告状态，确认成功后再读 `value()`。绑定和启动的控制边界用 `throw_if_error()` 或 `value_or_throw()` 转换错误，工作线程通过 `last_error()` 报告终止原因。`on_open()` 在控制侧运行，资源准备异常可向上抛出。
 - 工作线程 I/O 钩子、实时渲染、DSP、后端停止和解绑使用 `noexcept`。I/O 返回设备错误，DSP 和队列返回处理结果，内部前置条件用断言检查。`push()` 和 `pull()` 同样使用 `noexcept`，返回实际传输的帧数，无法传输时返回零。设备通知和诊断保留异步状态码，回调必须正常返回。公开停机和析构使用 `noexcept`，停机的同步派发无需堆分配。
 - 在建立约束的入口校验数据，例如连接时检查完整端口规格与输入占用，Matrix 构造时检查矩阵尺寸，绑定时检查设备缓冲长度和占用状态。资源准备成功后再发布可用状态。失败时通过资源所有权和作用域清理回滚，保留调用方可以重试的状态。

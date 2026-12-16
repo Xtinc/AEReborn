@@ -1,5 +1,5 @@
-#ifndef AEREBORN_CTL_CONTROL_CLIENT_H
-#define AEREBORN_CTL_CONTROL_CLIENT_H
+#ifndef AEREBORN_DIAG_CONTROL_CLIENT_H
+#define AEREBORN_DIAG_CONTROL_CLIENT_H
 
 #include "diag/diag_transport.h"
 #include "net/net_protocol.h"
@@ -84,4 +84,4 @@ class ControlClient
 
 } // namespace aereborn
 
-#endif // AEREBORN_CTL_CONTROL_CLIENT_H
+#endif // AEREBORN_DIAG_CONTROL_CLIENT_H

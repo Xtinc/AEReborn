@@ -1,4 +1,3 @@
-#include "app/audio_center.h"
 #include "tests/support/test_center.h"
 #include "core/platform.h"
 #include "tests/support/test_common.h"
@@ -30,7 +29,7 @@ struct StatusChange
 class DeviceLog
 {
   public:
-    void subscribe(AudioCenter &audio)
+    void subscribe(TestCenter &audio)
     {
         set_device_callback(audio, [](ae_node node, const char *device, bool online, ae_status error, void *data) {
             auto &log = *static_cast<DeviceLog *>(data);
@@ -61,7 +60,7 @@ class DeviceLog
     std::size_t next_ = 0;
 };
 
-NodeId start_slot(AudioCenter &audio, DevConfig config, bool capture, double &phase)
+NodeId start_slot(TestCenter &audio, DevConfig config, bool capture, double &phase)
 {
     config.flags = DevFlags::HOTPLUG | DevFlags::MEMCPY;
     const auto slot = capture ? create_idev(audio, config) : create_odev(audio, config);
@@ -116,7 +115,7 @@ void exercise_hotplug(bool capture)
     std::string id;
     {
         DeviceLog log;
-        AudioCenter audio(0);
+        TestCenter audio(0);
         log.subscribe(audio);
         const auto slot = start_slot(audio, config, capture, phase);
         check(center_snapshot(audio).find("\"device_status\":{\"state\":\"waiting\"") != std::string::npos,
@@ -131,7 +130,7 @@ void exercise_hotplug(bool capture)
 
     {
         DeviceLog log;
-        AudioCenter audio(0);
+        TestCenter audio(0);
         log.subscribe(audio);
         const auto slot = start_slot(audio, config, capture, phase);
         check(log.expect(slot, true, "Cold start did not discover the connected USB device") == id,
@@ -141,7 +140,7 @@ void exercise_hotplug(bool capture)
               "Removal matches the ID from cold discovery");
     }
 
-    AudioCenter audio(0);
+    TestCenter audio(0);
     start_slot(audio, config, capture, phase);
     check(center_snapshot(audio).find("\"device_status\":{\"state\":\"waiting\",\"error\":\"OK\"") != std::string::npos,
           "A slot waits without error when no USB device is present");
@@ -150,7 +149,7 @@ void exercise_hotplug(bool capture)
 void exercise_incompatible_arrival()
 {
     double phase = 0;
-    AudioCenter audio(0);
+    TestCenter audio(0);
     start_slot(audio, hardware_config(), false, phase);
     check(center_snapshot(audio).find("\"device_status\":{\"state\":\"waiting\",\"error\":\"OK\"") != std::string::npos,
           "Start with all USB playback devices unplugged");
@@ -172,7 +171,7 @@ void exercise_cold_map()
     check(fixed_id && *fixed_id, "Provide the fixed capture device's ALSA hardware name");
     double phase = 0;
     DeviceLog log;
-    AudioCenter audio(0);
+    TestCenter audio(0);
     log.subscribe(audio);
     auto fixed_config = hardware_config();
     fixed_config.name = fixed_id;
@@ -196,7 +195,7 @@ void exercise_direction_isolation()
 {
     double phase = 0;
     DeviceLog log;
-    AudioCenter audio(0);
+    TestCenter audio(0);
     log.subscribe(audio);
     DevConfig microphone;
     microphone.channels = 1;
@@ -227,7 +226,7 @@ void exercise_known_card_change()
 {
     double phase = 0;
     DeviceLog log;
-    AudioCenter audio(0);
+    TestCenter audio(0);
     log.subscribe(audio);
     const auto output = start_slot(audio, hardware_config(), false, phase);
     std::cout << "Plug in compatible playback device A." << std::endl;
@@ -246,7 +245,7 @@ void exercise_cold_default()
     check(!preferred.empty(), "Select a compatible USB playback endpoint as the Windows default");
     double phase = 0;
     DeviceLog log;
-    AudioCenter audio(0);
+    TestCenter audio(0);
     log.subscribe(audio);
     const auto slot = start_slot(audio, hardware_config(), false, phase);
     check(log.expect(slot, true, "The default USB playback endpoint did not start") == preferred,
@@ -260,7 +259,7 @@ void exercise_default_isolation()
 {
     double phase = 0;
     DeviceLog log;
-    AudioCenter audio(0);
+    TestCenter audio(0);
     log.subscribe(audio);
     const auto config = hardware_config();
     auto fixed_config = config;

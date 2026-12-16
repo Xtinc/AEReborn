@@ -1,8 +1,7 @@
-#include "app/diag_meters.h"
+#include "app/diag_service.h"
 #include "app/graph_service.h"
 #include "tests/support/test_center.h"
-#include "app/audio_center.h"
-#include "ctl/control_client.h"
+#include "diag/control_client.h"
 #include "backend/pcm_backend.h"
 #include "backend/wav_backend.h"
 #include "core/command_queue.h"
@@ -93,7 +92,7 @@ template <class Operation> bool allocation_fails(int countdown, Operation operat
 
 void control_allocation_failure()
 {
-    AudioCenter center(0);
+    TestCenter center(0);
     ControlClient client;
     check_status(client.connect(center.diag_port()));
     const std::string missing = "absent";
@@ -262,9 +261,9 @@ void passive_registry_allocation_rollback()
 
 void audio_center_stop_without_heap()
 {
-    static_assert(noexcept(std::declval<AudioCenter &>().stop()), "Stop must be noexcept");
+    static_assert(noexcept(std::declval<TestCenter &>().stop()), "Stop must be noexcept");
 
-    AudioCenter audio(0);
+    TestCenter audio(0);
     // Exercise synchronous dispatch to the live NetIO worker as well as the command queue.
     audio.configure_network(0, "127.0.0.1");
     const auto sender = create_onet(audio, 1);
@@ -301,7 +300,7 @@ void audio_center_stop_without_heap()
 
 void audio_center_destroy_without_heap()
 {
-    auto audio = std::make_unique<AudioCenter>(0);
+    auto audio = std::make_unique<TestCenter>(0);
     check(audio->diag_port() != 0, "Exercise shutdown with a running diagnostics worker");
     audio->configure_network(0, "127.0.0.1");
     const auto source = create_ipush(*audio);
@@ -320,21 +319,18 @@ void audio_center_destroy_without_heap()
 
 void audio_center_diag_startup_rollback()
 {
+    const auto port = TestCenter(0).diag_port();
     for (int failure = 0; failure < 64; ++failure)
     {
-        std::unique_ptr<AudioCenter> audio;
-        allocation_fails(failure, [&] { audio = std::make_unique<AudioCenter>(0); });
-        if (audio && audio->diag_port() == 0)
+        std::unique_ptr<TestCenter> audio;
+        if (!allocation_fails(failure, [&] { audio = std::make_unique<TestCenter>(port); }))
         {
-            const auto matrix = create_matrix(*audio, rate, ae_map{1, 1, nullptr});
-            check_status(set_gain(*audio, matrix, 0.5f));
-            audio->commit();
-            check(center_snapshot(*audio).find("\"gain\":0.5") != std::string::npos,
-                  "The audio graph remains usable when diagnostics allocation fails");
+            check(failure > 0 && audio->diag_port() == port, "Startup succeeds after allocation rollback");
             return;
         }
+        check(!audio, "Failed startup must not publish a center");
     }
-    check(false, "Visit a diagnostics startup allocation failure");
+    check(false, "Could not rebind after startup allocation failures");
 }
 
 struct WavOutputBinding final : NodeBinding

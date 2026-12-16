@@ -1,11 +1,11 @@
 #include "diag/diag_commands.h"
-#include "backend/devices.h"
+#include "backend/backend.h"
 #include "diag/diag_transport.h"
 #include "diag_format.h"
 #include "diag_view.h"
 #include "term_input.h"
 #include "term_ui.h"
-#include "net/ip_address.h"
+#include "net/net_protocol.h"
 #include <cctype>
 #include <cmath>
 #include <cstdint>

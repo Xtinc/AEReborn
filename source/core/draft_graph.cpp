@@ -1,5 +1,5 @@
 #include "draft_graph.h"
-#include "node_name.h"
+#include "audio_primitives.h"
 #include <algorithm>
 #include <atomic>
 #include <set>
@@ -212,6 +212,14 @@ ConnId DraftGraph::connect(NodeId from, NodeId to)
     const auto &output_spec = source.outputs[checked_port_index(*source.node, from, "output", source.outputs.size())];
     auto &destination = find_node(nodes_, to.base())->second;
     const auto &target = *destination.entry;
+    if (to.port() == NodeId::auto_port)
+    {
+        const auto &inputs = destination.inputs;
+        const auto free = std::find_if(inputs.begin(), inputs.end(), [](ConnId id) { return !id; });
+        if (free == inputs.end())
+            throw Error(RetCode::INPUTBUSY);
+        to = to[static_cast<std::size_t>(free - inputs.begin())];
+    }
     const auto input_index = checked_port_index(*target.node, to, "input", target.inputs.size());
     const auto &input_spec = target.inputs[input_index];
     if (output_spec != input_spec)
