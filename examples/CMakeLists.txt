@@ -5,6 +5,7 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
+option(AEREBORN_STATIC "Link against a prebuilt static aereborn library (Windows)" OFF)
 option(BOARD_AUDIO_SDK_SHARED "Build board_audio_sdk as a shared library" OFF)
 option(BOARD_AUDIO_SDK_BUILD_DEMO "Build board_audio_demo executable" ON)
 option(BOARD_AUDIO_SDK_BUILD_TESTS "Build board_audio_sdk_test executable" ON)
@@ -29,6 +30,9 @@ else()
         IMPORTED_LOCATION "${AEREBORN_LIBRARY}"
         INTERFACE_INCLUDE_DIRECTORIES "${AEREBORN_INCLUDE_DIR}"
     )
+    if(AEREBORN_STATIC)
+        set_property(TARGET aereborn::aereborn APPEND PROPERTY INTERFACE_COMPILE_DEFINITIONS AEREBORN_STATIC)
+    endif()
 endif()
 
 foreach(example intercom_sender intercom_receiver)

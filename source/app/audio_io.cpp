@@ -1,4 +1,4 @@
-#include "app/audio_center.h"
+#include "audio_io.h"
 #include "backend/pcm_backend.h"
 #include "backend/wav_backend.h"
 #include "core/audio_primitives.h"
@@ -88,11 +88,11 @@ using PushBinding = PassiveBinding<Capture, PushSource>;
 using PullBinding = PassiveBinding<Playback, PullSink>;
 
 template <class Binding, class Byte>
-std::size_t transfer_pcm(AudioCenter &center, NodeId node, Byte *data, std::size_t frames) noexcept
+std::size_t transfer_pcm(GraphService &graph, NodeId node, Byte *data, std::size_t frames) noexcept
 {
     if (!data || !frames)
         return 0;
-    if (const auto binding = center.graph->find_transfer_binding<Binding>(node))
+    if (const auto binding = graph.find_transfer_binding<Binding>(node))
         return binding->transfer_pcm(data, frames);
     return 0;
 }
@@ -187,16 +187,15 @@ NodeId create_opull(GraphService &graph, PortSpec spec)
     return create_transfer_endpoint<Playback, PullBinding>(graph, spec);
 }
 
+std::size_t push(GraphService &graph, NodeId node, const void *data, std::size_t frames) noexcept
+{
+    return transfer_pcm<PushBinding>(graph, node, static_cast<const std::uint8_t *>(data), frames);
+}
+
+std::size_t pull(GraphService &graph, NodeId node, void *data, std::size_t frames) noexcept
+{
+    return transfer_pcm<PullBinding>(graph, node, static_cast<std::uint8_t *>(data), frames);
+}
+
 } // namespace io
-
-std::size_t push(AudioCenter &center, NodeId node, const void *data, std::size_t frames) noexcept
-{
-    return transfer_pcm<PushBinding>(center, node, static_cast<const std::uint8_t *>(data), frames);
-}
-
-std::size_t pull(AudioCenter &center, NodeId node, void *data, std::size_t frames) noexcept
-{
-    return transfer_pcm<PullBinding>(center, node, static_cast<std::uint8_t *>(data), frames);
-}
-
 } // namespace aereborn

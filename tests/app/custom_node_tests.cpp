@@ -61,7 +61,7 @@ void custom_node()
     const auto wait_sample = [&](std::uint8_t high_byte) {
         std::array<std::uint8_t, 960> pcm{};
         wait_for([&] {
-            const auto frames = pull(audio, sink, pcm.data(), pcm.size() / 2);
+            const auto frames = io::pull(*audio.graph, sink, pcm.data(), pcm.size() / 2);
             for (std::size_t i = 0; i < frames; ++i)
                 if (pcm[2 * i] == 0 && pcm[2 * i + 1] == high_byte)
                     return true;

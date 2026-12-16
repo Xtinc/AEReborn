@@ -91,12 +91,15 @@ ae_status start_stream(ae_center *audio, ae_node *input, ae_node *output)
 ```
 
 - 交错 PCM 的 `ae_spec` 各字段独立取默认值。全零表示 48000 Hz、双声道、S16LE。图端口仍使用 F32P，硬件配置中的零格式仍表示自动协商。
-- 混音器、增益、转换器、NLMS、播放器和网络节点的采样率和声道数传零时使用 48000 Hz 和双声道。`ae_create_mixer(audio, 0, 0, 0, &mix)` 创建 8 路输入。用 `ae_connect(audio, source, ae_port_auto(mix))` 选择首个空闲输入，满时返回 `AE_INPUTBUSY`。
+- 混音器、增益、转换器、NLMS、播放器和网络节点的采样率和声道数传零时使用 48000 Hz 和双声道。NLMS 的滤波器长度传零时，每个声道默认使用 64 个抽头。
+- `ae_create_mixer(audio, 0, 0, 0, &mix)` 创建 8 路输入。用 `ae_connect(audio, source, ae_port_auto(mix))` 选择首个空闲输入。输入全满时返回 `AE_INPUTBUSY`，节点没有输入时返回 `AE_EPORT`。`ae_port` 仅用于显式下标，传入 65534 或更大的值会得到无效端口。
 - 升级后需要重新编译调用方。`ae_create_matrix` 改为接收 `const ae_map *`，传 `&map` 使用自定义映射，传 `NULL` 使用双声道单位映射。纯增益可用 `ae_create_gain(audio, 0, 0, 0.5f, &gain)`。引擎和控制客户端统一使用 `ae_strerror`。
 - 用 `ae_create(17900, 0, &audio)` 创建监听 `127.0.0.1:17900`、默认 10 ms 周期的宿主（端口传 `0` 由系统分配临时端口）。`ae_start` 自动提交草稿，运行中修改路由后调用 `ae_commit`。结束所有外部调用后用 `ae_destroy(audio)` 停止并释放宿主。
 - 建图和控制返回 `ae_status`，成功为 `AE_OK`。错误码与 C++ 的 `RetCode` 一致，`ae_strerror(rc)` 返回静态错误说明。创建函数仅在成功时写入末尾的输出参数。
 - `ae_push` 和 `ae_pull` 返回实际传输的帧数，可能小于请求值。`ae_spec` 中的采样率直接填写 Hz，帧数不乘声道数。
 - 默认输出设备用 `ae_create_odev(audio, NULL, &speaker)`。需要指定设备时，先把 `ae_dev_config` 零初始化，再填写需要的字段。设备离线时图仍可启动，可以用 `ae_set_device_callback` 接收通知。
+
+Windows 下链接预编译的静态 `aereborn.lib` 时，为示例工程添加 `-DAEREBORN_STATIC=ON`，使 C 头文件关闭 DLL 导入声明。
 
 独立示例工程位于 `examples/`，包含 C11 的[对讲发送](examples/intercom_sender.c)和[对讲接收](examples/intercom_receiver.c)，以及 Linux 下的 C [板卡服务](examples/board_audio/board_audio_service.c)。可使用预编译动态库或源码子项目两种方式构建：
 

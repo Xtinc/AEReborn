@@ -72,14 +72,14 @@ class PullAudio
     }
 
     NodeId sink() const { return sink_; }
-    void drain() { while (pull(audio_, sink_, pcm_.bytes.data(), pcm_.frames)) {} }
+    void drain() { while (io::pull(*audio_.graph, sink_, pcm_.bytes.data(), pcm_.frames)) {} }
 
     // Pull continuously and return the samples starting at the first frame selected by the predicate.
     template <class Match> std::vector<float> collect(Match match, std::size_t count)
     {
         std::vector<float> samples;
         wait_for([&] {
-            const auto frames = pull(audio_, sink_, pcm_.bytes.data(), pcm_.frames);
+            const auto frames = io::pull(*audio_.graph, sink_, pcm_.bytes.data(), pcm_.frames);
             for (std::size_t frame = 0; frame < frames; ++frame)
             {
                 const auto sample = pcm_.sample(frame);

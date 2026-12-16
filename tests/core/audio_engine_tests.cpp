@@ -14,9 +14,12 @@ const PortSpec mono(rate, 1, SampleFormat::F32P);
 static_assert(SampleFormat{} == SampleFormat::F32P, "Preserve the zero-initialized sample format");
 static_assert(RetCode{} == RetCode::OK && RetCode::FAILED != RetCode{}, "Status values must be distinct");
 static_assert(!NodeId::make(NodeId::max_node + 1), "Oversized node identities must not wrap");
-constexpr auto largest_port = NodeId::make(NodeId::max_node, NodeId::invalid_port - 1);
-static_assert(largest_port.node() == NodeId::max_node && largest_port.port() == NodeId::invalid_port - 1,
+constexpr auto largest_port = NodeId::make(NodeId::max_node, NodeId::auto_port - 1);
+static_assert(largest_port.node() == NodeId::max_node && largest_port.port() == NodeId::auto_port - 1,
               "The largest valid node and port must round-trip");
+static_assert(largest_port[NodeId::auto_port].port() == NodeId::invalid_port, "Numeric indices cannot select auto");
+static_assert(largest_port.auto_input().port() == NodeId::auto_port, "Explicit automatic input must round-trip");
+static_assert(!NodeId{}.auto_input(), "An empty handle stays empty");
 static_assert(largest_port[0] == largest_port.base(), "Port zero is the base node handle");
 
 void graph_constraints()
@@ -128,9 +131,11 @@ void composite_node_id()
     const auto sink = engine.emplace_node<PacketSink>(mono);
     engine.connect(source, split[1]);
     const auto route = engine.connect(split[1], mix[1]);
-    engine.connect(mix, sink);
+    engine.connect(mix, sink.auto_input());
     engine.commit();
 
+    expect_error(RetCode::EPORT, [&] { engine.connect(source, mix[NodeId::auto_port]); });
+    expect_error(RetCode::EPORT, [&] { engine.connect(mix, source.auto_input()); }, {"has no input ports"});
     expect_error(RetCode::EPORT, [&] { engine.connect(source, mix[65536]); });
     expect_error(RetCode::EPORT, [&] { engine.connect(split[65536], mix); });
     expect_error(RetCode::EPORT, [&] { engine.connect(sink, source); });

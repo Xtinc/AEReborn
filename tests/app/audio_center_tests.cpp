@@ -23,8 +23,8 @@ using namespace std::chrono_literals;
 using Bytes = std::vector<unsigned char>;
 
 static_assert(std::is_nothrow_default_constructible<DeviceMap>::value, "An unset channel map is noexcept");
-static_assert(noexcept(push(std::declval<TestCenter &>(), {}, nullptr, 0)), "Push cannot throw");
-static_assert(noexcept(pull(std::declval<TestCenter &>(), {}, nullptr, 0)), "Pull cannot throw");
+static_assert(noexcept(io::push(std::declval<GraphService &>(), {}, nullptr, 0)), "Push cannot throw");
+static_assert(noexcept(io::pull(std::declval<GraphService &>(), {}, nullptr, 0)), "Pull cannot throw");
 
 Bytes read_file(const std::string &path)
 {
@@ -505,8 +505,8 @@ void push_pull_parameters()
     check(audio.output_spec(source) == stereo_planar, "A push source exposes the matching F32P graph port");
     unsigned char pcm[4]{};
     const auto verify = [&](NodeId push_id, NodeId pull_id, unsigned char *data, std::size_t frames) {
-        check(push(audio, push_id, data, frames) == 0, "Push returns zero frames");
-        check(pull(audio, pull_id, data, frames) == 0, "Pull returns zero frames");
+        check(io::push(*audio.graph, push_id, data, frames) == 0, "Push returns zero frames");
+        check(io::pull(*audio.graph, pull_id, data, frames) == 0, "Pull returns zero frames");
     };
     verify(source, sink, pcm, 1);
     audio.connect(source, sink);
@@ -564,7 +564,7 @@ void push_pull_pcm()
         audio.connect(swap, sink);
         audio.start();
         const auto offer = [&](std::size_t offset) {
-            return push(audio, source, pcm.data() + offset * frame_bytes, frames - offset);
+            return io::push(*audio.graph, source, pcm.data() + offset * frame_bytes, frames - offset);
         };
         auto sent = offer(0);
         check(sent > block && sent < frames, "A burst crosses scratch slices and stops at the queue limit");
@@ -601,7 +601,7 @@ void push_pull_pcm()
             do
             {
                 std::fill(out.begin(), out.end(), static_cast<unsigned char>(0xa5));
-                count = pull(audio, sink, out.data(), out.size() / frame_bytes);
+                count = io::pull(*audio.graph, sink, out.data(), out.size() / frame_bytes);
                 sliced_pull |= count > block;
                 check(std::all_of(out.begin() + count * frame_bytes, out.end(),
                                   [](unsigned char byte) { return byte == 0xa5; }), "Pull leaves the suffix intact");
@@ -654,10 +654,10 @@ void push_pull_conversion()
     Bytes pcm(mono_frames * 2);
     for (std::size_t byte = 1; byte < pcm.size(); byte += 2)
         pcm[byte] = 0x10;
-    check(aereborn::push(audio, push, pcm.data(), mono_frames) == mono_frames, "Queue 40 ms of mono PCM for conversion");
+    check(io::push(*audio.graph, push, pcm.data(), mono_frames) == mono_frames, "Queue 40 ms of mono PCM for conversion");
     Bytes out(1920 * 4), steady;
     wait_for([&] {
-        const auto frames = aereborn::pull(audio, pull, out.data(), out.size() / 4);
+        const auto frames = io::pull(*audio.graph, pull, out.data(), out.size() / 4);
         for (std::size_t frame = 0; frame < frames; ++frame)
         {
             const auto offset = frame * 4;
@@ -696,14 +696,14 @@ void push_pull_priority()
     audio.start();
     advance(audio, 4);
     Bytes out(8 * 480 * 4);
-    while (pull(audio, sink, out.data(), out.size() / 4))
+    while (io::pull(*audio.graph, sink, out.data(), out.size() / 4))
     {
     }
     Bytes voice_pcm(2 * 480 * 4, 0);
-    check(push(audio, voice, voice_pcm.data(), 2 * 480) == 2 * 480, "Two intentional silent blocks enter the high-priority queue");
+    check(io::push(*audio.graph, voice, voice_pcm.data(), 2 * 480) == 2 * 480, "Two intentional silent blocks enter the high-priority queue");
     std::vector<int> levels;
     wait_for([&] {
-        const auto frames = pull(audio, sink, out.data(), out.size() / 4);
+        const auto frames = io::pull(*audio.graph, sink, out.data(), out.size() / 4);
         for (std::size_t frame = 0; frame < frames; ++frame)
             levels.push_back(CallbackSink::sample(out, frame * 4));
         return levels.size() >= 6 * 480;
@@ -741,8 +741,8 @@ void push_pull_concurrency()
     Counts sent, received;
     std::atomic<bool> done{false};
     std::atomic<bool> removed{false};
-    const auto push = [&](void *pcm, std::size_t frames) { return aereborn::push(audio, source, pcm, frames); };
-    const auto pull = [&](void *pcm, std::size_t frames) { return aereborn::pull(audio, sink, pcm, frames); };
+    const auto push = [&](void *pcm, std::size_t frames) { return io::push(*audio.graph, source, pcm, frames); };
+    const auto pull = [&](void *pcm, std::size_t frames) { return io::pull(*audio.graph, sink, pcm, frames); };
     const auto run = [&](const auto &transfer, Counts &counts) {
         unsigned char pcm[4 * 247]{};
         while (!done)
@@ -776,7 +776,7 @@ void push_pull_concurrency()
         // Exercise both kinds of binding while the other threads look up live endpoints.
         const auto unrelated = iteration % 2 ? create_player(audio) : create_ipush(audio, stereo_pcm);
         const unsigned char frame[4]{};
-        check(unrelated && aereborn::push(audio, unrelated, frame, 1) == 0,
+        check(unrelated && io::push(*audio.graph, unrelated, frame, 1) == 0,
               "Uncommitted and non-transfer bindings reject PCM input");
         audio.remove(unrelated);
         audio.disconnect(matrix);
@@ -841,16 +841,16 @@ void push_pull_during_control_wait()
     audio.connect(source, sink);
     audio.start();
     unsigned char one_frame[4]{};
-    check(push(audio, idle, one_frame, 1) == 0, "An unused push source is excluded from the plan");
+    check(io::push(*audio.graph, idle, one_frame, 1) == 0, "An unused push source is excluded from the plan");
     wait_for([&] { return gate.entered.load(); }, "The callback holds its first playback batch");
     audio.set_paused(blocked, true);
     commit = std::async(std::launch::async, [&] { audio.commit(); });
     check(commit.wait_for(30ms) == std::future_status::timeout, "The commit waits for the callback");
-    check(push(audio, source, one_frame, 1) == 1, "Push proceeds while commit is held");
-    check(pull(audio, sink, one_frame, 1) == 1, "Pull proceeds while commit is held");
-    check(push(audio, {}, one_frame, 1) == 0, "A missing handle is rejected while commit is held");
-    check(push(audio, mixer, one_frame, 1) == 0, "A mixer handle is rejected while commit is held");
-    check(pull(audio, blocked, one_frame, 1) == 0, "A callback handle is rejected while commit is held");
+    check(io::push(*audio.graph, source, one_frame, 1) == 1, "Push proceeds while commit is held");
+    check(io::pull(*audio.graph, sink, one_frame, 1) == 1, "Pull proceeds while commit is held");
+    check(io::push(*audio.graph, {}, one_frame, 1) == 0, "A missing handle is rejected while commit is held");
+    check(io::push(*audio.graph, mixer, one_frame, 1) == 0, "A mixer handle is rejected while commit is held");
+    check(io::pull(*audio.graph, blocked, one_frame, 1) == 0, "A callback handle is rejected while commit is held");
     check(commit.wait_for(0ms) == std::future_status::timeout, "Transfers and handle errors bypass the control queue");
     gate.release.set_value();
     commit.get();

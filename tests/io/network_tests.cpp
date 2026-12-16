@@ -663,7 +663,7 @@ void network_clock_drift()
 bool saw_signal(TestCenter &center, NodeId sink, unsigned channels, bool both)
 {
     std::array<std::uint8_t, 4096> bytes{};
-    const auto frames = pull(center, sink, bytes.data(), bytes.size() / (2 * channels));
+    const auto frames = io::pull(*center.graph, sink, bytes.data(), bytes.size() / (2 * channels));
     for (std::size_t frame = 0; frame < frames; ++frame)
     {
         const auto *sample = bytes.data() + frame * channels * 2;
@@ -758,7 +758,7 @@ void network_loopback()
     std::array<std::uint8_t, 480> pcm{};
     for (std::size_t i = 1; i < pcm.size(); i += 2)
         pcm[i] = 32;
-    const auto feed = [&] { push(send, input, pcm.data(), 240); };
+    const auto feed = [&] { io::push(*send.graph, input, pcm.data(), 240); };
     bool normal = false;
     bool fanout = false;
     bool muted_signal = false;
@@ -840,7 +840,7 @@ void network_shared_rx_scratch()
     }
     const auto saw_pair = [&](NodeId sink, int left, int right) {
         std::array<std::uint8_t, 4096> samples{};
-        const auto frames = pull(center, sink, samples.data(), samples.size() / 4);
+        const auto frames = io::pull(*center.graph, sink, samples.data(), samples.size() / 4);
         for (std::size_t frame = 0; frame < frames; ++frame)
             if (std::abs(read_le<std::uint16_t>(samples.data() + frame * 4) - left) < 64 &&
                 std::abs(read_le<std::uint16_t>(samples.data() + frame * 4 + 2) - right) < 64)
@@ -873,7 +873,7 @@ void network_shared_rx_scratch()
         normal_ok |= saw_pair(normal, 2048, 2048);
         high_ok |= saw_pair(high, 4096, 8192);
         std::array<std::uint8_t, 2048> samples{};
-        const auto frames = pull(center, mono_sink, samples.data(), samples.size() / 2);
+        const auto frames = io::pull(*center.graph, mono_sink, samples.data(), samples.size() / 2);
         for (std::size_t frame = 0; frame < frames; ++frame)
             mono_ok |= std::abs(read_le<std::uint16_t>(samples.data() + frame * 2) - 1536) < 64;
         return normal_ok && high_ok && mono_ok;
@@ -902,7 +902,7 @@ void network_tx_periods()
         const auto block = max_block_frames(spec.bandwidth, period);
         constexpr auto packet_frames = 240u;
         std::vector<std::uint8_t> audio(block * 4, 0x20);
-        check(push(center, source, audio.data(), block) == block, "Accept one graph block for transmission");
+        check(io::push(*center.graph, source, audio.data(), block) == block, "Accept one graph block for transmission");
         for (std::uint32_t sequence = 0; sequence < block / packet_frames; ++sequence)
         {
             udp::endpoint peer;
@@ -956,7 +956,7 @@ void network_tx_pacing()
             audio[offset + 1] = static_cast<std::uint8_t>(16 + pkt * 8);
             audio[offset + 3] = static_cast<std::uint8_t>(20 + pkt * 8);
         }
-    check(push(center, source, audio.data(), block) == block, "Queue one 20 ms block for paced transmission");
+    check(io::push(*center.graph, source, audio.data(), block) == block, "Queue one 20 ms block for paced transmission");
 
     std::array<NetTimePoint, packet_count> arrivals{};
     std::array<std::uint8_t, net_max_tx_bytes> bytes{};
@@ -1118,7 +1118,7 @@ void network_tx_eos()
     std::array<std::uint8_t, block * 4> audio{};
     for (std::size_t i = 1; i < audio.size(); i += 2)
         audio[i] = 32;
-    check(push(center, source, audio.data(), block) == block, "Accept one 20 ms graph block");
+    check(io::push(*center.graph, source, audio.data(), block) == block, "Accept one 20 ms graph block");
 
     udp::endpoint peer;
     std::array<std::uint8_t, net_max_tx_bytes> bytes{};
@@ -1198,7 +1198,7 @@ void network_rx_eos()
     bool first = false, second = false;
     wait_for([&] {
         std::array<std::uint8_t, 3840> bytes{};
-        const auto frames = pull(center, sink, bytes.data(), bytes.size() / 2);
+        const auto frames = io::pull(*center.graph, sink, bytes.data(), bytes.size() / 2);
         for (std::size_t frame = 0; frame < frames; ++frame)
         {
             const auto bits = read_le<std::uint16_t>(bytes.data() + frame * 2);
@@ -1670,7 +1670,7 @@ void network_rx_wsola_burst_recovery()
         std::this_thread::sleep_until(paced_start + 10ms * i);
         send_packet();
         std::array<std::uint8_t, 4096> drain{};
-        pull(center, sink, drain.data(), drain.size() / 2);
+        io::pull(*center.graph, sink, drain.data(), drain.size() / 2);
         if (i >= 30 && i % 10 == 0)
         {
             const auto state = center_snapshot(center);
@@ -1721,7 +1721,7 @@ void network_rx_delay_step_no_starvation()
     std::this_thread::sleep_for(200ms);
     wait_for([&] {
         std::array<std::uint8_t, 4096> drain{};
-        pull(center, sink, drain.data(), drain.size() / 2);
+        io::pull(*center.graph, sink, drain.data(), drain.size() / 2);
         return snapshot_number(center_snapshot(center), "concealed_packets") >= 5;
     }, "Accumulate pending concealment during delay step");
 
@@ -1959,7 +1959,7 @@ void network_rx_pending_fade()
     std::vector<float> captured;
     const auto collect = [&] {
         std::array<float, frames> audio;
-        const auto count = pull(center, sink, audio.data(), audio.size());
+        const auto count = io::pull(*center.graph, sink, audio.data(), audio.size());
         captured.insert(captured.end(), audio.begin(), audio.begin() + count);
     };
     for (std::uint32_t seq = 0; seq < 4; ++seq)
@@ -2112,7 +2112,7 @@ void network_mute_window()
     constexpr std::size_t block_frames = 480;
     std::array<std::uint8_t, block_frames * 4> block{};
     wait_for([&] {
-        if (pull(center, sink, block.data(), block_frames) != block_frames)
+        if (io::pull(*center.graph, sink, block.data(), block_frames) != block_frames)
             return false;
         return std::any_of(block.begin(), block.end(), [](std::uint8_t byte) { return byte != 0; });
     }, "Play buffered PCM without another UDP packet");

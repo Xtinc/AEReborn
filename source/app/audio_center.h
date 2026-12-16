@@ -4,7 +4,6 @@
 #include "device_service.h"
 #include "graph_service.h"
 #include "player_service.h"
-#include "net/net_protocol.h"
 #include <memory>
 
 namespace aereborn
@@ -44,36 +43,6 @@ class AudioCenter
     std::unique_ptr<NetService> network_;
     std::unique_ptr<DiagService> diag_;
 };
-
-// Application PCM
-
-inline ae_spec describe(PortSpec spec)
-{
-    return {uint32_t(spec.bandwidth), spec.channels, uint32_t(spec.format)};
-}
-
-namespace io
-{
-
-NodeId create_icallback(GraphService &graph, PortSpec spec, ae_icallback callback, void *user_data, std::size_t frames);
-
-NodeId create_ocallback(GraphService &graph, PortSpec spec, ae_ocallback callback, void *user_data, std::size_t frames);
-
-NodeId create_ipush(GraphService &graph, PortSpec spec);
-
-NodeId create_opull(GraphService &graph, PortSpec spec);
-
-// WAV files
-
-NodeId create_iwav(GraphService &graph, const std::string &path, int repeat);
-
-NodeId create_owav(GraphService &graph, const std::string &path, PortSpec spec, std::chrono::seconds segment_duration);
-
-} // namespace io
-
-std::size_t push(AudioCenter &center, NodeId node, const void *data, std::size_t frames) noexcept;
-
-std::size_t pull(AudioCenter &center, NodeId node, void *data, std::size_t frames) noexcept;
 
 } // namespace aereborn
 

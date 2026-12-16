@@ -567,6 +567,7 @@ void copy_sanitized(float *dst, const float *src, std::size_t frames) noexcept
 
 } // namespace
 
+constexpr std::size_t Nlms::default_taps;
 constexpr std::size_t Nlms::max_taps;
 
 Nlms::Nlms(BandWidth rate, std::size_t channels, std::size_t filter_length)

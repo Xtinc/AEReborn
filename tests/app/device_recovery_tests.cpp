@@ -255,8 +255,8 @@ void device_default_offline()
 
     std::array<float, 240> signal, received;
     signal.fill(0.25f);
-    check(push(audio, source, signal.data(), signal.size()) == signal.size(), "Send a block on the healthy route");
-    wait_for([&] { return pull(audio, sink, received.data(), received.size()) == received.size() && received == signal; },
+    check(io::push(*audio.graph, source, signal.data(), signal.size()) == signal.size(), "Send a block on the healthy route");
+    wait_for([&] { return io::pull(*audio.graph, sink, received.data(), received.size()) == received.size() && received == signal; },
              "An offline high-priority microphone leaves the normal input audible");
 }
 
@@ -334,8 +334,8 @@ void device_offline_recovery()
     audio.connect(input, output);
     audio.connect(input, monitor);
     float sample = 0.0f;
-    check(push(audio, input, &sample, 1) == 0, "Hardware capture rejects passive push");
-    check(pull(audio, output, &sample, 1) == 0, "Hardware playback rejects passive pull");
+    check(io::push(*audio.graph, input, &sample, 1) == 0, "Hardware capture rejects passive push");
+    check(io::pull(*audio.graph, output, &sample, 1) == 0, "Hardware playback rejects passive pull");
     audio.start();
     const auto started = std::chrono::steady_clock::now();
     check(device_has_state(audio, input, "waiting", "DEVLOST") &&
@@ -347,7 +347,7 @@ void device_offline_recovery()
 
     std::array<float, 240> samples;
     samples.fill(1.0f);
-    wait_for([&] { return pull(audio, monitor, samples.data(), samples.size()) == samples.size(); },
+    wait_for([&] { return io::pull(*audio.graph, monitor, samples.data(), samples.size()) == samples.size(); },
              "The monitor receives a complete graph block");
     check(std::all_of(samples.begin(), samples.end(), [](float sample) { return sample == 0.0f; }),
           "Offline capture supplies silence");

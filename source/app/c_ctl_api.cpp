@@ -24,7 +24,7 @@ extern "C" {
 
 ae_status ae_ctl_open(uint16_t port, ae_ctl **out)
 {
-    if (!out)
+    if (!port || !out)
         return AE_EPARAM;
     ae_ctl *ctl;
     const auto created = ae_ctl_create(&ctl);

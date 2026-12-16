@@ -273,7 +273,7 @@ void audio_center_stop_without_heap()
     audio.connect(source, sink);
     audio.start();
     float frame = 0.5f;
-    check(push(audio, source, &frame, 1) == 1, "Start a passive source and active sink before stopping");
+    check(io::push(*audio.graph, source, &frame, 1) == 1, "Start a passive source and active sink before stopping");
 
     bool allocation_propagated = false;
     {
@@ -293,9 +293,9 @@ void audio_center_stop_without_heap()
     }
 
     check(allocation_propagated, "AudioCenter propagates allocation failures from the control thread");
-    check(push(audio, source, &frame, 1) == 0, "Stop takes effect when allocations are disabled");
+    check(io::push(*audio.graph, source, &frame, 1) == 0, "Stop takes effect when allocations are disabled");
     audio.start();
-    check(push(audio, source, &frame, 1) == 1, "The same route can restart after stopping");
+    check(io::push(*audio.graph, source, &frame, 1) == 1, "The same route can restart after stopping");
 }
 
 void audio_center_destroy_without_heap()

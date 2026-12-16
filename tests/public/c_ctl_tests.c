@@ -59,14 +59,16 @@ int main(int argc, char **argv)
 
     ae_ctl *ctl = NULL;
     CHECK(ae_ctl_open(port, NULL) == AE_EPARAM);
-    CHECK(ae_ctl_open(0, &ctl) == AE_EPARAM && !ctl);
     CHECK(ae_ctl_open(port, &ctl) == AE_OK && ae_ctl_connected(ctl));
+    ae_ctl *original = ctl;
+    CHECK(ae_ctl_open(0, &ctl) == AE_EPARAM && ctl == original && ae_ctl_connected(ctl));
     ae_ctl_destroy(ctl);
     ctl = NULL;
     CHECK(ae_ctl_create(&ctl) == AE_OK && ctl != NULL);
     CHECK(!ae_ctl_connected(ctl));
     CHECK(ae_ctl_set_gain(ctl, "master", 0.5f) == AE_ESTATE);
 
+    CHECK(ae_ctl_set_imute(ctl, "mix", AE_PORT_AUTO, true) == AE_EPORT);
     CHECK(ae_ctl_connect(ctl, 0) == AE_EPARAM);
     CHECK(ae_ctl_connect(ctl, port) == AE_OK);
     CHECK(ae_ctl_connected(ctl));

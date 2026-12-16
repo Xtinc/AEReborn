@@ -204,8 +204,14 @@ struct NodeId
     {
         if (!*this)
             return {};
-        const auto port = port_idx < invalid_port ? static_cast<std::uint64_t>(port_idx) : port_mask;
+        const auto port = port_idx < auto_port ? static_cast<std::uint64_t>(port_idx) : port_mask;
         return {base().raw | port};
+    }
+
+    /// @brief Select the first free destination input for connect().
+    constexpr NodeId auto_input() const noexcept
+    {
+        return *this ? NodeId{base().raw | auto_port} : NodeId{};
     }
 
     constexpr bool operator==(NodeId other) const noexcept { return raw == other.raw; }

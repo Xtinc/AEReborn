@@ -1,5 +1,6 @@
 #include "aereborn.h"
 #include "app/audio_center.h"
+#include "audio_io.h"
 #include "net_service.h"
 #include "plugins/dsp_nodes.h"
 #include "backend/backend.h"
@@ -205,7 +206,8 @@ ae_status ae_create_convert(ae_center *audio, uint32_t from_rate, uint32_t to_ra
 ae_status ae_create_nlms(ae_center *audio, uint32_t rate, size_t channels, size_t filter_length, ae_node *out)
 {
     return create_node(audio, out, [&](AudioCenter &a) {
-        return a.graph->add_node(std::make_unique<Nlms>(bandwidth(rate), channel_count(channels), filter_length));
+        const auto taps = filter_length ? filter_length : Nlms::default_taps;
+        return a.graph->add_node(std::make_unique<Nlms>(bandwidth(rate), channel_count(channels), taps));
     });
 }
 
@@ -278,12 +280,12 @@ ae_status ae_create_opull(ae_center *audio, ae_spec spec, ae_node *out)
 
 size_t ae_push(ae_center *audio, ae_node node, const void *data, size_t frames)
 {
-    return audio ? push(*audio, {node}, data, frames) : 0;
+    return audio ? io::push(*audio->graph, {node}, data, frames) : 0;
 }
 
 size_t ae_pull(ae_center *audio, ae_node node, void *data, size_t frames)
 {
-    return audio ? pull(*audio, {node}, data, frames) : 0;
+    return audio ? io::pull(*audio->graph, {node}, data, frames) : 0;
 }
 
 ae_status ae_create_icallback(ae_center *audio, ae_spec spec, ae_icallback callback, void *user,

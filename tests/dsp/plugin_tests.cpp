@@ -631,6 +631,7 @@ void nlms_contracts_and_activity()
     expect_error(RetCode::EPARAM, [] { Nlms invalid(rate, 1, 0); });
     expect_error(RetCode::TOOLARGE, [] { Nlms invalid(rate, 1, Nlms::max_taps + 1); });
 
+    check(Nlms(rate, 1).filter_length() == 64, "NLMS defaults to 64 taps per channel");
     Nlms stereo(rate, 2, 2048);
     Nlms wide(BandWidth::Wide, 2, 4096);
     Nlms short_filter(rate, 64, 1);
@@ -861,10 +862,10 @@ void nlms_audio_center_integration()
     double late_energy = 0.0;
     for (int iter = 0; iter < 40; ++iter)
     {
-        check(push(center, reference, ref_pcm, block) == block && push(center, primary, pri_pcm, block) == block,
+        check(io::push(*center.graph, reference, ref_pcm, block) == block && io::push(*center.graph, primary, pri_pcm, block) == block,
               "Both NLMS input streams accept complete blocks");
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        const auto got = pull(center, sink, out_pcm, block);
+        const auto got = io::pull(*center.graph, sink, out_pcm, block);
         if (iter < 25)
             continue;
         late_frames += got;

@@ -46,9 +46,14 @@ static void defaults_and_auto_ports(void)
     CHECK(ae_create_mixer(audio, 0, 0, 0, &mixer) == AE_OK);
     CHECK(ae_create_matrix(audio, 0, NULL, 1, &matrix) == AE_OK);
     CHECK(ae_create_gain(audio, 0, 0, 0.5f, &gain) == AE_OK);
-    CHECK(ae_create_nlms(audio, 0, 0, 64, &nlms) == AE_OK);
+    CHECK(ae_create_nlms(audio, 0, 0, 0, &nlms) == AE_OK);
     CHECK(ae_output_spec(audio, source, &spec) == AE_OK);
     CHECK(spec.rate == 48000 && spec.channels == 2 && spec.format == AE_F32P);
+    CHECK(ae_port_auto(0) == 0);
+    CHECK(ae_port_auto(ae_port(mixer, 3)) == ae_port_auto(mixer));
+    CHECK(ae_port(mixer, AE_PORT_AUTO) == (mixer | 0xFFFFULL));
+    CHECK(ae_connect(audio, source, ae_port(mixer, AE_PORT_AUTO)) == AE_EPORT);
+    CHECK(ae_connect(audio, source, ae_port_auto(source)) == AE_EPORT);
     CHECK(ae_connect(audio, ae_port_auto(source), mixer) == AE_EPORT);
     for (size_t i = 0; i < 8; ++i)
     {
@@ -272,7 +277,6 @@ static void nlms_test(void)
     ae_node primary, reference, nlms, sink;
     ae_spec spec;
     CHECK(ae_create(0, 10, &audio) == AE_OK);
-    CHECK(ae_create_nlms(audio, 48000, 1, 0, &nlms) == AE_EPARAM);
     CHECK(ae_create_nlms(audio, 48000, 2, 2049, &nlms) == AE_TOOLARGE);
     CHECK(ae_create_nlms(audio, 48000, 1, 32, &nlms) == AE_OK);
     CHECK(ae_output_spec(audio, nlms, &spec) == AE_OK && spec.rate == 48000 && spec.channels == 1 &&

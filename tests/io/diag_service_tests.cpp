@@ -447,6 +447,7 @@ void diag_controls()
     execute(client, "imute " + node_text(rx) + " 0 on", "EPORT");
     execute(client, "omute " + node_text(sink) + " 0 on", "EPORT");
     execute(client, "imute " + node_text(mixer) + " 2 on", "EPORT");
+    execute(client, "imute " + node_text(mixer) + " 65534 on", "EPORT");
     execute(client, "imute " + node_text(mixer) + " 65535 on", "EPORT");
     execute(client, "omute " + node_text(matrix) + " 1 on", "EPORT");
     execute(client, "net-mute " + node_text(mixer) + " * 10.0.0.1 3 on", "ETYPE");

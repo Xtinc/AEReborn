@@ -23,7 +23,15 @@ extern "C" {
 /// @brief Opaque client owning a loopback connection and its reconnect worker.
 typedef struct ae_ctl ae_ctl;
 
-/// @brief Create and connect to 127.0.0.1:port. On failure, leave *out unchanged and stop retrying.
+/**
+ * @brief Create a control client and connect to 127.0.0.1:port.
+ * @note After a successful connection the client reconnects automatically if the connection drops.
+ * On failure, *out is unchanged and no client or reconnect worker remains.
+ * @param port Nonzero TCP port returned by ae_diag_port() on the service.
+ * @param[out] out New connected client on success. Release with ae_ctl_destroy().
+ * @return AE_OK if connected, AE_EPARAM for a zero port or NULL output pointer, AE_IOFAILED or
+ * AE_TIMEOUT if the initial connection fails, or another error.
+ */
 AE_API ae_status ae_ctl_open(uint16_t port, ae_ctl **out);
 
 /**

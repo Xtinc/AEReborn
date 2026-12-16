@@ -2,6 +2,7 @@
 #define AEREBORN_TESTS_SUPPORT_TEST_CENTER_H
 
 #include "app/audio_center.h"
+#include "app/audio_io.h"
 #include <memory>
 #include <string>
 #include <type_traits>

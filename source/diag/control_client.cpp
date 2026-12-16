@@ -88,7 +88,7 @@ RetCode ControlClient::execute(const std::string &name, const std::string &comma
 
 RetCode ControlClient::set_port_mute(const char *verb, const std::string &name, std::size_t port, bool muted)
 {
-    if (port >= static_cast<std::size_t>(NodeId::invalid_port))
+    if (port >= NodeId::auto_port)
         return RetCode::EPORT;
     return execute(name, control::port_mute_request(verb, port, muted));
 }

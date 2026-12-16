@@ -177,27 +177,29 @@ AE_API ae_status ae_set_name(ae_center *audio, ae_node node, const char *name);
  */
 AE_API ae_status ae_find_node(const ae_center *audio, const char *name, ae_node *out);
 
+/// @brief Select the first free destination input in ae_connect(). Reserved for this operation.
+#define AE_PORT_AUTO ((size_t)0xFFFEu)
+
 /**
  * @brief Select a port without checking the node layout.
  * @param node Node or port handle. Any previous port selection is replaced.
  * @param index Zero-based port index, e.g. 1 for the second mixer input.
  * @return A handle for the selected port, zero for an invalid node base, or a handle with invalid
- * port 65535 on overflow.
+ * port 65535 for any index at or above AE_PORT_AUTO.
  */
 static inline ae_node ae_port(ae_node node, size_t index)
 {
     const ae_node base = node & ~0xFFFFULL;
     if (!base)
         return 0;
-    return base | (index < 0xFFFFu ? (uint64_t)index : 0xFFFFULL);
+    return base | (index < AE_PORT_AUTO ? (uint64_t)index : 0xFFFFULL);
 }
 
-/// @brief Select the first free destination input in ae_connect(). Reserved for this operation.
-#define AE_PORT_AUTO ((size_t)0xFFFEu)
-
+/// @brief Select the first free destination input for ae_connect().
 static inline ae_node ae_port_auto(ae_node node)
 {
-    return ae_port(node, AE_PORT_AUTO);
+    const ae_node base = node & ~0xFFFFULL;
+    return base ? base | (uint64_t)AE_PORT_AUTO : 0;
 }
 
 /**
@@ -213,7 +215,8 @@ AE_API ae_status ae_output_spec(const ae_center *audio, ae_node output, ae_spec 
  * @brief Stage a connection between ports of the same rate, channel count and format.
  * @param audio Audio center returned by ae_create().
  * @param from Source output port.
- * @param to Destination input port or ae_port_auto(node). A full node returns AE_INPUTBUSY.
+ * @param to Destination input port or ae_port_auto(node). A node with no inputs returns AE_EPORT.
+ * Automatic selection returns AE_INPUTBUSY if all inputs are occupied.
  * @return AE_OK on success, AE_INVFMT for incompatible ports, AE_INPUTBUSY for an occupied input,
  * or another graph error.
  */
@@ -306,7 +309,7 @@ AE_API ae_status ae_create_convert(ae_center *audio, uint32_t from_rate, uint32_
  * @param audio Audio center returned by ae_create().
  * @param rate Sample rate in Hz, or zero for 48000.
  * @param channels Number of channels per frame, or zero for stereo.
- * @param filter_length Number of FIR taps per channel, from 1 to 4096.
+ * @param filter_length Number of FIR taps per channel, from 1 to 4096, or zero for 64.
  * @param[out] out Handle of the new node, owned by the center.
  * @return AE_OK on success, AE_TOOLARGE if rate * channels * max(64, filter_length) exceeds 48000
  * * 4096 or the tap limit is exceeded, or a validation error.

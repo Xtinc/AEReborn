@@ -35,8 +35,8 @@ int network_host(std::uint16_t send_port, std::uint16_t receive_port)
     for (std::size_t i = 1; i < audio.size(); i += 2)
         audio[i] = 32;
     const auto feed = [&] {
-        push(sender, input, audio.data(), frames);
-        pull(receiver, output, sink.data(), frames);
+        io::push(*sender.graph, input, audio.data(), frames);
+        io::pull(*receiver.graph, output, sink.data(), frames);
         std::this_thread::sleep_for(5ms);
     };
     test::wait_for([&] {

@@ -234,7 +234,7 @@ void control_client_validation_and_controls()
     check(client.play("player", wav_path) == RetCode::BUSY, "Playing an active path returns BUSY");
     std::array<std::int16_t, 480 * 2> played{};
     wait_for([&] {
-        const auto frames = pull(center, player_sink, played.data(), 480);
+        const auto frames = io::pull(*center.graph, player_sink, played.data(), 480);
         for (std::size_t i = 0; i < frames * 2; ++i)
             if (played[i] != 0)
                 return true;
@@ -320,8 +320,8 @@ void control_client_live_audio_and_reconnect()
     std::array<std::int16_t, frames> pulled{};
 
     const auto pump_and_peak = [&] {
-        push(*sender, input, tone.data(), tone.size());
-        const auto got = pull(receiver, output, pulled.data(), frames);
+        io::push(*sender->graph, input, tone.data(), tone.size());
+        const auto got = io::pull(*receiver.graph, output, pulled.data(), frames);
         std::int16_t peak = 0;
         for (std::size_t i = 0; i < got; ++i)
         {

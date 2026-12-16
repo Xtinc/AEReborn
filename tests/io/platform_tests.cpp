@@ -60,7 +60,7 @@ void exercise_device(bool capture, DevConfig config, DevFlags flags = DevFlags::
     if (capture)
     {
         std::vector<float> samples(frames * spec.channels);
-        wait_for([&] { return pull(audio, monitor, samples.data(), frames) > 0; }, "Public capture supplies frames");
+        wait_for([&] { return io::pull(*audio.graph, monitor, samples.data(), frames) > 0; }, "Public capture supplies frames");
     }
     audio.stop();
 }

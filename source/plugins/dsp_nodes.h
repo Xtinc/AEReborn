@@ -210,6 +210,7 @@ class Meter final : public NodeT<1, 0>
 class Nlms final : public NodeT<2, 1>
 {
   public:
+    static constexpr std::size_t default_taps = 64;
     static constexpr std::size_t max_taps = 4096;
 
     /// @copydoc Node::type_name
@@ -223,8 +224,8 @@ class Nlms final : public NodeT<2, 1>
     /// @param filter_length Number of FIR taps per channel in [1, max_taps].
     /// @throws Error RetCode::EPARAM for invalid port spec or zero taps.
     /// @throws Error RetCode::TOOLARGE if filter_length exceeds max_taps or the processing limit documented
-    ///         by create_nlms() is exceeded.
-    Nlms(BandWidth rate, std::size_t channels, std::size_t filter_length = 64);
+    ///         by ae_create_nlms() is exceeded.
+    Nlms(BandWidth rate, std::size_t channels, std::size_t filter_length = default_taps);
 
     /// @brief Read the configured tap count per channel.
     std::size_t filter_length() const noexcept { return length_; }

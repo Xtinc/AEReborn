@@ -52,7 +52,7 @@ inline RetCode parse_diag_port(const std::string &text, std::size_t &port) noexc
     std::uint64_t number;
     if (!parse_diag_decimal(text, number))
         return RetCode::EPARAM;
-    if (number >= NodeId::invalid_port)
+    if (number >= NodeId::auto_port)
         return RetCode::EPORT;
     port = static_cast<std::size_t>(number);
     return RetCode::OK;

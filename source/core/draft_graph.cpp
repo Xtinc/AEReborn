@@ -215,6 +215,8 @@ ConnId DraftGraph::connect(NodeId from, NodeId to)
     if (to.port() == NodeId::auto_port)
     {
         const auto &inputs = destination.inputs;
+        if (inputs.empty())
+            throw Error(RetCode::EPORT, node_name(*target.node, to) + " has no input ports");
         const auto free = std::find_if(inputs.begin(), inputs.end(), [](ConnId id) { return !id; });
         if (free == inputs.end())
             throw Error(RetCode::INPUTBUSY);
