@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 
 namespace aereborn
 {
@@ -38,6 +39,13 @@ struct NodeBinding
     virtual void unbind() noexcept = 0;
 };
 
+/// @brief Binding that also supports caller-thread PCM transfers serialized with lifecycle calls.
+struct TransferBinding : NodeBinding
+{
+    virtual std::size_t push_pcm(const void * /*data*/, std::size_t /*frames*/) noexcept { return 0; }
+    virtual std::size_t pull_pcm(void * /*data*/, std::size_t /*frames*/) noexcept { return 0; }
+};
+
 /// @brief Own the engine and manage endpoint bindings on the control thread.
 /// @note Only find_transfer_binding() may be called from other threads.
 class GraphService
@@ -54,7 +62,7 @@ class GraphService
     NodeId add_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding);
 
     /// @brief Publish a transfer binding whose lifecycle calls are serialized with caller-thread I/O.
-    NodeId add_transfer_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding);
+    NodeId add_transfer_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<TransferBinding> binding);
 
     /// @brief Add a node to the draft graph.
     /// @pre Call on the control thread.
@@ -117,13 +125,12 @@ class GraphService
     void set_imute(NodeId input, bool muted);
     void set_omute(NodeId output, bool muted);
 
-    /// @brief Retain a typed binding across a caller-thread transfer or concurrent removal.
-    /// @pre T serializes transfers with its lifecycle operations.
-    template <class T> std::shared_ptr<T> find_transfer_binding(NodeId node) noexcept
+    /// @brief Retain a transfer binding across a caller-thread transfer or concurrent removal.
+    std::shared_ptr<TransferBinding> find_transfer_binding(NodeId node) noexcept
     {
-        const std::lock_guard<std::mutex> lock(bindings_mutex_);
-        const auto it = bindings_.find(node);
-        return it == bindings_.end() ? nullptr : std::dynamic_pointer_cast<T>(it->second.transfer);
+        const std::lock_guard<std::mutex> lock(transfers_mutex_);
+        const auto it = transfers_.find(node.raw);
+        return it == transfers_.end() ? nullptr : it->second;
     }
 
     /// @brief Atomically edit unbound diagnostic nodes and publish the resulting plan.
@@ -139,14 +146,6 @@ class GraphService
     std::string dump_json();
 
   private:
-    struct BindingEntry
-    {
-        std::unique_ptr<NodeBinding> owned;
-        std::shared_ptr<NodeBinding> transfer;
-        NodeBinding *get() const noexcept { return owned ? owned.get() : transfer.get(); }
-    };
-
-    NodeId bind_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding, bool transfer);
     void assert_on_thread() const noexcept;
     NodeBinding *find_binding(NodeId node) const noexcept;
     void record_plan() const noexcept;
@@ -155,10 +154,11 @@ class GraphService
     DiagJournal &journal_;
     CommandQueue &commands_;
     Engine engine_;
-    // Only the control worker mutates the map. Lock writes and caller-thread lookups,
+    std::map<NodeId, std::unique_ptr<NodeBinding>> bindings_;
+    // Only the control worker mutates transfers_. Lock writes and caller-thread lookups,
     // never driver operations, which may block on application I/O.
-    std::mutex bindings_mutex_;
-    std::map<NodeId, BindingEntry> bindings_;
+    std::mutex transfers_mutex_;
+    std::unordered_map<std::uint64_t, std::shared_ptr<TransferBinding>> transfers_;
 };
 
 } // namespace aereborn

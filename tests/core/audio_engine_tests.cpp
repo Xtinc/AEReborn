@@ -408,6 +408,8 @@ void fractional_frames_and_ring_wrap()
         check(frame_position(spec.bandwidth, period, tick + 1) == total, "Frame positions agree with accumulated blocks");
     }
     check(total == 44100, "The graph advances exactly one second of fractional blocks");
+    static_assert(sizeof(FrameRing) >= 2 * AEREBORN_CACHELINE_SIZE,
+                  "FrameRing cursors must be isolated across cache lines");
     FrameRing ring;
     ring.prepare(2, 5);
     Buffer input, output;

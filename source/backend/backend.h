@@ -356,7 +356,15 @@ struct DevConfig
     SampleFormat format = SampleFormat::F32P; ///< Hardware PCM format on ALSA, or F32P to negotiate automatically.
 };
 
+struct DriverFailure
+{
+    const char *operation = nullptr;
+    std::int32_t code = 0;
+};
+
 std::unique_ptr<ActiveBackend> make_driver(const std::string &name, const DevConfig &config);
+DriverFailure driver_failure(const ActiveBackend &driver) noexcept;
+bool format_driver_failure(DriverFailure failure, char *buffer, std::size_t size) noexcept;
 bool matches_name(const std::string &name, const std::string &id) noexcept;
 bool matches_fixed_device(const std::string &name, const std::string &id, bool capture);
 void resolve_live_device_name(const ActiveBackend &driver, std::string &name);

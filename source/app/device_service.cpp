@@ -1,9 +1,5 @@
 #include "device_service.h"
 #include "backend/backend.h"
-#include "core/platform.h"
-#if AEREBORN_OS_WINDOWS
-#include "backend/wasapi_backend.h"
-#endif
 #include "graph_service.h"
 #include "plugins/endpoint.h"
 #include <algorithm>
@@ -332,13 +328,11 @@ struct DeviceService::DeviceBinding final : NodeBinding
     void open_driver(std::string name, bool start)
     {
         auto driver = make_driver(name, config_);
-#if AEREBORN_OS_WINDOWS
         // Failed opens never reach driver_. Preserve their native detail for the next notification.
         const auto capture_failure = make_scope_exit([&]() noexcept {
             if (driver)
-                failure_ = static_cast<WasapiBackend &>(*driver).last_failure();
+                failure_ = driver_failure(*driver);
         });
-#endif
         driver->set_exit_signal([](void *context) noexcept { static_cast<CommandQueue *>(context)->wake(); },
                                 &service_.commands_);
         const auto bind = [&](const DeviceMap &map) {
@@ -373,9 +367,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     RetCode start_driver(const std::string &name) noexcept
     {
-#if AEREBORN_OS_WINDOWS
         failure_ = {};
-#endif
         RetCode error;
         try
         {
@@ -430,9 +422,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
             return;
         driver_->stop();
         const auto error = driver_->last_error();
-#if AEREBORN_OS_WINDOWS
-        failure_ = static_cast<WasapiBackend &>(*driver_).last_failure();
-#endif
+        failure_ = driver_failure(*driver_);
         // A stop or switch can beat the worker's queued failure notification.
         if (!error && online())
         {
@@ -460,15 +450,13 @@ struct DeviceService::DeviceBinding final : NodeBinding
 
     void record_offline() const noexcept
     {
-#if AEREBORN_OS_WINDOWS
-        if (failure_.operation)
+        char detail[128];
+        if (format_driver_failure(failure_, detail, sizeof(detail)))
         {
-            service_.journal_.record(JournalLevel::Error, "device", id_, last_error_,
-                                     "offline op=%s hresult=0x%08lX device=%s", failure_.operation,
-                                     static_cast<unsigned long>(failure_.hresult), device_.c_str());
+            service_.journal_.record(JournalLevel::Error, "device", id_, last_error_, "offline %s device=%s", detail,
+                                     device_.c_str());
             return;
         }
-#endif
         service_.journal_.record(JournalLevel::Error, "device", id_, last_error_, "offline device=%s err=%s",
                                  device_.c_str(), last_error_.what());
     }
@@ -490,9 +478,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
     Endpoint *endpoint_ = nullptr;
     std::unique_ptr<ActiveBackend> driver_;
     RetCode last_error_;
-#if AEREBORN_OS_WINDOWS
-    WasapiBackend::Failure failure_;
-#endif
+    DriverFailure failure_;
     Status status_ = Status::Stopped;
     Clock::time_point reset_at_ = no_deadline;
 };

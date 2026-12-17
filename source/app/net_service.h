@@ -50,7 +50,7 @@ class NetService
 
     struct HandlerStorage
     {
-        alignas(std::max_align_t) unsigned char bytes[1024];
+        alignas(std::max_align_t) unsigned char bytes[256];
         bool in_use = false;
     };
 
@@ -67,8 +67,9 @@ class NetService
     const std::uint32_t session_ip_;
     const BlockPeriod period_;
     const std::chrono::milliseconds poll_interval_;
-    // Asio can release a pending wait while destroying the context.
+    // Asio can release pending waits or receives while destroying the context.
     HandlerStorage timer_storage_;
+    HandlerStorage receive_storage_;
     asio::io_context io_{1};
     asio::executor_work_guard<asio::io_context::executor_type> work_{io_.get_executor()};
     asio::ip::udp::socket socket_{io_};

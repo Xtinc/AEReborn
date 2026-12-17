@@ -769,7 +769,7 @@ template <class T> void NetService::record_receive_error(const char *format, T d
 
 void NetService::start_receive()
 {
-    socket_.async_receive_from(asio::buffer(rx_buffer_), peer_, [this](const asio::error_code &error, std::size_t size) {
+    const auto on_receive = [this](const asio::error_code &error, std::size_t size) {
         receive_pending_ = false;
         if (error == asio::error::operation_aborted)
             return;
@@ -778,7 +778,9 @@ void NetService::start_receive()
         else
             route_datagram(size);
         start_receive();
-    });
+    };
+    socket_.async_receive_from(asio::buffer(rx_buffer_), peer_,
+                               asio::bind_allocator(HandlerAllocator<unsigned char>(receive_storage_), on_receive));
     receive_pending_ = true;
 }
 

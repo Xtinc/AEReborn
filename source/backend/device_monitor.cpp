@@ -8,6 +8,7 @@
 #include "backend/wasapi_backend.h"
 #endif
 #include <algorithm>
+#include <cstdio>
 #include <memory>
 #include <utility>
 
@@ -45,6 +46,34 @@ std::unique_ptr<ActiveBackend> make_driver(const std::string &name, const DevCon
 #else
     return std::make_unique<WasapiBackend>(name, fail_on_timeout);
 #endif
+}
+
+DriverFailure driver_failure(const ActiveBackend &driver) noexcept
+{
+#if AEREBORN_OS_WINDOWS
+    const auto failure = static_cast<const WasapiBackend &>(driver).last_failure();
+    return {failure.operation, failure.hresult};
+#else
+    (void)driver;
+    return {};
+#endif
+}
+
+bool format_driver_failure(DriverFailure failure, char *buffer, std::size_t size) noexcept
+{
+#if AEREBORN_OS_WINDOWS
+    if (failure.operation && buffer && size)
+    {
+        std::snprintf(buffer, size, "op=%s hresult=0x%08lX", failure.operation,
+                      static_cast<unsigned long>(failure.code));
+        return true;
+    }
+#else
+    (void)failure;
+    (void)buffer;
+    (void)size;
+#endif
+    return false;
 }
 
 bool matches_name(const std::string &name, const std::string &id) noexcept

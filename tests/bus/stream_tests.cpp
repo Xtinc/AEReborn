@@ -114,7 +114,7 @@ void irregular_push_and_pull()
     pull.start();
     clock.start();
     const auto capacity = QueueState::capture_space(push);
-    const auto ticks = 4 * capacity / frames;
+    const auto ticks = ((4 * capacity / frames + 1) / 2) * 2; // Alternating 113/367 pulls complete in pairs.
     Pcm input(pcm, ticks * frames), output(pcm, ticks * frames);
     for (std::size_t frame = 0; frame < input.frames; ++frame)
         input.set(frame, 0, static_cast<float>(frame) / 16384);

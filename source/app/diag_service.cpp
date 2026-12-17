@@ -244,6 +244,147 @@ std::string DiagService::execute_named_control(const std::string &payload)
     return execute_control(payload.substr(offset), id);
 }
 
+namespace
+{
+
+NodeId parse_target_id(const std::string &text)
+{
+    const auto id = parse_diag_node_id(text);
+    if (!id)
+        throw Error(RetCode::EPARAM, "invalid node ID");
+    return id;
+}
+
+bool parse_mute_state(const std::string &text)
+{
+    bool muted = false;
+    if (!control::parse_switch(text, muted))
+        throw Error(RetCode::EPARAM, "invalid mute state");
+    return muted;
+}
+
+NodeId parse_port_target(NodeId id, const std::string &text, bool is_input)
+{
+    std::size_t port = 0;
+    const auto result = parse_diag_port(text, port);
+    if (!result)
+        throw Error(result, result == RetCode::EPARAM
+                                ? (is_input ? "invalid input port" : "invalid output port")
+                                : result.what());
+    return id[port];
+}
+
+struct ControlParser
+{
+    explicit ControlParser(const std::string &command) : input(command)
+    {
+        input.imbue(std::locale::classic());
+    }
+
+    bool read_token(std::string &out) { return static_cast<bool>(input >> out); }
+
+    std::string next_token()
+    {
+        std::string token;
+        if (!(input >> token))
+            throw Error(RetCode::EPARAM, "invalid control command arguments");
+        return token;
+    }
+
+    void require_end()
+    {
+        std::string extra;
+        if (input >> extra)
+            throw Error(RetCode::EPARAM, "invalid control command arguments");
+    }
+
+    NodeId target(NodeId named)
+    {
+        return named ? named : parse_target_id(next_token());
+    }
+
+    std::string rest_path()
+    {
+        // Consume exactly one separator. All remaining bytes belong to the path, except NUL is invalid.
+        std::string path;
+        if (!input.eof() && (input.get() != ' ' || !std::getline(input, path, '\0') || !input.eof()))
+            throw Error(RetCode::EPARAM, "invalid path");
+        return path;
+    }
+
+    std::istringstream input;
+};
+
+std::string execute_net_control(GraphService &graph, const std::string &verb, ControlParser &parser, NodeId named)
+{
+    const auto id = parser.target(named);
+    if (verb == control::net_clear)
+    {
+        parser.require_end();
+        NetService::clear_destinations(graph, id);
+        return control::ok;
+    }
+    if (verb == control::net_mute)
+    {
+        const auto session = parser.next_token();
+        const auto gateway = parser.next_token();
+        const auto token_text = parser.next_token();
+        const auto state_text = parser.next_token();
+        parser.require_end();
+        std::uint8_t token = 0;
+        if (!parse_diag_token(token_text, token))
+            throw Error(RetCode::EPARAM, "invalid send token");
+        const bool muted = parse_mute_state(state_text);
+        const NetSourceId source{session == control::wildcard ? std::string{} : session,
+                                 gateway == control::wildcard ? std::string{} : gateway, token};
+        NetService::set_muted(graph, id, source, muted);
+        return control::ok;
+    }
+
+    const auto ip = parser.next_token();
+    const auto port_text = parser.next_token();
+    const auto token_text = parser.next_token();
+    parser.require_end();
+    std::uint16_t port = 0;
+    if (!parse_diag_u16_port(port_text, port))
+        throw Error(RetCode::EPARAM, "invalid destination port");
+    std::uint8_t token = 0;
+    if (!parse_diag_token(token_text, token))
+        throw Error(RetCode::EPARAM, "invalid receive token");
+    const NetDestination destination{ip, port, token};
+    if (verb == control::net_add)
+        NetService::add_destination(graph, id, destination);
+    else
+        NetService::remove_destination(graph, id, destination);
+    return control::ok;
+}
+
+std::string execute_play_control(GraphService &graph, bool play, ControlParser &parser, NodeId named)
+{
+    const auto id = parser.target(named);
+    int repeat = 0;
+    bool high_priority = false;
+    float gain = 1.0f;
+    if (play)
+    {
+        const auto repeat_text = parser.next_token();
+        const auto high_text = parser.next_token();
+        const auto gain_text = parser.next_token();
+        if (!parse_diag_int(repeat_text, repeat) || !control::parse_switch(high_text, high_priority) ||
+            !parse_diag_float(gain_text, gain))
+            throw Error(RetCode::EPARAM, "invalid playback arguments");
+    }
+
+    const auto path = parser.rest_path();
+    if (play)
+        PlayerService::play(graph, id, path, repeat, high_priority, gain);
+    else
+        PlayerService::stop_play(graph, id, path);
+    return control::ok;
+}
+
+} // namespace
+
 std::string DiagService::execute_control(const std::string &command, NodeId named)
 {
     auto &graph = *center_.graph;
@@ -252,17 +393,17 @@ std::string DiagService::execute_control(const std::string &command, NodeId name
     if (!named && command.compare(0, prefix_size, control::find_prefix) == 0)
         return id_reply(graph.lookup(command.substr(prefix_size)));
 
-    std::istringstream input(command);
-    input.imbue(std::locale::classic());
+    ControlParser parser(command);
     std::string verb;
-    if (!(input >> verb))
+    if (!parser.read_token(verb))
         throw Error(RetCode::EPARAM, "unknown control command");
 
     if (!named && (verb == control::log || verb == control::log_clear))
     {
         std::string token, extra;
         std::uint64_t since = 0;
-        if (input >> token && (verb == control::log_clear || !parse_diag_decimal(token, since) || input >> extra))
+        if (parser.read_token(token) &&
+            (verb == control::log_clear || !parse_diag_decimal(token, since) || parser.read_token(extra)))
             throw Error(RetCode::EPARAM, "expected log [since_seq] or log-clear");
         if (verb == control::log)
             return journal_json(center_.journal, since);
@@ -270,153 +411,64 @@ std::string DiagService::execute_control(const std::string &command, NodeId name
         return control::ok;
     }
 
-    std::string target;
-    if (!named)
-        input >> target;
-    const auto check_end = [&] {
-        std::string extra;
-        if (!input || input >> extra)
-            throw Error(RetCode::EPARAM, "invalid control command arguments");
-    };
-    const auto checked_target = [&] {
-        check_end();
-        const auto id = named ? named : parse_diag_node_id(target);
-        if (!id)
-            throw Error(RetCode::EPARAM, "invalid node ID");
-        return id;
-    };
-
     if (verb == meter::detach)
     {
-        if (target == meter::all)
+        if (!named)
         {
-            check_end();
-            return meters_.detach_all();
+            const auto token = parser.next_token();
+            parser.require_end();
+            if (token == meter::all)
+                return meters_.detach_all();
+            return meters_.detach(parse_target_id(token));
         }
-        return meters_.detach(checked_target());
+        parser.require_end();
+        return meters_.detach(named);
     }
     if (verb == meter::reset)
     {
-        graph.node<Meter>(checked_target()).reset_hold();
+        const auto id = parser.target(named);
+        parser.require_end();
+        graph.node<Meter>(id).reset_hold();
         return meter::ok;
     }
-
+    if (verb == meter::attach)
+    {
+        const auto id = parser.target(named);
+        const auto port_text = parser.next_token();
+        parser.require_end();
+        return meters_.attach(parse_port_target(id, port_text, false));
+    }
     if (verb == control::gain)
     {
-        std::string value_text;
-        input >> value_text;
-        const auto id = checked_target();
+        const auto id = parser.target(named);
+        const auto value_text = parser.next_token();
+        parser.require_end();
         float gain = 0.0f;
         if (!parse_diag_float(value_text, gain))
             throw Error(RetCode::EPARAM, "invalid gain value");
         graph.node<Matrix>(id).set_gain(gain);
         return control::ok;
     }
-
-    const auto mute_state = [](const std::string &text) {
-        bool muted;
-        if (!control::parse_switch(text, muted))
-            throw Error(RetCode::EPARAM, "invalid mute state");
-        return muted;
-    };
-
-    const auto checked_port = [&](const std::string &text, bool is_input) {
-        const auto id = checked_target();
-        std::size_t port = 0;
-        const auto result = parse_diag_port(text, port);
-        if (!result)
-            throw Error(result, result == RetCode::EPARAM
-                                    ? (is_input ? "invalid input port" : "invalid output port")
-                                    : result.what());
-        return id[port];
-    };
-    if (verb == meter::attach)
-    {
-        std::string port;
-        input >> port;
-        return meters_.attach(checked_port(port, false));
-    }
     if (verb == control::imute || verb == control::omute)
     {
         const bool is_input = verb == control::imute;
-        std::string port_text, state_text;
-        input >> port_text >> state_text;
-        const auto port = checked_port(port_text, is_input);
-        const bool muted = mute_state(state_text);
+        const auto id = parser.target(named);
+        const auto port_text = parser.next_token();
+        const auto state_text = parser.next_token();
+        parser.require_end();
+        const auto port = parse_port_target(id, port_text, is_input);
+        const bool muted = parse_mute_state(state_text);
         if (is_input)
             graph.set_imute(port, muted);
         else
             graph.set_omute(port, muted);
         return control::ok;
     }
-
-    if (verb == control::net_mute)
-    {
-        std::string session, gateway, token_text, state_text;
-        input >> session >> gateway >> token_text >> state_text;
-        const auto id = checked_target();
-        std::uint8_t token = 0;
-        if (!parse_diag_token(token_text, token))
-            throw Error(RetCode::EPARAM, "invalid send token");
-        const bool muted = mute_state(state_text);
-        const NetSourceId source{session == control::wildcard ? std::string{} : session,
-                                 gateway == control::wildcard ? std::string{} : gateway, token};
-        NetService::set_muted(graph, id, source, muted);
-        return control::ok;
-    }
-
-    if (verb == control::net_add || verb == control::net_remove)
-    {
-        std::string ip, port_text, token_text;
-        input >> ip >> port_text >> token_text;
-        const auto id = checked_target();
-        std::uint16_t port = 0;
-        if (!parse_diag_u16_port(port_text, port))
-            throw Error(RetCode::EPARAM, "invalid destination port");
-        std::uint8_t token = 0;
-        if (!parse_diag_token(token_text, token))
-            throw Error(RetCode::EPARAM, "invalid receive token");
-        const NetDestination destination{ip, port, token};
-        if (verb == control::net_add)
-            NetService::add_destination(graph, id, destination);
-        else
-            NetService::remove_destination(graph, id, destination);
-        return control::ok;
-    }
-
-    if (verb == control::net_clear)
-    {
-        const auto id = checked_target();
-        NetService::clear_destinations(graph, id);
-        return control::ok;
-    }
-
+    if (verb == control::net_mute || verb == control::net_add || verb == control::net_remove ||
+        verb == control::net_clear)
+        return execute_net_control(graph, verb, parser, named);
     if (verb == control::play || verb == control::stop_play)
-    {
-        const bool play = verb == control::play;
-        int repeat = 0;
-        bool high_priority = false;
-        float gain = 1.0f;
-        if (play)
-        {
-            std::string repeat_text, high_text, gain_text;
-            input >> repeat_text >> high_text >> gain_text;
-            if (!parse_diag_int(repeat_text, repeat) || !control::parse_switch(high_text, high_priority) ||
-                !parse_diag_float(gain_text, gain))
-                throw Error(RetCode::EPARAM, "invalid playback arguments");
-        }
-
-        // Consume exactly one separator. All remaining bytes belong to the path, except NUL is invalid.
-        std::string path;
-        if (!input.eof() && (input.get() != ' ' || !std::getline(input, path, '\0') || !input.eof()))
-            throw Error(RetCode::EPARAM, "invalid path");
-        const auto id = checked_target();
-        if (play)
-            PlayerService::play(graph, id, path, repeat, high_priority, gain);
-        else
-            PlayerService::stop_play(graph, id, path);
-        return control::ok;
-    }
+        return execute_play_control(graph, verb == control::play, parser, named);
 
     throw Error(RetCode::EPARAM, "unknown control command");
 }

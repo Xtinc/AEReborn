@@ -213,7 +213,7 @@ void passive_registry_allocation_rollback()
         unsigned preparations = 0;
     };
 
-    struct Binding final : NodeBinding
+    struct Binding final : TransferBinding
     {
         Binding(bool &bound, bool &unbound) : bound(bound), unbound(unbound) {}
         void bind(NodeId, Node &) override { bound = true; }
@@ -252,12 +252,12 @@ void passive_registry_allocation_rollback()
                       "The failed passive endpoint leaves the draft");
                 continue;
             }
-            const auto retained = graph.find_transfer_binding<Binding>(sink);
+            const auto retained = graph.find_transfer_binding(sink);
             check(failed_registration && retained.get() == expected, "A passive registration can be retried");
             graph.commit();
             check(graph.node<Sink>(sink).preparations == 1, "Committing reuses the preparation done at binding");
             graph.remove(sink);
-            check(unbound && !graph.find_transfer_binding<Binding>(sink),
+            check(unbound && !graph.find_transfer_binding(sink),
                   "Removal unbinds and detaches the endpoint while the caller still holds it");
             return;
         }
@@ -826,6 +826,55 @@ void active_workers_without_heap()
     }
     check(heap::worker_operations.load() == 0, "The restarted workers use the prepared endpoint buffers");
 }
+
+void network_io_without_heap()
+{
+    const PortSpec mono_s16(BandWidth::Wide, 1, SampleFormat::S16LE);
+    TestCenter audio(0, BlockPeriod::INR_10MS);
+    const auto port = audio.configure_network(0, "127.0.0.1");
+    const auto source = create_ipush(audio, mono_s16);
+    const auto tx = create_onet(audio, 1, BandWidth::Wide, 1, NetCodec::Pcm);
+    const auto rx = create_inet(audio, 2, BandWidth::Wide, 1);
+    const auto sink = create_opull(audio, mono_s16);
+    audio.connect(source, tx);
+    audio.connect(rx, sink);
+    check_status(add_net_destination(audio, tx, {"127.0.0.1", port, 2}));
+    audio.start();
+
+    std::vector<std::int16_t> input(160, 4096);
+    std::vector<std::int16_t> output(160, 0);
+    const auto has_signal = [](const std::vector<std::int16_t> &samples, std::size_t count) {
+        for (std::size_t i = 0; i < count; ++i)
+            if (samples[i] > 1000)
+                return true;
+        return false;
+    };
+
+    // Establish the receiver session and reach steady-state streaming first.
+    wait_for([&] {
+        (void)io::push(*audio.graph, source, input.data(), input.size());
+        const auto got = io::pull(*audio.graph, sink, output.data(), output.size());
+        return has_signal(output, got);
+    }, "Establish loopback network stream before disabling heap allocations");
+
+    // Disable all heap allocations across all threads while steady-state UDP TX/RX continues.
+    std::size_t steady_frames = 0;
+    {
+        const auto restore = []() noexcept { heap::fail_all_threads = false; };
+        ScopeExit<decltype(restore)> reset(restore);
+        heap::fail_all_threads = true;
+        for (int i = 0; i < 15; ++i)
+        {
+            (void)io::push(*audio.graph, source, input.data(), input.size());
+            std::this_thread::sleep_for(10ms);
+            const auto got = io::pull(*audio.graph, sink, output.data(), output.size());
+            if (has_signal(output, got))
+                steady_frames += got;
+        }
+    }
+    check(steady_frames > 0, "Steady-state UDP send, receive, and timer re-arming avoid heap allocations");
+    audio.stop();
+}
 } // namespace
 
 int main(int argc, char **argv)
@@ -848,6 +897,7 @@ int main(int argc, char **argv)
          {"audio_center_diag_startup_rollback", audio_center_diag_startup_rollback},
          {"render_and_passive_io_without_heap", render_and_passive_io_without_heap},
          {"player_render_without_heap", player_render_without_heap},
-         {"active_workers_without_heap", active_workers_without_heap}});
+         {"active_workers_without_heap", active_workers_without_heap},
+         {"network_io_without_heap", network_io_without_heap}});
 }
 #endif

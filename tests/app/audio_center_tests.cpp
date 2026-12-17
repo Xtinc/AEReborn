@@ -3,6 +3,7 @@
 #include "tests/support/test_center.h"
 #include "diag/graph_diagnostics.h"
 #if defined(__linux__)
+#include <csignal>
 #include <unistd.h>
 #endif
 #include <algorithm>
@@ -948,6 +949,44 @@ void wav_routing_and_conversion()
         check(audio.journal.summary().errors == 1 &&
                   log.find("write failed: " + std::to_string(ends[1])) != std::string::npos,
               "Finalization reports a single seek failure with the file name");
+    }
+    {
+        // Trigger an autonomous write failure on a closed pipe and immediately restart the binding.
+        const auto prev_sigpipe = std::signal(SIGPIPE, SIG_IGN);
+        const auto restore_sigpipe = make_scope_exit([prev_sigpipe]() noexcept { std::signal(SIGPIPE, prev_sigpipe); });
+        int ends[2];
+        check(::pipe(ends) == 0, "Create a pipe for autonomous WAV write failure");
+        int read_end = ends[0];
+        const auto cleanup = make_scope_exit([&]() noexcept {
+            if (read_end >= 0)
+                ::close(read_end);
+            ::close(ends[1]);
+        });
+        TestCenter audio(0);
+        const PortSpec mono{BandWidth::Narrow, 1, SampleFormat::S16LE};
+        const auto source = create_ipush(audio, mono);
+        const auto sink = create_owav(audio, "/proc/self/fd/" + std::to_string(ends[1]), mono);
+        audio.connect(source, sink);
+        audio.start();
+        ::close(read_end);
+        read_end = -1;
+        const std::vector<std::int16_t> samples(80, 1000);
+        // Feed frames until the WAV worker hits EPIPE and transitions out of Running.
+        wait_for([&] {
+            (void)io::push(*audio.graph, source, samples.data(), samples.size());
+            return audio.commands.sync([&] {
+                const auto *backend = audio.graph->binding<NodeBinding>(sink).backend();
+                return backend && !backend->running();
+            });
+        }, "WAV worker exits autonomously on broken pipe");
+        // Restarting immediately must join the exiting worker before resetting reported.
+        const auto restart_code = audio.status([&] { audio.graph->binding<NodeBinding>(sink).start(); });
+        check(restart_code == RetCode::IOFAILED, "Restarting a failed WAV output reports IOFAILED");
+        audio.stop();
+        const auto log = journal_json(audio.journal);
+        check(audio.journal.summary().errors == 1 &&
+                  log.find("write failed: " + std::to_string(ends[1])) != std::string::npos,
+              "Autonomous write failure records a single journal error even with immediate restart");
     }
 #endif
     const std::string input = AEREBORN_TEST_DATA "/dukou_excerpt.wav";

@@ -95,7 +95,7 @@ template <SampleFormat Format> void encode_pcm(IFBlock input, std::uint8_t *dest
 
 constexpr std::size_t order = 48;
 constexpr std::size_t taps = 2 * order;
-constexpr std::uint32_t phase_steps = 100;
+constexpr std::uint32_t phase_steps = 120;
 constexpr unsigned fraction_bits = 32;
 constexpr auto phase_unit = std::uint64_t{1} << fraction_bits;
 constexpr double pi = 3.141592653589793;

@@ -15,6 +15,17 @@ struct ae_center final : AudioCenter
 namespace
 {
 
+static_assert(AE_OK == int32_t(RetCode::OK) && AE_TIMEOUT == int32_t(RetCode::TIMEOUT) &&
+              AE_CANCELLED == int32_t(RetCode::CANCELLED) && AE_EOS == int32_t(RetCode::EOS) &&
+              AE_DEVLOST == int32_t(RetCode::DEVLOST) && AE_CYCLE == int32_t(RetCode::CYCLE) &&
+              AE_DUPLICATE == int32_t(RetCode::DUPLICATE) && AE_TOOLARGE == int32_t(RetCode::TOOLARGE) &&
+              AE_INVFMT == int32_t(RetCode::INVFMT) && AE_IOFAILED == int32_t(RetCode::IOFAILED) &&
+              AE_ECONN == int32_t(RetCode::ECONN) && AE_ENODE == int32_t(RetCode::ENODE) &&
+              AE_INPUTBUSY == int32_t(RetCode::INPUTBUSY) && AE_BUSY == int32_t(RetCode::BUSY) &&
+              AE_ESTATE == int32_t(RetCode::ESTATE) && AE_ETYPE == int32_t(RetCode::ETYPE) &&
+              AE_EPORT == int32_t(RetCode::EPORT) && AE_EPARAM == int32_t(RetCode::EPARAM) &&
+              AE_FAILED == int32_t(RetCode::FAILED),
+              "C status codes must match RetCode::Code");
 static_assert(AE_F32P == uint32_t(SampleFormat::F32P) && AE_S16LE == uint32_t(SampleFormat::S16LE) &&
               AE_S24_3LE == uint32_t(SampleFormat::S24_3LE) && AE_S24LE == uint32_t(SampleFormat::S24LE) &&
               AE_S32LE == uint32_t(SampleFormat::S32LE) && AE_F32LE == uint32_t(SampleFormat::F32LE),

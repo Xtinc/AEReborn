@@ -3,19 +3,6 @@
 
 #include <stdlib.h>
 
-#if !defined(__STDC_NO_ATOMICS__)
-#include <stdatomic.h>
-typedef atomic_bool ba_flag;
-#define BA_FLAG_INIT(f, v) atomic_init(&(f), (v))
-#define BA_FLAG_LOAD(f) atomic_load_explicit(&(f), memory_order_acquire)
-#define BA_FLAG_STORE(f, v) atomic_store_explicit(&(f), (v), memory_order_release)
-#else
-typedef bool ba_flag;
-#define BA_FLAG_INIT(f, v) ((f) = (v))
-#define BA_FLAG_LOAD(f) (f)
-#define BA_FLAG_STORE(f, v) ((f) = (v))
-#endif
-
 struct ba_client
 {
     ae_center *audio;
@@ -23,7 +10,6 @@ struct ba_client
     ae_node push_node;
     uint16_t local_udp_port;
     bool has_capture_cb;
-    ba_flag capturing;
 };
 
 const char *ba_strerror(ae_status status)
@@ -46,7 +32,6 @@ ae_status ba_create(const ba_config *config, ba_client **out)
     ba_client *client = (ba_client *)calloc(1, sizeof(*client));
     if (!client)
         return AE_FAILED;
-    BA_FLAG_INIT(client->capturing, false);
 
     ae_status status;
     AE_TRY(ae_create(0, 0, &client->audio));
@@ -95,7 +80,7 @@ void ba_destroy(ba_client *client)
     if (!client)
         return;
 
-    if (BA_FLAG_LOAD(client->capturing) && ba_connected(client))
+    if (client->has_capture_cb && ba_connected(client))
         (void)ba_stop_capture(client);
 
     ae_ctl_destroy(client->ctl);
@@ -117,12 +102,7 @@ ae_status ba_start_capture(ba_client *client)
 
     ae_status status = ae_ctl_add_net_destination(client->ctl, BA_NODE_TX, BA_LOOPBACK_IP, client->local_udp_port,
                                                   BA_RX_TOKEN);
-    if (status == AE_OK || status == AE_DUPLICATE)
-    {
-        BA_FLAG_STORE(client->capturing, true);
-        return AE_OK;
-    }
-    return status;
+    return status == AE_DUPLICATE ? AE_OK : status;
 }
 
 ae_status ba_stop_capture(ba_client *client)
@@ -132,12 +112,7 @@ ae_status ba_stop_capture(ba_client *client)
 
     ae_status status = ae_ctl_remove_net_destination(client->ctl, BA_NODE_TX, BA_LOOPBACK_IP, client->local_udp_port,
                                                      BA_RX_TOKEN);
-    if (status == AE_OK || status == AE_ECONN)
-    {
-        BA_FLAG_STORE(client->capturing, false);
-        return AE_OK;
-    }
-    return status;
+    return status == AE_ECONN ? AE_OK : status;
 }
 
 size_t ba_push(ba_client *client, const void *data, size_t frames)

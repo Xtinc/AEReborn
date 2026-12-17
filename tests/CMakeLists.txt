@@ -137,7 +137,8 @@ aereborn_test_group(regression allocation_tests.cpp
     graph_service_allocation_rollback graph_service_live_commit_failure
     command_queue_sync_without_heap audio_center_stop_without_heap audio_center_destroy_without_heap
     audio_center_diag_startup_rollback control_allocation_failure
-    render_and_passive_io_without_heap active_workers_without_heap player_render_without_heap)
+    render_and_passive_io_without_heap active_workers_without_heap player_render_without_heap
+    network_io_without_heap)
 
 foreach(suite c_api c_ctl ctl_standalone)
     set(target aereborn_${suite}_tests)

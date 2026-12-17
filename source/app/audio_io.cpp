@@ -56,6 +56,9 @@ struct WavOutputBinding final : ActiveBinding<Playback, WavPlayback>
 
     void start() override
     {
+        if (driver.running())
+            throw Error(RetCode::BUSY);
+        driver.stop(); // Join any worker that exited on its own before resetting reported.
         reported = false;
         driver.start();
     }
@@ -89,7 +92,7 @@ struct WavOutputBinding final : ActiveBinding<Playback, WavPlayback>
 };
 
 template <class Endpoint, class Driver>
-struct PassiveBinding final : NodeBinding
+struct PassiveBinding : TransferBinding
 {
     // Constructing the driver validates the PCM spec before the frame limit is calculated.
     explicit PassiveBinding(PortSpec spec)
@@ -100,15 +103,6 @@ struct PassiveBinding final : NodeBinding
 
     void bind(NodeId, Node &node) override { bind_driver<Endpoint>(driver_, node); }
     const Backend *backend() const noexcept override { return &driver_; }
-
-    template <class Byte> std::size_t transfer_pcm(Byte *data, std::size_t frames) noexcept
-    {
-        if (frames > max_frames_)
-            return 0;
-
-        const std::lock_guard<std::mutex> lock(mutex_);
-        return driver_.transfer_pcm(data, frames);
-    }
 
     void start() override
     {
@@ -126,24 +120,39 @@ struct PassiveBinding final : NodeBinding
         driver_.unbind();
     }
 
+  protected:
+    template <class Byte> std::size_t transfer_pcm(Byte *data, std::size_t frames) noexcept
+    {
+        if (frames > max_frames_)
+            return 0;
+
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return driver_.transfer_pcm(data, frames);
+    }
+
   private:
     Driver driver_;
     std::mutex mutex_;
     const std::size_t max_frames_;
 };
 
-using PushBinding = PassiveBinding<Capture, PushSource>;
-using PullBinding = PassiveBinding<Playback, PullSink>;
-
-template <class Binding, class Byte>
-std::size_t transfer_pcm(GraphService &graph, NodeId node, Byte *data, std::size_t frames) noexcept
+struct PushBinding final : PassiveBinding<Capture, PushSource>
 {
-    if (!data || !frames)
-        return 0;
-    if (const auto binding = graph.find_transfer_binding<Binding>(node))
-        return binding->transfer_pcm(data, frames);
-    return 0;
-}
+    using PassiveBinding::PassiveBinding;
+    std::size_t push_pcm(const void *data, std::size_t frames) noexcept override
+    {
+        return transfer_pcm(static_cast<const std::uint8_t *>(data), frames);
+    }
+};
+
+struct PullBinding final : PassiveBinding<Playback, PullSink>
+{
+    using PassiveBinding::PassiveBinding;
+    std::size_t pull_pcm(void *data, std::size_t frames) noexcept override
+    {
+        return transfer_pcm(static_cast<std::uint8_t *>(data), frames);
+    }
+};
 
 template <class Callback>
 auto pcm_transfer(Callback callback, void *user_data, const char *name)
@@ -237,12 +246,20 @@ NodeId create_opull(GraphService &graph, PortSpec spec)
 
 std::size_t push(GraphService &graph, NodeId node, const void *data, std::size_t frames) noexcept
 {
-    return transfer_pcm<PushBinding>(graph, node, static_cast<const std::uint8_t *>(data), frames);
+    if (!data || !frames)
+        return 0;
+    if (const auto binding = graph.find_transfer_binding(node))
+        return binding->push_pcm(data, frames);
+    return 0;
 }
 
 std::size_t pull(GraphService &graph, NodeId node, void *data, std::size_t frames) noexcept
 {
-    return transfer_pcm<PullBinding>(graph, node, static_cast<std::uint8_t *>(data), frames);
+    if (!data || !frames)
+        return 0;
+    if (const auto binding = graph.find_transfer_binding(node))
+        return binding->pull_pcm(data, frames);
+    return 0;
 }
 
 } // namespace io

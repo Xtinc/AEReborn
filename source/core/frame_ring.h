@@ -2,6 +2,7 @@
 #define AEREBORN_CORE_FRAME_RING_H
 
 #include "audio_primitives.h"
+#include "platform.h"
 #include <algorithm>
 #include <atomic>
 #include <cassert>
@@ -52,16 +53,16 @@ class FrameRing
 
     void clear() noexcept
     {
-        read_.store(0, std::memory_order_relaxed);
-        write_.store(0, std::memory_order_relaxed);
+        read_.value.store(0, std::memory_order_relaxed);
+        write_.value.store(0, std::memory_order_relaxed);
     }
 
     std::size_t capacity() const noexcept { return capacity_; }
 
     std::size_t available() const noexcept
     {
-        const auto read = read_.load(std::memory_order_acquire);
-        return queued(write_.load(std::memory_order_acquire), read);
+        const auto read = read_.value.load(std::memory_order_acquire);
+        return queued(write_.value.load(std::memory_order_acquire), read);
     }
 
     /// @brief Sample queue occupancy from outside the producer and consumer.
@@ -77,12 +78,13 @@ class FrameRing
     std::size_t write(IFBlock input) noexcept
     {
         assert(capacity_ && input.valid() && input.channels() == storage_.block(0).channels());
-        const auto write = write_.load(std::memory_order_relaxed);
-        const auto frames = std::min(input.frames(), capacity_ - queued(write, read_.load(std::memory_order_acquire)));
+        const auto write = write_.value.load(std::memory_order_relaxed);
+        const auto frames =
+            std::min(input.frames(), capacity_ - queued(write, read_.value.load(std::memory_order_acquire)));
         if (frames)
         {
             copy(input, storage_.block(capacity_), write, frames, true);
-            write_.store(advance(write, frames), std::memory_order_release);
+            write_.value.store(advance(write, frames), std::memory_order_release);
         }
         return frames;
     }
@@ -91,12 +93,12 @@ class FrameRing
     std::size_t read(OFBlock output) noexcept
     {
         assert(capacity_ && output.valid() && output.channels() == storage_.block(0).channels());
-        const auto read = read_.load(std::memory_order_relaxed);
-        const auto frames = std::min(output.frames(), queued(write_.load(std::memory_order_acquire), read));
+        const auto read = read_.value.load(std::memory_order_relaxed);
+        const auto frames = std::min(output.frames(), queued(write_.value.load(std::memory_order_acquire), read));
         if (frames)
         {
             copy(storage_.block(capacity_), output, read, frames, false);
-            read_.store(advance(read, frames), std::memory_order_release);
+            read_.value.store(advance(read, frames), std::memory_order_release);
         }
         return frames;
     }
@@ -133,10 +135,19 @@ class FrameRing
         return next < 2 * capacity_ ? next : next - 2 * capacity_;
     }
 
+    // Keep producer/consumer cursors on separate cache lines without over-aligning heap objects in C++14.
+    struct PaddedCursor
+    {
+        std::atomic<std::size_t> value{0};
+        char pad[AEREBORN_CACHELINE_SIZE - sizeof(std::atomic<std::size_t>)]{};
+    };
+    static_assert(sizeof(PaddedCursor) >= AEREBORN_CACHELINE_SIZE,
+                  "Ring cursors must span separate cache lines");
+
     Buffer storage_;
     std::size_t capacity_ = 0;
-    std::atomic<std::size_t> read_{0};
-    std::atomic<std::size_t> write_{0};
+    PaddedCursor read_;
+    PaddedCursor write_;
 };
 
 /// @brief Gate one render thread's access to a queue and publish optional metadata with it.
