@@ -50,8 +50,25 @@ void tx_split_deadlines()
     sender.process({period, 1, {&input, 1}, {}, {&inactive, 1}, {}, tick + 10ms});
     session.pump(next, false, 1, output);
     session.pump(next + 10ms, true, 1, output);
-    check(output.packets == 3 && output.last_size == 0 && !session.streaming(),
-          "An inactive input sends exactly one end-of-stream packet");
+    check(output.packets == 2 && session.streaming() && session.wakeup().periodic &&
+              session.wakeup().deadline == next + 120ms,
+          "A short gap keeps polling without sending silence or moving the EOS deadline");
+
+    sender.process({period, 2, {&input, 1}, {}, {}, {}, tick + 30ms});
+    session.pump(tick + 30ms, true, 1, output);
+    session.pump(tick + 35ms, false, 1, output);
+    check(output.packets == 4 && output.last_size && session.streaming(), "Audio resumes without EOS");
+    sender.process({period, 3, {&input, 1}, {}, {&inactive, 1}, {}, tick + 40ms});
+    const auto gap = session.wakeup().deadline;
+    session.pump(gap, false, 1, output);
+    session.pump(gap + 119ms, true, 1, output);
+    check(output.packets == 4 && session.wakeup().deadline == gap + 120ms, "A new gap gets the full grace period");
+    session.pump(gap + 120ms, false, 1, output);
+    check(output.packets == 5 && output.last_size == 0 && !session.streaming() &&
+              session.wakeup().deadline == NetTimePoint::max(),
+          "The deadline alone sends EOS and clears the timer");
+    session.pump(gap + 130ms, true, 1, output);
+    check(output.packets == 5, "Continued inactivity does not repeat EOS");
     sender.close();
 
     // Yielding on the per-turn datagram budget schedules an immediate continuation.

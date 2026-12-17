@@ -18,7 +18,7 @@ TxSession::TxSession(NetTx &node, NetEncoder encoder, BlockPeriod period, TxScra
 
 void TxSession::end_stream(NetTimePoint now, Output &output) noexcept
 {
-    paced_packet_at_ = NetTimePoint::max();
+    paced_packet_at_ = eos_at_ = NetTimePoint::max();
     if (!streaming_)
         return;
     output.send(now, 0);
@@ -63,7 +63,8 @@ void TxSession::encode(NetTimePoint now, std::size_t frames, Output &output) noe
 void TxSession::pump(NetTimePoint now, bool poll_due, std::size_t fanout, Output &output) noexcept
 {
     const auto never = NetTimePoint::max();
-    if (paced_packet_at_ == never ? !poll_due : now < paced_packet_at_)
+    const auto next_wakeup = wakeup();
+    if (now < next_wakeup.deadline && !(poll_due && next_wakeup.periodic))
         return;
 
     update_jitter(now);
@@ -79,10 +80,21 @@ void TxSession::pump(NetTimePoint now, bool poll_due, std::size_t fanout, Output
         const auto available = node_.available();
         const bool input_active = node_.input_active();
         const bool tail = available < frames;
-        if (!available || (tail && input_active))
+        if (!available && !input_active)
         {
             paced_packet_at_ = never;
-            if (input_active && last_tick != NetTimePoint{})
+            if (streaming_ && eos_at_ == never)
+                eos_at_ = now + net_tx_eos_grace;
+            else if (now >= eos_at_)
+                end_stream(now, output);
+            return;
+        }
+
+        eos_at_ = never;
+        if (tail && input_active)
+        {
+            paced_packet_at_ = never;
+            if (last_tick != NetTimePoint{})
             {
                 const auto ticks_needed = (frames - available + engine_frames_ - 1) / engine_frames_;
                 const auto slack = net_duration_from_ms(tx_slack_base_ms + decay_jitter(now));
@@ -102,8 +114,6 @@ void TxSession::pump(NetTimePoint now, bool poll_due, std::size_t fanout, Output
         encode(now, frames, output);
         ++packet_index_;
 
-        if (tail)
-            break;
         if (split && available > frames)
         {
             const auto base = paced_packet_at_ == never ? now : paced_packet_at_;
@@ -112,6 +122,4 @@ void TxSession::pump(NetTimePoint now, bool poll_due, std::size_t fanout, Output
                 break;
         }
     }
-    if (streaming_ && !node_.input_active() && !node_.available())
-        end_stream(now, output);
 }

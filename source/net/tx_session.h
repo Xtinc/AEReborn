@@ -33,7 +33,10 @@ class TxSession
     std::uint32_t sequence() const noexcept { return static_cast<std::uint32_t>(packet_index_); }
     bool streaming() const noexcept { return streaming_; }
     std::uint64_t encode_errors() const noexcept { return encode_errors_; }
-    Wakeup wakeup() const noexcept { return {paced_packet_at_, paced_packet_at_ == NetTimePoint::max()}; }
+    Wakeup wakeup() const noexcept
+    {
+        return {std::min(paced_packet_at_, eos_at_), paced_packet_at_ == NetTimePoint::max()};
+    }
 
     void pump(NetTimePoint now, bool poll_due, std::size_t fanout, Output &output) noexcept;
     void end_stream(NetTimePoint now, Output &output) noexcept;
@@ -55,6 +58,7 @@ class TxSession
     const std::chrono::milliseconds packet_duration_;
     const std::size_t engine_frames_;
     NetTimePoint paced_packet_at_ = NetTimePoint::max();
+    NetTimePoint eos_at_ = NetTimePoint::max();
     NetTimePoint jitter_at_{};
     double jitter_peak_ms_ = 0.0;
     std::uint64_t packet_index_ = 0;

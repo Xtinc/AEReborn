@@ -158,6 +158,9 @@ struct Wakeup
     bool periodic = false;
 };
 
+/// Tolerate brief input gaps without sending silence. Keep below net_rebuffer_delay_ms().
+constexpr std::chrono::milliseconds net_tx_eos_grace{120};
+
 // Receive timing policy. Each source applies these thresholds in SourceSession.
 
 /// Headroom added to half a packet plus half a graph block for the minimum playout target.
