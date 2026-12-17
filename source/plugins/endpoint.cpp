@@ -29,7 +29,7 @@ void Endpoint::prepare(BlockPeriod period)
         capacity = endpoint_ring_capacity(block_frames, batch_frames);
     else
     {
-        constexpr std::chrono::milliseconds margin{AEREBORN_OS_WINDOWS ? 6 : 3};
+        constexpr std::chrono::milliseconds margin{AEREBORN_OS_WINDOWS ? 4 : 2};
         const auto high = std::max<std::uint64_t>(block_frames, batch_frames);
         const auto low = std::min<std::uint64_t>(block_frames, batch_frames);
         // Keep a full block in either direction and reserve jitter room beyond a phase crossing.

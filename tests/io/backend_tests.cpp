@@ -13,7 +13,7 @@ const PortSpec pcm(rate, 1, SampleFormat::F32LE);
 void endpoint_prefill_bounds()
 {
     const BlockPeriod periods[]{BlockPeriod::INR_05MS, BlockPeriod::INR_10MS, BlockPeriod::INR_20MS};
-    constexpr auto margin = AEREBORN_OS_WINDOWS ? 6ms : 3ms;
+    constexpr auto margin = AEREBORN_OS_WINDOWS ? 4ms : 2ms;
     const auto platform_frames = static_cast<std::size_t>(io_frame_budget(rate, margin, 0));
     const PortSpec planar(rate, 1, SampleFormat::F32P);
     for (const auto graph_period : periods)
