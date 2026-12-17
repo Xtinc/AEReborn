@@ -91,8 +91,9 @@ class UiWriter
     std::size_t width() const noexcept { return width_; }
     TerminalSize refresh_width() noexcept;
     const Glyphs &glyphs() const;
-    void begin_page() { has_content_ = line_open_ = false; }
+    void begin_page() { has_content_ = line_open_ = false; line_count_ = 0; }
     bool has_content() const { return has_content_; }
+    std::size_t line_count() const noexcept { return line_count_; }
     void section(const std::string &title, const std::string &meta = {});
     void line(const StyledText &text);
     void blank();
@@ -111,6 +112,7 @@ class UiWriter
     std::size_t width_ = terminal_width;
     bool has_content_ = false;
     bool line_open_ = false;
+    std::size_t line_count_ = 0;
 };
 
 class Table
@@ -120,15 +122,17 @@ class Table
 
     struct ColumnSpec
     {
-        ColumnSpec(const char *heading, Column layout = Text) : heading(heading), layout(layout) {}
+        ColumnSpec(const char *heading, Column layout = Text, std::size_t min_width = 0)
+            : heading(heading), layout(layout), min_width(min_width) {}
         const char *heading;
         Column layout;
+        std::size_t min_width;
     };
 
     using Row = std::vector<StyledText>;
     Table(std::initializer_list<ColumnSpec> columns);
-    Table(std::initializer_list<Column> layout) : layout_(layout) {}
-    explicit Table(std::size_t columns) : layout_(columns, Text) {}
+    Table(std::initializer_list<Column> layout) : layout_(layout), min_widths_(layout.size(), 0) {}
+    explicit Table(std::size_t columns) : layout_(columns, Text), min_widths_(columns, 0) {}
 
     void set_header(Row headings);
     void right_align(std::size_t index) { layout_[index] = Numeric; }
@@ -143,6 +147,7 @@ class Table
                     std::vector<std::size_t> &starts, std::size_t indent) const;
 
     std::vector<Column> layout_;
+    std::vector<std::size_t> min_widths_;
     Row header_;
     std::vector<Row> rows_;
 };

@@ -40,13 +40,13 @@ StyledText styled_error_count(const std::string &label, std::uint64_t count, con
 StyledText styled_queue_bar(const Glyphs &glyphs, const Json &frames, std::uint64_t capacity,
                                    QueueLabel label = QueueLabel::Percent);
 StyledText styled_queue_bar(const Glyphs &glyphs, const Json &queue, QueueLabel label = QueueLabel::Percent);
-StyledText styled_meter_bar(const Glyphs &glyphs, const Json &meter);
+StyledText styled_meter_bar(const Glyphs &glyphs, const Json &meter, int cells = 12);
 std::string fmt_dbfs(const Json &value, const char *unit = "dB");
 StyledText styled_xruns(std::uint64_t underrun, std::uint64_t overflow);
 bool active_voice(const Json &voice);
 std::string hresult(const Json &backend);
 const char *backend_mode(const Json &backend);
-std::string backend_features(const Json &driver, bool bracketed);
+std::string backend_features(const Json &driver, bool spaced);
 bool has_error(const Json &status);
 bool alert_error(const Json &status);
 std::string backend_error(const Json &driver);

@@ -336,7 +336,6 @@ void DiagView::append_meter(Table &table, const Glyphs &glyphs, std::uint64_t id
 
 void DiagView::render_nodes(UiWriter &ui, const std::string &type_filter) const
 {
-    Table table({{"ID", Table::Numeric}, "TYPE", "STATE", "IO", "SPEC", "SUMMARY"});
     const auto filter = lower(type_filter);
     const bool status_filter = filter == "in-plan" || filter == "inplan" || filter == "off-plan" ||
                                filter == "offplan" || filter == "paused" || filter == "alerts" || filter == "alert";
@@ -352,6 +351,13 @@ void DiagView::render_nodes(UiWriter &ui, const std::string &type_filter) const
             }
         }
     }
+    struct MatchedNode
+    {
+        std::uint64_t id;
+        const Json *node;
+        const Json *driver;
+    };
+    std::vector<MatchedNode> matched;
     for (const auto &entry : snapshot_.nodes)
     {
         const auto &value = *entry.second;
@@ -378,18 +384,40 @@ void DiagView::render_nodes(UiWriter &ui, const std::string &type_filter) const
             if (!match)
                 continue;
         }
+        matched.push_back({entry.first, &value, &driver});
+    }
+    if (matched.empty())
+    {
+        ui.line(StyledText("No matching nodes.", Style::Dim));
+        return;
+    }
+    const bool has_names = std::any_of(matched.begin(), matched.end(),
+        [](const MatchedNode &entry) { return !text(*entry.node, "name", "").empty(); });
+    auto table = has_names
+        ? Table({{"ID", Table::Numeric}, "TYPE", {"NAME", Table::WrapFirst}, "STATE", "IO", "SPEC", "SUMMARY"})
+        : Table({{"ID", Table::Numeric}, "TYPE", "STATE", "IO", "SPEC", "SUMMARY"});
+    for (const auto &entry : matched)
+    {
+        const auto &value = *entry.node;
+        const auto &driver = *entry.driver;
         const auto io = std::to_string(count(field(value, "inputs"))) + "->" +
                         std::to_string(count(field(value, "outputs")));
-        // The summary already includes the device selector or WAV filename.
-        const auto &device = field(value, "device_status");
-        const auto label = device.is_object() || field(driver, "file").is_string() ? type : node_label(value);
-        table.add_row({std::to_string(entry.first), label, styled_node_state(value), io, node_spec(value, false),
-                       node_summary(value, driver, snapshot_.routes(entry.first).inputs.size())});
+        Table::Row row;
+        row.reserve(has_names ? 7 : 6);
+        row.push_back(std::to_string(entry.id));
+        row.push_back(text(value, "type"));
+        if (has_names)
+        {
+            const auto name = text(value, "name", "");
+            row.push_back(name.empty() ? "-" : name);
+        }
+        row.push_back(styled_node_state(value));
+        row.push_back(io);
+        row.push_back(node_spec(value, false));
+        row.push_back(node_summary(value, driver, snapshot_.routes(entry.id).inputs.size()));
+        table.add_row(std::move(row));
     }
-    if (table.size() == 0)
-        ui.line(StyledText("No matching nodes.", Style::Dim));
-    else
-        table.render(ui);
+    table.render(ui);
 }
 
 void DiagView::render_meters(UiWriter &ui) const
@@ -563,10 +591,11 @@ static void render_endpoint_node(UiWriter &ui, const Json &value, const Json &dr
     const auto state = text(driver.is_object() ? driver : device, "state");
     Table details(2);
     const auto detail = [&](const char *label, const StyledText &content) {
-        details.add_row({StyledText(label, Style::Header), content});
+        details.add_row({StyledText(label, Style::Dim), content});
     };
     auto name = driver.is_object() ? StyledText(text(driver, "type")) : StyledText("(no backend)", Style::Dim);
-    name += " " + styled_badge(state, state_style(state));
+    const auto state_s = state_style(state);
+    name += " " + (state_s == Style::Ok ? StyledText(state, state_s) : styled_badge(state, state_s));
     if (driver.is_object())
         name += "  " + std::string(backend_mode(driver));
     detail("Driver", name);
@@ -616,7 +645,7 @@ static void render_meter_node(UiWriter &ui, const Json &value)
         return;
     const bool active = flag(meter, "active");
     ui.section("Level");
-    auto bar_line = "  " + styled_meter_bar(ui.glyphs(), meter);
+    auto bar_line = "  " + styled_meter_bar(ui.glyphs(), meter, 24);
     if (active)
     {
         bar_line += "  peak=" + styled_meter_dbfs(field(meter, "peak_dbfs"), "dB");
@@ -634,7 +663,7 @@ static void render_meter_node(UiWriter &ui, const Json &value)
 
     Table details(2);
     const auto detail = [&](const char *label, const StyledText &content) {
-        details.add_row({StyledText(label, Style::Header), content});
+        details.add_row({StyledText(label, Style::Dim), content});
     };
     detail("Status", active ? StyledText("active", Style::Ok) : StyledText("inactive", Style::Dim));
     std::string linear;

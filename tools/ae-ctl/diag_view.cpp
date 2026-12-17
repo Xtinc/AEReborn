@@ -7,12 +7,15 @@
 namespace aereborn
 {
 
-static StyledText styled_engine_state(std::string state)
+static StyledText styled_engine_state(UiMode mode, std::string state)
 {
     for (auto &ch : state)
         if (ch >= 'a' && ch <= 'z')
             ch = static_cast<char>(ch - ('a' - 'A'));
-    return styled_badge(state, state_style(state));
+    const auto style = state_style(state);
+    if (style == Style::Warn || style == Style::Error)
+        return styled_badge(state, style);
+    return StyledText(mode == UiMode::Rich ? u8"\u25cf " + state : state, style);
 }
 
 void DiagView::render_summary(UiWriter &ui) const
@@ -20,7 +23,7 @@ void DiagView::render_summary(UiWriter &ui) const
     const auto &engine = snapshot_.doc["engine"];
     const auto period = number(engine, "period_ms");
     const auto cost = number(engine, "tick_us");
-    auto line = StyledText("Engine  ", Style::Bold) + styled_engine_state(text(engine, "state")) +
+    auto line = StyledText("Engine  ", Style::Bold) + styled_engine_state(ui.mode(), text(engine, "state")) +
         "  " + std::to_string(period) + "ms  plan=#" + std::to_string(number(engine, "plan")) +
         "  tick=#" + std::to_string(number(engine, "tick")) +
         "  cost=" + std::to_string(cost) + "us";
@@ -67,7 +70,7 @@ bool node_has_alert(const Json &value, const Json &driver)
 }
 
 static void append_endpoint_status(Table &endpoints, const Glyphs &glyphs, const std::string &id,
-                                   const Json &value, const Json &driver, std::string target)
+                                   const Json &value, const Json &driver, std::string target, bool has_names)
 {
     const auto &queue = field(value, "queue");
     const auto &device = field(value, "device_status");
@@ -82,9 +85,21 @@ static void append_endpoint_status(Table &endpoints, const Glyphs &glyphs, const
         const auto state = text(driver, "state");
         append(info, styled_badge(state, state_style(state)), " ");
     }
-    endpoints.add_row({id, target.empty() ? node_label(value) : text(value, "type"), styled_node_state(value), styled_queue_bar(glyphs, queue),
-        StyledText(std::move(family), state_style(unavailable)), target.empty() ? "-" : std::move(target),
-        info.empty() ? "-" : info});
+    Table::Row row;
+    row.reserve(has_names ? 8 : 7);
+    row.push_back(id);
+    row.push_back(text(value, "type"));
+    if (has_names)
+    {
+        const auto name = text(value, "name", "");
+        row.push_back(name.empty() ? "-" : name);
+    }
+    row.push_back(styled_node_state(value));
+    row.push_back(styled_queue_bar(glyphs, queue));
+    row.push_back(StyledText(std::move(family), state_style(unavailable)));
+    row.push_back(target.empty() ? "-" : std::move(target));
+    row.push_back(info.empty() ? "-" : info);
+    endpoints.add_row(std::move(row));
 }
 
 void DiagView::render_status(UiWriter &ui, bool detailed) const
@@ -92,8 +107,14 @@ void DiagView::render_status(UiWriter &ui, bool detailed) const
     render_summary(ui);
     NetworkView net;
     Table alerts(2);
-    Table endpoints({{"ID", Table::Numeric}, "TYPE", "STATE", {"QUEUE", Table::Fixed},
-                     {"BACKEND", Table::Fixed}, {"TARGET", Table::Fixed}, "INFO"});
+    struct EndpointEntry
+    {
+        std::string id;
+        const Json *node;
+        const Json *driver;
+        std::string target;
+    };
+    std::vector<EndpointEntry> endpoint_entries;
     Table players({{"NODE", Table::Numeric}, "PHASE", "PRIO", {"GAIN", Table::Numeric}, {"QUEUE", Table::Fixed},
                    {"FILE", Table::Fixed}});
     Table meters = make_meters_table();
@@ -142,7 +163,7 @@ void DiagView::render_status(UiWriter &ui, bool detailed) const
             add_alert(alerts, '#' + id + ' ' + text(value, "type"), alert);
         }
         if (detailed)
-            append_endpoint_status(endpoints, ui.glyphs(), id, value, driver, std::move(target));
+            endpoint_entries.push_back({id, &value, &driver, std::move(target)});
     }
     for (const auto *driver : snapshot_.detached_backends)
     {
@@ -186,8 +207,17 @@ void DiagView::render_status(UiWriter &ui, bool detailed) const
     ui.wrapped(graph, 8);
 
     render_alerts(ui, alerts);
-    if (endpoints.size())
+    if (!endpoint_entries.empty())
     {
+        const bool has_names = std::any_of(endpoint_entries.begin(), endpoint_entries.end(),
+            [](const EndpointEntry &ep) { return !text(*ep.node, "name", "").empty(); });
+        auto endpoints = has_names
+            ? Table({{"ID", Table::Numeric}, "TYPE", {"NAME", Table::WrapFirst}, "STATE", {"QUEUE", Table::Fixed},
+                     {"BACKEND", Table::Fixed}, {"TARGET", Table::Fixed}, "INFO"})
+            : Table({{"ID", Table::Numeric}, "TYPE", "STATE", {"QUEUE", Table::Fixed},
+                     {"BACKEND", Table::Fixed}, {"TARGET", Table::Fixed}, "INFO"});
+        for (auto &ep : endpoint_entries)
+            append_endpoint_status(endpoints, ui.glyphs(), ep.id, *ep.node, *ep.driver, std::move(ep.target), has_names);
         ui.section("Endpoints & Devices", section_count(endpoints.size()));
         endpoints.render(ui, 2);
     }
@@ -221,16 +251,16 @@ static std::vector<StyledText> backend_columns(const Json &value, const Json &dr
 
 void DiagView::render_backends(UiWriter &ui) const
 {
-    Table attached({{"NODE", Table::Numeric}, {"TYPE", Table::Fixed}, "STATE", {"DEVICE SPEC", Table::WrapFirst},
+    Table attached({{"ID", Table::Numeric}, {"TYPE", Table::Fixed}, "STATE", {"DEVICE SPEC", Table::WrapFirst},
                     {"MAXF", Table::Numeric}, {"FLAGS", Table::WrapFirst}, {"TARGET", Table::Fixed},
                     {"INFO", Table::Numeric}, "ERROR"});
-    Table offline({{"NODE", Table::Numeric}, "TYPE", "STATE", {"DEVICE", Table::Fixed}, "ERROR"});
+    Table offline({{"ID", Table::Numeric}, "TYPE", "STATE", {"DEVICE", Table::Fixed}, "ERROR"});
     Table detached({{"TYPE", Table::Fixed}, "STATE", "DEVICE SPEC", {"MAXF", Table::Numeric},
                     {"FLAGS", Table::Fixed}, {"TARGET", Table::Fixed}, "ERROR"});
     for (const auto &entry : snapshot_.nodes)
     {
         const auto &value = *entry.second;
-        const auto id = '#' + std::to_string(entry.first);
+        const auto id = std::to_string(entry.first);
         const auto &driver = snapshot_.backend(entry.first);
         const auto &device = field(value, "device_status");
         if (driver.is_object())
@@ -394,7 +424,7 @@ void DiagView::render_off_plan_nodes(UiWriter &ui) const
             reason = "(pending commit)";
         else if (has_links)
             reason = "(no active sink)";
-        off_plan_nodes.add_row({'#' + std::to_string(id), node_label(value), styled_node_state(value),
+        off_plan_nodes.add_row({std::to_string(id), node_label(value), styled_node_state(value),
                                       StyledText(std::move(reason), Style::Dim)});
     }
     off_plan_nodes.render(ui, 2);

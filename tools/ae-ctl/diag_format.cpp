@@ -88,7 +88,7 @@ StyledText styled_node_state(const Json &node, bool bracketed)
     const bool in_plan = flag(node, "in_plan");
     const auto *label = paused ? (in_plan ? "PAUSE*" : "PAUSED") : (in_plan ? "IN-PLAN" : "OFF-PLAN");
     const auto style = paused ? Style::Warn : in_plan ? Style::Ok : Style::Dim;
-    return bracketed ? styled_badge(label, style) : StyledText(label, style);
+    return (bracketed && paused) ? styled_badge(label, style) : StyledText(label, style);
 }
 
 std::string section_count(std::size_t count)
@@ -170,23 +170,23 @@ StyledText styled_queue_bar(const Glyphs &glyphs, const Json &queue, QueueLabel 
     return styled_queue_bar(glyphs, field(queue, "frames"), number(queue, "capacity"), label);
 }
 
-static int meter_level_cells(const Json &dbfs)
+static int meter_level_cells(const Json &dbfs, int cells)
 {
-    if (!dbfs.is_number())
+    if (!dbfs.is_number() || cells <= 0)
         return 0;
     const double db = dbfs.get<double>();
     if (db <= -60.0)
         return 0;
     if (db >= 0.0)
-        return 12;
-    return static_cast<int>((db + 60.0) / 5.0 + 0.5);
+        return cells;
+    return static_cast<int>((db + 60.0) * static_cast<double>(cells) / 60.0 + 0.5);
 }
 
-static Style meter_cell_style(int cell)
+static Style meter_cell_style(int cell, int cells)
 {
-    if (cell >= 11)
+    if (cell * 12 >= 11 * cells)
         return Style::Error;
-    if (cell >= 8)
+    if (cell * 12 >= 8 * cells)
         return Style::Warn;
     return Style::Ok;
 }
@@ -198,22 +198,22 @@ std::string fmt_dbfs(const Json &value, const char *unit)
     return fixed(value.get<double>(), 1) + unit;
 }
 
-StyledText styled_meter_bar(const Glyphs &glyphs, const Json &meter)
+StyledText styled_meter_bar(const Glyphs &glyphs, const Json &meter, int cells)
 {
     if (!meter.is_object())
         return StyledText("-", Style::Dim);
     const bool active = flag(meter, "active");
-    const int peak = active ? meter_level_cells(field(meter, "peak_dbfs")) : 0;
-    const int hold = meter_level_cells(field(meter, "hold_dbfs"));
+    const int peak = active ? meter_level_cells(field(meter, "peak_dbfs"), cells) : 0;
+    const int hold = meter_level_cells(field(meter, "hold_dbfs"), cells);
     const int hold_cell = hold > peak && hold > 0 ? hold - 1 : -1;
 
     auto result = StyledText(glyphs.bar_open);
-    for (int i = 0; i < 12; ++i)
+    for (int i = 0; i < cells; ++i)
     {
         if (i < peak)
-            result.repeat(glyphs.bar_fill, 1, meter_cell_style(i));
+            result.repeat(glyphs.bar_fill, 1, meter_cell_style(i, cells));
         else if (i == hold_cell)
-            result.repeat(glyphs.bar_hold, 1, meter_cell_style(i));
+            result.repeat(glyphs.bar_hold, 1, meter_cell_style(i, cells));
         else
             result.repeat(glyphs.bar_empty, 1, Style::Dim);
     }
@@ -255,13 +255,20 @@ const char *backend_mode(const Json &backend)
     return flag(backend, "async") ? "async" : "sync";
 }
 
-std::string backend_features(const Json &driver, bool bracketed)
+std::string backend_features(const Json &driver, bool spaced)
 {
     const std::pair<const char *, const char *> features[] = {{"fir", "FIR"}, {"channel_map", "MAP"}};
     std::string result;
     for (const auto &feature : features)
+    {
         if (flag(driver, feature.first))
-            result += bracketed ? "  [" + std::string(feature.second) + ']' : ',' + std::string(feature.second);
+        {
+            if (spaced)
+                result += result.empty() ? "  " + std::string(feature.second) : ' ' + std::string(feature.second);
+            else
+                result += ',' + std::string(feature.second);
+        }
+    }
     return result;
 }
 
@@ -342,9 +349,7 @@ std::string backend_target(const Json &node, const Json &driver)
     if (!status.is_object())
         return {};
     const auto device = text(status, "device", "");
-    const auto name = text(node, "name", "");
-    const bool named = !name.empty() && name != "default" && !is_wasapi_id(name);
-    return fmt_target(device.empty() || named ? name : device);
+    return device.empty() ? std::string{} : fmt_target(device);
 }
 
 static StyledText error_tag(const Json &status)

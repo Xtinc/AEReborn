@@ -119,12 +119,13 @@ static std::string paired_ms(const Json &first, const Json &second, const char *
 
 static void render_source(UiWriter &ui, const std::string &label, const Json &source, bool detailed)
 {
-    const std::string indent(label.size() + 4, ' ');
-    auto heading = "  " + StyledText(label, Style::Accent) + "  " + token_text(source, "send_token") +
+    const auto bar = StyledText("  ") + StyledText(ui.glyphs().bar_hold, Style::Dim);
+    const std::size_t continuation = label.size() + 6;
+    auto heading = bar + " " + StyledText(label, Style::Accent) + "  " + token_text(source, "send_token") +
         "  " + styled_state(text(source, "phase")) + StyledText(source_flags(source), Style::Warn) +
         "  " + fmt_spec(source, true);
     append(heading, text(source, "codec", ""), " ");
-    ui.wrapped(heading + "  " + source_address(source, detailed ? "  " : " "), indent.size());
+    ui.wrapped(heading + "  " + source_address(source, detailed ? "  " : " "), continuation);
 
     auto buffer = paired_ms(field(source, "buffered_ms"), field(source, "target_ms"), "buf=", "buf=", "tgt=");
     if (detailed)
@@ -148,9 +149,10 @@ static void render_source(UiWriter &ui, const std::string &label, const Json &so
     if (clock.is_number())
         clk = StyledText("clk=" + fmt_drift(clock), large_drift(clock) ? Style::Warn : Style::Plain);
 
+    const auto prefix = bar + std::string(label.size() + 3, ' ');
     const auto show = [&](const StyledText &line) {
         if (!line.empty())
-            ui.wrapped(indent + line, indent.size());
+            ui.wrapped(prefix + line, continuation);
     };
     if (!detailed)
     {
@@ -253,16 +255,33 @@ void DiagView::render_net(UiWriter &ui) const
     if (!net.senders.empty())
     {
         ui.section("Senders", section_count(net.senders.size()));
-        Table table({{"ID", Table::Numeric}, "STATE", {"TOK", Table::Numeric}, "SPEC", "PKT",
+        const bool has_names = std::any_of(net.senders.begin(), net.senders.end(),
+            [](const NetworkEndpoint &ep) { return !text(ep.node, "name", "").empty(); });
+        auto table = has_names
+            ? Table({{"ID", Table::Numeric}, {"NAME", Table::WrapFirst}, "STATE", {"TOK", Table::Numeric}, "SPEC", "PKT",
+                     {"DST", Table::Numeric}, {"QUEUE", Table::Fixed}, {"SENT", Table::Numeric}, "PRIO"})
+            : Table({{"ID", Table::Numeric}, "STATE", {"TOK", Table::Numeric}, "SPEC", "PKT",
                      {"DST", Table::Numeric}, {"QUEUE", Table::Fixed}, {"SENT", Table::Numeric}, "PRIO"});
         for (const auto &sender : net.senders)
         {
             const auto &tx = sender.data;
-            table.add_row({std::to_string(sender.id) + name_suffix(sender.node), styled_node_state(sender.node),
-                std::to_string(number(tx, "send_token")), node_spec(sender.node, false),
-                tx_packet_spec(tx, "/"), std::to_string(count(field(tx, "destinations"))),
-                styled_queue_bar(ui.glyphs(), field(sender.node, "queue")), std::to_string(number(tx, "packets_sent")),
-                flag(tx, "high_priority") ? StyledText("HIGH", Style::Warn) : StyledText("-")});
+            Table::Row row;
+            row.reserve(has_names ? 10 : 9);
+            row.push_back(std::to_string(sender.id));
+            if (has_names)
+            {
+                const auto name = text(sender.node, "name", "");
+                row.push_back(name.empty() ? "-" : name);
+            }
+            row.push_back(styled_node_state(sender.node));
+            row.push_back(std::to_string(number(tx, "send_token")));
+            row.push_back(node_spec(sender.node, false));
+            row.push_back(tx_packet_spec(tx, "/"));
+            row.push_back(std::to_string(count(field(tx, "destinations"))));
+            row.push_back(styled_queue_bar(ui.glyphs(), field(sender.node, "queue")));
+            row.push_back(std::to_string(number(tx, "packets_sent")));
+            row.push_back(flag(tx, "high_priority") ? StyledText("HIGH", Style::Warn) : StyledText("-"));
+            table.add_row(std::move(row));
         }
         table.render(ui, 2);
     }
@@ -271,15 +290,31 @@ void DiagView::render_net(UiWriter &ui) const
     if (!net.receivers.empty())
     {
         ui.section("Receivers", section_count(net.receivers.size()));
-        Table table({{"ID", Table::Numeric}, "STATE", {"TOK", Table::Numeric}, "SPEC",
+        const bool has_names = std::any_of(net.receivers.begin(), net.receivers.end(),
+            [](const NetworkEndpoint &ep) { return !text(ep.node, "name", "").empty(); });
+        auto table = has_names
+            ? Table({{"ID", Table::Numeric}, {"NAME", Table::WrapFirst}, "STATE", {"TOK", Table::Numeric}, "SPEC",
+                     {"SRC", Table::Numeric}, {"MUTES", Table::Numeric}})
+            : Table({{"ID", Table::Numeric}, "STATE", {"TOK", Table::Numeric}, "SPEC",
                      {"SRC", Table::Numeric}, {"MUTES", Table::Numeric}});
         for (const auto &receiver : net.receivers)
         {
             const auto &rx = receiver.data;
             const auto &sources = array_field(rx, "sources");
-            table.add_row({std::to_string(receiver.id) + name_suffix(receiver.node), styled_node_state(receiver.node),
-                std::to_string(number(rx, "recv_token")), node_spec(receiver.node, false), std::to_string(sources.size()),
-                std::to_string(count(field(rx, "mute_rules")))});
+            Table::Row row;
+            row.reserve(has_names ? 7 : 6);
+            row.push_back(std::to_string(receiver.id));
+            if (has_names)
+            {
+                const auto name = text(receiver.node, "name", "");
+                row.push_back(name.empty() ? "-" : name);
+            }
+            row.push_back(styled_node_state(receiver.node));
+            row.push_back(std::to_string(number(rx, "recv_token")));
+            row.push_back(node_spec(receiver.node, false));
+            row.push_back(std::to_string(sources.size()));
+            row.push_back(std::to_string(count(field(rx, "mute_rules"))));
+            table.add_row(std::move(row));
             for (const auto &source : sources)
                 if (active_phase(field(source, "phase")))
                     active_sources.emplace_back(receiver.id, &source);

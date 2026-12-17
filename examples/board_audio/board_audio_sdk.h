@@ -3,9 +3,9 @@
  * @brief Simplified C11 SDK for communicating with and controlling board_audio_service.
  *
  * The SDK runs in a user process on the same board as board_audio_service. Internally it owns:
- * - A loopback control client connected to board_audio_service (default 127.0.0.1:17900).
+ * - A loopback control client connected to board_audio_service (127.0.0.1:17900).
  * - A local AEReborn audio engine with predefined network tokens:
- *   - Write path: ba_push() -> local NetTx -> board_audio_service rx (default 127.0.0.1:19000).
+ *   - Write path: ba_push() -> local NetTx -> board_audio_service rx (127.0.0.1:19000).
  *   - Read path: board_audio_service tx -> local NetRx -> on_capture callback.
  *
  * @note Finish all active calls on a client before calling ba_destroy().
@@ -51,46 +51,27 @@ typedef struct ba_client ba_client;
 typedef ae_ocallback ba_capture_callback;
 
 /**
- * @brief SDK client configuration. Zero initialization selects all defaults.
+ * @brief Minimal SDK client configuration. Zero initialization selects all defaults.
  *
  * Defaults:
- * - control_port: 17900
- * - service_udp_port: 19000
- * - local_udp_port: 0 (OS assigns a free UDP port)
- * - capture_spec / playback_spec: 48000 Hz, 2 channels, AE_S16LE (1 or 2 channels supported)
+ * - spec: 48000 Hz, 2 channels, AE_S16LE (1 or 2 channels supported)
  * - on_capture: NULL (capture disabled; push, file playback, mute and gain remain available)
  */
 typedef struct ba_config
 {
-    uint16_t control_port;          ///< Loopback control port of board_audio_service. Zero uses 17900.
-    uint16_t service_udp_port;      ///< UDP audio port of board_audio_service. Zero uses 19000.
-    uint16_t local_udp_port;        ///< Local UDP port for this SDK client. Zero selects a free port.
-    ae_spec capture_spec;           ///< PCM format delivered to on_capture. Zero fields use defaults.
-    ae_spec playback_spec;          ///< PCM format accepted by ba_push(). Zero fields use defaults.
+    ae_spec spec;                   ///< PCM format for capture and ba_push(). Zero fields use defaults.
     ba_capture_callback on_capture; ///< Capture callback (required for ba_start_capture()).
     void *on_capture_user;          ///< User context forwarded to on_capture.
-    size_t callback_frames;         ///< Frames per on_capture batch. Zero selects the 10 ms engine block.
 } ba_config;
 
-/// @brief Mute targets on board_audio_service.
-typedef enum ba_mute_target
+/// @brief Board sound-card endpoints (APE and FSC input/output).
+typedef enum ba_endpoint
 {
-    BA_MUTE_CAPTURE = 0, ///< Mute all captured audio sent by the board (tx input).
-    BA_MUTE_PLAYBACK,    ///< Mute all board playback output (playback_gain output).
-    BA_MUTE_NET_RX,      ///< Mute network/pushed audio entering board playback (rx output).
-    BA_MUTE_PLAYER,      ///< Mute local WAV file playback (player output).
-    BA_MUTE_APE_IN,      ///< Mute hw:APE,0 capture input.
-    BA_MUTE_FSC_IN,      ///< Mute hw:FSCBT1104QI,0 capture input.
-    BA_MUTE_APE_OUT,     ///< Mute hw:APE,0 playback output.
-    BA_MUTE_FSC_OUT      ///< Mute hw:FSCBT1104QI,0 playback output.
-} ba_mute_target;
-
-/// @brief Gain targets on board_audio_service.
-typedef enum ba_gain_target
-{
-    BA_GAIN_CAPTURE = 0, ///< Board capture gain before network transmit (tx_gain).
-    BA_GAIN_PLAYBACK     ///< Board playback master gain (playback_gain).
-} ba_gain_target;
+    BA_APE_IN = 0, ///< hw:APE,0 capture input.
+    BA_FSC_IN,     ///< hw:FSCBT1104QI,0 capture input.
+    BA_APE_OUT,    ///< hw:APE,0 playback output.
+    BA_FSC_OUT     ///< hw:FSCBT1104QI,0 playback output.
+} ba_endpoint;
 
 /**
  * @brief Describe a status code returned by the SDK.
@@ -146,7 +127,7 @@ BA_API ae_status ba_stop_capture(ba_client *client);
 /**
  * @brief Push interleaved PCM to be sent over network audio to board_audio_service playback.
  * @param client SDK client handle.
- * @param data Input PCM buffer in the configured playback_spec format.
+ * @param data Input PCM buffer in the configured spec format.
  * @param frames Frames to offer (not multiplied by channels).
  * @return Frames accepted. Resume a short write at the returned frame offset.
  */
@@ -171,22 +152,29 @@ BA_API ae_status ba_play_file(ba_client *client, const char *path, int repeat, f
 BA_API ae_status ba_stop_file(ba_client *client, const char *path);
 
 /**
- * @brief Mute or unmute a target on board_audio_service.
+ * @brief Mute or unmute one of the board's APE/FSC input or output endpoints.
  * @param client SDK client handle.
- * @param target Which path or device on the board to mute.
+ * @param endpoint Sound-card endpoint (APE or FSC input/output).
  * @param muted True to silence, false to restore audio.
  * @return AE_OK on success, or a negative ae_status on failure.
  */
-BA_API ae_status ba_set_mute(ba_client *client, ba_mute_target target, bool muted);
+BA_API ae_status ba_set_mute(ba_client *client, ba_endpoint endpoint, bool muted);
 
 /**
- * @brief Set linear gain on board_audio_service.
+ * @brief Set board capture master linear gain (tx_gain).
  * @param client SDK client handle.
- * @param target Capture gain (tx_gain) or playback gain (playback_gain).
  * @param gain Finite linear gain (1.0f for unity, 0.5f for -6 dB, 0.0f for silence).
  * @return AE_OK on success, or a negative ae_status on failure.
  */
-BA_API ae_status ba_set_gain(ba_client *client, ba_gain_target target, float gain);
+BA_API ae_status ba_set_capture_gain(ba_client *client, float gain);
+
+/**
+ * @brief Set board playback master linear gain (playback_gain).
+ * @param client SDK client handle.
+ * @param gain Finite linear gain (1.0f for unity, 0.5f for -6 dB, 0.0f for silence).
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+BA_API ae_status ba_set_playback_gain(ba_client *client, float gain);
 
 #ifdef __cplusplus
 }

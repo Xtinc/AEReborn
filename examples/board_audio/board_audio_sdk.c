@@ -24,10 +24,7 @@ ae_status ba_create(const ba_config *config, ba_client **out)
 
     const ba_config defaults = {0};
     const ba_config *cfg = config ? config : &defaults;
-    const uint16_t control_port = cfg->control_port ? cfg->control_port : (uint16_t)BA_DEFAULT_CONTROL_PORT;
-    const uint16_t service_udp_port =
-        cfg->service_udp_port ? cfg->service_udp_port : (uint16_t)BA_DEFAULT_SERVICE_UDP_PORT;
-    const ae_spec playback_spec = cfg->playback_spec;
+    const ae_spec spec = cfg->spec;
 
     ba_client *client = (ba_client *)calloc(1, sizeof(*client));
     if (!client)
@@ -35,26 +32,22 @@ ae_status ba_create(const ba_config *config, ba_client **out)
 
     ae_status status;
     AE_TRY(ae_create(0, 0, &client->audio));
-
-    AE_TRY(ae_configure_network(client->audio, cfg->local_udp_port, BA_LOOPBACK_IP, &client->local_udp_port));
+    AE_TRY(ae_configure_network(client->audio, 0, BA_LOOPBACK_IP, &client->local_udp_port));
 
     /* Write path: ba_push() -> NetTx -> board_audio_service rx. */
     ae_node tx_node = 0;
-    AE_TRY(ae_create_ipush(client->audio, playback_spec, &client->push_node));
-    AE_TRY(ae_create_onet(client->audio, BA_TX_TOKEN, playback_spec.rate, playback_spec.channels, AE_PCM,
-                            &tx_node));
+    AE_TRY(ae_create_ipush(client->audio, spec, &client->push_node));
+    AE_TRY(ae_create_onet(client->audio, BA_TX_TOKEN, spec.rate, spec.channels, AE_PCM, &tx_node));
     AE_TRY(ae_connect(client->audio, client->push_node, tx_node));
-    AE_TRY(ae_add_net_destination(client->audio, tx_node, BA_LOOPBACK_IP, service_udp_port, BA_RX_TOKEN));
+    AE_TRY(ae_add_net_destination(client->audio, tx_node, BA_LOOPBACK_IP, BA_DEFAULT_SERVICE_UDP_PORT, BA_RX_TOKEN));
 
     /* Read path: board_audio_service tx -> NetRx -> on_capture callback. */
     if (cfg->on_capture)
     {
-        const ae_spec capture_spec = cfg->capture_spec;
         ae_node rx_node, cb_node;
-        AE_TRY(ae_create_inet(client->audio, BA_RX_TOKEN, capture_spec.rate, capture_spec.channels, &rx_node));
+        AE_TRY(ae_create_inet(client->audio, BA_RX_TOKEN, spec.rate, spec.channels, &rx_node));
         (void)ae_set_name(client->audio, rx_node, "sdk.rx");
-        AE_TRY(ae_create_ocallback(client->audio, capture_spec, cfg->on_capture, cfg->on_capture_user,
-                                     cfg->callback_frames, &cb_node));
+        AE_TRY(ae_create_ocallback(client->audio, spec, cfg->on_capture, cfg->on_capture_user, 0, &cb_node));
         AE_TRY(ae_connect(client->audio, rx_node, cb_node));
         (void)ae_set_name(client->audio, cb_node, "sdk.callback");
         client->has_capture_cb = true;
@@ -64,8 +57,7 @@ ae_status ba_create(const ba_config *config, ba_client **out)
     (void)ae_set_name(client->audio, tx_node, "sdk.tx");
 
     AE_TRY(ae_start(client->audio));
-
-    AE_TRY(ae_ctl_open(control_port, &client->ctl));
+    AE_TRY(ae_ctl_open(BA_DEFAULT_CONTROL_PORT, &client->ctl));
 
     *out = client;
     return AE_OK;
@@ -136,46 +128,36 @@ ae_status ba_stop_file(ba_client *client, const char *path)
     return ae_ctl_stop_play(client->ctl, BA_NODE_PLAYER, path);
 }
 
-ae_status ba_set_mute(ba_client *client, ba_mute_target target, bool muted)
+ae_status ba_set_mute(ba_client *client, ba_endpoint endpoint, bool muted)
 {
     if (!client)
         return AE_EPARAM;
 
-    switch (target)
+    switch (endpoint)
     {
-    case BA_MUTE_CAPTURE:
-        return ae_ctl_set_imute(client->ctl, BA_NODE_TX, 0, muted);
-    case BA_MUTE_PLAYBACK:
-        return ae_ctl_set_omute(client->ctl, BA_NODE_PLAYBACK_GAIN, 0, muted);
-    case BA_MUTE_NET_RX:
-        return ae_ctl_set_omute(client->ctl, BA_NODE_RX, 0, muted);
-    case BA_MUTE_PLAYER:
-        return ae_ctl_set_omute(client->ctl, BA_NODE_PLAYER, 0, muted);
-    case BA_MUTE_APE_IN:
+    case BA_APE_IN:
         return ae_ctl_set_omute(client->ctl, BA_NODE_APE_IN, 0, muted);
-    case BA_MUTE_FSC_IN:
+    case BA_FSC_IN:
         return ae_ctl_set_omute(client->ctl, BA_NODE_FSC_IN, 0, muted);
-    case BA_MUTE_APE_OUT:
+    case BA_APE_OUT:
         return ae_ctl_set_imute(client->ctl, BA_NODE_APE_OUT, 0, muted);
-    case BA_MUTE_FSC_OUT:
+    case BA_FSC_OUT:
         return ae_ctl_set_imute(client->ctl, BA_NODE_FSC_OUT, 0, muted);
     default:
         return AE_EPARAM;
     }
 }
 
-ae_status ba_set_gain(ba_client *client, ba_gain_target target, float gain)
+ae_status ba_set_capture_gain(ba_client *client, float gain)
 {
     if (!client)
         return AE_EPARAM;
+    return ae_ctl_set_gain(client->ctl, BA_NODE_TX_GAIN, gain);
+}
 
-    switch (target)
-    {
-    case BA_GAIN_CAPTURE:
-        return ae_ctl_set_gain(client->ctl, BA_NODE_TX_GAIN, gain);
-    case BA_GAIN_PLAYBACK:
-        return ae_ctl_set_gain(client->ctl, BA_NODE_PLAYBACK_GAIN, gain);
-    default:
+ae_status ba_set_playback_gain(ba_client *client, float gain)
+{
+    if (!client)
         return AE_EPARAM;
-    }
+    return ae_ctl_set_gain(client->ctl, BA_NODE_PLAYBACK_GAIN, gain);
 }

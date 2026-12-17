@@ -17,7 +17,7 @@
 #define BA_NODE_FSC_IN "FSCBT1104QI.in"
 #define BA_NODE_FSC_OUT "FSCBT1104QI.out"
 
-/* Real devices and the loopback test use the same stereo graph and control names. */
+/* Build and start the stereo board audio graph with fixed control node names. */
 static inline ae_status start_board_graph(ae_center *audio, ae_node ape_in, ae_node ape_out,
                                          ae_node fsc_in, ae_node fsc_out)
 {

@@ -102,7 +102,8 @@ def live():
         one_dump = subprocess.run([CLI, str(port), "-c", "dump"], capture_output=True, timeout=5, check=True)
         assert one_dump.stdout == original_bytes and not one_dump.stderr, one_dump
         one_status = subprocess.run([CLI, "--cmd", "STATUS", str(port)], capture_output=True, timeout=5, check=True)
-        assert b"Engine  [READY]" in one_status.stdout and b"ae:" not in one_status.stdout and not one_status.stderr
+        assert b"Engine  READY" in one_status.stdout and b"ae:" not in one_status.stdout and not one_status.stderr
+        assert b"Audio Engine Diagnostics" not in one_status.stdout
         def once(command):
             return subprocess.run([CLI, str(port), "-c", command], capture_output=True, timeout=5, check=True).stdout
 
@@ -119,7 +120,7 @@ def live():
         saved = path / "snapshot with spaces.json"
         cli = stack.enter_context(Process(CLI, str(port)))
         report = cli.until(prompt(port))
-        assert report.startswith(f"Connected 127.0.0.1:{port}\nEngine  [READY]".encode()), report
+        assert report.startswith(f"Connected 127.0.0.1:{port}\nEngine  READY".encode()), report
         cli.send("LS MATRIX")
         report = cli.until(prompt(port))
         assert b"Matrix" in report and b"Mixer" not in report and b"gain=0.50" in report, report
@@ -169,7 +170,7 @@ def live():
         assert meter, report
         cli.send(f"n #{meter[1].decode()}")
         report = cli.until(prompt(port))
-        assert b"Meter  [IN-PLAN]" in report and b"Matrix" in report and b"\nLevel\n" in report, report
+        assert b"Meter  IN-PLAN" in report and b"Matrix" in report and b"\nLevel\n" in report, report
         cli.send("meters")
         report = cli.until(prompt(port))
         assert b"Meters (1)" in report and b"Matrix" in report, report
@@ -182,12 +183,18 @@ def live():
         if sys.platform.startswith("linux"):
             once("log clear")
             follower = stack.enter_context(Process(CLI, str(port), "-c", "log follow err"))
-            follower.until(b"showing 0")
+            header_part = follower.until(b"DETAIL\n")
+            assert b"showing 0" in header_part, header_part
+            hdr_line = header_part.splitlines()[-1]
         first.send("change")
         first.until(b"CHANGED")
         if sys.platform.startswith("linux"):
             followed = follower.until(b"fixture offline")
             assert b"plan=" not in followed and b"Journal (" not in followed, followed
+            stream_line = followed.splitlines()[-1]
+            assert hdr_line.index(b"UPTIME") == stream_line.index(b"+"), (hdr_line, stream_line)
+            assert hdr_line.index(b"LVL") == stream_line.index(b"ERR"), (hdr_line, stream_line)
+            assert hdr_line.index(b"DETAIL") == stream_line.index(b"fixture offline"), (hdr_line, stream_line)
             follower.send("q")
             follower.finish()
         assert b"fixture offline" in once("log err")
@@ -208,12 +215,12 @@ def live():
         second = stack.enter_context(Process(HOST, str(path / "other.json")))
         port = host_port(second)
         cli.send(f"c {port}")
-        assert b"Engine  [READY]" in cli.until(prompt(port))
+        assert b"Engine  READY" in cli.until(prompt(port))
         cli.send("g")
         report = cli.until(prompt(port))
         assert b"Plan Order" in report and b"Off-Plan Nodes" not in report, report
         cli.send("dc")
-        assert cli.until(b"ae> ") == b"Disconnected.\n" + RULE + b"ae> "
+        assert cli.until(b"ae> ") == b"Disconnected.\n\nae> "
         cli.send("q")
         cli.finish()
         second.finish()
@@ -277,6 +284,17 @@ def snapshot():
                 nodes=[], connections=[], backends=[], plan_order=[])
 
 
+def strip_page(page):
+    if page.endswith(RULE):
+        body = page[:-len(RULE)]
+        assert body.count(b"\n") > 2, page
+        return body
+    assert page.endswith(b"\n\n"), page
+    body = page[:-1]
+    assert body.count(b"\n") <= 2, page
+    return body
+
+
 def render(doc, *commands):
     raw = frame(json.dumps(doc, ensure_ascii=False).encode())
     requests = 1 + sum(command != "help" for command in commands)
@@ -284,8 +302,7 @@ def render(doc, *commands):
     assert not err, err
     out.decode("ascii")
     pages = re.split(rb"ae:\d+> ", out)[1:-1]
-    assert all(page.endswith(RULE) for page in pages), pages
-    return [page[:-len(RULE)] for page in pages]
+    return [strip_page(page) for page in pages]
 
 
 def check_sections(report, *headings):
@@ -388,8 +405,8 @@ def views():
     assert b'dev="' + short_guid + b'"' in status
 
     heading, *rows = nodes.splitlines()
-    assert heading.split() == [b"ID", b"TYPE", b"STATE", b"IO", b"SPEC", b"SUMMARY"], nodes
-    assert re.search(rb"^ 1 +Capture +PAUSED +0->1 +44\.1k/2ch +q: 50%  waiting +\S+\s+\[DEVLOST\]\s+u:480f",
+    assert heading.split() == [b"ID", b"TYPE", b"NAME", b"STATE", b"IO", b"SPEC", b"SUMMARY"], nodes
+    assert re.search(rb"^ 1 +Capture +- +PAUSED +0->1 +44\.1k/2ch +q: 50%  waiting  \S+\n +\[DEVLOST\] u:480f$",
                      nodes, re.M), nodes
     assert b"4/8 I high:[1] mute:[2,3] supp:[0]" in nodes
     assert b"44.1k 2->1ch" in nodes and b"gain=0.00 [MUTE]" in nodes
@@ -418,14 +435,15 @@ def views():
 
     assert b'"' + guid.encode() + b'"' in playback and b'@default' in playback
     assert b"cap=1920f  ovf=256f" in playback
-    assert b"44.1k/1ch F32LE  max=480f  [FIR]  [MAP]" in playback and b"-8.1ppm" in playback
+    assert b"44.1k/1ch F32LE  max=480f  FIR MAP" in playback and b"-8.1ppm" in playback
     assert b'op=GetBuffer  hresult=0x0000ABCD' in playback
     assert b'[IOFAILED]  "GetBuffer\\x0Afailed \\"again\\""' in playback
+    assert b"WasapiPlayback Running  async" in playback
     assert b'(no backend) [failed]' in capture and b'@"USB Input"' in capture and b"[OFFLINE]" in capture
     assert b"44.1k/2ch F32P -> 11.025k/2ch S16LE" in convert_view
     assert re.search(rb"I\[0\] +44\.1k/2ch F32P +<-", convert_view), convert_view
     assert re.search(rb"O\[0\] +11\.025k/2ch S16LE +->", convert_view), convert_view
-    assert b"[OFF-PLAN]  passthrough" in passthrough
+    assert b"OFF-PLAN  passthrough" in passthrough
     for card, headings in ((mixer, (b"Routing",)), (player_view, (b"Routing", b"Voices")),
                            (playback, (b"Routing", b"Queue", b"Backend")),
                            (capture, (b"Routing", b"Queue", b"Backend")),
@@ -441,21 +459,22 @@ def views():
     assert b"WasapiPlayback" in backends, backends
     check_sections(backends, b"Backends (1)", b"Offline Devices (2)", b"Detached Backends (2)")
     _, header, *backend_rows = backends.split(b"\n\n", 1)[0].splitlines()
+    assert header.lstrip().startswith(b"ID  ") and re.match(rb"^ +6 +WasapiPlayback", backend_rows[0]), backends
     flags_column, target_column = header.index(b"FLAGS"), header.index(b"TARGET")
     assert b"".join(row[flags_column:target_column].strip() for row in backend_rows) == b"async,FIR,MAP", backends
     error_column = header.index(b"ERROR")
     assert b" ".join(row[error_column:].strip() for row in backend_rows) == b"IOFAILED (0x0000ABCD)", backends
     assert b"Offline Devices (2)" in backends and b"Detached Backends (2)" in backends
     assert b"intro.wav" in backends and b"EOS" in backends and b"PullSink" in backends
-    assert guid.encode() not in backends and short_guid in backends and b"USB Input" in backends
+    assert guid.encode() not in backends and short_guid in backends and b"USB Input" not in backends
 
     assert re.search(rb"#1:0 Capture +#3:0 Mixer +44\.1k/2ch +no +SUPP, from PAUSED, src OFFLINE", graph), graph
     assert b"from PAUSE*" in graph and b"to PAUSED" in graph
     assert b"Pending remove (in plan until commit): #9" in graph and b"Off-Plan Nodes (7)" in graph, graph
-    assert re.search(rb"#7 +Playback +PAUSED +\(1I, 0O\)", graph), graph
-    assert re.search(rb"#11 +Capture +OFF-PLAN +\(no active sink\)", graph), graph
-    assert re.search(rb"#12 +Capture +OFF-PLAN +\(pending commit\)", graph), graph
-    assert re.search(rb"#16 +Convert +OFF-PLAN +\(unconnected\)", graph), graph
+    assert re.search(rb"^ +7 +Playback +PAUSED +\(1I, 0O\)", graph, re.M), graph
+    assert re.search(rb"^ +11 +Capture +OFF-PLAN +\(no active sink\)", graph, re.M), graph
+    assert re.search(rb"^ +12 +Capture +OFF-PLAN +\(pending commit\)", graph, re.M), graph
+    assert re.search(rb"^ +16 +Convert +OFF-PLAN +\(unconnected\)", graph, re.M), graph
     check_sections(graph, b"Plan Order", b"Connections", b"Off-Plan Nodes")
 
     plan_ids = range(100, 130)
@@ -489,7 +508,7 @@ def views():
     assert b"\n\nVoices (0/2 active, cap=1920f)\n  (idle)" in idle_player
     assert b"[OFFLINE]" in idle_player and b"[----------]   0% (0/1920)  [PREFILL]" in capture
     assert b"ALSA" in status and b"AlsaCapture" in capture
-    assert all(marker not in capture for marker in (b"Cfg", b"Error", b"[FIR]", b"[MAP]"))
+    assert all(marker not in capture for marker in (b"Cfg", b"Error", b"FIR", b"MAP"))
 
     input_guid = guid.replace("{0.0.0.", "{0.0.1.")
     capture_id = b"{0.0.1...a7a14a2f}"
@@ -522,13 +541,19 @@ def views():
     assert b"Recoveries" in hardware and b"3" in hardware, hardware
     assert b"Alerts (2)" in status and b'#2 Playback  drift=-1500.0ppm  dev="' + short_guid + b'"' in status
     assert b'dev="' + capture_id + b'"' in status
-    for overview in (status, nodes, backends):
-        assert all(target in overview for target in (short_guid, capture_id, short_file, wav_file, b"Studio Input")), overview
+    for overview in (status, nodes):
+        assert all(target in overview for target in (short_guid, capture_id, short_file, wav_file, b"hw:0")), overview
+        assert b"Studio" in overview and b"Input" in overview, overview
         assert b"...." not in overview and long_file.encode() not in overview and guid.encode() not in overview
         assert max(map(len, overview.splitlines())) <= 105, overview
+    assert b"Studio Input" in nodes, nodes
+    assert all(target in backends for target in (short_guid, capture_id, short_file, wav_file, b"hw:0")), backends
+    assert b"Studio Input" not in backends and max(map(len, backends.splitlines())) <= 105, backends
     endpoints = status.split(b"Endpoints & Devices (6)\n")[1].splitlines()
+    assert b"NAME" in endpoints[0] and b"TARGET" in endpoints[0], endpoints[0]
     queue_start = endpoints[0].index(b"QUEUE")
-    assert [row[queue_start:queue_start + 17] for row in endpoints[1:]] == [
+    endpoint_rows = [row for row in endpoints[1:] if row[:4].strip()]
+    assert [row[queue_start:queue_start + 17] for row in endpoint_rows] == [
         b"[----------]   0%", b"[#####-----]  48%", b"[##########] 100%",
         b"[----------]   0%", b"-".ljust(17), b"[#####-----]  48%"], status
     assert b"WAV(Stopped)" in nodes and b"q:100%  WAV" in nodes and b"q:   -  Callback" in nodes
@@ -566,6 +591,7 @@ def views():
     assert b"ExampleEQ" in alert_nodes and b"Meter" in alert_nodes and b"ExampleSource" not in alert_nodes
     assert b"Playback" in play_nodes and b"ExampleSource" not in play_nodes
     assert empty_nodes == b"No matching nodes.\n", empty_nodes
+    assert b"NAME" not in nodes.splitlines()[0], nodes
     assert b"level=0.30" in nodes and b"peak=-12.0dB rms=-15.1dB hold=-6.0dB" in nodes
     assert re.search(rb"\[clip=4\]\s+\[nonfinite=1\]", nodes), nodes
     assert re.search(rb"\[first\\x0Aline\]\s+\[second\]", nodes), nodes
@@ -573,7 +599,7 @@ def views():
     assert b'z_mode="on\\x1B"  b_count=3  a_missing=-' in nodes and b"extra=" not in nodes
     assert b"level=0.30" in source.splitlines()[0] and b"\nSignal\n  reference=1  level=0.3\n" in source
     assert b"peak=-12.0dB" in meter.splitlines()[0] and b"\nLevel\n" in meter
-    assert b"[##########|-]  peak=-12.0dB  rms=-15.1dB  hold=-6.0dB" in meter, meter
+    assert b"[###################--|--]  peak=-12.0dB  rms=-15.1dB  hold=-6.0dB" in meter, meter
     assert b"[!] clip=4  nonfinite=1" in meter and b"peak=0.2500  rms=0.1768  hold=0.5000" in meter, meter
     assert b"clip=4  nonfinite=1" in meter, meter
     assert b"gain=0.3" in legacy_matrix.splitlines()[0] and legacy_matrix.count(b"gain=") == 1, legacy_matrix
@@ -592,8 +618,8 @@ def views():
         banner, sections = card.split(b"\n\n", 1)
         assert banner.startswith(b"Node #") and sections.startswith(b"Routing\n"), card
     for id, kind in ((15, b"Playback"), (16, b"Meter")):
-        assert re.search(rb"#%d +%s +OFF-PLAN +\(pending commit\)" % (id, kind), graph), graph
-    assert re.search(rb"#17 +Meter +PAUSED +\(unconnected\)", graph), graph
+        assert re.search(rb"^ +%d +%s +OFF-PLAN +\(pending commit\)" % (id, kind), graph, re.M), graph
+    assert re.search(rb"^ +17 +Meter +PAUSED +\(unconnected\)", graph, re.M), graph
 
 
 def protocol():
@@ -608,7 +634,7 @@ def protocol():
                         b"st\nst\nst\nst\nst\nq\n")
     assert b"ESTATE diagnostic unavailable\\x1B" in err and b"Disconnected" not in err, err
     assert b"Invalid diagnostics JSON" in err and b"Unsupported diagnostics schema version" in err, err
-    assert out.count(b"[RUNNING]") == 3, out
+    assert out.count(b"Engine  RUNNING") == 3, out
     for response in (b"XX\x01\x81\x00\x00\x00\x00", b"AE\x01\x02\x00\x00\x00\x00",
                      frame(b"truncated")[:-3],
                      struct.pack("!2sBBI", b"AE", 1, 0x81, 16 * 1024 * 1024 + 1), stall_body):
@@ -641,25 +667,32 @@ def terminal_modes():
             disconnected = b"\x1b[2mae>\x1b[0m " if rich else b"ae> "
             start, status, card, nodes, backends, graph, net, empty, whitespace, error, dump, saved_page, clear, end = (
                 re.split(connected, out))
-            assert not empty and not whitespace and error == rule, out
-            assert dump == raw + (b"" if raw.endswith(b"\n") else b"\n") + rule, dump
-            assert saved_page.startswith(b"Wrote ") and saved_page.endswith(rule), saved_page
-            assert end == b"Disconnected.\n" + rule + disconnected, end
-            assert clear == (b"\x1b[2J\x1b[H" if rich else b"Clear requires --rich.\n" + rule), clear
+            assert not empty and not whitespace and error == b"\n", out
+            assert dump == raw + (b"" if raw.endswith(b"\n") else b"\n") + b"\n", dump
+            assert saved_page.startswith(b"Wrote ") and saved_page.endswith(b"\n\n") and rule not in saved_page, saved_page
+            assert end == b"Disconnected.\n\n" + disconnected, end
+            assert clear == (b"\x1b[2J\x1b[H" if rich else b"Clear requires --rich.\n\n"), clear
             assert b"Unknown command: unknown" in err, err
-            for page in (start, status, card, nodes, backends, graph, net):
+            assert SGR.sub(b"", backends) == b"Backends (0)\n  (none)\n\n" and rule not in backends, backends
+            for page in (start, status, card, nodes, graph, net):
                 assert page.endswith(rule) and page.count(rule) == 1, page
                 for line in page.splitlines():
                     codes = SGR.findall(line)
                     assert not codes or codes[-1] == b"\x1b[0m", line
                     assert len(SGR.sub(b"", line).decode()) <= 105, line
             clean_net = SGR.sub(b"", net).decode()
-            header, row1, row2 = clean_net.split("Senders (2)\n", 1)[1].splitlines()[:3]
+            sender_lines = clean_net.split("Senders (2)\n", 1)[1].splitlines()
+            if rich:
+                header, sep, row1, row2 = sender_lines[:4]
+                assert "─" in sep and len(sep) <= 105, sep
+            else:
+                header, row1, row2 = sender_lines[:3]
             assert header.index("QUEUE") == row1.index("█" if rich else "[") == row2.index("░" if rich else "[")
             assert row1.index("123") == row2.index("123"), clean_net
             if rich:
                 assert b"\x1b[1;31mUnknown command" in err and b"\x1b[1mRouting" in card
-                assert b"\x1b[36mSTATE\x1b[0m" in net and b"\x1b[2m-\x1b[0m" in net
+                assert b"\x1b[2;1mSTATE\x1b[0m" in net and b"\x1b[2m-\x1b[0m" in net
+                assert b"\x1b[32m" + "● RUNNING".encode("utf-8") + b"\x1b[0m" in status, status
                 assert b"\x1b[32m" + ("█" * 5).encode() + b"\x1b[0m\x1b[2m" + ("░" * 5).encode() in net
                 assert sum(b"\x1b[1;31m" in line for line in nodes.splitlines()) >= 2, nodes
                 # Rich mode preserves valid printable UTF-8 while still escaping control bytes.
@@ -697,8 +730,9 @@ def terminal_modes():
     # Verify CJK display width alignment in Rich table columns.
     clean_out = SGR.sub(b"", out).decode("utf-8")
     ep_block = clean_out.split("Endpoints & Devices (2)\n", 1)[1].splitlines()
-    row_cn = ep_block[1]
-    row_en = ep_block[2]
+    assert "─" in ep_block[1], ep_block
+    row_cn = ep_block[2]
+    row_en = ep_block[3]
     def disp_width(s):
         return sum(2 if ord(ch) >= 0x2E80 else 1 for ch in s)
     assert disp_width(row_cn[:row_cn.rindex("-")]) == disp_width(row_en[:row_en.rindex("-")]), (row_cn, row_en)
@@ -768,8 +802,11 @@ def terminal_modes():
                     pending.extend(chunk)
 
             pty_rule = ("─" * 80).encode("utf-8") + b"\x1b[0m\r\n"
-            next_prompt = pty_rule + f"\x1b[1;36mae:{port}>\x1b[0m ".encode()
+            raw_prompt = f"\x1b[1;36mae:{port}>\x1b[0m ".encode()
+            next_prompt = pty_rule + raw_prompt
             first_screen = read_until(next_prompt)
+            assert "█▀▀█ █▀▀▀".encode("utf-8") in first_screen, first_screen
+            assert "Audio Engine Diagnostics · ae-ctl v".encode("utf-8") in first_screen, first_screen
             assert b"Engine" in first_screen, first_screen
             # Tab completion: "sta<TAB>" -> "status "
             os.write(master, b"sta\t\r")
@@ -783,16 +820,17 @@ def terminal_modes():
             os.write(master, b"node 2\x1b[D\x1b[3~1\r")
             node1_page = read_until(next_prompt)
             assert b"Node #1" in node1_page and "麦克风".encode("utf-8") in node1_page, node1_page
+            assert b"\x1b[2mDriver" in node1_page, node1_page
             # Ctrl-C clears line without exiting
             os.write(master, b"badcmd\x03")
-            ctrl_c = read_until(b"^C\r\n" + f"\x1b[1;36mae:{port}>\x1b[0m ".encode())
+            ctrl_c = read_until(b"^C\r\n" + raw_prompt)
             assert b"^C" in ctrl_c and b"Unknown command" not in ctrl_c, ctrl_c
             # Live watch uses alt-screen, synchronized output, line-level diff, Space pause, and clean restore on 'q'
             os.write(master, b"w 100 st\r")
             frame1 = read_until(b"\x1b[?2026l")
             assert b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2026h" in frame1, frame1
             assert b"\x1b[2J" not in frame1, frame1
-            assert b"Watching" in frame1 and b"#1" in frame1 and b"Endpoints & Devices" in frame1, frame1
+            assert b"Watching" in frame1 and b"#1" in frame1 and ("─" * 80).encode("utf-8") in frame1 and b"Endpoints & Devices" in frame1, frame1
             frame2 = read_until(b"\x1b[?2026l")
             assert b"\x1b[?2026h" in frame2 and b"#2" in frame2 and b"\x1b[2J" not in frame2, frame2
             assert b"Endpoints & Devices" not in frame2, frame2
@@ -809,8 +847,9 @@ def terminal_modes():
             resumed_frame = read_until(b"\x1b[?2026l")
             assert b"#3" in resumed_frame and b"[PAUSED]" not in resumed_frame, resumed_frame
             os.write(master, b"q")
-            stopped = read_until(next_prompt)
+            stopped = read_until(raw_prompt)
             assert b"\x1b[?7h\x1b[?25h\x1b[?1049l" in stopped and b"Stopped watching st" in stopped, stopped
+            assert pty_rule not in stopped, stopped
             # Quit cleanly
             os.write(master, b"quit\r")
             assert proc.wait(timeout=5) == 0
@@ -819,6 +858,29 @@ def terminal_modes():
                 os.close(slave)
             os.close(master)
         peer_thread.join(timeout=5)
+
+    # Verify interactive Plain TTY startup without port shows ASCII banner and omits duplicate title.
+    master, slave = pty.openpty()
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        proc = subprocess.Popen([CLI], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+        os.close(slave)
+        slave = -1
+        buf = bytearray()
+        end = time.monotonic() + 5.0
+        while b"ae> " not in buf:
+            rem = end - time.monotonic()
+            assert rem > 0, bytes(buf)
+            if select.select([master], [], [], rem)[0]:
+                buf.extend(os.read(master, 4096))
+        assert b"/_/ \\_\\ |___|" in buf and b"Audio Engine Diagnostics - ae-ctl v" in buf, buf
+        assert b"Use connect <port>" in buf and b"AEReborn diagnostics" not in buf, buf
+        os.write(master, b"q\r")
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if slave >= 0:
+            os.close(slave)
+        os.close(master)
 
 
 def meter_commands():
@@ -1013,7 +1075,7 @@ def network_views():
     assert b"NetTx" in nodes and b"NetRx" in nodes and b"q: 20%  tok=255 opus 10ms" in nodes and b"tok=0  src=3" in nodes
     assert b"(1 draining, 1 muted)" in nodes and b"draining" in view and b"draining" in rx_node
     assert b"NetTx" in senders and b"NetRx" not in senders and b"NetRx" in receivers and b"NetTx" not in receivers
-    assert b"[IN-PLAN]  48k/2ch F32P  tok=255  opus  10ms  [HIGH]" in tx_node and b"Destinations (2)" in tx_node
+    assert b"IN-PLAN  48k/2ch F32P  tok=255  opus  10ms  [HIGH]" in tx_node and b"Destinations (2)" in tx_node
     assert b"tok=254  pcm  5ms" in pcm_node
     assert b"[##--------]  20% (192/960)" in tx_node
     assert re.search(rb"192\.168\.1\.12\s+9001\s+1", tx_node), tx_node
@@ -1028,12 +1090,22 @@ def network_views():
     _, tx_sections = tx_node.split(b"\n\n", 1)
     check_sections(tx_sections, b"Routing", b"Tx", b"Destinations")
     _, rx_sections = rx_node.split(b"\n\n", 1)
-    check_sections(rx_sections, b"Routing", b"Drops", b"Mute Rules", b"Sources (3)", b"  [1]", b"  [2]")
-    assert re.search(rb"\n\nSenders .*\n  ID", view), view
-    assert re.search(rb"\n\nReceivers .*\n  ID", view), view
-    assert re.search(rb"\n\nActive Sources .*\n  #11 .*\n +buf=.*\n\n  #11 ", view), view
+    check_sections(rx_sections, b"Routing", b"Drops", b"Mute Rules", b"Sources (3)", b"  | [1]", b"  | [2]")
+    assert re.search(rb"\n\nSenders .*\n  ID  STATE", view), view
+    assert re.search(rb"\n\nReceivers .*\n  ID  STATE", view), view
+    assert re.search(rb"\n\nActive Sources .*\n  \| #11 .*\n  \|      buf=.*\n\n  \| #11 ", view), view
     assert re.search(rb"^  net +Show network audio", help_text, re.M), help_text
     assert max(len(line) for report in (view, status, nodes, tx_node, rx_node) for line in report.splitlines()) <= 105
+
+    # Mixed named/unnamed senders and receivers keep pure numeric ID column and add a NAME column.
+    named_doc = dict(snapshot(), nodes=[dict(tx, name="tx.main"), pcm_tx, dict(rx, name="rx.main"), second_rx])
+    named_net, = render(named_doc, "net")
+    tx_tbl = named_net.split(b"Senders (2)\n", 1)[1].split(b"\n\n", 1)[0].splitlines()
+    rx_tbl = named_net.split(b"Receivers (2)\n", 1)[1].split(b"\n\n", 1)[0].splitlines()
+    assert tx_tbl[0].split()[:3] == [b"ID", b"NAME", b"STATE"] and rx_tbl[0].split()[:3] == [b"ID", b"NAME", b"STATE"]
+    assert re.match(rb"^ +9  tx\.main  IN-PLAN", tx_tbl[1]) and re.match(rb"^ +10  - +IN-PLAN", tx_tbl[2]), tx_tbl
+    assert re.match(rb"^ +11  rx\.main  IN-PLAN", rx_tbl[1]) and re.match(rb"^ +12  - +IN-PLAN", rx_tbl[2]), rx_tbl
+    assert b"@tx.main" not in b"\n".join(tx_tbl) and b"@rx.main" not in b"\n".join(rx_tbl)
 
     drift_only = dict(source, overflow_drops=0, rebuffer_count=0, underrun_frames=0, session_ip="10.0.0.1")
     below_threshold = dict(drift_only, send_token=8, clock_ppm=1499.9)
@@ -1111,19 +1183,24 @@ def devices():
                                capture_output=True, timeout=5, check=True)
         out = SGR.sub(b"", shell.stdout)
         intro, help_text, _, full, short, watched, _ = out.split(b"ae> ")
-        assert b"connect <port>" in intro and b"devices (dev)" in help_text
+        assert b"connect <port>" in intro and b"AEReborn diagnostics" not in intro and b"Audio Engine Diagnostics" not in intro
+        assert b"devices (dev)" in help_text
         check_sections(help_text.rsplit(b"\n\n", 1)[0],
                        b"Session", b"Inspect", b"Control", b"Meters", b"Shell")
         assert b"Unexpected arguments for dev" in shell.stderr and b"not connected" not in shell.stderr
         if unavailable in shell.stderr:
             assert shell.stderr.count(unavailable) == 3 and b"Watching" not in watched
             continue
-        assert (b"\x1b[36mDIRECTION" in shell.stdout) == bool(flags)
-        watch_heading, watch_page = watched.split(b"\n\n", 1)
+        assert (b"\x1b[2;1mDIRECTION" in shell.stdout) == bool(flags)
+        watch_heading, watch_rule, watch_page = watched.split(b"\n", 2)
         assert b"Watching  dev  every 100 ms  #1" in watch_heading, watched
+        assert watch_rule == (("─" if flags else "-") * 105).encode("utf-8"), watch_rule
         for page in (full, short, watch_page):
             header, *rows = page.split(b"\n\n", 1)[0].splitlines()
             assert re.fullmatch(heading, header) and rows, page
+            if flags:
+                assert "─".encode("utf-8") in rows[0], rows
+                rows = rows[1:]
             if rows == [b"No hardware audio devices found."]:
                 continue
             device = header.index(b"DEVICE")

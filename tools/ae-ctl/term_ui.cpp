@@ -346,7 +346,7 @@ const Glyphs &UiWriter::glyphs() const
 
 void UiWriter::write_inline(const StyledText &text)
 {
-    static const char *const codes[] = {"", "\x1b[1m", "\x1b[36m", "\x1b[2m",
+    static const char *const codes[] = {"", "\x1b[1m", "\x1b[2;1m", "\x1b[2m",
         "\x1b[1;36m", "\x1b[32m", "\x1b[33m", "\x1b[1;31m"};
     auto active_style = Style::Plain;
     for (const auto &span : text.spans_)
@@ -372,6 +372,7 @@ void UiWriter::newline()
 {
     out_.put('\n');
     line_open_ = false;
+    ++line_count_;
 }
 
 void UiWriter::line(const StyledText &text)
@@ -415,6 +416,7 @@ void UiWriter::raw(const std::string &bytes)
     out_.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     has_content_ = true;
     line_open_ = bytes.back() != '\n';
+    line_count_ += static_cast<std::size_t>(std::count(bytes.begin(), bytes.end(), '\n'));
 }
 
 void UiWriter::flush()
@@ -481,11 +483,13 @@ void UiWriter::wrapped(const StyledText &text, std::size_t continuation, std::si
 Table::Table(std::initializer_list<ColumnSpec> columns)
 {
     layout_.reserve(columns.size());
+    min_widths_.reserve(columns.size());
     Row headings;
     headings.reserve(columns.size());
     for (const auto &column : columns)
     {
         layout_.push_back(column.layout);
+        min_widths_.push_back(column.min_width);
         headings.emplace_back(column.heading);
     }
     set_header(std::move(headings));
@@ -513,6 +517,8 @@ std::vector<std::size_t> Table::compute_widths(std::size_t indent, bool limit_wi
     if (!header_.empty())
         for (std::size_t i = 0; i < columns; ++i)
             widths[i] = header_[i].width();
+    for (std::size_t i = 0; i < columns; ++i)
+        widths[i] = std::max(widths[i], min_widths_[i]);
     for (const auto &row : rows_)
         for (std::size_t i = 0; i < columns; ++i)
             widths[i] = std::max(widths[i], row[i].width());
@@ -523,7 +529,7 @@ std::vector<std::size_t> Table::compute_widths(std::size_t indent, bool limit_wi
         for (const auto width : widths)
             total += width;
         const auto heading_width = [&](std::size_t column) {
-            return header_.empty() ? 0 : header_[column].width();
+            return std::max(header_.empty() ? std::size_t{0} : header_[column].width(), min_widths_[column]);
         };
         const auto can_wrap = [&](std::size_t column) { return layout_[column] == Text || layout_[column] == WrapFirst; };
         const auto shrink = [&](std::size_t column, std::size_t minimum) {
@@ -571,7 +577,20 @@ void Table::render(UiWriter &ui, std::size_t indent, bool limit_width, const std
     const auto widths = compute_widths(indent, limit_width, ui.width());
     std::vector<std::size_t> starts(layout_.size());
     if (!header_.empty())
+    {
         render_row(ui, header_, widths, starts, indent);
+        if (ui.mode() == UiMode::Rich)
+        {
+            auto sep = StyledText(std::string(indent, ' '));
+            for (std::size_t i = 0; i < layout_.size(); ++i)
+            {
+                if (i)
+                    sep += "  ";
+                sep.repeat(ui.glyphs().rule, widths[i], Style::Dim);
+            }
+            ui.line(sep);
+        }
+    }
     for (const auto &row : rows_)
         render_row(ui, row, widths, starts, indent);
 }
@@ -615,7 +634,7 @@ void Table::render_row(UiWriter &ui, const Row &row, const std::vector<std::size
             const bool numeric = layout_[i] == Column::Numeric;
             if (numeric)
                 line += std::string(pad, ' ');
-            if (cell == "-" && row[i].spans_.front().style == Style::Plain)
+            if (start == 0 && cell == "-" && row[i].spans_.front().style == Style::Plain)
                 line += StyledText("-", Style::Dim);
             else
                 line.append_slice(row[i], start, end);

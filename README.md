@@ -140,12 +140,13 @@ cmake --build build/examples --target board_audio_service
 - `ba_start_capture` / `ba_stop_capture`：控制后台服务将采集音频推流到 SDK 接收端并经 `on_capture` 回调交付；销毁时自动取消订阅。
 - `ba_push`：将本地 PCM 推入 SDK 发送节点，发送到后台服务的 `rx` 播放。
 - `ba_play_file` / `ba_stop_file`：控制后台 `player` 播放/停止板卡上的 WAV 文件。
-- `ba_set_mute` / `ba_set_gain`：控制采集、播放、网络输入、本地播放器及单路声卡的静音，以及采集（`tx_gain`）和播放（`playback_gain`）增益。
+- `ba_set_mute`：控制 `APE` / `FSC` 两张声卡对应输入输出端点的静音（`ba_endpoint`）。
+- `ba_set_capture_gain` / `ba_set_playback_gain`：控制采集（`tx_gain`）和播放（`playback_gain`）总增益。
 
 ```sh
 cmake -S examples -B build/examples -DAEREBORN_LIB_DIR="$PWD/build/release/bin"
 cmake --build build/examples
-./build/examples/board_audio_sdk_test tests/data/dukou_excerpt.wav
+./build/examples/board_audio_demo
 ```
 
 ## 项目结构
@@ -153,7 +154,7 @@ cmake --build build/examples
 | 路径 | 内容 |
 | --- | --- |
 | `include/` | 仅包含音频服务与控制客户端的两个公共 C 头文件。 |
-| `examples/board_audio/` | 面向板卡业务进程的独立 C11 封装 SDK、示例及端到端测试。 |
+| `examples/board_audio/` | 面向板卡业务进程的独立 C11 封装 SDK 与示例。 |
 | `cmake/` | 第三方依赖声明（Asio、Opus、nlohmann/json）。 |
 | `source/app/` | C 接口、宿主生命周期、图、设备、网络、播放器和诊断服务。 |
 | `source/core/` | 音频基础类型、图草稿、渲染计划、软件时钟、节点接口、控制队列、帧环和重采样。 |

@@ -27,6 +27,10 @@
 #include <io.h>
 #endif
 
+#ifndef AEREBORN_VERSION
+#define AEREBORN_VERSION "dev"
+#endif
+
 using namespace aereborn;
 namespace meter = aereborn::meter_command;
 namespace control = aereborn::control_command;
@@ -117,6 +121,7 @@ class AeCtl
     void dump(const std::string &path, bool with_log);
     bool read_journal(Json &doc, std::string &err, const std::string &command = control::log);
     void log_command(std::istream &input);
+    void print_banner();
     void error(const std::string &message);
 
     UiWriter ui_;
@@ -160,15 +165,38 @@ std::string format_gain(float value)
     return out.str();
 }
 
+void AeCtl::print_banner()
+{
+    const auto version = std::string("ae-ctl v") + AEREBORN_VERSION + " (" + __DATE__ + ")";
+    if (ui_.mode() == UiMode::Rich)
+    {
+        ui_.line(StyledText(u8"\u2588\u2580\u2580\u2588 \u2588\u2580\u2580\u2580", Style::Accent) +
+                 StyledText(u8" \u2588\u2580\u2580\u2588 \u2588\u2580\u2580\u2580 \u2588\u2580\u2580\u2584 \u2588\u2580\u2580\u2588 \u2588\u2580\u2580\u2588 \u2588\u2584 \u2588", Style::Bold));
+        ui_.line(StyledText(u8"\u2588\u2584\u2584\u2588 \u2588\u2580\u2580 ", Style::Accent) +
+                 StyledText(u8" \u2588\u2580\u2580\u2584 \u2588\u2580\u2580  \u2588\u2580\u2580\u2584 \u2588  \u2588 \u2588\u2580\u2580\u2584 \u2588 \u2580\u2588", Style::Bold));
+        ui_.line(StyledText(u8"\u2588  \u2588 \u2588\u2584\u2584\u2584", Style::Accent) +
+                 StyledText(u8" \u2588  \u2588 \u2588\u2584\u2584\u2584 \u2588\u2584\u2584\u2580 \u2588\u2584\u2584\u2588 \u2588  \u2588 \u2588  \u2588", Style::Bold));
+        ui_.line(StyledText(std::string(u8"Audio Engine Diagnostics \u00b7 ") + version, Style::Dim));
+    }
+    else
+    {
+        ui_.line(R"(   _     ___   ___   ___   ___    ___    ___   _   _)");
+        ui_.line(R"(  /_\   | __| | _ \ | __| | _ )  / _ \  | _ \ | \ | |)");
+        ui_.line(R"( / _ \  | _|  |   / | _|  | _ \ | (_) | |   / |  \| |)");
+        ui_.line(R"(/_/ \_\ |___| |_|_\ |___| |___/  \___/  |_|_\ |_| \_|)");
+        ui_.line(StyledText("Audio Engine Diagnostics - " + version, Style::Dim));
+    }
+    ui_.blank();
+}
+
 void AeCtl::run(std::uint16_t initial_port)
 {
+    if (stdin_is_tty() && stdout_is_tty())
+        print_banner();
     if (initial_port)
         connect(initial_port);
     else
-    {
-        ui_.line(StyledText("AEReborn diagnostics", Style::Bold));
         ui_.line("Use connect <port> to inspect an engine, devices to list local audio devices, or help.");
-    }
     LineEditor editor(&AeCtl::complete);
     std::string line;
     for (;;)
@@ -176,8 +204,10 @@ void AeCtl::run(std::uint16_t initial_port)
         ui_.refresh_width();
         if (ui_.has_content() || err_ui_.has_content())
         {
+            const bool draw_rule = ui_.line_count() + err_ui_.line_count() > 2;
             ui_.blank();
-            ui_.rule();
+            if (draw_rule)
+                ui_.rule();
         }
         const auto port = client_.port();
         auto prompt = port ? StyledText("ae:" + std::to_string(port) + '>', Style::Accent)
@@ -318,8 +348,18 @@ static bool parse_journal_filter(std::string &filter)
     return false;
 }
 
+struct JournalColumns
+{
+    std::size_t seq = 4;
+    std::size_t uptime = 10;
+    std::size_t lvl = 3;
+    std::size_t module = 6;
+    std::size_t node = 4;
+    std::size_t code = 9;
+};
+
 static void render_journal(UiWriter &ui, const Json &doc, const std::string &filter, std::uint64_t limit,
-                           bool hide_empty = false)
+                           bool hide_empty = false, JournalColumns *fixed_columns = nullptr)
 {
     const auto &entries = array_field(doc, "entries");
     std::vector<const Json *> matches;
@@ -329,11 +369,30 @@ static void render_journal(UiWriter &ui, const Json &doc, const std::string &fil
     if (hide_empty && matches.empty())
         return;
     const auto skip = matches.size() > limit ? matches.size() - limit : 0;
+    if (fixed_columns)
+    {
+        for (auto i = skip; i < matches.size(); ++i)
+        {
+            const auto &e = *matches[i];
+            const auto node = number(e, "node");
+            fixed_columns->seq = std::max(fixed_columns->seq, std::to_string(number(e, "seq")).size());
+            fixed_columns->uptime = std::max(fixed_columns->uptime, format_uptime(number(e, "uptime_ms")).size());
+            fixed_columns->module = std::max(fixed_columns->module, utf8_display_width(text(e, "module")));
+            fixed_columns->node = std::max(fixed_columns->node, node ? std::to_string(node).size() + 1 : std::size_t{1});
+            fixed_columns->code = std::max(fixed_columns->code, utf8_display_width(text(e, "code")));
+        }
+    }
     ui.section("Journal", "(showing " + std::to_string(matches.size() - skip) + " of " +
                std::to_string(matches.size()) + ", dropped=" + std::to_string(number(doc, "dropped")) +
                ", cap=" + std::to_string(number(doc, "capacity")) + ")");
-    Table table({{"SEQ", Table::Numeric}, {"UPTIME", Table::Fixed}, {"LVL", Table::Fixed},
-                 {"MODULE", Table::Fixed}, {"NODE", Table::Numeric}, {"CODE", Table::Fixed}, "DETAIL"});
+    const JournalColumns min_cols = fixed_columns ? *fixed_columns : JournalColumns{0, 0, 0, 0, 0, 0};
+    Table table({{"SEQ", Table::Numeric, min_cols.seq},
+                 {"UPTIME", Table::Fixed, min_cols.uptime},
+                 {"LVL", Table::Fixed, min_cols.lvl},
+                 {"MODULE", Table::Fixed, min_cols.module},
+                 {"NODE", Table::Numeric, min_cols.node},
+                 {"CODE", Table::Fixed, min_cols.code},
+                 "DETAIL"});
     for (auto i = skip; i < matches.size(); ++i)
     {
         const auto &e = *matches[i];
@@ -345,28 +404,32 @@ static void render_journal(UiWriter &ui, const Json &doc, const std::string &fil
                        node ? StyledText("#" + std::to_string(node), Style::Accent) : StyledText("-", Style::Dim),
                        StyledText(code, journal_code_style(code, level)), text(e, "detail")});
     }
-    if (table.size())
+    if (table.size() || fixed_columns)
         table.render(ui, 2);
 }
 
-static void render_journal_stream_row(UiWriter &ui, const Json &e)
+static void render_journal_stream_row(UiWriter &ui, const Json &e, const JournalColumns &cols)
 {
     const auto pad = [](const std::string &value, std::size_t width, bool right) {
-        if (value.size() >= width)
+        const auto w = utf8_display_width(value);
+        if (w >= width)
             return value;
-        const std::string spaces(width - value.size(), ' ');
+        const std::string spaces(width - w, ' ');
         return right ? value + spaces : spaces + value;
     };
     const auto level = text(e, "level");
     const auto node = number(e, "node");
     const auto code = text(e, "code");
-    auto line = StyledText("  " + pad(std::to_string(number(e, "seq")), 4, false) + "  " +
-                           format_uptime(number(e, "uptime_ms")) + "  ") +
-                styled_journal_level(level) + "  " + pad(text(e, "module"), 6, true) + "  " +
-                StyledText(pad(node ? "#" + std::to_string(node) : "-", 4, false), node ? Style::Accent : Style::Dim) +
-                "  " + StyledText(pad(code, 9, true), journal_code_style(code, level)) +
+    auto line = StyledText("  " + pad(std::to_string(number(e, "seq")), cols.seq, false) + "  " +
+                           pad(format_uptime(number(e, "uptime_ms")), cols.uptime, true) + "  ") +
+                styled_journal_level(level) + "  " + pad(text(e, "module"), cols.module, true) + "  " +
+                StyledText(pad(node ? "#" + std::to_string(node) : "-", cols.node, false),
+                           node ? Style::Accent : Style::Dim) +
+                "  " + StyledText(pad(code, cols.code, true), journal_code_style(code, level)) +
                 "  " + text(e, "detail");
-    ui.wrapped(line, 2);
+    const std::size_t detail_indent =
+        2 + cols.seq + 2 + cols.uptime + 2 + cols.lvl + 2 + cols.module + 2 + cols.node + 2 + cols.code + 2;
+    ui.wrapped(line, detail_indent + 12 <= ui.width() ? detail_indent : 2);
 }
 
 bool AeCtl::read_journal(Json &doc, std::string &err, const std::string &command)
@@ -416,7 +479,8 @@ void AeCtl::log_command(std::istream &input)
     std::string err;
     if (!read_journal(doc, err))
         return error(err);
-    render_journal(ui_, doc, filter, limit);
+    JournalColumns follow_cols;
+    render_journal(ui_, doc, filter, limit, false, follow ? &follow_cols : nullptr);
     if (!follow)
         return;
 
@@ -440,7 +504,7 @@ void AeCtl::log_command(std::istream &input)
         {
             if (!matches_journal_filter(entry, filter))
                 continue;
-            render_journal_stream_row(ui_, entry);
+            render_journal_stream_row(ui_, entry, follow_cols);
             emitted = true;
         }
         if (emitted)
@@ -513,7 +577,7 @@ void AeCtl::write_watch_header(UiWriter &target, const WatchFrame &frame)
     else
         heading += StyledText("  (Space pause, q/Ctrl-C stop)", Style::Dim);
     target.line(heading);
-    target.blank();
+    target.rule(target.width());
 }
 
 void AeCtl::dump(const std::string &path, bool with_log)

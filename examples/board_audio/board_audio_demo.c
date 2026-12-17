@@ -3,14 +3,12 @@
 
 #include "../example.h"
 #include "board_audio_samples.h"
-#include <stdatomic.h>
 
 static void on_audio(const void *data, size_t frames, ae_spec spec, void *user)
 {
     (void)data;
     (void)spec;
-    atomic_size_t *total_frames = (atomic_size_t *)user;
-    atomic_fetch_add(total_frames, frames);
+    *(size_t *)user += frames;
 }
 
 int main(int argc, char **argv)
@@ -18,7 +16,7 @@ int main(int argc, char **argv)
     const char *wav_path = argc > 1 ? argv[1] : NULL;
     ba_client *client = NULL;
     ae_status status = AE_OK;
-    atomic_size_t captured_frames = 0;
+    size_t captured_frames = 0;
 
     /* Zero-init selects defaults: 127.0.0.1:17900, UDP 19000, 48 kHz stereo S16LE. */
     ba_config cfg = {0};
@@ -26,8 +24,12 @@ int main(int argc, char **argv)
     cfg.on_capture_user = &captured_frames;
 
     AE_CHECK(ba_create(&cfg, &client));
-    AE_CHECK(ba_set_gain(client, BA_GAIN_CAPTURE, 0.5f));
-    AE_CHECK(ba_set_gain(client, BA_GAIN_PLAYBACK, 0.8f));
+    AE_CHECK(ba_set_capture_gain(client, 0.5f));
+    AE_CHECK(ba_set_playback_gain(client, 0.8f));
+    AE_CHECK(ba_set_mute(client, BA_APE_IN, false));
+    AE_CHECK(ba_set_mute(client, BA_FSC_IN, false));
+    AE_CHECK(ba_set_mute(client, BA_APE_OUT, false));
+    AE_CHECK(ba_set_mute(client, BA_FSC_OUT, false));
     AE_CHECK(ba_start_capture(client));
 
     if (wav_path)
@@ -43,13 +45,13 @@ int main(int argc, char **argv)
         sleep_ms(10);
     }
 
-    printf("Demo finished: received %zu frames via callback.\n", atomic_load(&captured_frames));
-    AE_CHECK(ba_set_mute(client, BA_MUTE_CAPTURE, false));
     if (wav_path)
         AE_CHECK(ba_stop_file(client, NULL));
     AE_CHECK(ba_stop_capture(client));
 
 cleanup:
     ba_destroy(client);
+    if (status == AE_OK)
+        printf("Demo finished: received %zu frames via callback.\n", captured_frames);
     return status != AE_OK;
 }
