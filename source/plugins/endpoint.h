@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 
 namespace aereborn
 {
@@ -46,7 +47,7 @@ class Endpoint : public Node
              std::size_t io_frames, EndpointClock clock);
 
     bool prefill_ready() noexcept;
-    std::size_t lost_frames() const noexcept { return lost_frames_.load(std::memory_order_relaxed); }
+    std::uint64_t lost_frames() const noexcept { return lost_frames_.load(std::memory_order_relaxed); }
     void count_lost_frames(std::size_t frames) noexcept { lost_frames_.fetch_add(frames, std::memory_order_relaxed); }
 
     FrameRing ring_;
@@ -69,7 +70,7 @@ class Endpoint : public Node
     std::size_t prefill_frames_ = 0;
     std::atomic<bool> backend_bound_{false};
     std::atomic<bool> primed_{false};
-    std::atomic<std::size_t> lost_frames_{0};
+    std::atomic<std::uint64_t> lost_frames_{0};
 };
 
 /// @brief Graph-side capture node. The graph is the sole consumer of the queue.
@@ -82,7 +83,7 @@ class Capture final : public Endpoint
 
     const char *type_name() const noexcept override { return "Capture"; }
     void process(const ProcessContext &context) noexcept override;
-    std::size_t underrun_frames() const noexcept { return lost_frames(); }
+    std::uint64_t underrun_frames() const noexcept { return lost_frames(); }
 };
 
 /// @brief Graph-side playback node. The graph is the sole producer of the queue.
@@ -95,7 +96,7 @@ class Playback final : public Endpoint
 
     const char *type_name() const noexcept override { return "Playback"; }
     void process(const ProcessContext &context) noexcept override;
-    std::size_t overflow_frames() const noexcept { return lost_frames(); }
+    std::uint64_t overflow_frames() const noexcept { return lost_frames(); }
 };
 
 } // namespace aereborn

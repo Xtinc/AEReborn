@@ -11,10 +11,10 @@ static bool active_phase(const Json &phase)
     return phase == "priming" || phase == "playing" || phase == "draining";
 }
 
-static void add_count(std::string &line, const char *label, std::uint64_t count, const char *unit = "")
+static void add_count(std::string &line, const char *label, std::uint64_t count)
 {
     if (count)
-        append(line, label + std::to_string(count) + unit, "  ");
+        append(line, label + fmt_count(count), "  ");
 }
 
 struct ReceiveDrops
@@ -28,7 +28,7 @@ struct ReceiveDrops
     bool any() const { return codec || invalid || sources; }
     std::string counts() const
     {
-        return std::to_string(codec) + '/' + std::to_string(invalid) + '/' + std::to_string(sources);
+        return fmt_count(codec) + '/' + fmt_count(invalid) + '/' + fmt_count(sources);
     }
 
     std::string details() const
@@ -45,11 +45,18 @@ struct ReceiveDrops
     std::uint64_t sources;
 };
 
-static std::string source_losses(const Json &source)
+static std::uint64_t playout_rate(const Json &node)
+{
+    // PlaybackSlot counts frames after resampling to the receiver output.
+    return number(item(field(node, "outputs"), 0), "rate");
+}
+
+static std::string source_losses(const Json &source, std::uint64_t rate)
 {
     std::string losses;
     add_count(losses, "rebuf=", number(source, "rebuffer_count"));
-    add_count(losses, "underrun=", number(source, "underrun_frames"), "f");
+    if (const auto lost = number(source, "underrun_frames"))
+        append(losses, "underrun=" + fmt_loss(lost, rate), "  ");
     add_count(losses, "ovf=", number(source, "overflow_drops"));
     return losses;
 }
@@ -84,7 +91,7 @@ static std::string tx_summary(const Json &tx, const char *spacing)
 {
     return tx_identity(tx, spacing) +
            "  dst=" + std::to_string(count(field(tx, "destinations"))) + spacing +
-           "sent=" + std::to_string(number(tx, "packets_sent"));
+           "sent=" + fmt_count(number(tx, "packets_sent"));
 }
 
 static std::string source_address(const Json &source, const char *spacing = "  ")
@@ -117,7 +124,8 @@ static std::string paired_ms(const Json &first, const Json &second, const char *
     return second.is_number() ? second_label + fixed(second.get<double>(), 1) + "ms" : "";
 }
 
-static void render_source(UiWriter &ui, const std::string &label, const Json &source, bool detailed)
+static void render_source(UiWriter &ui, const std::string &label, const Json &source, bool detailed,
+                          std::uint64_t rate = 0)
 {
     const auto bar = StyledText("  ") + StyledText(ui.glyphs().bar_hold, Style::Dim);
     const std::size_t continuation = label.size() + 6;
@@ -173,25 +181,25 @@ static void render_source(UiWriter &ui, const std::string &label, const Json &so
     const auto expand = number(source, "wsola_expansions");
     const auto compress = number(source, "wsola_compressions");
     if (expand || compress)
-        append(jitter, "wsola(exp/cmp)=" + std::to_string(expand) + '/' + std::to_string(compress), "  ");
+        append(jitter, "wsola(exp/cmp)=" + fmt_count(expand) + '/' + fmt_count(compress), "  ");
     show(jitter);
 
-    auto losses = source_losses(source);
+    auto losses = source_losses(source, rate);
     add_count(losses, "conceal=", number(source, "concealed_packets"));
     show(StyledText(losses, Style::Warn));
 }
 
-static std::string tx_alert(const Json &tx, const Json &queue)
+static std::string tx_alert(const Json &node)
 {
     std::string alert;
-    add_count(alert, "send_err=", number(tx, "send_errors"));
-    add_count(alert, "ovf=", number(queue, "overflow"), "f");
+    add_count(alert, "send_err=", number(field(node, "net_tx"), "send_errors"));
+    append(alert, fmt_xruns(node), "  ");
     return alert;
 }
 
-static std::string source_alert(const Json &source)
+static std::string source_alert(const Json &source, std::uint64_t rate)
 {
-    auto alert = source_losses(source);
+    auto alert = source_losses(source, rate);
     const auto &clock = field(source, "clock_ppm");
     if (large_drift(clock))
         append(alert, "clk=" + fmt_drift(clock), "  ");
@@ -202,23 +210,23 @@ bool network_node_has_alert(const Json &node)
 {
     const auto &tx = field(node, "net_tx");
     if (tx.is_object())
-        return !tx_alert(tx, field(node, "queue")).empty();
+        return !tx_alert(node).empty();
     const auto &rx = field(node, "net_rx");
     if (ReceiveDrops(rx).any())
         return true;
     const auto &sources = array_field(rx, "sources");
-    return std::any_of(sources.begin(), sources.end(), [](const Json &source) {
-        return !source_alert(source).empty();
+    return std::any_of(sources.begin(), sources.end(), [rate = playout_rate(node)](const Json &source) {
+        return !source_alert(source, rate).empty();
     });
 }
 
 void append_network_alerts(Table &alerts, const NetworkView &net)
 {
     if (net.receive_errors)
-        add_alert(alerts, "Network", "rx_err=" + std::to_string(net.receive_errors));
+        add_alert(alerts, "Network", "rx_err=" + fmt_count(net.receive_errors));
     for (const auto &sender : net.senders)
     {
-        const auto alert = tx_alert(sender.data, field(sender.node, "queue"));
+        const auto alert = tx_alert(sender.node);
         if (!alert.empty())
             add_alert(alerts, '#' + std::to_string(sender.id) + " NetTx", alert);
     }
@@ -228,9 +236,10 @@ void append_network_alerts(Table &alerts, const NetworkView &net)
         const ReceiveDrops drops(receiver.data);
         if (drops.any())
             add_alert(alerts, label, "drop(codec/inv/src)=" + drops.counts());
+        const auto rate = playout_rate(receiver.node);
         for (const auto &source : array_field(receiver.data, "sources"))
         {
-            const auto alert = source_alert(source);
+            const auto alert = source_alert(source, rate);
             if (!alert.empty())
                 add_alert(alerts, label, token_text(source, "send_token") + "  " + source_address(source) + "  " + alert);
         }
@@ -279,7 +288,7 @@ void DiagView::render_net(UiWriter &ui) const
             row.push_back(tx_packet_spec(tx, "/"));
             row.push_back(std::to_string(count(field(tx, "destinations"))));
             row.push_back(styled_queue_bar(ui.glyphs(), field(sender.node, "queue")));
-            row.push_back(std::to_string(number(tx, "packets_sent")));
+            row.push_back(fmt_count(number(tx, "packets_sent")));
             row.push_back(flag(tx, "high_priority") ? StyledText("HIGH", Style::Warn) : StyledText("-"));
             table.add_row(std::move(row));
         }
@@ -357,13 +366,14 @@ void render_network_summary(UiWriter &ui, const NetworkView &net)
     }
 }
 
-StyledText tx_node_summary(const Json &tx, const Json &queue)
+StyledText tx_node_summary(const Json &node)
 {
+    const auto &tx = field(node, "net_tx");
+    const auto &queue = field(node, "queue");
     auto result = StyledText(compact_queue(queue) + "  " + tx_summary(tx, " "));
     if (const auto errors = number(tx, "send_errors"))
         result += styled_error_count("  err=", errors);
-    if (const auto overflow = number(queue, "overflow"))
-        append(result, styled_xruns(0, overflow), " ");
+    append(result, StyledText(fmt_xruns(node, true), Style::Error), " ");
     return result;
 }
 
@@ -400,13 +410,14 @@ StyledText rx_node_summary(const Json &rx)
     return result;
 }
 
-void render_tx_node(UiWriter &ui, const Json &tx, const Json &queue)
+void render_tx_node(UiWriter &ui, const Json &node)
 {
+    const auto &tx = field(node, "net_tx");
+    const auto &queue = field(node, "queue");
     ui.section("Tx");
     auto line = "  " + styled_queue_bar(ui.glyphs(), queue, QueueLabel::WithCapacity) +
-        "  sent=" + std::to_string(number(tx, "packets_sent"));
-    if (const auto overflow = number(queue, "overflow"))
-        line += styled_error_count("  ovf=", overflow, "f");
+        "  sent=" + fmt_count(number(tx, "packets_sent"));
+    append(line, StyledText(fmt_xruns(node), Style::Error), "  ");
     if (const auto errors = number(tx, "send_errors"))
         line += styled_error_count("  err=", errors);
     ui.wrapped(line);
@@ -422,8 +433,9 @@ void render_tx_node(UiWriter &ui, const Json &tx, const Json &queue)
     table.render(ui, 2, true, "(none)");
 }
 
-void render_rx_node(UiWriter &ui, const Json &rx)
+void render_rx_node(UiWriter &ui, const Json &node)
 {
+    const auto &rx = field(node, "net_rx");
     const auto drops = ReceiveDrops(rx).details();
     if (!drops.empty())
     {
@@ -446,6 +458,7 @@ void render_rx_node(UiWriter &ui, const Json &rx)
         table.render(ui, 2);
     }
     const auto &sources = array_field(rx, "sources");
+    const auto rate = playout_rate(node);
     ui.section("Sources", section_count(sources.size()));
     if (sources.empty())
         ui.line(StyledText("  (none)", Style::Dim));
@@ -453,7 +466,7 @@ void render_rx_node(UiWriter &ui, const Json &rx)
     {
         if (i)
             ui.blank();
-        render_source(ui, '[' + std::to_string(i) + ']', sources[i], true);
+        render_source(ui, '[' + std::to_string(i) + ']', sources[i], true, rate);
     }
 }
 

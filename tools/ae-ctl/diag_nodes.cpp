@@ -249,9 +249,7 @@ static StyledText endpoint_summary(const Json &value, const Json &driver)
         append(result, description, "  ");
     append(result, backend_target(value, driver), "  ");
     append_endpoint_errors(result, device, driver);
-    const auto underrun = number(queue, "underrun"), overflow = number(queue, "overflow");
-    if (underrun || overflow)
-        append(result, styled_xruns(underrun, overflow), " ");
+    append(result, StyledText(fmt_xruns(value, true), Style::Error), " ");
     return result.empty() ? "-" : result;
 }
 
@@ -271,7 +269,7 @@ static StyledText node_summary(const Json &value, const Json &driver, std::size_
         if (view == NodeView::Player)
             summary = player_summary(value);
         else if (tx.is_object())
-            summary = tx_node_summary(tx, field(value, "queue"));
+            summary = tx_node_summary(value);
         else if (rx.is_object())
             summary = rx_node_summary(rx);
         else
@@ -573,10 +571,7 @@ static void render_endpoint_node(UiWriter &ui, const Json &value, const Json &dr
     {
         ui.section("Queue");
         auto line = "  " + styled_queue_bar(ui.glyphs(), queue, QueueLabel::WithCapacity);
-        if (const auto lost = number(queue, "underrun"))
-            line += styled_error_count("  underrun=", lost, "f");
-        if (const auto lost = number(queue, "overflow"))
-            line += styled_error_count("  ovf=", lost, "f");
+        append(line, StyledText(fmt_xruns(value), Style::Error), "  ");
         if (field(queue, "bound") == false)
             line += "  " + styled_badge("UNBOUND", Style::Dim);
         else if (field(queue, "online") == false)
@@ -633,7 +628,7 @@ static void render_endpoint_node(UiWriter &ui, const Json &value, const Json &dr
             detail("Drift", StyledText(fmt_drift(drift),
                 hardware_drift_alert(drift, fmt_backend_family(text(driver, "type"))) ? Style::Warn : Style::Plain));
         if (const auto recoveries = number(driver, "recoveries"))
-            detail("Recoveries", StyledText(std::to_string(recoveries), Style::Warn));
+            detail("Recoveries", StyledText(fmt_count(recoveries), Style::Warn));
     }
     details.render(ui, 2);
 }
@@ -697,10 +692,10 @@ static void render_node_runtime(UiWriter &ui, const Json &value, NodeView view, 
         render_player_node(ui, value);
         break;
     case NodeView::NetTx:
-        render_tx_node(ui, field(value, "net_tx"), field(value, "queue"));
+        render_tx_node(ui, value);
         break;
     case NodeView::NetRx:
-        render_rx_node(ui, field(value, "net_rx"));
+        render_rx_node(ui, value);
         break;
     case NodeView::Endpoint:
         render_endpoint_node(ui, value, driver);

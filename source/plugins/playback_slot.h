@@ -59,7 +59,7 @@ class PlaybackSlot
     std::size_t write(IFBlock input) noexcept { return ring_.write(input); }
     std::size_t available() const noexcept { return ring_.available(); }
     bool estimate(std::size_t &frames) const noexcept { return ring_.estimate(frames); }
-    std::size_t underrun_frames() const noexcept { return underrun_frames_.load(std::memory_order_relaxed); }
+    std::uint64_t underrun_frames() const noexcept { return underrun_frames_.load(std::memory_order_relaxed); }
     void reset_underrun() noexcept { underrun_frames_.store(0, std::memory_order_relaxed); }
 
     Status status() const noexcept
@@ -85,7 +85,7 @@ class PlaybackSlot
     static constexpr unsigned high_flag = 4u;
     FrameRing ring_;
     GraphGate gate_;
-    std::atomic<std::size_t> underrun_frames_{0};
+    std::atomic<std::uint64_t> underrun_frames_{0};
     std::atomic<bool> keep_active_{false};
 };
 

@@ -6,6 +6,7 @@
 #include "core/sinc_resampler.h"
 #include "net_nodes.h"
 #include "wsola.h"
+#include <cstdint>
 
 namespace aereborn
 {
@@ -45,7 +46,7 @@ struct SourceSnapshot
     double drift;
     double jitter_p50;
     double jitter_p99;
-    std::size_t underruns;
+    std::uint64_t underruns;
     RxStats stats;
 };
 

@@ -394,8 +394,8 @@ def views():
         doc, "st", "ls", "n 3", "n 4", "n 5", "n 6", "n 2", "n 10", "n 16", "b", "g")
     for report in (status, nodes, mixer, matrix, player_view, playback, capture, convert_view, passthrough, backends, graph):
         assert max(map(len, report.splitlines())) <= 105, report
-    for marker in (b"10ms  plan=#4  tick=#12840  cost=142us (1.4%)  [MISSED=2]  [DIRTY]",
-                   b"Alerts (", b"underrun=480f", b"ovf=256f", b"Mic\\x1B\\xE4\\xBD\\xA0",
+    for marker in (b"10ms  plan=#4  up 02m 08s  cost=142us (1.4%)  [MISSED=2]  [DIRTY]",
+                   b"Alerts (", b"underrun=11ms (480f)", b"ovf=6ms (256f)", b"Mic\\x1B\\xE4\\xBD\\xA0",
                    b"waiting (DEVLOST)", b"(failed)", b"[#####-----]  50%", b"Endpoints & Devices (6)",
                    b"BACKEND", b"TARGET", b"INFO", b"Players (3 active / 9 slots)", b"#5:0", b"#5:1", b"#8:0"):
         assert marker in status, (marker, status)
@@ -406,7 +406,7 @@ def views():
 
     heading, *rows = nodes.splitlines()
     assert heading.split() == [b"ID", b"TYPE", b"NAME", b"STATE", b"IO", b"SPEC", b"SUMMARY"], nodes
-    assert re.search(rb"^ 1 +Capture +- +PAUSED +0->1 +44\.1k/2ch +q: 50%  waiting  \S+\n +\[DEVLOST\] u:480f$",
+    assert re.search(rb"^ 1 +Capture +- +PAUSED +0->1 +44\.1k/2ch +q: 50%  waiting  \S+\n +\[DEVLOST\] u:11ms \(480f\)$",
                      nodes, re.M), nodes
     assert b"4/8 I high:[1] mute:[2,3] supp:[0]" in nodes
     assert b"44.1k 2->1ch" in nodes and b"gain=0.00 [MUTE]" in nodes
@@ -434,7 +434,7 @@ def views():
     assert b" idle" not in player_view and b"(normal)" in player_view and b"(high)" in player_view
 
     assert b'"' + guid.encode() + b'"' in playback and b'@default' in playback
-    assert b"cap=1920f  ovf=256f" in playback
+    assert b"cap=1920f  ovf=6ms (256f)" in playback
     assert b"44.1k/1ch F32LE  max=480f  FIR MAP" in playback and b"-8.1ppm" in playback
     assert b'op=GetBuffer  hresult=0x0000ABCD' in playback
     assert b'[IOFAILED]  "GetBuffer\\x0Afailed \\"again\\""' in playback
@@ -484,6 +484,18 @@ def views():
     order, _ = plan.split(b"\n\n", 1)
     assert max(map(len, order.splitlines())) <= 90 and b"\n  -> #" in order and b"Off-Plan Nodes" not in plan
     assert [int(id) for id in re.findall(rb"#(\d+) Playback", order)] == list(plan_ids)
+
+    doc["engine"].update(tick=259200000, missed_periods=1200000000)
+    doc["nodes"][1]["queue"]["underrun"] = 5184000
+    status, = render(doc, "st")
+    assert b"up 30d 00h 00m" in status and b"MISSED=1.20G" in status
+    assert b"underrun=01m 57s (5.18M)" in status
+
+    entries = [dict(seq=i, uptime_ms=ms, level="INF", module="graph", code="START", detail="ok")
+               for i, ms in enumerate((3599999, 3600000, 86400000), 1)]
+    journal = frame(json.dumps(dict(entries=entries, next_seq=4)).encode())
+    log, err = run_peer([frame(json.dumps(doc).encode()), journal], b"lg\nq\n", [frame(b"", 1), frame(b"log", 2)])
+    assert not err and all(t in log for t in (b"+59:59.999", b"+01:00:00", b"+1d 00:00:00"))
 
     raw = json.dumps(doc, ensure_ascii=False).encode("utf-8") + b"\n"
     dumped, err = run_peer([frame(raw), frame(raw)], b"dump\n")
@@ -1056,9 +1068,9 @@ def network_views():
     alerts = view.split(b"\n\n")[1]
     assert alerts.startswith(b"Alerts (5)") and alerts in status
     assert b"rx_err=6" in alerts and alerts.count(b"rx_err=") == 1
-    assert b"send_err=3  ovf=480f" in alerts and b"drop(codec/inv/src)=0/2/0" in alerts
+    assert b"send_err=3  ovf=10ms (480f)" in alerts and b"drop(codec/inv/src)=0/2/0" in alerts
     assert b"tok=3  session=192.168.100.124  gw=10.0.0.1" in alerts and b"clk=-1500.0ppm" in alerts
-    assert all(part in alerts for part in (b"ovf=2", b"underrun=48f", b"rebuf=1"))
+    assert all(part in alerts for part in (b"ovf=2", b"underrun=1ms (48f)", b"rebuf=1"))
     # Long warnings continue under the message, leaving the node column empty.
     first, last = alerts.splitlines()[-2:]
     assert first.index(b"tok=3") == last.index(last.lstrip()), alerts
@@ -1084,7 +1096,7 @@ def network_views():
     assert b"16k/1ch opus" in rx_node and b"48k/2ch pcm" in rx_node
     assert b"buf=15.0/22.0ms (jb=15.0 po=0.0)  clk=-1500.0ppm  drift=-1800.0ppm" in rx_node
     assert b"jit(p50/p99)=4.1/11.2ms  wsola(exp/cmp)=5/8" in rx_node
-    assert b"rebuf=1  underrun=48f  ovf=2  conceal=3" in rx_node
+    assert b"rebuf=1  underrun=1ms (48f)  ovf=2  conceal=3" in rx_node
     assert b"session=192.168.100.124  gw=10.0.0.1" in rx_node
     assert b"-ppm" not in rx_node and b"underrun=0" not in rx_node
     _, tx_sections = tx_node.split(b"\n\n", 1)
@@ -1122,7 +1134,7 @@ def network_views():
     healthy["engine"].update(dirty=False, missed_periods=0)
     view, status, tx_node, rx_node = render(healthy, "net", "status", "n 9", "n 11")
     assert all(marker not in view for marker in (b"rx_err=", b"Active Sources", b"Standby Sources"))
-    assert re.search(rb"\[----------\]   0% +18420 +-", view), view
+    assert re.search(rb"\[----------\]   0% +18\.4k +-", view), view
     assert all(marker not in status for marker in (b"Alerts", b"send_err="))
     assert b"[HIGH]" not in tx_node
     assert b"Drops" not in rx_node and b"Mute Rules" not in rx_node

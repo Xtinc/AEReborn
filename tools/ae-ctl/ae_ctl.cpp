@@ -305,8 +305,15 @@ static std::string format_uptime(std::uint64_t ms)
 {
     std::ostringstream uptime;
     uptime.imbue(std::locale::classic());
-    uptime << '+' << std::setfill('0') << std::setw(2) << ms / 60000 << ':' << std::setw(2) << ms / 1000 % 60
-           << '.' << std::setw(3) << ms % 1000;
+    const auto hours = ms / 3600000;
+    uptime << '+' << std::setfill('0');
+    if (hours >= 24)
+        uptime << hours / 24 << "d ";
+    if (hours)
+        uptime << std::setw(2) << hours % 24 << ':';
+    uptime << std::setw(2) << ms / 60000 % 60 << ':' << std::setw(2) << ms / 1000 % 60;
+    if (!hours)
+        uptime << '.' << std::setw(3) << ms % 1000;
     return uptime.str();
 }
 
@@ -351,7 +358,7 @@ static bool parse_journal_filter(std::string &filter)
 struct JournalColumns
 {
     std::size_t seq = 4;
-    std::size_t uptime = 10;
+    std::size_t uptime = 14;
     std::size_t lvl = 3;
     std::size_t module = 6;
     std::size_t node = 4;
@@ -383,7 +390,7 @@ static void render_journal(UiWriter &ui, const Json &doc, const std::string &fil
         }
     }
     ui.section("Journal", "(showing " + std::to_string(matches.size() - skip) + " of " +
-               std::to_string(matches.size()) + ", dropped=" + std::to_string(number(doc, "dropped")) +
+               std::to_string(matches.size()) + ", dropped=" + fmt_count(number(doc, "dropped")) +
                ", cap=" + std::to_string(number(doc, "capacity")) + ")");
     const JournalColumns min_cols = fixed_columns ? *fixed_columns : JournalColumns{0, 0, 0, 0, 0, 0};
     Table table({{"SEQ", Table::Numeric, min_cols.seq},

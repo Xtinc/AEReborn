@@ -120,9 +120,9 @@ std::string fmt_spec(const Json &port, bool omit_f32p)
     return result;
 }
 
-StyledText styled_error_count(const std::string &label, std::uint64_t count, const char *suffix)
+StyledText styled_error_count(const std::string &label, std::uint64_t count)
 {
-    return StyledText(label + std::to_string(count) + suffix, count ? Style::Error : Style::Plain);
+    return StyledText(label + fmt_count(count), count ? Style::Error : Style::Plain);
 }
 
 static int queue_percent(const Json &frames, std::uint64_t capacity)
@@ -221,14 +221,67 @@ StyledText styled_meter_bar(const Glyphs &glyphs, const Json &meter, int cells)
     return result;
 }
 
-StyledText styled_xruns(std::uint64_t underrun, std::uint64_t overflow)
+std::string fmt_count(std::uint64_t count)
 {
+    if (count < 10000)
+        return std::to_string(count);
+
+    double value = static_cast<double>(count) / 1000;
+    const char *unit = "kMGTPE";
+    // Promote before rounding would produce a four-digit mantissa.
+    while (value >= 999.5)
+    {
+        value /= 1000;
+        ++unit;
+    }
+    return fixed(value, value < 9.995 ? 2 : value < 99.95 ? 1 : 0) + *unit;
+}
+
+std::string fmt_duration(std::uint64_t seconds)
+{
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::setfill('0');
+    if (seconds >= 86400)
+        out << seconds / 86400 << "d ";
+    if (seconds >= 3600)
+        out << std::setw(2) << seconds / 3600 % 24 << "h ";
+    if (seconds >= 60)
+        out << std::setw(2) << seconds / 60 % 60 << 'm';
+    if (seconds < 3600)
+        out << (seconds >= 60 ? " " : "") << std::setw(2) << seconds % 60 << 's';
+    return out.str();
+}
+
+std::string fmt_loss(std::uint64_t frames, std::uint64_t rate)
+{
+    const auto count = fmt_count(frames) + (frames < 10000 || !rate ? "f" : "");
+    if (!rate)
+        return count;
+
+    const double seconds = static_cast<double>(frames) / rate;
+    std::string duration;
+    if (seconds >= 60)
+        duration = fmt_duration(frames / rate);
+    else if (seconds >= 1)
+        duration = fixed(seconds, 1) + "s";
+    else if (seconds < 0.001)
+        duration = "<1ms";
+    else
+        duration = fixed(seconds * 1000, 0) + "ms";
+    return duration + " (" + count + ')';
+}
+
+std::string fmt_xruns(const Json &node, bool compact)
+{
+    const auto &queue = field(node, "queue");
     std::string result;
-    if (underrun)
-        result = "u:" + std::to_string(underrun) + 'f';
-    if (overflow)
-        append(result, "o:" + std::to_string(overflow) + 'f', " ");
-    return result.empty() ? StyledText("-", Style::Dim) : StyledText(std::move(result), Style::Error);
+    if (const auto lost = number(queue, "underrun"))
+        result = (compact ? "u:" : "underrun=") + fmt_loss(lost, number(item(field(node, "outputs"), 0), "rate"));
+    if (const auto lost = number(queue, "overflow"))
+        append(result, (compact ? "o:" : "ovf=") + fmt_loss(lost, number(item(field(node, "inputs"), 0), "rate")),
+               compact ? " " : "  ");
+    return result;
 }
 
 bool active_voice(const Json &voice)

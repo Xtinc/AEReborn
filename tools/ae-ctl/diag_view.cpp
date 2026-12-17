@@ -22,10 +22,11 @@ void DiagView::render_summary(UiWriter &ui) const
 {
     const auto &engine = snapshot_.doc["engine"];
     const auto period = number(engine, "period_ms");
+    const auto tick = number(engine, "tick");
     const auto cost = number(engine, "tick_us");
     auto line = StyledText("Engine  ", Style::Bold) + styled_engine_state(ui.mode(), text(engine, "state")) +
         "  " + std::to_string(period) + "ms  plan=#" + std::to_string(number(engine, "plan")) +
-        "  tick=#" + std::to_string(number(engine, "tick")) +
+        "  up " + fmt_duration(tick / 1000 * period + tick % 1000 * period / 1000) +
         "  cost=" + std::to_string(cost) + "us";
     if (period)
     {
@@ -34,7 +35,7 @@ void DiagView::render_summary(UiWriter &ui) const
         line += " " + StyledText("(" + fixed(pct, 1) + "%)", cost_style);
     }
     if (const auto missed = number(engine, "missed_periods"))
-        line += "  " + styled_badge("MISSED=" + std::to_string(missed), Style::Error);
+        line += "  " + styled_badge("MISSED=" + fmt_count(missed), Style::Error);
     if (flag(engine, "dirty"))
         line += "  " + styled_badge("DIRTY", Style::Warn);
     ui.wrapped(line, 8);
@@ -42,17 +43,13 @@ void DiagView::render_summary(UiWriter &ui) const
 
 static std::string endpoint_alert(const Json &value, const Json &driver)
 {
-    const auto &queue = field(value, "queue");
     const auto &device = field(value, "device_status");
     auto alert = unavailable_device_state(device);
     if (alert_error(device))
         append(alert, '(' + text(device, "error") + ')', " ");
     if (alert_error(driver) && distinct_backend_error(device, driver))
         append(alert, "backend_err=" + backend_error(driver), "  ");
-    if (const auto underrun = number(queue, "underrun"))
-        append(alert, "underrun=" + std::to_string(underrun) + "f", "  ");
-    if (const auto overflow = number(queue, "overflow"))
-        append(alert, "ovf=" + std::to_string(overflow) + "f", "  ");
+    append(alert, fmt_xruns(value), "  ");
     const auto &drift = backend_drift(driver);
     if (drift.is_number() && hardware_drift_alert(drift, fmt_backend_family(text(driver, "type"))))
         append(alert, "drift=" + fmt_drift(drift), "  ");
@@ -184,7 +181,7 @@ void DiagView::render_status(UiWriter &ui, bool detailed) const
     append_network_alerts(alerts, net);
     if (const auto errors = number(snapshot_.doc["engine"], "journal_errors"))
         add_alert(alerts, "journal",
-                  std::to_string(errors) + (errors == 1 ? " error recorded (run 'log err' to inspect)"
+                  fmt_count(errors) + (errors == 1 ? " error recorded (run 'log err' to inspect)"
                                                         : " errors recorded (run 'log err' to inspect)"));
     if (!detailed)
     {
