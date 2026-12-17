@@ -129,7 +129,7 @@ class Client
 
 struct TestServer
 {
-    std::unique_ptr<TestCenter> center = std::make_unique<TestCenter>(0);
+    std::unique_ptr<TestCenter> center = std::make_unique<TestCenter>("", 0);
     const std::uint16_t port = center->diag_port();
 };
 
@@ -220,7 +220,7 @@ void diag_snapshots()
     auto &center = *server.center;
     check(server.port != 0,
           "AudioCenter::diag_port() reports the bound diagnostics port");
-    expect_error(RetCode::IOFAILED, [&] { TestCenter conflict(server.port); });
+    expect_error(RetCode::IOFAILED, [&] { TestCenter conflict("", server.port); });
     const auto mixer = create_mixer(center, BandWidth::CDQuality, 2, 2);
     const auto matrix = create_matrix(center, BandWidth::CDQuality, ae_map{2, 2, nullptr});
     center.connect(mixer, matrix);

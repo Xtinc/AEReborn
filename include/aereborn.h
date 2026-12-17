@@ -107,15 +107,16 @@ typedef struct ae_center ae_center;
  *  @{ */
 
 /**
- * @brief Create a stopped audio graph with a loopback diagnostic service.
+ * @brief Create a stopped audio graph with a TCP diagnostic service.
  * @note The service is mandatory. Failure to bind or listen returns AE_IOFAILED.
- * @param diag_port TCP port on 127.0.0.1, or zero to request a free port.
+ * @warning Control traffic is unauthenticated and unencrypted. Use only on trusted networks.
+ * @param diag_ip Local IPv4 address. NULL or empty selects 127.0.0.1. Use 0.0.0.0 for all interfaces.
+ * @param diag_port TCP port, or zero to request a free port.
  * @param period_ms Processing period in milliseconds (5, 10 or 20). Zero selects 10.
  * @param[out] out New center. Release with ae_destroy().
- * @return AE_OK on success, AE_EPARAM for an invalid period or output pointer, or another error
- * code.
+ * @return AE_OK on success, AE_EPARAM for an invalid address, period or output pointer, or another error.
  */
-AE_API ae_status ae_create(uint16_t diag_port, uint32_t period_ms, ae_center **out);
+AE_API ae_status ae_create(const char *diag_ip, uint16_t diag_port, uint32_t period_ms, ae_center **out);
 
 /**
  * @brief Stop the graph and release all resources and node handles.
@@ -125,7 +126,7 @@ AE_API ae_status ae_create(uint16_t diag_port, uint32_t period_ms, ae_center **o
 AE_API void ae_destroy(ae_center *audio);
 
 /**
- * @brief Query the bound loopback diagnostic port.
+ * @brief Query the bound TCP diagnostic port.
  * @param audio Audio center returned by ae_create().
  * @return The TCP port, or zero only if audio is NULL.
  */

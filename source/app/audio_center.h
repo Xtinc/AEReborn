@@ -5,6 +5,7 @@
 #include "graph_service.h"
 #include "player_service.h"
 #include <memory>
+#include <string>
 
 namespace aereborn
 {
@@ -15,8 +16,8 @@ class NetService;
 class AudioCenter
 {
   public:
-    // Successful construction guarantees a bound loopback port. Bind failure throws IOFAILED.
-    explicit AudioCenter(std::uint16_t diag_port, BlockPeriod period = BlockPeriod::INR_10MS);
+    // Successful construction guarantees a bound diagnostic port. Bind failure throws IOFAILED.
+    AudioCenter(const std::string &diag_ip, std::uint16_t diag_port, BlockPeriod period = BlockPeriod::INR_10MS);
 
     ~AudioCenter() noexcept;
 

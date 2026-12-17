@@ -15,7 +15,7 @@ static int parse_port(const char *text)
 
 static ae_status open_intercom(ae_center **audio, const char *ip, uint16_t *port)
 {
-    const ae_status status = ae_create(0, 0, audio);
+    const ae_status status = ae_create(NULL, 0, 0, audio);
     return status == AE_OK ? ae_configure_network(*audio, *port, ip, port) : status;
 }
 

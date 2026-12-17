@@ -17,12 +17,14 @@ namespace aereborn
 // Linux permits immediate rebind after an active close. Windows must retain exclusive ownership.
 constexpr bool diag_reuse_address = AEREBORN_OS_LINUX;
 
-/// @brief Synchronous loopback TCP transport for the AE v1 frame protocol.
+bool parse_diag_target(const std::string &ip, asio::ip::address_v4 &address) noexcept;
+
+/// @brief Synchronous TCP transport for the AE v1 frame protocol.
 class DiagTransport
 {
   public:
-    /// @brief Connect to 127.0.0.1:port, replacing any existing connection.
-    RetCode connect(std::uint16_t port, std::string &detail);
+    /// @brief Connect to a unicast IPv4 address (empty selects loopback), replacing any existing connection.
+    RetCode connect(const std::string &ip, std::uint16_t port, std::string &detail);
 
     /// @brief Close the current connection.
     void disconnect() noexcept;
@@ -30,7 +32,7 @@ class DiagTransport
     /// @brief Check an idle connection without sending traffic. Serialize with exchange().
     void check_idle() noexcept;
 
-    /// @brief Return the connected loopback port, or zero when disconnected.
+    /// @brief Return the connected port, or zero when disconnected.
     std::uint16_t port() const noexcept { return port_.load(std::memory_order_relaxed); }
 
     RetCode dump(std::string &json, std::string &detail)

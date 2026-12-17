@@ -1,6 +1,6 @@
 /**
  * @file aereborn_ctl.h
- * @brief C11 client for controlling an AEReborn service over loopback.
+ * @brief C11 client for controlling an AEReborn service over TCP.
  * Link with aereborn. Each command resolves an exact, case-sensitive UTF-8 node name on the
  * service. Assign names with ae_set_name().
  * @note Commands serialize on one connection per client and can block. Calls before connecting or
@@ -20,19 +20,20 @@ extern "C" {
 /** @name Control client lifecycle
  *  @{ */
 
-/// @brief Opaque client owning a loopback connection and its reconnect worker.
+/// @brief Opaque client owning a TCP connection and its reconnect worker.
 typedef struct ae_ctl ae_ctl;
 
 /**
- * @brief Create a control client and connect to 127.0.0.1:port.
+ * @brief Create a control client and connect to the audio service.
  * @note After a successful connection the client reconnects automatically if the connection drops.
  * On failure, *out is unchanged and no client or reconnect worker remains.
+ * @param ip Unicast IPv4 address. NULL or empty selects 127.0.0.1.
  * @param port Nonzero TCP port returned by ae_diag_port() on the service.
  * @param[out] out New connected client on success. Release with ae_ctl_destroy().
- * @return AE_OK if connected, AE_EPARAM for a zero port or NULL output pointer, AE_IOFAILED or
+ * @return AE_OK if connected, AE_EPARAM for an invalid address, port or output pointer, AE_IOFAILED or
  * AE_TIMEOUT if the initial connection fails, or another error.
  */
-AE_API ae_status ae_ctl_open(uint16_t port, ae_ctl **out);
+AE_API ae_status ae_ctl_open(const char *ip, uint16_t port, ae_ctl **out);
 
 /**
  * @brief Create a disconnected control client.
@@ -49,14 +50,15 @@ AE_API ae_status ae_ctl_create(ae_ctl **out);
 AE_API void ae_ctl_destroy(ae_ctl *ctl);
 
 /**
- * @brief Connect to the audio service on 127.0.0.1 and enable background reconnection.
+ * @brief Connect to the audio service and enable background reconnection.
  * @note The client keeps retrying after connection failure until disconnected or destroyed.
  * @param ctl Control client returned by ae_ctl_create() or ae_ctl_open().
+ * @param ip Unicast IPv4 address. NULL or empty selects 127.0.0.1.
  * @param port Nonzero TCP port returned by ae_diag_port() on the service.
- * @return AE_OK if connected, AE_EPARAM for a NULL client or zero port, AE_IOFAILED or AE_TIMEOUT
+ * @return AE_OK if connected, AE_EPARAM for an invalid client, address or port, AE_IOFAILED or AE_TIMEOUT
  * if the initial connection fails, or another error.
  */
-AE_API ae_status ae_ctl_connect(ae_ctl *ctl, uint16_t port);
+AE_API ae_status ae_ctl_connect(ae_ctl *ctl, const char *ip, uint16_t port);
 
 /**
  * @brief Stop automatic reconnection and close the current connection.

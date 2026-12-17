@@ -32,7 +32,7 @@ RetCode ControlClient::try_connect() noexcept
     try
     {
         std::string detail;
-        return transport_.connect(target_, detail);
+        return transport_.connect(target_ip_, target_, detail);
     }
     catch (...)
     {
@@ -101,13 +101,15 @@ RetCode ControlClient::update_destination(const char *verb, const std::string &s
     return execute(sender, control::net_dest_request(verb, ip.to_string(), dest.port, dest.recv_token));
 }
 
-RetCode ControlClient::connect(std::uint16_t port)
+RetCode ControlClient::connect(const std::string &ip, std::uint16_t port)
 {
-    if (!port)
+    asio::ip::address_v4 address;
+    if (!port || !parse_diag_target(ip, address))
         return RetCode::EPARAM;
     const std::lock_guard<std::mutex> lock(mutex_);
     if (!worker_.joinable())
         worker_ = std::thread(&ControlClient::monitor, this);
+    target_ip_ = ip;
     target_ = port;
     delay_ = initial_delay;
     wake_.notify_one();
@@ -117,6 +119,7 @@ RetCode ControlClient::connect(std::uint16_t port)
 void ControlClient::disconnect() noexcept
 {
     const std::lock_guard<std::mutex> lock(mutex_);
+    target_ip_.clear();
     target_ = 0;
     transport_.disconnect();
     wake_.notify_one();

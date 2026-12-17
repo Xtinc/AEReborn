@@ -28,7 +28,7 @@ int main(int argc, char **argv)
     ae_dev_config dev = {0};
     dev.flags = AE_RECOVERSOFT;
 
-    AE_CHECK(ae_create(BA_DEFAULT_CONTROL_PORT, 0, &audio));
+    AE_CHECK(ae_create(argv[1], BA_DEFAULT_CONTROL_PORT, 0, &audio));
     AE_CHECK(ae_configure_network(audio, BA_DEFAULT_SERVICE_UDP_PORT, argv[1], NULL));
     dev.name = "hw:APE,0";
     AE_CHECK(ae_create_idev(audio, &dev, &ape_in));
@@ -39,7 +39,8 @@ int main(int argc, char **argv)
     AE_CHECK(ae_create_idev(audio, &dev, &fsc_in));
 
     AE_TRY(start_board_graph(audio, ape_in, ape_out, fsc_in, fsc_out));
-    puts("Board audio running, UDP 19000, receive token 88, control 127.0.0.1:17900");
+    printf("Board audio running, UDP %u, receive token %u, control %s:%u\n",
+           BA_DEFAULT_SERVICE_UDP_PORT, BA_RX_TOKEN, argv[1], BA_DEFAULT_CONTROL_PORT);
     if (sigwait(&signals, &received) != 0)
         status = AE_FAILED;
 

@@ -2,12 +2,14 @@
 #include "aereborn_ctl.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 struct ba_client
 {
     ae_center *audio;
     ae_ctl *ctl;
     ae_node push_node;
+    char local_ip[sizeof("255.255.255.255")];
     uint16_t local_udp_port;
     bool has_capture_cb;
 };
@@ -25,21 +27,30 @@ ae_status ba_create(const ba_config *config, ba_client **out)
     const ba_config defaults = {0};
     const ba_config *cfg = config ? config : &defaults;
     const ae_spec spec = cfg->spec;
+    const char *service_ip = cfg->service_ip && *cfg->service_ip ? cfg->service_ip : BA_LOOPBACK_IP;
+    const char *local_ip = cfg->local_ip && *cfg->local_ip ? cfg->local_ip : BA_LOOPBACK_IP;
+    const uint16_t control_port = cfg->control_port ? cfg->control_port : BA_DEFAULT_CONTROL_PORT;
+    const uint16_t udp_port = cfg->service_udp_port ? cfg->service_udp_port : BA_DEFAULT_SERVICE_UDP_PORT;
 
-    ba_client *client = (ba_client *)calloc(1, sizeof(*client));
+    ba_client *client;
+    const size_t length = strlen(local_ip);
+    if (length >= sizeof(client->local_ip))
+        return AE_EPARAM;
+    client = calloc(1, sizeof(*client));
     if (!client)
         return AE_FAILED;
+    memcpy(client->local_ip, local_ip, length + 1);
 
     ae_status status;
-    AE_TRY(ae_create(0, 0, &client->audio));
-    AE_TRY(ae_configure_network(client->audio, 0, BA_LOOPBACK_IP, &client->local_udp_port));
+    AE_TRY(ae_create(NULL, 0, 0, &client->audio));
+    AE_TRY(ae_configure_network(client->audio, 0, client->local_ip, &client->local_udp_port));
 
     /* Write path: ba_push() -> NetTx -> board_audio_service rx. */
     ae_node tx_node = 0;
     AE_TRY(ae_create_ipush(client->audio, spec, &client->push_node));
     AE_TRY(ae_create_onet(client->audio, BA_TX_TOKEN, spec.rate, spec.channels, AE_PCM, &tx_node));
     AE_TRY(ae_connect(client->audio, client->push_node, tx_node));
-    AE_TRY(ae_add_net_destination(client->audio, tx_node, BA_LOOPBACK_IP, BA_DEFAULT_SERVICE_UDP_PORT, BA_RX_TOKEN));
+    AE_TRY(ae_add_net_destination(client->audio, tx_node, service_ip, udp_port, BA_RX_TOKEN));
 
     /* Read path: board_audio_service tx -> NetRx -> on_capture callback. */
     if (cfg->on_capture)
@@ -57,7 +68,7 @@ ae_status ba_create(const ba_config *config, ba_client **out)
     (void)ae_set_name(client->audio, tx_node, "sdk.tx");
 
     AE_TRY(ae_start(client->audio));
-    AE_TRY(ae_ctl_open(BA_DEFAULT_CONTROL_PORT, &client->ctl));
+    AE_TRY(ae_ctl_open(service_ip, control_port, &client->ctl));
 
     *out = client;
     return AE_OK;
@@ -92,8 +103,8 @@ ae_status ba_start_capture(ba_client *client)
     if (!client->has_capture_cb)
         return AE_ESTATE;
 
-    ae_status status = ae_ctl_add_net_destination(client->ctl, BA_NODE_TX, BA_LOOPBACK_IP, client->local_udp_port,
-                                                  BA_RX_TOKEN);
+    ae_status status = ae_ctl_add_net_destination(client->ctl, BA_NODE_TX, client->local_ip,
+                                                  client->local_udp_port, BA_RX_TOKEN);
     return status == AE_DUPLICATE ? AE_OK : status;
 }
 
@@ -102,8 +113,8 @@ ae_status ba_stop_capture(ba_client *client)
     if (!client)
         return AE_EPARAM;
 
-    ae_status status = ae_ctl_remove_net_destination(client->ctl, BA_NODE_TX, BA_LOOPBACK_IP, client->local_udp_port,
-                                                     BA_RX_TOKEN);
+    ae_status status = ae_ctl_remove_net_destination(client->ctl, BA_NODE_TX, client->local_ip,
+                                                     client->local_udp_port, BA_RX_TOKEN);
     return status == AE_ECONN ? AE_OK : status;
 }
 

@@ -22,7 +22,7 @@ template <class Fn> ae_status call_ctl(ae_ctl *ctl, const char *name, Fn fn) noe
 
 extern "C" {
 
-ae_status ae_ctl_open(uint16_t port, ae_ctl **out)
+ae_status ae_ctl_open(const char *ip, uint16_t port, ae_ctl **out)
 {
     if (!port || !out)
         return AE_EPARAM;
@@ -30,7 +30,7 @@ ae_status ae_ctl_open(uint16_t port, ae_ctl **out)
     const auto created = ae_ctl_create(&ctl);
     if (created != AE_OK)
         return created;
-    const auto status = ae_ctl_connect(ctl, port);
+    const auto status = ae_ctl_connect(ctl, ip, port);
     if (status == AE_OK)
         *out = ctl;
     else
@@ -53,11 +53,11 @@ void ae_ctl_destroy(ae_ctl *ctl)
     delete ctl;
 }
 
-ae_status ae_ctl_connect(ae_ctl *ctl, uint16_t port)
+ae_status ae_ctl_connect(ae_ctl *ctl, const char *ip, uint16_t port)
 {
     if (!ctl)
         return AE_EPARAM;
-    return guarded([&] { return ctl->client.connect(port); });
+    return guarded([&] { return ctl->client.connect(ip ? ip : "", port); });
 }
 
 void ae_ctl_disconnect(ae_ctl *ctl)

@@ -34,6 +34,8 @@ struct DiagService::Session : std::enable_shared_from_this<Session>
     Session(DiagService &server, asio::ip::tcp::socket socket)
         : server_(server), socket_(std::move(socket)), timer_(server.io_)
     {
+        asio::error_code ignored;
+        socket_.set_option(asio::socket_base::keep_alive(true), ignored);
         ++server_.session_count_;
     }
 
@@ -162,10 +164,20 @@ struct DiagService::Session : std::enable_shared_from_this<Session>
     std::uint64_t deadline_ = 0;
 };
 
-DiagService::DiagService(AudioCenter &center, std::uint16_t port)
+static asio::ip::address_v4 parse_bind_address(const std::string &ip)
+{
+    if (ip == "0.0.0.0")
+        return asio::ip::address_v4::any();
+    asio::ip::address_v4 address;
+    if (!parse_diag_target(ip, address))
+        throw Error(RetCode::EPARAM);
+    return address;
+}
+
+DiagService::DiagService(AudioCenter &center, const std::string &bind_ip, std::uint16_t port)
 try
     : center_(center), meters_(*center.graph), io_(1),
-      acceptor_(io_, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), port), diag_reuse_address),
+      acceptor_(io_, asio::ip::tcp::endpoint(parse_bind_address(bind_ip), port), diag_reuse_address),
       accept_retry_timer_(io_), port_(acceptor_.local_endpoint().port())
 {
     start_accept();

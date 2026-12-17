@@ -36,7 +36,7 @@ static void defaults_and_auto_ports(void)
     ae_center *audio;
     ae_node source, mixer, matrix, gain, sink, wav, nlms;
     ae_spec spec = {0};
-    CHECK(ae_create(0, 0, &audio) == AE_OK && ae_diag_port(audio));
+    CHECK(ae_create(NULL, 0, 0, &audio) == AE_OK && ae_diag_port(audio));
     CHECK(ae_create_ipush(audio, spec, &source) == AE_OK);
     CHECK(ae_create_opull(audio, spec, &sink) == AE_OK);
     const char *path = "aereborn-c-api-defaults.wav";
@@ -85,12 +85,12 @@ static void graph_test(void)
     unsigned char output[480 * 2];
     bool heard = false;
 
-    CHECK(ae_create(0, 3, &audio) == AE_EPARAM && !audio);
-    CHECK(ae_create(0, 0, NULL) == AE_EPARAM);
+    CHECK(ae_create(NULL, 0, 3, &audio) == AE_EPARAM && !audio);
+    CHECK(ae_create(NULL, 0, 0, NULL) == AE_EPARAM);
     CHECK(ae_diag_port(NULL) == 0);
     CHECK(ae_start(NULL) == AE_EPARAM);
     CHECK(strcmp(ae_strerror(AE_EPARAM), "Invalid argument") == 0);
-    CHECK(ae_create(0, 0, &audio) == AE_OK);
+    CHECK(ae_create(NULL, 0, 0, &audio) == AE_OK);
     CHECK(ae_create_ipush(audio, stereo, &source) == AE_OK);
     CHECK(ae_create_mixer(audio, 48000, 2, 2, &mixer) == AE_OK);
     CHECK(ae_create_matrix(audio, 0, &right, 1.0f, &matrix) == AE_OK);
@@ -163,7 +163,7 @@ static void callback_test(void)
     ae_center *audio;
     ae_node input, output;
     unsigned read = 0, written = 0;
-    CHECK(ae_create(0, 10, &audio) == AE_OK);
+    CHECK(ae_create(NULL, 0, 10, &audio) == AE_OK);
     CHECK(ae_create_icallback(audio, mono, NULL, NULL, 0, &input) == AE_EPARAM);
     CHECK(ae_create_icallback(audio, (ae_spec){0, 1, 0}, supply, &read, 240, &input) == AE_OK);
     CHECK(ae_create_ocallback(audio, (ae_spec){0, 1, 0}, consume, &written, 0, &output) == AE_OK);
@@ -181,7 +181,7 @@ static void file_test(const char *path)
     ae_center *audio;
     ae_node player, sink, wav, found;
     ae_spec spec;
-    CHECK(ae_create(0, 5, &audio) == AE_OK);
+    CHECK(ae_create(NULL, 0, 5, &audio) == AE_OK);
     CHECK(ae_create_iwav(audio, NULL, 0, &wav) == AE_EPARAM);
     CHECK(ae_create_owav(audio, NULL, stereo, 0, &wav) == AE_EPARAM);
     CHECK(ae_create_iwav(audio, path, 0, &wav) == AE_OK);
@@ -218,7 +218,7 @@ static void device_test(void)
     device.primary_map = &identity;
     device.flags = AE_RECOVERHARD | AE_RECOVERSOFT;
 
-    CHECK(ae_create(0, 0, &audio) == AE_OK);
+    CHECK(ae_create(NULL, 0, 0, &audio) == AE_OK);
     CHECK(ae_enumerate_devices(NULL, NULL) == AE_EPARAM);
     CHECK(ae_set_device_callback(audio, device_event, &events) == AE_OK);
     CHECK(ae_create_idev(audio, &device, &input) == AE_EPARAM);
@@ -256,7 +256,7 @@ static void network_test(void)
     ae_center *audio;
     ae_node tx, rx;
     uint16_t port = 0;
-    CHECK(ae_create(0, 0, &audio) == AE_OK);
+    CHECK(ae_create(NULL, 0, 0, &audio) == AE_OK);
     CHECK(ae_create_inet(audio, 2, 0, 0, &rx) == AE_ESTATE);
     CHECK(ae_configure_network(audio, 0, NULL, &port) == AE_EPARAM && !port);
     CHECK(ae_configure_network(audio, 0, "127.0.0.1", &port) == AE_OK && port);
@@ -276,7 +276,7 @@ static void nlms_test(void)
     ae_center *audio = NULL;
     ae_node primary, reference, nlms, sink;
     ae_spec spec;
-    CHECK(ae_create(0, 10, &audio) == AE_OK);
+    CHECK(ae_create(NULL, 0, 10, &audio) == AE_OK);
     CHECK(ae_create_nlms(audio, 48000, 2, 2049, &nlms) == AE_TOOLARGE);
     CHECK(ae_create_nlms(audio, 48000, 1, 32, &nlms) == AE_OK);
     CHECK(ae_output_spec(audio, nlms, &spec) == AE_OK && spec.rate == 48000 && spec.channels == 1 &&

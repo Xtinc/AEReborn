@@ -29,10 +29,10 @@ using namespace aereborn;
 using namespace aereborn::test;
 using namespace std::chrono_literals;
 
-std::uint16_t pick_unused_loopback_port()
+std::uint16_t pick_unused_loopback_port(const std::string &ip = "")
 {
     // Bind and immediately release an ephemeral port with no client connections (so no TIME_WAIT).
-    TestCenter probe(0);
+    TestCenter probe(ip, 0);
     const auto port = probe.diag_port();
     check(port != 0, "Probe AudioCenter must obtain an ephemeral loopback port");
     return port;
@@ -40,9 +40,9 @@ std::uint16_t pick_unused_loopback_port()
 
 void control_node_names()
 {
-    TestCenter center(0), other(0);
+    TestCenter center("", 0), other("", 0);
     ControlClient client;
-    check_status(client.connect(center.diag_port()));
+    check_status(client.connect("", center.diag_port()));
     const std::string name = u8" 主音量 \"A\" ";
     const auto matrix = create_matrix(center, BandWidth::Full, ae_map{1, 1, nullptr}, 1.0f);
     const auto mix = create_mixer(center, BandWidth::Full, 1, 2);
@@ -112,10 +112,10 @@ void control_node_names()
 void control_client_validation_and_controls()
 {
     const auto fixed_port = pick_unused_loopback_port();
-    TestCenter center(fixed_port, BlockPeriod::INR_10MS);
+    TestCenter center("", fixed_port, BlockPeriod::INR_10MS);
     check(center.diag_port() == fixed_port, "AudioCenter must bind the requested fixed loopback port");
 
-    expect_error(RetCode::IOFAILED, [&] { TestCenter conflict(fixed_port); });
+    expect_error(RetCode::IOFAILED, [&] { TestCenter conflict("", fixed_port); });
 
     center.configure_network(0, "127.0.0.1");
     const auto mixer = create_mixer(center, BandWidth::Full, 1, 2);
@@ -140,9 +140,9 @@ void control_client_validation_and_controls()
     ControlClient client;
     check(!client.connected(), "Fresh ControlClient starts disconnected");
     check(client.set_gain("matrix", 1.0f) == RetCode::ESTATE, "Disconnected control calls return ESTATE");
-    check(client.connect(0) == RetCode::EPARAM, "Port 0 is rejected by connect");
+    check(client.connect("", 0) == RetCode::EPARAM, "Port 0 is rejected by connect");
 
-    check(client.connect(fixed_port) == RetCode::OK, "ControlClient connects to the fixed loopback port");
+    check(client.connect("", fixed_port) == RetCode::OK, "ControlClient connects to the fixed loopback port");
     check(client.connected(), "Connected ControlClient reports connected");
 
     // Client-side validation (never corrupts the connection).
@@ -278,20 +278,21 @@ void control_client_validation_and_controls()
 void control_client_live_audio_and_reconnect()
 {
     // 1. Connect before the service starts: initial connect returns IOFAILED, background reconnect attaches once up.
-    const auto sender_diag_port = pick_unused_loopback_port();
+    const std::string sender_ip = "127.0.0.2";
+    const auto sender_diag_port = pick_unused_loopback_port(sender_ip);
     ControlClient sender_ctl;
-    check(sender_ctl.connect(sender_diag_port) == RetCode::IOFAILED && !sender_ctl.connected(),
+    check(sender_ctl.connect(sender_ip, sender_diag_port) == RetCode::IOFAILED && !sender_ctl.connected(),
           "Initial connect before server startup returns IOFAILED");
     check(sender_ctl.set_gain("gain", 1.0f) == RetCode::IOFAILED,
           "Calls while reconnecting fail fast with IOFAILED");
 
-    auto sender = std::make_unique<TestCenter>(sender_diag_port, BlockPeriod::INR_05MS);
+    auto sender = std::make_unique<TestCenter>(sender_ip, sender_diag_port, BlockPeriod::INR_05MS);
     check(sender->diag_port() == sender_diag_port, "Sender binds the fixed loopback port");
     wait_for([&] { return sender_ctl.connected(); },
              "Background auto-reconnect connects automatically once server starts");
 
-    TestCenter receiver(0, BlockPeriod::INR_05MS);
-    sender->configure_network(0, "127.0.0.2");
+    TestCenter receiver("", 0, BlockPeriod::INR_05MS);
+    sender->configure_network(0, sender_ip);
     const auto rx_udp_port = receiver.configure_network(0, "127.0.0.1");
 
     const PortSpec pcm{BandWidth::Full, 1, SampleFormat::S16LE};
@@ -312,7 +313,7 @@ void control_client_live_audio_and_reconnect()
     sender->start();
 
     ControlClient receiver_ctl;
-    check(receiver_ctl.connect(receiver.diag_port()) == RetCode::OK, "Connect to receiver control port");
+    check(receiver_ctl.connect("", receiver.diag_port()) == RetCode::OK, "Connect to receiver control port");
 
     constexpr std::size_t frames = 240;
     std::array<std::int16_t, 2 * frames> tone{};
@@ -373,7 +374,7 @@ void control_client_live_audio_and_reconnect()
     check(sender_ctl.set_gain("gain", 1.0f) == RetCode::IOFAILED,
           "Call while server is down returns IOFAILED");
 #if defined(__linux__)
-    TestCenter restarted(sender_diag_port);
+    TestCenter restarted(sender_ip, sender_diag_port);
     check(restarted.diag_port() == sender_diag_port, "Linux rebinds immediately after active shutdown");
     const auto new_mix = create_mixer(restarted, BandWidth::Full, 1, 2);
     restarted.set_name(new_mix, "restarted");
@@ -384,7 +385,7 @@ void control_client_live_audio_and_reconnect()
 #endif
     sender_ctl.disconnect();
     check(!sender_ctl.connected(), "disconnect stops background auto-reconnect");
-    check(sender_ctl.connect(receiver.diag_port()) == RetCode::OK && sender_ctl.connected(),
+    check(sender_ctl.connect("", receiver.diag_port()) == RetCode::OK && sender_ctl.connected(),
           "Client can explicitly connect to another port after disconnect");
 }
 
@@ -394,7 +395,7 @@ void control_request_timeout()
     asio::io_context io;
     tcp::acceptor listener(io, {asio::ip::address_v4::loopback(), 0});
     ControlClient client;
-    check_status(client.connect(listener.local_endpoint().port()));
+    check_status(client.connect("", listener.local_endpoint().port()));
     auto peer = listener.accept();
     // Read while the request is outstanding. A TCP reset can discard unread bytes on Windows.
     auto result = std::async(std::launch::async, [&] { return client.set_gain("a:b", 0.5f); });
@@ -422,7 +423,7 @@ void control_process_restart()
     if (!child)
     {
         close(sync[0]);
-        TestCenter first(0);
+        TestCenter first("", 0);
         const auto master = create_matrix(first, BandWidth::Full, ae_map{1, 1, nullptr});
         first.set_name(master, "master");
         const auto port = first.diag_port();
@@ -436,14 +437,14 @@ void control_process_restart()
     std::uint16_t port;
     check(read(sync[0], &port, sizeof(port)) == sizeof(port), "First host published its port");
     ControlClient client;
-    check_status(client.connect(port));
+    check_status(client.connect("", port));
     check_status(client.set_gain("master", 0.5f));
     close(sync[0]); // The child can exit once the response has arrived.
     int status = 0;
     check(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status), "First host completed");
     wait_for([&] { return !client.connected(); }, "Detect process exit");
 
-    TestCenter second(port);
+    TestCenter second("", port);
     const auto other = create_matrix(second, BandWidth::Full, ae_map{1, 1, nullptr});
     second.set_name(other, "other");
     wait_for([&] { return client.connected(); }, "Reconnect to second host");

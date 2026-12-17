@@ -831,7 +831,7 @@ void nlms_echo_and_noise_cancellation()
 
 void nlms_audio_center_integration()
 {
-    TestCenter center(0, BlockPeriod::INR_10MS);
+    TestCenter center("", 0, BlockPeriod::INR_10MS);
     const PortSpec pcm_spec(BandWidth::Full, 1, SampleFormat::S16LE);
     const auto primary = create_ipush(center, pcm_spec);
     const auto reference = create_ipush(center, pcm_spec);

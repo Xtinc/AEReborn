@@ -5,7 +5,7 @@ AEReborn 是一个音频图引擎，支持硬件设备、WAV、PCM 数据流、�
 | 使用场景 | 包含的头文件 | 链接目标 |
 | --- | --- | --- |
 | 创建音频服务、编辑图、传输音频 | [aereborn.h](include/aereborn.h) | `aereborn::aereborn` |
-| 在另一个进程按名称控制本机服务 | [aereborn_ctl.h](include/aereborn_ctl.h) | `aereborn::aereborn` |
+| 在另一个进程按名称控制音频服务 | [aereborn_ctl.h](include/aereborn_ctl.h) | `aereborn::aereborn` |
 
 音频服务只需 `aereborn.h`。控制头文件单向包含它以复用状态码和导出宏。原先链接 `aereborn_ctl` 的程序需要改用 `aereborn` 重新链接。原有 C++ 实现头文件已移入 `source/`，不再作为 SDK 发布。
 
@@ -94,7 +94,7 @@ ae_status start_stream(ae_center *audio, ae_node *input, ae_node *output)
 - 混音器、增益、转换器、NLMS、播放器和网络节点的采样率和声道数传零时使用 48000 Hz 和双声道。NLMS 的滤波器长度传零时，每个声道默认使用 64 个抽头。
 - `ae_create_mixer(audio, 0, 0, 0, &mix)` 创建 8 路输入。用 `ae_connect(audio, source, ae_port_auto(mix))` 选择首个空闲输入。输入全满时返回 `AE_INPUTBUSY`，节点没有输入时返回 `AE_EPORT`。`ae_port` 仅用于显式下标，传入 65534 或更大的值会得到无效端口。
 - 升级后需要重新编译调用方。`ae_create_matrix` 改为接收 `const ae_map *`，传 `&map` 使用自定义映射，传 `NULL` 使用双声道单位映射。纯增益可用 `ae_create_gain(audio, 0, 0, 0.5f, &gain)`。引擎和控制客户端统一使用 `ae_strerror`。
-- 用 `ae_create(17900, 0, &audio)` 创建监听 `127.0.0.1:17900`、默认 10 ms 周期的宿主（端口传 `0` 由系统分配临时端口）。`ae_start` 自动提交草稿，运行中修改路由后调用 `ae_commit`。结束所有外部调用后用 `ae_destroy(audio)` 停止并释放宿主。
+- 用 `ae_create(NULL, 17900, 0, &audio)` 创建监听 `127.0.0.1:17900`、默认 10 ms 周期的宿主（端口传 `0` 由系统分配临时端口）。`ae_start` 自动提交草稿，运行中修改路由后调用 `ae_commit`。结束所有外部调用后用 `ae_destroy(audio)` 停止并释放宿主。
 - 建图和控制返回 `ae_status`，成功为 `AE_OK`。错误码与 C++ 的 `RetCode` 一致，`ae_strerror(rc)` 返回静态错误说明。创建函数仅在成功时写入末尾的输出参数。
 - `ae_push` 和 `ae_pull` 返回实际传输的帧数，可能小于请求值。`ae_spec` 中的采样率直接填写 Hz，帧数不乘声道数。
 - 默认输出设备用 `ae_create_odev(audio, NULL, &speaker)`。需要指定设备时，先把 `ae_dev_config` 零初始化，再填写需要的字段。设备离线时图仍可启动，可以用 `ae_set_device_callback` 接收通知。
@@ -128,13 +128,13 @@ cmake --build build/examples --target board_audio_service
 ./build/examples/board_audio_service 192.168.1.10
 ```
 
-服务启动时播放器空闲。板卡上的控制进程通过 `aereborn_ctl.h` 连接本机 17900 端口后，可调用 `ae_ctl_add_net_destination(ctl, "tx", "192.168.1.20", 19000, 88)` 管理发送目标，调用 `ae_ctl_play(ctl, "player", "/audio/prompt.wav", 0, false, 1.0f)` 播放一次，调用 `ae_ctl_stop_play(ctl, "player", NULL)` 停止全部播放。SDK 只下发指令和路径，WAV 文件需已在板卡上。
+服务启动时播放器空闲。板卡服务将控制端口绑定到启动时指定的 IPv4 地址。控制进程通过 `ae_ctl_open("192.168.1.10", 17900, &ctl)` 连接后，可调用 `ae_ctl_add_net_destination(ctl, "tx", "192.168.1.20", 19000, 88)` 管理发送目标，调用 `ae_ctl_play(ctl, "player", "/audio/prompt.wav", 0, false, 1.0f)` 播放一次，调用 `ae_ctl_stop_play(ctl, "player", NULL)` 停止全部播放。SDK 只下发指令和路径，WAV 文件需已在板卡上。
 
-服务支持 Ctrl+C 和 SIGTERM 停止。声卡离线时会自动重试，可用 `./build/bin/ae-ctl 17900 -c backends` 检查四个端点的实际状态。重启服务后需要重新下发目标。
+服务支持 Ctrl+C 和 SIGTERM 停止。声卡离线时会自动重试，可用 `./build/bin/ae-ctl 192.168.1.10:17900 -c backends` 检查四个端点的实际状态。重启服务后需要重新下发目标。
 
 ### 板卡示例 SDK（`examples/board_audio/`）
 
-[板卡用户 SDK](examples/board_audio/board_audio_sdk.h) 是基于 `aereborn.h` 与 `aereborn_ctl.h` 封装的独立 C11 库，面向同机业务进程对接后台 `board_audio_service`。SDK 预定义了网络令牌、回环控制端口（17900）和音频端口（19000），内部自动建立本地网络收发节点，对外提供：
+[板卡用户 SDK](examples/board_audio/board_audio_sdk.h) 是基于 `aereborn.h` 与 `aereborn_ctl.h` 封装的独立 C11 库，支持同机或跨机连接 `board_audio_service`。SDK 预定义了网络令牌、默认 TCP 控制端口（17900）和音频端口（19000），内部自动建立本地网络收发节点，对外提供：
 
 - `ba_create` / `ba_destroy` / `ba_connected`：传 `NULL` 或零初始化配置即可使用默认值（48 kHz 双声道 S16LE），按需设置 `on_capture` 回调及自定义采样率/声道/格式。
 - `ba_start_capture` / `ba_stop_capture`：控制后台服务将采集音频推流到 SDK 接收端并经 `on_capture` 回调交付；销毁时自动取消订阅。
@@ -146,8 +146,10 @@ cmake --build build/examples --target board_audio_service
 ```sh
 cmake -S examples -B build/examples -DAEREBORN_LIB_DIR="$PWD/build/release/bin"
 cmake --build build/examples
-./build/examples/board_audio_demo
+./build/examples/board_audio_demo 192.168.1.10 192.168.1.20
 ```
+
+示例中第一个地址是板卡的 `service_ip`，第二个是客户端接收采集流的 `local_ip`，最后可追加板卡上的 WAV 路径。省略两个地址时均使用 `127.0.0.1`，适用于以回环地址启动的服务。`ba_config.control_port` 和 `service_udp_port` 为零时分别使用 17900 和 19000。
 
 ## 项目结构
 
@@ -161,7 +163,7 @@ cmake --build build/examples
 | `source/net/` | 网络节点、收发会话、编解码和音频包协议。 |
 | `source/plugins/` | Convert、Matrix、Mixer、Player 和图侧端点。 |
 | `source/backend/` | 设备枚举与热插拔监听、ALSA、WASAPI、WAV、Null、PCM 推拉及回调后端。 |
-| `source/diag/` | 图快照、诊断协议、本机控制客户端与自动重连。 |
+| `source/diag/` | 图快照、诊断协议、TCP 控制客户端与自动重连。 |
 | `tools/ae-ctl/` | 查看运行中引擎的命令行工具。 |
 | `tools/render_graph/` | 将 JSON 快照渲染为 SVG 的工具及其布局测试。 |
 | `examples/`、`tests/` | 示例、自动化测试、实机测试和测试素材。 |
@@ -177,11 +179,11 @@ cmake --build build/examples
 
 ## 工具
 
-### 本机诊断和控制服务
+### 诊断和控制服务
 
-`ae_create()` 在 `127.0.0.1` 监听 TCP。端口传 0 时由系统分配，用 `ae_diag_port(audio)` 查询实际端口。绑定或监听失败时，`ae_create()` 返回 `AE_IOFAILED`，输出指针保持不变。创建成功的实例始终有非零诊断端口。
+`ae_create(diag_ip, diag_port, period_ms, out)` 在指定 IPv4 地址监听 TCP。传入 `NULL` 或空串时绑定 `127.0.0.1`，传入 `0.0.0.0` 时监听所有 IPv4 网卡。端口传 0 时由系统分配，用 `ae_diag_port(audio)` 查询实际端口。绑定或监听失败时，`ae_create()` 返回 `AE_IOFAILED`，输出指针保持不变。创建成功的实例始终有非零诊断端口。
 
-服务只监听回环地址，没有客户端身份验证。能连接该端口的本机进程可以修改音量、静音状态和网络音频发送目标，也可以控制宿主可读取的 WAV 文件播放。
+**控制协议使用明文且没有身份验证。** 跨机部署时请绑定受控内网地址，用防火墙限制来源。能连接该端口的客户端可以修改音量、静音状态和网络音频发送目标，也可以控制宿主可读取的 WAV 文件播放。
 
 ### 按名称控制
 
@@ -195,17 +197,19 @@ cmake --build build/examples
 ae_status adjust(void)
 {
     ae_ctl *ctl = NULL;
-    ae_status rc = ae_ctl_open(17900, &ctl);
+    ae_status rc = ae_ctl_open(NULL, 17900, &ctl);
     if (rc == AE_OK) rc = ae_ctl_set_gain(ctl, "master", 0.5f);
     ae_ctl_destroy(ctl);
     return rc;
 }
 ```
 
+`ae_ctl_open(ip, port, out)` 和 `ae_ctl_connect(ctl, ip, port)` 接受单播 IPv4 地址，`NULL` 或空串默认连接 `127.0.0.1`。目标为 `0.0.0.0`、组播、广播、非法地址或端口为零时返回 `AE_EPARAM`，不会启动重连。
+
 需要持续控制时，保留客户端直到应用退出。每次请求在服务端查找当前名称并执行命令，端口从 0 开始编号。
 
-- `ae_ctl_open` 首次连接失败时释放客户端。需要在首次失败后继续重试时，用 `ae_ctl_create` 创建客户端，再调用 `ae_ctl_connect`。连接成功后断线或分步连接失败时，客户端在后台自动重连，退避间隔从 200 毫秒逐步增加至 2 秒。调用 `ae_ctl_disconnect()` 或销毁客户端即可停止重连。
-- 连接可以长期空闲。连接和单次请求的超时均为 5 秒。重连期间的控制调用返回 `AE_IOFAILED`，客户端不会缓存或重放命令。主动断开后调用返回 `AE_ESTATE`。
+- `ae_ctl_open` 首次连接失败时释放客户端。需要在首次失败后继续重试时，用 `ae_ctl_create` 创建客户端，再调用 `ae_ctl_connect`。连接成功后断线或分步连接失败时，客户端在后台按原 IP 和端口自动重连，退避间隔从 200 毫秒逐步增加至 2 秒。调用 `ae_ctl_disconnect()` 或销毁客户端即可停止重连。
+- 双方均启用 TCP 保活，连接可以长期空闲。连接和单次请求的超时均为 5 秒。重连期间的控制调用返回 `AE_IOFAILED`，客户端不会缓存或重放命令。主动断开后调用返回 `AE_ESTATE`。
 - 每次调用都按当前名称匹配。节点删除或改名后，旧名称返回 `AE_ENODE`。同名节点重建后，下一次调用会控制新节点。宿主重启时应为相同用途的节点恢复原名。
 
 ### 临时查看和导出
@@ -239,7 +243,7 @@ ae:12345> quit
 
 ### ae-ctl
 
-用 `cmake --build build --config Release --target ae-ctl` 构建。启动时只需指定可选的端口、显示模式或单次执行命令（`-c`/`--cmd`），例如 `ae-ctl 12345 -c "dump graph.json"`。也可以直接启动 `ae-ctl`，再输入 `connect <port>`。输入 `help` 或用 `ae-ctl -h` / `--help` 查看命令和简写。交互终端下支持命令历史（上下键）、行内光标编辑与 `Tab` 补全，命令名不区分大小写，节点编号支持可选 `#` 前缀（如 `node #6`）。
+用 `cmake --build build --config Release --target ae-ctl` 构建。启动时可指定目标地址和端口、显示模式或单次执行命令（`-c`/`--cmd`），例如 `ae-ctl 12345 -c "dump graph.json"`。也可以直接启动 `ae-ctl`，再输入 `connect 192.168.1.10:17900`。启动参数和交互命令均可只传端口，默认连接本机。输入 `help` 或用 `ae-ctl -h` / `--help` 查看命令和简写。交互终端下支持命令历史（上下键）、行内光标编辑与 `Tab` 补全，命令名不区分大小写，节点编号支持可选 `#` 前缀（如 `node #6`）。
 
 `status` 显示引擎耗时、告警、设备与已挂载探针概况。`DIRTY` 表示草稿有待提交的修改。`IN-PLAN` 表示节点在当前执行计划中，设备是否在线需看后端状态。队列为 `-` 表示没有可用读数，`0%` 表示队列为空或占用率四舍五入为零。
 

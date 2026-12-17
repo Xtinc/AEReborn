@@ -11,13 +11,10 @@
 #include <string>
 #include <thread>
 
-// Internal loopback control client.
-// Connects exclusively over local loopback (127.0.0.1) to a running AudioCenter
-// and automatically reconnects in the background if the connection drops.
 namespace aereborn
 {
 
-/// @brief Thread-safe loopback client for live runtime control of an AudioCenter service.
+/// @brief Thread-safe TCP client for live runtime control of an AudioCenter service.
 /// @note Exposes only gain, mute, WAV playback, and network destination controls without diagnostic
 ///       inspection or TUI dependencies. All control methods return RetCode without committing draft changes.
 class ControlClient
@@ -33,16 +30,17 @@ class ControlClient
     ControlClient(const ControlClient &) = delete;
     ControlClient &operator=(const ControlClient &) = delete;
 
-    /// @brief Connect to 127.0.0.1:port and enable background auto-reconnect.
-    /// @param port Nonzero loopback TCP port bound by the target AudioCenter.
-    /// @return OK if the initial connection succeeded, EPARAM for port 0, or IOFAILED/TIMEOUT if the
+    /// @brief Connect and enable background auto-reconnect.
+    /// @param ip Unicast IPv4 address, or empty for loopback.
+    /// @param port Nonzero TCP port bound by the target AudioCenter.
+    /// @return OK if the initial connection succeeded, EPARAM for invalid endpoints, or IOFAILED/TIMEOUT if the
     ///         server is not yet available (background auto-reconnect remains active until disconnect()).
-    RetCode connect(std::uint16_t port);
+    RetCode connect(const std::string &ip, std::uint16_t port);
 
     /// @brief Stop background auto-reconnect and close the active connection, if any.
     void disconnect() noexcept;
 
-    /// @brief Report whether the client currently holds an open loopback connection.
+    /// @brief Report whether the client currently holds an open TCP connection.
     bool connected() const noexcept;
 
     /// Each call resolves the exact UTF-8 name and applies the change in one server operation.
@@ -76,6 +74,7 @@ class ControlClient
     std::mutex mutex_;
     std::condition_variable wake_;
     DiagTransport transport_;
+    std::string target_ip_;
     std::atomic<std::uint16_t> target_{0};
     std::chrono::milliseconds delay_{0}; // Set by connect() before releasing the worker.
     bool stopping_ = false;

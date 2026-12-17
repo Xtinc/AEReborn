@@ -43,9 +43,9 @@ class AudioCenter;
 class DiagService
 {
   public:
-    /// @brief Bind 127.0.0.1:port with SO_REUSEADDR on Linux and launch the network worker thread.
+    /// @brief Bind the diagnostic endpoint with SO_REUSEADDR on Linux and launch the network worker thread.
     /// @note Binding or listening failure throws Error(RetCode::IOFAILED).
-    DiagService(AudioCenter &center, std::uint16_t port);
+    DiagService(AudioCenter &center, const std::string &bind_ip, std::uint16_t port);
 
     /// @brief Stop the network worker and close the listener and sessions.
     /// @pre Destroy on the owning side, outside both worker threads.

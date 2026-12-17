@@ -135,7 +135,7 @@ void player_validation_and_lifecycle()
         write_level(mono[i], 480, 0.125f);
     }
     const auto path = "./" + mono.front();
-    TestCenter audio(0);
+    TestCenter audio("", 0);
     check_status(play(audio, {}, path), RetCode::ENODE);
     check_status(stop_play(audio, {}), RetCode::ENODE);
     expect_error(RetCode::EPARAM, [&] { create_player(audio, BandWidth::Unknown); });
@@ -289,7 +289,7 @@ void player_instances()
     write_fixture(native, 16000, 16, 1, 0x2000, 160);
     write_level(multichannel, frames, 0.25f, 2);
 
-    TestCenter audio(0);
+    TestCenter audio("", 0);
     const auto mono = create_player(audio, BandWidth::Full, 1);
     const auto stereo = create_player(audio, BandWidth::Wide);
     PullAudio mono_out(audio, frames);
@@ -327,7 +327,7 @@ void player_instances()
 void player_formats_and_repeat()
 {
     TempWave files("player-formats");
-    TestCenter audio(0);
+    TestCenter audio("", 0);
     const auto player = create_player(audio, BandWidth::Full, 1);
     PullAudio capture(audio, 480);
     audio.connect(player, capture.sink());
@@ -368,7 +368,7 @@ void player_formats_and_repeat()
     // A long render block requires several small slices before playback opens the slot.
     for (auto tick : {BlockPeriod::INR_05MS, BlockPeriod::INR_10MS, BlockPeriod::INR_20MS})
     {
-        TestCenter timed(0, tick);
+        TestCenter timed("", 0, tick);
         const auto source = create_player(timed, BandWidth::Full, 1);
         if (tick == BlockPeriod::INR_05MS)
             check(center_snapshot(timed).find("\"player\":{\"capacity\":1440,") != std::string::npos,
@@ -382,7 +382,7 @@ void player_formats_and_repeat()
 
     const auto wide = files.path("-48k.wav");
     write_level(wide, frames, 0.25f);
-    TestCenter downsample(0, BlockPeriod::INR_05MS);
+    TestCenter downsample("", 0, BlockPeriod::INR_05MS);
     const auto source = create_player(downsample, BandWidth::Narrow, 1);
     PullAudio samples(downsample, 40, 1, BandWidth::Narrow);
     downsample.connect(source, samples.sink());
@@ -402,7 +402,7 @@ void player_priority_and_gain()
     write_level(message, block, 0.125f, 2);
     write_level(alarm, 2 * block, 0.0625f, 2);
 
-    TestCenter audio(0);
+    TestCenter audio("", 0);
     const auto player = create_player(audio);
     const auto mix = create_mixer(audio, BandWidth::Full, 2, 2);
     PullAudio capture(audio, block, 2);
@@ -473,7 +473,7 @@ void player_recycles_files()
     const auto path = files.path();
     constexpr std::size_t frames = 199;
     write_level(path, frames, 0.25f);
-    TestCenter audio(0, BlockPeriod::INR_05MS);
+    TestCenter audio("", 0, BlockPeriod::INR_05MS);
     const auto player = create_player(audio, BandWidth::Full, 1);
     PullAudio capture(audio, 240);
     audio.connect(player, capture.sink());

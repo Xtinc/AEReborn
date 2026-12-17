@@ -101,7 +101,7 @@ def live():
         # One-shot mode: raw dump without prompt/rule, and case-insensitive command execution.
         one_dump = subprocess.run([CLI, str(port), "-c", "dump"], capture_output=True, timeout=5, check=True)
         assert one_dump.stdout == original_bytes and not one_dump.stderr, one_dump
-        one_status = subprocess.run([CLI, "--cmd", "STATUS", str(port)], capture_output=True, timeout=5, check=True)
+        one_status = subprocess.run([CLI, "--cmd", "STATUS", f"127.0.0.1:{port}"], capture_output=True, timeout=5, check=True)
         assert b"Engine  READY" in one_status.stdout and b"ae:" not in one_status.stdout and not one_status.stderr
         assert b"Audio Engine Diagnostics" not in one_status.stdout
         def once(command):
@@ -214,7 +214,7 @@ def live():
         assert b"Usage: connect <port>" in cli.until(b"ae> ")
         second = stack.enter_context(Process(HOST, str(path / "other.json")))
         port = host_port(second)
-        cli.send(f"c {port}")
+        cli.send(f"c 127.0.0.1:{port}")
         assert b"Engine  READY" in cli.until(prompt(port))
         cli.send("g")
         report = cli.until(prompt(port))

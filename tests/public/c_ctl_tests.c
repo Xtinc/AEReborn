@@ -19,12 +19,23 @@ int main(int argc, char **argv)
     CHECK(argc == 2 && argv[1] && argv[1][0] != '\0');
     const char *wav_path = argv[1];
     ae_center *audio = NULL;
-    CHECK(ae_create(0, 10, &audio) == AE_OK && audio != NULL);
+    ae_ctl *invalid = NULL;
+    const char *bad_ips[] = {"224.0.0.1", "255.255.255.255", "bad-ip"};
+    for (size_t i = 0; i < sizeof(bad_ips) / sizeof(bad_ips[0]); ++i)
+    {
+        CHECK(ae_create(bad_ips[i], 0, 0, &audio) == AE_EPARAM && !audio);
+        CHECK(ae_ctl_open(bad_ips[i], 1, &invalid) == AE_EPARAM && !invalid);
+    }
+    CHECK(ae_ctl_open("0.0.0.0", 1, &invalid) == AE_EPARAM && !invalid);
+    CHECK(ae_create("0.0.0.0", 0, 0, &audio) == AE_OK);
+    ae_destroy(audio);
+
+    CHECK(ae_create(NULL, 0, 10, &audio) == AE_OK && audio != NULL);
     const uint16_t port = ae_diag_port(audio);
     CHECK(port != 0);
 
     ae_center *conflict = NULL;
-    CHECK(ae_create(port, 0, &conflict) == AE_IOFAILED && conflict == NULL);
+    CHECK(ae_create("", port, 0, &conflict) == AE_IOFAILED && conflict == NULL);
 
     CHECK(ae_configure_network(audio, 0, "127.0.0.1", NULL) == AE_OK);
     ae_node mixer = 0, matrix = 0, player = 0, player_sink = 0, tx = 0, rx = 0, found = 0;
@@ -53,15 +64,15 @@ int main(int argc, char **argv)
     /* NULL and error message checks. */
     CHECK(ae_ctl_create(NULL) == AE_EPARAM);
     CHECK(!ae_ctl_connected(NULL));
-    CHECK(ae_ctl_connect(NULL, port) == AE_EPARAM);
+    CHECK(ae_ctl_connect(NULL, NULL, port) == AE_EPARAM);
     CHECK(ae_ctl_set_gain(NULL, "master", 0.5f) == AE_EPARAM);
     CHECK(ae_strerror(AE_OK) != NULL && ae_strerror(AE_ECONN) != NULL);
 
     ae_ctl *ctl = NULL;
-    CHECK(ae_ctl_open(port, NULL) == AE_EPARAM);
-    CHECK(ae_ctl_open(port, &ctl) == AE_OK && ae_ctl_connected(ctl));
+    CHECK(ae_ctl_open(NULL, port, NULL) == AE_EPARAM);
+    CHECK(ae_ctl_open(NULL, port, &ctl) == AE_OK && ae_ctl_connected(ctl));
     ae_ctl *original = ctl;
-    CHECK(ae_ctl_open(0, &ctl) == AE_EPARAM && ctl == original && ae_ctl_connected(ctl));
+    CHECK(ae_ctl_open(NULL, 0, &ctl) == AE_EPARAM && ctl == original && ae_ctl_connected(ctl));
     ae_ctl_destroy(ctl);
     ctl = NULL;
     CHECK(ae_ctl_create(&ctl) == AE_OK && ctl != NULL);
@@ -69,8 +80,8 @@ int main(int argc, char **argv)
     CHECK(ae_ctl_set_gain(ctl, "master", 0.5f) == AE_ESTATE);
 
     CHECK(ae_ctl_set_imute(ctl, "mix", AE_PORT_AUTO, true) == AE_EPORT);
-    CHECK(ae_ctl_connect(ctl, 0) == AE_EPARAM);
-    CHECK(ae_ctl_connect(ctl, port) == AE_OK);
+    CHECK(ae_ctl_connect(ctl, NULL, 0) == AE_EPARAM);
+    CHECK(ae_ctl_connect(ctl, "", port) == AE_OK);
     CHECK(ae_ctl_connected(ctl));
 
     CHECK(ae_ctl_set_gain(ctl, NULL, 0.5f) == AE_EPARAM);
@@ -114,6 +125,6 @@ int main(int argc, char **argv)
     ae_ctl_destroy(NULL);
     ae_destroy(audio);
     ctl = NULL;
-    CHECK(ae_ctl_open(port, &ctl) == AE_IOFAILED && !ctl);
+    CHECK(ae_ctl_open(NULL, port, &ctl) == AE_IOFAILED && !ctl);
     return 0;
 }

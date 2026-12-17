@@ -2,6 +2,7 @@
 
 #include "core/audio_primitives.h"
 #include "core/audio_types.h"
+#include "net/net_protocol.h"
 #include <asio/read.hpp>
 #include <asio/write.hpp>
 #include <array>
@@ -31,16 +32,23 @@ template <class Start> RetCode DiagTransport::transfer(Deadline deadline, Start 
     return RetCode::OK;
 }
 
-RetCode DiagTransport::connect(std::uint16_t port, std::string &detail)
+bool aereborn::parse_diag_target(const std::string &ip, asio::ip::address_v4 &address) noexcept
 {
-    if (port == 0)
+    address = asio::ip::address_v4::loopback();
+    return ip.empty() || (parse_ipv4(ip, address) && is_unicast(address));
+}
+
+RetCode DiagTransport::connect(const std::string &ip, std::uint16_t port, std::string &detail)
+{
+    asio::ip::address_v4 address;
+    if (!port || !parse_diag_target(ip, address))
     {
-        detail = "port must be nonzero";
+        detail = port ? "expected a unicast IPv4 address" : "port must be nonzero";
         return RetCode::EPARAM;
     }
     disconnect();
     const auto result = transfer(std::chrono::steady_clock::now() + diag_io_timeout, [&](auto complete) {
-        socket_.async_connect({asio::ip::address_v4::loopback(), port}, complete);
+        socket_.async_connect({address, port}, complete);
     }, detail);
     if (result)
     {
@@ -52,6 +60,7 @@ RetCode DiagTransport::connect(std::uint16_t port, std::string &detail)
             detail = error.message();
             return RetCode::IOFAILED;
         }
+        socket_.set_option(asio::socket_base::keep_alive(true), error);
         detail.clear();
         port_ = port;
     }

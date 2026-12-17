@@ -92,9 +92,9 @@ template <class Operation> bool allocation_fails(int countdown, Operation operat
 
 void control_allocation_failure()
 {
-    TestCenter center(0);
+    TestCenter center("", 0);
     ControlClient client;
-    check_status(client.connect(center.diag_port()));
+    check_status(client.connect("", center.diag_port()));
     const std::string missing = "absent";
     bool failed = false;
     for (int at = 0; at < 32; ++at)
@@ -269,7 +269,7 @@ void audio_center_stop_without_heap()
 {
     static_assert(noexcept(std::declval<TestCenter &>().stop()), "Stop must be noexcept");
 
-    TestCenter audio(0);
+    TestCenter audio("", 0);
     // Exercise synchronous dispatch to the live NetIO worker as well as the command queue.
     audio.configure_network(0, "127.0.0.1");
     const auto sender = create_onet(audio, 1);
@@ -306,7 +306,7 @@ void audio_center_stop_without_heap()
 
 void audio_center_destroy_without_heap()
 {
-    auto audio = std::make_unique<TestCenter>(0);
+    auto audio = std::make_unique<TestCenter>("", 0);
     check(audio->diag_port() != 0, "Exercise shutdown with a running diagnostics worker");
     audio->configure_network(0, "127.0.0.1");
     const auto source = create_ipush(*audio);
@@ -325,11 +325,11 @@ void audio_center_destroy_without_heap()
 
 void audio_center_diag_startup_rollback()
 {
-    const auto port = TestCenter(0).diag_port();
+    const auto port = TestCenter("", 0).diag_port();
     for (int failure = 0; failure < 64; ++failure)
     {
         std::unique_ptr<TestCenter> audio;
-        if (!allocation_fails(failure, [&] { audio = std::make_unique<TestCenter>(port); }))
+        if (!allocation_fails(failure, [&] { audio = std::make_unique<TestCenter>("", port); }))
         {
             check(failure > 0 && audio->diag_port() == port, "Startup succeeds after allocation rollback");
             return;
@@ -830,7 +830,7 @@ void active_workers_without_heap()
 void network_io_without_heap()
 {
     const PortSpec mono_s16(BandWidth::Wide, 1, SampleFormat::S16LE);
-    TestCenter audio(0, BlockPeriod::INR_10MS);
+    TestCenter audio("", 0, BlockPeriod::INR_10MS);
     const auto port = audio.configure_network(0, "127.0.0.1");
     const auto source = create_ipush(audio, mono_s16);
     const auto tx = create_onet(audio, 1, BandWidth::Wide, 1, NetCodec::Pcm);

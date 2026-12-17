@@ -55,7 +55,7 @@ struct Target
     }
 };
 
-/// @brief Interactive loopback diagnostics shell.
+/// @brief Interactive TCP diagnostics shell.
 class AeCtl
 {
   public:
@@ -63,8 +63,8 @@ class AeCtl
     {
         set_terminal_utf8(mode == UiMode::Rich);
     }
-    void run(std::uint16_t initial_port);
-    int run_once(std::uint16_t initial_port, const std::string &command);
+    void run(const std::string &ip, std::uint16_t initial_port);
+    int run_once(const std::string &ip, std::uint16_t initial_port, const std::string &command);
     void help();
 
   private:
@@ -117,7 +117,7 @@ class AeCtl
     bool render_to(UiWriter &target, Command command, const std::string &filter, std::uint64_t id,
                    std::string &err_out);
     void render(Command command, const std::string &filter = {}, std::uint64_t id = 0);
-    bool connect(std::uint16_t port, bool quiet = false);
+    bool connect(const std::string &ip, std::uint16_t port, bool quiet = false);
     void dump(const std::string &path, bool with_log);
     bool read_journal(Json &doc, std::string &err, const std::string &command = control::log);
     void log_command(std::istream &input);
@@ -127,6 +127,7 @@ class AeCtl
     UiWriter ui_;
     UiWriter err_ui_;
     DiagTransport client_;
+    std::string endpoint_;
     bool failed_ = false;
 };
 
@@ -135,10 +136,13 @@ std::string strip_hash_prefix(const std::string &text)
     return !text.empty() && text.front() == '#' ? text.substr(1) : text;
 }
 
-std::uint16_t parse_port(const std::string &text)
+bool parse_endpoint(const std::string &text, std::string &ip, std::uint16_t &port)
 {
-    std::uint16_t port = 0;
-    return parse_diag_u16_port(text, port) ? port : 0;
+    const auto colon = text.find(':');
+    if (colon == 0)
+        return false;
+    ip = colon == std::string::npos ? "127.0.0.1" : text.substr(0, colon);
+    return parse_diag_u16_port(colon == std::string::npos ? text : text.substr(colon + 1), port);
 }
 
 bool parse_gain_arg(const std::string &text, float &value)
@@ -189,14 +193,14 @@ void AeCtl::print_banner()
     ui_.blank();
 }
 
-void AeCtl::run(std::uint16_t initial_port)
+void AeCtl::run(const std::string &ip, std::uint16_t initial_port)
 {
     if (stdin_is_tty() && stdout_is_tty())
         print_banner();
     if (initial_port)
-        connect(initial_port);
+        connect(ip, initial_port);
     else
-        ui_.line("Use connect <port> to inspect an engine, devices to list local audio devices, or help.");
+        ui_.line("Use connect <port> or connect <ip>:<port>, devices for local audio devices, or help.");
     LineEditor editor(&AeCtl::complete);
     std::string line;
     for (;;)
@@ -222,10 +226,10 @@ void AeCtl::run(std::uint16_t initial_port)
     }
 }
 
-int AeCtl::run_once(std::uint16_t initial_port, const std::string &command)
+int AeCtl::run_once(const std::string &ip, std::uint16_t initial_port, const std::string &command)
 {
     failed_ = false;
-    if (initial_port && !connect(initial_port, true))
+    if (initial_port && !connect(ip, initial_port, true))
         return 1;
     dispatch(command, false);
     ui_.flush();
@@ -250,8 +254,8 @@ bool AeCtl::request(std::string &reply, const std::string &control, const std::s
     if (result)
         return true;
     if (!port && result == RetCode::ESTATE)
-        detail += ". Run connect <port> first.";
-    const auto disconnected = port && !client_.port() ? "Disconnected from 127.0.0.1:" + std::to_string(port) + ". " : "";
+        detail += ". Run connect <port> or connect <ip>:<port> first.";
+    const auto disconnected = port && !client_.port() ? "Disconnected from " + endpoint_ + ". " : "";
     const auto msg = disconnected + (detail.empty() ? "diagnostics request failed" : terminal_text(detail));
     if (err_out)
         *err_out = msg;
@@ -260,17 +264,19 @@ bool AeCtl::request(std::string &reply, const std::string &control, const std::s
     return false;
 }
 
-bool AeCtl::connect(std::uint16_t port, bool quiet)
+bool AeCtl::connect(const std::string &ip, std::uint16_t port, bool quiet)
 {
     std::string detail;
-    if (!client_.connect(port, detail))
+    const auto endpoint = terminal_text(ip) + ":" + std::to_string(port);
+    if (!client_.connect(ip, port, detail))
     {
-        error("Connect to 127.0.0.1:" + std::to_string(port) + " failed: " + terminal_text(detail));
+        error("Connect to " + endpoint + " failed: " + terminal_text(detail));
         return false;
     }
+    endpoint_ = endpoint;
     if (!quiet)
     {
-        ui_.line("Connected 127.0.0.1:" + std::to_string(port));
+        ui_.line("Connected " + endpoint_);
         render(Command::Connect);
     }
     return true;
@@ -918,7 +924,7 @@ void AeCtl::stop_play_command(std::istream &input)
 }
 
 const AeCtl::CommandSpec AeCtl::commands_[] = {
-    {Command::Connect, {"connect", "c"}, "<port>", "Connect to a local diagnostics port", "Session"},
+    {Command::Connect, {"connect", "c"}, "[ip:]<port>", "Connect to a diagnostics service", "Session"},
     {Command::Disconnect, {"disconnect", "dc"}, "", "Disconnect"},
     {Command::Devices, {"devices", "dev"}, "", "List local audio devices, even when disconnected", nullptr, true},
     {Command::Status, {"status", "st"}, "", "Show engine health, alerts and active voices", "Inspect", true},
@@ -935,7 +941,7 @@ const AeCtl::CommandSpec AeCtl::commands_[] = {
     {Command::Imute, {"imute"}, "<id>[:port] on|off", "Mute or unmute a node input port"},
     {Command::Omute, {"omute"}, "<id>[:port] on|off", "Mute or unmute a node output port"},
     {Command::NetMute, {"netmute"}, "<id> <ip|*> <gw|*> <tok> on|off", "Mute or unmute a NetRx remote source"},
-    {Command::Play, {"play"}, "<id> <path> [repeat=<n>] [high] [gain=<v>]", "Play a local WAV file on a Player node"},
+    {Command::Play, {"play"}, "<id> <path> [repeat=<n>] [high] [gain=<v>]", "Play a server-side WAV file on a Player node"},
     {Command::StopPlay, {"stop", "stopplay"}, "<id> [path]", "Stop one or all voices on a Player node"},
     {Command::Meters, {"meters", "ms"}, "", "List attached meters and live levels", "Meters", true},
     {Command::Meter, {"meter", "m"}, "<id>[:port]", "Attach to an active F32P output"},
@@ -1290,11 +1296,12 @@ bool AeCtl::dispatch(const std::string &line, bool allow_empty)
     input >> arg >> extra;
     if (command == Command::Connect)
     {
-        const auto port = parse_port(arg);
-        if (port && extra.empty())
-            connect(port);
+        std::string ip;
+        std::uint16_t port;
+        if (extra.empty() && parse_endpoint(arg, ip, port))
+            connect(ip, port);
         else
-            error("Usage: connect <port> (1-65535)");
+            error("Usage: connect <port> or connect <ip>:<port> (1-65535)");
         return true;
     }
 
@@ -1327,8 +1334,9 @@ int main(int argc, char **argv)
 {
     try
     {
-        constexpr auto usage = "Usage: ae-ctl [-r|--rich|--color=auto|always|never] [-c|--cmd <command>] [port]\n";
+        constexpr auto usage = "Usage: ae-ctl [-r|--rich|--color=auto|always|never] [-c|--cmd <command>] [[ip:]port]\n";
         UiMode mode = UiMode::Plain;
+        std::string ip;
         std::uint16_t port = 0;
         bool show_help = false;
         bool has_cmd = false;
@@ -1358,15 +1366,10 @@ int main(int argc, char **argv)
                 has_cmd = true;
                 one_shot = argv[++i];
             }
-            else
+            else if (port || !parse_endpoint(arg, ip, port))
             {
-                const auto parsed = parse_port(arg);
-                if (port || !parsed)
-                {
-                    std::cerr << usage;
-                    return 1;
-                }
-                port = parsed;
+                std::cerr << usage;
+                return 1;
             }
         }
 #ifdef _WIN32
@@ -1390,8 +1393,8 @@ int main(int argc, char **argv)
 #endif
         AeCtl app(mode);
         if (has_cmd)
-            return app.run_once(port, one_shot);
-        app.run(port);
+            return app.run_once(ip, port, one_shot);
+        app.run(ip, port);
         return 0;
     }
     catch (const std::exception &error)

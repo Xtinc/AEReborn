@@ -246,8 +246,8 @@ std::size_t queue_counter(const std::string &entry, const char *name)
 
 void callback_parameters()
 {
-    expect_error(RetCode::EPARAM, [] { TestCenter invalid(0, static_cast<BlockPeriod>(3)); });
-    TestCenter audio(0);
+    expect_error(RetCode::EPARAM, [] { TestCenter invalid("", 0, static_cast<BlockPeriod>(3)); });
+    TestCenter audio("", 0);
     const auto verify = [&](auto create, auto ignore, const char *name) {
         audio.commit();
         const auto before = center_snapshot(audio);
@@ -280,7 +280,7 @@ void callback_parameters()
         const auto batch = requested ? requested : 221;
         CallbackSource source{cd_pcm, batch, {4096, -4096}};
         CallbackSink sink(cd_pcm, batch);
-        TestCenter clocked(0, BlockPeriod::INR_05MS);
+        TestCenter clocked("", 0, BlockPeriod::INR_05MS);
         const auto input = create_icallback(clocked, cd_pcm, CallbackSource::fill, &source, requested);
         const auto output = create_ocallback(clocked, cd_pcm, CallbackSink::receive, &sink, requested);
         clocked.connect(input, output);
@@ -300,7 +300,7 @@ void callback_mix_and_diagnostics()
     write_constant_stereo(input);
     CallbackSource source{stereo_pcm, 480, {4096, -4096}};
     CallbackSink sink(stereo_pcm, 480);
-    TestCenter audio(0);
+    TestCenter audio("", 0);
     const auto user = create_icallback(audio, stereo_pcm, CallbackSource::fill, &source);
     const auto wave = create_iwav(audio, input, -1);
     const auto mix = create_mixer(audio, BandWidth::Full, 2, 2);
@@ -356,7 +356,7 @@ void callback_explicit_conversion()
     const PortSpec cd_pcm{BandWidth::CDQuality, 2, SampleFormat::S16LE};
     CallbackSource source{mono_pcm, 160, {8192, 0}};
     CallbackSink sink(cd_pcm, 1470);
-    TestCenter audio(0);
+    TestCenter audio("", 0);
     const auto user = create_icallback(audio, mono_pcm, CallbackSource::fill, &source);
     const float matrix_weights[] = {0.75f, -0.375f};
     const auto matrix = create_matrix(audio, BandWidth::Wide, {1, 2, matrix_weights});
@@ -386,7 +386,7 @@ void callback_live_control()
     write_constant_stereo(input);
     CallbackSource source{stereo_pcm, 480, {0, 0}};
     CallbackSink sink(stereo_pcm, 480);
-    TestCenter audio(0);
+    TestCenter audio("", 0);
     const auto high = create_icallback(audio, stereo_pcm, CallbackSource::fill, &source);
     const auto normal = create_iwav(audio, input, -1);
     const auto mix = create_mixer(audio, BandWidth::Full, 2, 2);
@@ -438,7 +438,7 @@ void callback_isolation_and_drain()
     CallbackSink fast(stereo_pcm, 480);
     SlowSink slow;
     std::future<void> pause;
-    TestCenter audio(0);
+    TestCenter audio("", 0);
     const auto user = create_icallback(audio, stereo_pcm, CallbackSource::fill, &source);
     const auto fast_sink = create_ocallback(audio, stereo_pcm, CallbackSink::receive, &fast);
     const auto slow_sink = create_ocallback(audio, stereo_pcm, SlowSink::receive, &slow, 336);
@@ -470,7 +470,7 @@ void callback_isolation_and_drain()
     audio.stop();
 
     CallbackSink tail(stereo_pcm, 480000);
-    TestCenter draining(0);
+    TestCenter draining("", 0);
     check(static_cast<bool>(create_ocallback(draining, stereo_pcm, CallbackSink::receive, &tail, 480000)),
           "Create a sink whose batch exceeds the test run");
     draining.start();
@@ -484,7 +484,7 @@ void callback_isolation_and_drain()
 
 void push_pull_parameters()
 {
-    TestCenter audio(0);
+    TestCenter audio("", 0);
     for (const auto create : {create_ipush, create_opull})
     {
         for (const auto spec : {stereo_planar, PortSpec{BandWidth::Unknown, 2, SampleFormat::S16LE},
@@ -557,7 +557,7 @@ void push_pull_pcm()
                 pcm[frame * frame_bytes + width + byte] = static_cast<unsigned char>((right << shift) >> (8 * byte));
             }
         }
-        TestCenter audio(0);
+        TestCenter audio("", 0);
         const auto source = create_ipush(audio, spec);
         const auto mix = create_mixer(audio, BandWidth::Full, 2, 1);
         const float swap_weights[] = {0, 1, 1, 0};
@@ -636,7 +636,7 @@ void push_pull_conversion()
     const auto archive = files.path("-mix.wav");
     write_constant_stereo(input);
     const PortSpec mono{BandWidth::Wide, 1, SampleFormat::S16LE};
-    TestCenter audio(0);
+    TestCenter audio("", 0);
     const auto push = create_ipush(audio, mono);
     const float matrix_weights[] = {1, -1};
     const auto matrix = create_matrix(audio, BandWidth::Wide, {1, 2, matrix_weights});
@@ -688,7 +688,7 @@ void push_pull_conversion()
 void push_pull_priority()
 {
     CallbackSource normal{stereo_pcm, 480, {8192, 8192}};
-    TestCenter audio(0);
+    TestCenter audio("", 0);
     const auto voice = create_ipush(audio, stereo_pcm);
     const auto background = create_icallback(audio, stereo_pcm, CallbackSource::fill, &normal);
     const auto mix = create_mixer(audio, BandWidth::Full, 2, 2);
@@ -729,7 +729,7 @@ void push_pull_priority()
 
 void push_pull_concurrency()
 {
-    TestCenter audio(0);
+    TestCenter audio("", 0);
     const auto source = create_ipush(audio, stereo_pcm);
     const auto matrix = create_matrix(audio, BandWidth::Full, ae_map{2, 2, nullptr});
     const auto sink = create_opull(audio, stereo_pcm);
@@ -836,7 +836,7 @@ void push_pull_during_control_wait()
         }
     } gate;
     std::future<void> commit;
-    TestCenter audio(0);
+    TestCenter audio("", 0);
     const auto source = create_ipush(audio, stereo_pcm);
     const auto sink = create_opull(audio, stereo_pcm);
     const auto idle = create_ipush(audio, stereo_pcm);
@@ -876,7 +876,7 @@ bool runs_before(const std::string &snapshot, NodeId first, NodeId second)
 
 void audio_host()
 {
-    TestCenter audio(0, BlockPeriod::INR_05MS);
+    TestCenter audio("", 0, BlockPeriod::INR_05MS);
     audio.commit();
     audio.start();
     audio.stop();
@@ -901,7 +901,7 @@ void channel_map()
     const auto input = files.path("-input.wav");
     const auto output = files.path("-output.wav");
     write_constant_stereo(input);
-    TestCenter audio(0);
+    TestCenter audio("", 0);
     expect_error(RetCode::EPARAM, [&] { create_matrix(audio, BandWidth::Full, {}); });
     expect_error(RetCode::EPARAM, [&] { create_matrix(audio, BandWidth::Full, {1, 2, nullptr}); });
     expect_error(RetCode::TOOLARGE, [&] { create_matrix(audio, BandWidth::Full, {max, 2, raw}); });
@@ -935,7 +935,7 @@ void wav_routing_and_conversion()
             ::close(ends[0]);
             ::close(ends[1]);
         });
-        TestCenter audio(0);
+        TestCenter audio("", 0);
         const PortSpec mono{BandWidth::Narrow, 1, SampleFormat::S16LE};
         const auto source = create_ipush(audio, mono);
         const auto sink = create_owav(audio, "/proc/self/fd/" + std::to_string(ends[1]), mono);
@@ -962,7 +962,7 @@ void wav_routing_and_conversion()
                 ::close(read_end);
             ::close(ends[1]);
         });
-        TestCenter audio(0);
+        TestCenter audio("", 0);
         const PortSpec mono{BandWidth::Narrow, 1, SampleFormat::S16LE};
         const auto source = create_ipush(audio, mono);
         const auto sink = create_owav(audio, "/proc/self/fd/" + std::to_string(ends[1]), mono);
@@ -998,7 +998,7 @@ void wav_routing_and_conversion()
     const PortSpec cd_mono{BandWidth::CDQuality, 1, SampleFormat::S16LE};
     const PortSpec stereo_graph{BandWidth::Full, 2, SampleFormat::F32P};
     const PortSpec cd_mono_graph{BandWidth::CDQuality, 1, SampleFormat::F32P};
-    TestCenter audio(0);
+    TestCenter audio("", 0);
     const auto nul_suffix = std::string("\0ignored", 8);
     const auto before_rejected_wav = center_snapshot(audio);
     expect_error(RetCode::EPARAM, [&] { create_iwav(audio, input + nul_suffix); });
@@ -1121,7 +1121,7 @@ void live_control_and_cleanup()
     const auto output = files.path("-live.wav");
     const auto monitor = files.path("-monitor.wav");
     write_constant_stereo(input);
-    TestCenter audio(0);
+    TestCenter audio("", 0);
     const auto source = create_iwav(audio, input, -1);
     const auto mix = create_mixer(audio, BandWidth::Full, 2, 2);
     const auto gain = create_matrix(audio, BandWidth::Full, ae_map{2, 2, nullptr});
@@ -1226,7 +1226,7 @@ void concurrency_and_teardown()
     const auto output = files.path("-teardown.wav");
     write_file(input, original);
     {
-        TestCenter audio(0);
+        TestCenter audio("", 0);
         const auto source = create_iwav(audio, input, -1);
         const auto matrix = create_matrix(audio, BandWidth::Full, ae_map{2, 2, nullptr});
         const auto mixer = create_mixer(audio, BandWidth::Full, 2, 2);

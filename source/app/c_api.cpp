@@ -108,12 +108,12 @@ const char *ae_strerror(ae_status status)
     return RetCode(RetCode::Code(status)).what();
 }
 
-ae_status ae_create(uint16_t diag_port, uint32_t period_ms, ae_center **out)
+ae_status ae_create(const char *diag_ip, uint16_t diag_port, uint32_t period_ms, ae_center **out)
 {
     if (!out)
         return AE_EPARAM;
     return guarded([&] {
-        *out = new ae_center(diag_port, period_ms ? BlockPeriod(period_ms) : BlockPeriod::INR_10MS);
+        *out = new ae_center(optional(diag_ip), diag_port, period_ms ? BlockPeriod(period_ms) : BlockPeriod::INR_10MS);
         return RetCode::OK;
     });
 }

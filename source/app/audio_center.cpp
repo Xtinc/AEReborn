@@ -18,9 +18,9 @@ AudioCenter::AudioCenter(BlockPeriod period)
 }
 
 // Delegation runs the normal command-thread teardown if starting diagnostics throws.
-AudioCenter::AudioCenter(std::uint16_t diag_port, BlockPeriod period) : AudioCenter(period)
+AudioCenter::AudioCenter(const std::string &diag_ip, std::uint16_t diag_port, BlockPeriod period) : AudioCenter(period)
 {
-    diag_ = std::make_unique<DiagService>(*this, diag_port);
+    diag_ = std::make_unique<DiagService>(*this, diag_ip, diag_port);
 }
 
 AudioCenter::~AudioCenter() noexcept

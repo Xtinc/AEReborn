@@ -13,13 +13,23 @@ static void on_audio(const void *data, size_t frames, ae_spec spec, void *user)
 
 int main(int argc, char **argv)
 {
-    const char *wav_path = argc > 1 ? argv[1] : NULL;
+    if (argc > 4)
+    {
+        fprintf(stderr, "Usage: %s [<service_ipv4> <local_ipv4>] [board.wav]\n", argv[0]);
+        return 1;
+    }
+    const char *wav_path = argc == 2 || argc == 4 ? argv[argc - 1] : NULL;
     ba_client *client = NULL;
     ae_status status = AE_OK;
     size_t captured_frames = 0;
 
     /* Zero-init selects defaults: 127.0.0.1:17900, UDP 19000, 48 kHz stereo S16LE. */
     ba_config cfg = {0};
+    if (argc >= 3)
+    {
+        cfg.service_ip = argv[1];
+        cfg.local_ip = argv[2];
+    }
     cfg.on_capture = on_audio;
     cfg.on_capture_user = &captured_frames;
 

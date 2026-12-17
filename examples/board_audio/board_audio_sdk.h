@@ -2,10 +2,10 @@
  * @file board_audio_sdk.h
  * @brief Simplified C11 SDK for communicating with and controlling board_audio_service.
  *
- * The SDK runs in a user process on the same board as board_audio_service. Internally it owns:
- * - A loopback control client connected to board_audio_service (127.0.0.1:17900).
+ * The SDK supports local and remote board_audio_service instances. Internally it owns:
+ * - A TCP control client connected to board_audio_service (default 127.0.0.1:17900).
  * - A local AEReborn audio engine with predefined network tokens:
- *   - Write path: ba_push() -> local NetTx -> board_audio_service rx (127.0.0.1:19000).
+ *   - Write path: ba_push() -> local NetTx -> board_audio_service rx (default 127.0.0.1:19000).
  *   - Read path: board_audio_service tx -> local NetRx -> on_capture callback.
  *
  * @note Finish all active calls on a client before calling ba_destroy().
@@ -35,7 +35,7 @@
 extern "C" {
 #endif
 
-/// @brief Default loopback TCP control port of board_audio_service.
+/// @brief Default TCP control port of board_audio_service.
 #define BA_DEFAULT_CONTROL_PORT 17900u
 
 /// @brief Default UDP audio port of board_audio_service.
@@ -62,6 +62,10 @@ typedef struct ba_config
     ae_spec spec;                   ///< PCM format for capture and ba_push(). Zero fields use defaults.
     ba_capture_callback on_capture; ///< Capture callback (required for ba_start_capture()).
     void *on_capture_user;          ///< User context forwarded to on_capture.
+    const char *service_ip;        ///< Board IPv4 address. NULL or empty selects 127.0.0.1.
+    uint16_t control_port;         ///< Board TCP port. Zero selects BA_DEFAULT_CONTROL_PORT.
+    uint16_t service_udp_port;     ///< Board UDP port. Zero selects BA_DEFAULT_SERVICE_UDP_PORT.
+    const char *local_ip;          ///< Client IPv4 for capture delivery. NULL or empty selects 127.0.0.1.
 } ba_config;
 
 /// @brief Board sound-card endpoints (APE and FSC input/output).
@@ -101,7 +105,7 @@ BA_API ae_status ba_create(const ba_config *config, ba_client **out);
 BA_API void ba_destroy(ba_client *client);
 
 /**
- * @brief Query whether the loopback control connection to board_audio_service is currently up.
+ * @brief Query whether the TCP control connection to board_audio_service is currently up.
  * @param client SDK client handle, or NULL.
  * @return True if connected, false otherwise.
  */
