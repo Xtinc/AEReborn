@@ -120,22 +120,23 @@ void commit_allocation_rollback()
     const PortSpec output(BandWidth::Wide, 1, SampleFormat::F32P);
     for (int at = 0; at < 128; ++at)
     {
+        Graph graph;
         Engine engine(period);
-        ClockedGraph clock(engine);
-        const auto source = engine.emplace_node<FloatSource>(rate, 1, [](std::uint64_t, std::size_t) { return 0.5f; });
-        const auto original = engine.emplace_node<PacketSink>(planar);
-        connect(engine, source, original);
-        engine.commit();
+        ClockedGraph clock(graph, engine);
+        const auto source = graph.emplace_node<FloatSource>(rate, 1, [](std::uint64_t, std::size_t) { return 0.5f; });
+        const auto original = graph.emplace_node<PacketSink>(planar);
+        connect(graph, source, original);
+        commit(graph, engine);
         clock.start();
         clock.advance();
-        const auto converter = engine.emplace_node<Convert>(planar, output);
-        const auto added = engine.emplace_node<PacketSink>(output);
-        connect(engine, source, converter);
-        connect(engine, converter, added);
-        auto *before = engine.node<PacketSink>(original);
-        auto *after = engine.node<PacketSink>(added);
+        const auto converter = graph.emplace_node<Convert>(planar, output);
+        const auto added = graph.emplace_node<PacketSink>(output);
+        connect(graph, source, converter);
+        connect(graph, converter, added);
+        auto *before = graph.node<PacketSink>(original);
+        auto *after = graph.node<PacketSink>(added);
         clock.resume();
-        const auto failed = allocation_fails(at, [&] { engine.commit(); });
+        const auto failed = allocation_fails(at, [&] { commit(graph, engine); });
         clock.advance();
         if (failed)
         {
@@ -268,7 +269,11 @@ void passive_registry_allocation_rollback()
             check(failed_registration && retained.get() == expected, "A passive registration can be retried");
             graph.commit();
             check(graph.node<Sink>(sink).preparations == 1, "Committing reuses the preparation done at binding");
+            check(allocation_fails(0, [&] { graph.remove(sink); }), "Exercise retention allocation failure");
+            check(!graph.dirty() && graph.find_node<Sink>(sink), "Failed removal keeps the draft intact");
             graph.remove(sink);
+            check(!unbound && graph.find_transfer_binding(sink) == retained, "Removal waits for a stopped commit");
+            graph.commit();
             check(unbound && !graph.find_transfer_binding(sink),
                   "Removal unbinds and detaches the endpoint while the caller still holds it");
             return;
@@ -398,6 +403,8 @@ void binding_transitions()
             events += name;
             if (fail)
                 throw Error(RetCode::FAILED);
+            if (fail_clock)
+                heap::fail_after = 0; // The last binding starts just before std::thread construction.
         }
         void on_started() noexcept override { events += static_cast<char>(name - 'a' + 'A'); }
         void stop() noexcept override { events += '-'; events += name; }
@@ -405,6 +412,7 @@ void binding_transitions()
         std::string &events;
         char name;
         bool fail = false;
+        bool fail_clock = false;
     };
 
     CommandQueue queue;
@@ -438,24 +446,57 @@ void binding_transitions()
         graph.commit();
         check(events == "-b-a", "Stop departed endpoints in reverse plan order");
         graph.remove(source);
+        check(events == "-b-a", "Even an off-plan binding remains alive until publication");
         graph.commit();
         check(events == "-b-a!a", "Unbind once without another stop on commit");
 
         graph.set_paused(sink, false);
         graph.commit();
+        expect_error(RetCode::CYCLE, [&] {
+            graph.edit_nodes([&] {
+                graph.remove(sink);
+                throw Error(RetCode::CYCLE);
+            });
+        });
+        graph.set_paused(sink, true);
+        graph.set_paused(sink, false);
+        graph.commit();
+        check(graph.binding<Probe>(sink).name == 'b', "A failed edit leaves no removal for the next commit");
         const auto c = graph.add_endpoint(std::make_unique<PacketSink>(planar), std::make_unique<Probe>(events, 'c'));
         const auto d = graph.add_endpoint(std::make_unique<PacketSink>(planar), std::make_unique<Probe>(events, 'd'));
-        graph.set_paused(sink, true);
+        graph.remove(sink);
+        expect_error(RetCode::ENODE, [&] { graph.binding<Probe>(sink); });
+        expect_error(RetCode::ENODE, [&] { graph.remove(sink); });
         graph.binding<Probe>(d).fail = true;
         events.clear();
+        check(allocation_fails(0, [&] { graph.commit(); }) && events.empty() && graph.in_plan(sink),
+              "A compile allocation failure leaves the published binding running");
         expect_error(RetCode::FAILED, [&] { graph.commit(); });
         check(events == "cd-d-c" && graph.dirty() && graph.in_plan(sink) && !graph.in_plan(c) && !graph.in_plan(d),
               "Roll back only attempted starts in reverse order, without notifications or retirement");
         graph.binding<Probe>(d).fail = false;
         events.clear();
         graph.commit();
-        check(events == "cd-bCD" && !graph.dirty() && !graph.in_plan(sink) && graph.in_plan(c) && graph.in_plan(d),
+        check(events == "cd-b!bCD" && !graph.dirty() && !graph.in_plan(sink) && graph.in_plan(c) && graph.in_plan(d),
               "Retry starts additions before retirement and notifies only after success");
+        const auto unused = graph.add_endpoint(std::make_unique<PacketSink>(planar), std::make_unique<Probe>(events, 'e'));
+        graph.set_paused(unused, true);
+        events.clear();
+        graph.stop();
+        graph.stop();
+        check(events == "-d-c", "Only running bindings stop once, in reverse plan order");
+        graph.remove(c);
+        const auto generation = graph.plan_generation();
+        graph.binding<Probe>(d).fail_clock = true;
+        events.clear();
+        check(allocation_fails(128, [&] { graph.start(); }), "Fail clock allocation after starting the last binding");
+        check(events == "d-d" && graph.dirty() && graph.in_plan(c) && graph.plan_generation() == generation,
+              "A failed clock launch stops attempted bindings without publishing or unbinding");
+        graph.binding<Probe>(d).fail_clock = false;
+        events.clear();
+        graph.start();
+        check(events == "d!cD" && !graph.dirty() && !graph.in_plan(c) && graph.plan_generation() == generation + 1,
+              "A successful start publishes and retires the pending endpoint exactly once");
     });
 }
 
@@ -604,7 +645,6 @@ void graph_service_live_commit_failure()
             if (!allocation_fails(at, [&] { graph.commit(); }))
                 return false;
             const auto after = graph.dump_json();
-            const auto order = std::string("\"plan_order\":[") + std::to_string(first.node());
             const auto backend_running = [](const std::string &snapshot, NodeId id) {
                 return snapshot.find("\"node\":" + std::to_string(id.node()) + ",\"state\":\"Running\"") !=
                        std::string::npos;
@@ -613,7 +653,8 @@ void graph_service_live_commit_failure()
             check(after.find("\"dirty\":true") != std::string::npos &&
                       after.find("\"engine\":{\"state\":\"Running\"") != std::string::npos &&
                       after.find("\"plan\":1,") != std::string::npos &&
-                      after.find(order + ']') != std::string::npos && backend_running(after, first) &&
+                      graph.in_plan(first) && !graph.in_plan(second) && !graph.in_plan(third) &&
+                      backend_running(after, first) &&
                       !backend_running(after, second) && !backend_running(after, third),
                   "Every failure retains the old running plan and rolls back new backends");
             graph.commit();
@@ -707,31 +748,32 @@ void render_and_passive_io_without_heap()
 {
     const auto source_rate = BandWidth::CDQuality;
     const PortSpec source_spec(source_rate, 1, SampleFormat::F32LE);
+    Graph graph;
     Engine engine(period);
-    ClockedGraph clock(engine);
-    engine.emplace_node<MeasureRender>(true);
-    const auto capture = engine.emplace_node<Capture>(source_rate, 1, 5ms);
-    const auto convert = engine.emplace_node<Convert>(PortSpec(source_rate, 1, SampleFormat::F32P), planar);
-    const auto matrix = engine.emplace_node<Matrix>(rate, 1, 0.5f);
-    const auto nlms = engine.emplace_node<Nlms>(rate, 1, 32);
-    const auto mixer = engine.emplace_node<Mixer>(rate, 1, 2);
-    const auto background = engine.emplace_node<FloatSource>(rate, 1, [](std::uint64_t, std::size_t) { return 0.25f; });
-    const auto playback = engine.emplace_node<Playback>(rate, 1, 5ms);
-    connect(engine, capture, convert);
-    connect(engine, convert, matrix);
-    connect(engine, matrix, nlms, 0);
-    connect(engine, background, nlms, 1);
-    connect(engine, nlms, mixer);
-    connect(engine, background, mixer, 1);
-    engine.node<Mixer>(mixer)->set_high_priority(0, true);
-    connect(engine, mixer, playback);
-    const auto probe = engine.emplace_node<MeasureRender>(false);
-    engine.commit();
-    const auto *render = engine.node<MeasureRender>(probe);
+    ClockedGraph clock(graph, engine);
+    graph.emplace_node<MeasureRender>(true);
+    const auto capture = graph.emplace_node<Capture>(source_rate, 1, 5ms);
+    const auto convert = graph.emplace_node<Convert>(PortSpec(source_rate, 1, SampleFormat::F32P), planar);
+    const auto matrix = graph.emplace_node<Matrix>(rate, 1, 0.5f);
+    const auto nlms = graph.emplace_node<Nlms>(rate, 1, 32);
+    const auto mixer = graph.emplace_node<Mixer>(rate, 1, 2);
+    const auto background = graph.emplace_node<FloatSource>(rate, 1, [](std::uint64_t, std::size_t) { return 0.25f; });
+    const auto playback = graph.emplace_node<Playback>(rate, 1, 5ms);
+    connect(graph, capture, convert);
+    connect(graph, convert, matrix);
+    connect(graph, matrix, nlms, 0);
+    connect(graph, background, nlms, 1);
+    connect(graph, nlms, mixer);
+    connect(graph, background, mixer, 1);
+    graph.node<Mixer>(mixer)->set_high_priority(0, true);
+    connect(graph, mixer, playback);
+    const auto probe = graph.emplace_node<MeasureRender>(false);
+    commit(graph, engine);
+    const auto *render = graph.node<MeasureRender>(probe);
     PushSource input(source_spec);
     PullSink output(pcm);
-    input.bind(*engine.node<Capture>(capture));
-    output.bind(*engine.node<Playback>(playback));
+    input.bind(*graph.node<Capture>(capture));
+    output.bind(*graph.node<Playback>(playback));
     input.start();
     output.start();
     clock.start();

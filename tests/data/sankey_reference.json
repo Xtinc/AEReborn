@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "engine": {"state":"Running","plan":2,"tick":12480,"period_ms":10,"tick_us":138,"missed_periods":0,"dirty":true},
   "nodes": [
     {"id":1,"type":"Node","name":"src16","in_plan":true,"paused":false,"inputs":[],"outputs":[{"rate":44100,"channels":16,"format":"F32P"}]},

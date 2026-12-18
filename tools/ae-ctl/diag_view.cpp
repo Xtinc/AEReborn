@@ -297,12 +297,50 @@ void DiagView::render_graph(UiWriter &ui) const
     render_off_plan_nodes(ui);
 }
 
+void DiagView::render_plan(UiWriter &ui) const
+{
+    const auto &engine = field(snapshot_.doc, "engine");
+    const auto &plan = field(snapshot_.doc, "render_plan");
+    ui.section("Render Plan", "#" + std::to_string(number(engine, "plan")));
+    if (!plan.is_object())
+    {
+        ui.line("  No published plan");
+        return;
+    }
+    if (flag(engine, "dirty"))
+        ui.line(StyledText("  Draft changes pending. Showing the published plan.", Style::Warn));
+    const auto &steps = array_field(plan, "steps");
+    ui.line("  " + std::to_string(steps.size()) + " steps, " + std::to_string(number(engine, "period_ms")) +
+            " ms period, compiled in " + fixed(number(plan, "compile_ns") / 1000.0, 2) + " us");
+    ui.line("  " + std::to_string(number(plan, "buffers")) + " buffers, " +
+            std::to_string(number(plan, "audio_bytes")) + " bytes including " +
+            std::to_string(number(plan, "silence_bytes")) + " bytes of shared silence");
+    const auto buffers = [](const Json &step, const char *key) {
+        std::string labels;
+        for (const auto &value : array_field(step, key))
+        {
+            const auto slot = number(value);
+            append(labels, slot ? "B" + std::to_string(slot) : "silence", " ");
+        }
+        return labels.empty() ? "-" : labels;
+    };
+    Table table({{"STEP", Table::Numeric}, "NODE", "OPERATION", "INPUTS", "OUTPUTS"});
+    for (std::size_t i = 0; i < steps.size(); ++i)
+    {
+        const auto &step = steps[i];
+        table.add_row({std::to_string(i), "#" + std::to_string(number(step, "node")), text(step, "operation"),
+                       buffers(step, "inputs"), buffers(step, "outputs")});
+    }
+    table.render(ui, 2, true, "(empty)");
+    render_off_plan_nodes(ui);
+}
+
 void DiagView::render_plan_order(UiWriter &ui) const
 {
     const auto &engine = snapshot_.doc["engine"];
-    if (!snapshot_.doc.contains("plan_order"))
+    if (!snapshot_.doc.contains("render_plan"))
         return;
-    const auto &plan = snapshot_.doc["plan_order"];
+    const auto &plan = snapshot_.doc["render_plan"]["steps"];
     ui.section("Plan Order", "(plan=#" + std::to_string(number(engine, "plan")) + ", " +
         std::to_string(plan.size()) + " nodes)");
     StyledText line("  ");
@@ -310,9 +348,9 @@ void DiagView::render_plan_order(UiWriter &ui) const
         line += StyledText("(empty)", Style::Dim);
     std::string pending_removed;
     const auto plan_width = std::min<std::size_t>(90, ui.width());
-    for (const auto &id_value : plan)
+    for (const auto &operation : plan)
     {
-        const auto id = number(id_value);
+        const auto id = number(operation, "node");
         const auto &value = snapshot_.node(id);
         const auto label = '#' + std::to_string(id);
         const bool removed = value.is_null();

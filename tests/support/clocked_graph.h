@@ -2,6 +2,7 @@
 #define AEREBORN_TESTS_CLOCKED_GRAPH_H
 
 #include "core/audio_engine.h"
+#include "core/graph_compiler.h"
 #include "test_common.h"
 #include <chrono>
 #include <condition_variable>
@@ -12,14 +13,24 @@ namespace aereborn
 namespace test
 {
 
+// White-box tests use a bare graph and clock without application endpoint bindings.
+inline bool commit(Graph &graph, Engine &engine)
+{
+    if (!graph.dirty())
+        return false;
+    engine.submit(compile(graph, engine.block_period()));
+    graph.mark_clean();
+    return true;
+}
+
 // Add this fixture before the test's nodes so its unconnected sink runs first.
 // Parking there lets the control test observe the previous completed block and
 // prepare input for the next block while the real clock owns execution.
 class ClockedGraph
 {
   public:
-    explicit ClockedGraph(Engine &engine)
-        : engine_(engine), gate_(engine.node<Gate>(engine.emplace_node<Gate>()))
+    ClockedGraph(Graph &graph, Engine &engine)
+        : graph_(graph), engine_(engine), gate_(graph.node<Gate>(graph.emplace_node<Gate>()))
     {
     }
     ~ClockedGraph() { stop(); }
@@ -40,7 +51,7 @@ class ClockedGraph
     void commit()
     {
         resume();
-        engine_.commit();
+        test::commit(graph_, engine_);
         advance();
     }
 
@@ -116,6 +127,7 @@ class ClockedGraph
         }
     }
 
+    Graph &graph_;
     Engine &engine_;
     Gate *const gate_;
 };

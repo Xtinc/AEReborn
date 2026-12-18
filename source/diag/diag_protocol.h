@@ -11,6 +11,7 @@ namespace aereborn
 constexpr auto diag_io_timeout = std::chrono::seconds(5);
 constexpr std::size_t diag_header_size = 8;
 constexpr std::uint8_t diag_protocol_version = 1;
+constexpr unsigned diag_snapshot_version = 2;
 constexpr std::uint32_t diag_max_request_bytes = 4096;
 constexpr std::uint32_t diag_max_response_bytes = 16u * 1024u * 1024u;
 

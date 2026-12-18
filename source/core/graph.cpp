@@ -1,4 +1,4 @@
-#include "draft_graph.h"
+#include "graph.h"
 #include "audio_primitives.h"
 #include <algorithm>
 #include <atomic>
@@ -73,13 +73,19 @@ template <class Nodes> auto find_node(Nodes &nodes, NodeId id)
 
 } // namespace
 
-PortSpec DraftGraph::output_spec(NodeId port) const
+void aereborn::throw_unexpected_node_type(NodeId id, const Node &node)
+{
+    throw Error(RetCode::ETYPE, "node #" + std::to_string(id.node()) + " (" + node.type_name() +
+                                   "): unexpected node type");
+}
+
+PortSpec Graph::output_spec(NodeId port) const
 {
     const auto &source = entry(port.base());
     return source.outputs[checked_port_index(*source.node, port, "output", source.outputs.size())];
 }
 
-void DraftGraph::set_name(NodeId id, const std::string &name)
+void Graph::set_name(NodeId id, const std::string &name)
 {
     auto &entry = *find_node(nodes_, id)->second.entry;
     if (entry.name == name)
@@ -89,7 +95,7 @@ void DraftGraph::set_name(NodeId id, const std::string &name)
     entry.name = name;
 }
 
-NodeId DraftGraph::find_by_name(const std::string &name) const
+NodeId Graph::find_by_name(const std::string &name) const
 {
     const auto result = validate_node_name(name);
     if (!result)
@@ -100,14 +106,14 @@ NodeId DraftGraph::find_by_name(const std::string &name) const
     return {};
 }
 
-NodeId DraftGraph::lookup(const std::string &name) const
+NodeId Graph::lookup(const std::string &name) const
 {
     if (const auto id = find_by_name(name))
         return id;
     throw Error(RetCode::ENODE, "node name not found");
 }
 
-NodeId DraftGraph::add_node(std::unique_ptr<Node> instance, BlockPeriod prepare_period)
+NodeId Graph::add_node(std::unique_ptr<Node> instance, BlockPeriod prepare_period)
 {
     if (!instance)
         throw Error(RetCode::EPARAM);
@@ -136,7 +142,7 @@ NodeId DraftGraph::add_node(std::unique_ptr<Node> instance, BlockPeriod prepare_
     return id;
 }
 
-void DraftGraph::remove_node(NodeId id)
+void Graph::remove_node(NodeId id)
 {
     const auto found = find_node(nodes_, id);
     for (auto it = connections_.begin(); it != connections_.end();)
@@ -148,7 +154,7 @@ void DraftGraph::remove_node(NodeId id)
     nodes_.erase(found);
 }
 
-void DraftGraph::replace_node(NodeId id, std::unique_ptr<Node> replacement)
+void Graph::replace_node(NodeId id, std::unique_ptr<Node> replacement)
 {
     const auto found = find_node(nodes_, id);
     if (!replacement)
@@ -163,49 +169,59 @@ void DraftGraph::replace_node(NodeId id, std::unique_ptr<Node> replacement)
     current = std::move(entry);
 }
 
-void DraftGraph::set_paused(NodeId id, bool paused)
+void Graph::set_paused(NodeId id, bool paused)
 {
     const auto found = find_node(nodes_, id);
     dirty_ |= found->second.paused != paused;
     found->second.paused = paused;
 }
 
-void DraftGraph::set_imute(NodeId input, bool muted)
+void Graph::set_imute(NodeId input, bool muted)
 {
     auto &entry = *find_node(nodes_, input.base())->second.entry;
     const auto index = checked_port_index(*entry.node, input, "input", entry.inputs.size());
     entry.input_mutes.set(index, muted);
 }
 
-void DraftGraph::set_omute(NodeId output, bool muted)
+void Graph::set_omute(NodeId output, bool muted)
 {
     auto &entry = *find_node(nodes_, output.base())->second.entry;
     const auto index = checked_port_index(*entry.node, output, "output", entry.outputs.size());
     entry.output_mutes.set(index, muted);
 }
 
-const NodeEntry &DraftGraph::entry(NodeId id) const
+const NodeEntry &Graph::entry(NodeId id) const
 {
     return *find_node(nodes_, id)->second.entry;
 }
 
-Node *DraftGraph::node(NodeId id) const
+std::shared_ptr<const NodeEntry> Graph::retain_entry(NodeId id) const
+{
+    return find_node(nodes_, id)->second.entry;
+}
+
+Node *Graph::node(NodeId id)
 {
     return entry(id).node.get();
 }
 
-const Node *DraftGraph::node_if_present(NodeId id) const noexcept
+const Node *Graph::node(NodeId id) const
+{
+    return entry(id).node.get();
+}
+
+const Node *Graph::node_if_present(NodeId id) const noexcept
 {
     const auto found = nodes_.find(id);
     return found == nodes_.end() ? nullptr : found->second.entry->node.get();
 }
 
-bool DraftGraph::paused(NodeId id) const
+bool Graph::paused(NodeId id) const
 {
     return find_node(nodes_, id)->second.paused;
 }
 
-ConnId DraftGraph::connect(NodeId from, NodeId to)
+ConnId Graph::connect(NodeId from, NodeId to)
 {
     const auto &source = entry(from.base());
     const auto &output_spec = source.outputs[checked_port_index(*source.node, from, "output", source.outputs.size())];
@@ -249,7 +265,7 @@ ConnId DraftGraph::connect(NodeId from, NodeId to)
     return id;
 }
 
-void DraftGraph::disconnect(ConnId id)
+void Graph::disconnect(ConnId id)
 {
     const auto found = connections_.find(id);
     if (found == connections_.end())
@@ -258,7 +274,7 @@ void DraftGraph::disconnect(ConnId id)
     dirty_ = true;
 }
 
-void DraftGraph::disconnect_input(NodeId to)
+void Graph::disconnect(NodeId to)
 {
     const auto &destination = find_node(nodes_, to.base())->second;
     const auto &node = *destination.entry->node;
@@ -268,7 +284,7 @@ void DraftGraph::disconnect_input(NodeId to)
     disconnect(input);
 }
 
-std::vector<NodeId> DraftGraph::draft_nodes() const
+std::vector<NodeId> Graph::draft_nodes() const
 {
     std::vector<NodeId> result;
     result.reserve(nodes_.size());
@@ -277,7 +293,7 @@ std::vector<NodeId> DraftGraph::draft_nodes() const
     return result;
 }
 
-std::vector<Connection> DraftGraph::draft_connections() const
+std::vector<Connection> Graph::draft_connections() const
 {
     std::vector<Connection> result;
     result.reserve(connections_.size());
@@ -286,29 +302,12 @@ std::vector<Connection> DraftGraph::draft_connections() const
     return result;
 }
 
-Topology DraftGraph::resolve() const
-{
-    Topology topology;
-    auto &node_index = topology.index;
-    for (const auto &item : nodes_)
-        if (!item.second.paused && item.second.entry->outputs.empty())
-            visit(item.second, topology);
-
-    for (const auto &item : connections_)
-    {
-        const auto &connection = item.second;
-        if (node_index.count(connection.from.base()) && node_index.count(connection.to.base()))
-            topology.connections.push_back({item.first, connection.from, connection.to});
-    }
-    return topology;
-}
-
-NodeId DraftGraph::source_of(ConnId id) const noexcept
+NodeId Graph::source_of(ConnId id) const noexcept
 {
     return id ? connections_.find(id)->second.from : NodeId{};
 }
 
-bool DraftGraph::would_cycle(NodeId from, NodeId to) const
+bool Graph::would_cycle(NodeId from, NodeId to) const
 {
     std::vector<NodeId> stack{from};
     std::set<NodeId> visited{from};
@@ -329,35 +328,9 @@ bool DraftGraph::would_cycle(NodeId from, NodeId to) const
     return false;
 }
 
-DraftGraph::Connections::iterator DraftGraph::erase_connection(Connections::iterator connection) noexcept
+Graph::Connections::iterator Graph::erase_connection(Connections::iterator connection) noexcept
 {
     const auto to = connection->second.to;
     nodes_.find(to.base())->second.inputs[to.port()] = {};
     return connections_.erase(connection);
-}
-
-void DraftGraph::visit(const DraftNode &draft, Topology &topology) const
-{
-    auto &node_index = topology.index;
-    if (node_index.count(draft.entry->id))
-        return;
-
-    for (const auto input : draft.inputs)
-        if (input)
-        {
-            const auto &source = nodes_.find(source_of(input).base())->second;
-            if (!source.paused)
-                visit(source, topology);
-        }
-
-    node_index.emplace(draft.entry->id, topology.nodes.size());
-    topology.nodes.push_back(draft.entry);
-
-    // An absent source is unconnected or was excluded by pause.
-    for (const auto input : draft.inputs)
-    {
-        const auto from = source_of(input);
-        const auto source = from ? node_index.find(from.base()) : node_index.end();
-        topology.links.push_back(source == node_index.end() ? Link{} : Link{source->second, from.port()});
-    }
 }

@@ -190,8 +190,10 @@ void player_validation_and_lifecycle()
     check(snapshot.find("\"dirty\":true") != std::string::npos && engine_counter(snapshot, "plan") == generation,
           "Playing preserves the current plan and the pending disconnect");
     const auto backends = snapshot.substr(snapshot.find("\"backends\":"));
-    check(backends.find("\"node\":" + std::to_string(capture.sink().node()) + ',') != std::string::npos &&
-              backends.find("\"node\":" + std::to_string(player.node()) + ',') == std::string::npos,
+    const auto has_backend = [&](NodeId id) {
+        return backends.find("\"node\":" + std::to_string(id.node()) + ",\"state\":") != std::string::npos;
+    };
+    check(has_backend(capture.sink()) && !has_backend(player),
           "Only actual backends appear in the backend section");
 
     const auto normal = "{\"phase\":\"playing\",\"file\":\"" + mono.front() + "\",\"high\":false,\"gain\":";

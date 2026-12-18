@@ -3,6 +3,7 @@
 
 #include "diag/diag_journal.h"
 #include "core/audio_engine.h"
+#include "core/graph.h"
 #include <chrono>
 #include <map>
 #include <memory>
@@ -10,6 +11,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace aereborn
 {
@@ -64,10 +66,10 @@ class GraphService
 
     /// @brief Add a node to the draft graph.
     /// @pre Call on the control thread.
-    NodeId add_node(std::unique_ptr<Node> node) { return engine().add_node(std::move(node)); }
+    NodeId add_node(std::unique_ptr<Node> node) { return draft().add_node(std::move(node)); }
 
-    void set_name(NodeId id, const std::string &name) { engine().set_name(id, name); }
-    NodeId lookup(const std::string &name) const { return engine().lookup(name); }
+    void set_name(NodeId id, const std::string &name) { draft().set_name(id, name); }
+    NodeId lookup(const std::string &name) const { return draft().lookup(name); }
 
     /// @brief Borrow a draft node as a concrete type on the control thread.
     /// @throws Error RetCode::EPORT for a nonzero port, RetCode::ENODE for an absent node,
@@ -75,12 +77,12 @@ class GraphService
     /// @note Follow the node's contract for concurrent access during rendering.
     template <class T> T &node(NodeId id)
     {
-        return *engine().node<T>(id);
+        return *draft().node<T>(id);
     }
 
     template <class T> const T *find_node(NodeId id) const noexcept
     {
-        return dynamic_cast<const T *>(engine().find_node(id));
+        return dynamic_cast<const T *>(draft().node_if_present(id));
     }
 
     /// @brief Borrow a draft endpoint's binding on the control thread.
@@ -88,10 +90,10 @@ class GraphService
     ///               or RetCode::ETYPE for an incompatible or absent binding.
     template <class T> T &binding(NodeId id)
     {
-        assert_on_thread();
+        const auto &node = *draft().node(id);
         if (auto *typed = dynamic_cast<T *>(find_binding(id)))
             return *typed;
-        throw_unexpected_node_type(id, *engine_.node(id));
+        throw_unexpected_node_type(id, node);
     }
 
     BlockPeriod block_period() const noexcept { return engine_.block_period(); }
@@ -99,26 +101,31 @@ class GraphService
     {
         return std::chrono::milliseconds(static_cast<std::uint32_t>(block_period()));
     }
-    PortSpec output_spec(NodeId port) const { return engine().output_spec(port); }
-    bool dirty() const { return engine().dirty(); }
-    std::uint64_t plan_generation() const { return engine().plan_generation(); }
-    bool in_plan(NodeId node) const { return engine().in_plan(node); }
+    PortSpec output_spec(NodeId port) const { return draft().output_spec(port); }
+    bool dirty() const { return draft().dirty(); }
+    std::uint64_t plan_generation() const { assert_on_thread(); return engine_.plan_generation(); }
+    bool in_plan(NodeId node) const
+    {
+        assert_on_thread();
+        const auto *plan = engine_.current_plan();
+        return plan && plan->contains(node);
+    }
 
-    void connect(NodeId from, NodeId to) { engine().connect(from, to); }
-    void disconnect(NodeId to) { engine().disconnect(to); }
+    void connect(NodeId from, NodeId to) { draft().connect(from, to); }
+    void disconnect(NodeId to) { draft().disconnect(to); }
     void remove(NodeId node);
 
-    void commit();
-    void start();
+    void commit() { apply_plan(false); }
+    void start() { apply_plan(true); }
     void stop() noexcept;
 
-    void set_paused(NodeId node, bool paused) { engine().set_paused(node, paused); }
-    const NodeEntry &draft_entry(NodeId id) const { return engine().draft_entry(id); }
+    void set_paused(NodeId node, bool paused) { draft().set_paused(node, paused); }
+    const NodeEntry &draft_entry(NodeId id) const { return draft().entry(id); }
 
     void set_gain(NodeId matrix, float gain);
     void set_high_priority(NodeId input, bool high);
-    void set_imute(NodeId input, bool muted) { engine().set_imute(input, muted); }
-    void set_omute(NodeId output, bool muted) { engine().set_omute(output, muted); }
+    void set_imute(NodeId input, bool muted) { draft().set_imute(input, muted); }
+    void set_omute(NodeId output, bool muted) { draft().set_omute(output, muted); }
 
     /// @brief Retain a transfer binding across a caller-thread transfer or concurrent removal.
     std::shared_ptr<TransferBinding> find_transfer_binding(NodeId node) noexcept
@@ -128,36 +135,51 @@ class GraphService
         return it == transfers_.end() ? nullptr : it->second;
     }
 
-    /// @brief Atomically edit routes, pause flags or unbound nodes and publish once.
+    /// @brief Atomically edit routes, pause flags, unbound nodes or staged removals and publish once.
     template <class Fn> void edit_nodes(Fn edit)
     {
-        engine().edit_nodes([&] {
+        // Only the topology is copied. Runtime parameters in shared entries are outside this transaction.
+        auto saved = draft();
+        const auto pending = pending_removals_.size();
+        try
+        {
             edit();
             commit();
-        });
+        }
+        catch (...)
+        {
+            graph_ = std::move(saved);
+            pending_removals_.resize(pending);
+            throw;
+        }
     }
 
     std::string dump_json();
 
   private:
     void assert_on_thread() const noexcept;
-    Engine &engine() noexcept
+    Graph &draft() noexcept
     {
         assert_on_thread();
-        return engine_;
+        return graph_;
     }
-    const Engine &engine() const noexcept
+    const Graph &draft() const noexcept
     {
         assert_on_thread();
-        return engine_;
+        return graph_;
     }
     NodeBinding *find_binding(NodeId node) const noexcept;
-    void record_plan() const noexcept;
+    void unbind(NodeId node) noexcept;
+    void finish_removals() noexcept;
     void apply_plan(bool start_clock);
+    void stop_departed(const RenderPlan &previous, const RenderPlan *next) noexcept;
 
     DiagJournal &journal_;
     CommandQueue &commands_;
+    Graph graph_;
     Engine engine_;
+    // Bindings borrow endpoints even if they never entered a plan. Keep those nodes through unbind().
+    std::vector<std::shared_ptr<const NodeEntry>> pending_removals_;
     std::map<NodeId, std::unique_ptr<NodeBinding>> bindings_;
     // Only the control worker mutates transfers_. Lock writes and caller-thread lookups,
     // never driver operations, which may block on application I/O.

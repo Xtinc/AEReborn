@@ -137,6 +137,7 @@ AE_API uint16_t ae_diag_port(const ae_center *audio);
 
 /**
  * @brief Commit pending edits, activate endpoints and start the audio clock.
+ * @note Endpoint or clock startup failure leaves the previous plan and pending edits intact.
  * @note Unavailable fixed devices can start offline. Use ae_set_device_callback() to observe their
  * status.
  * @param audio Audio center returned by ae_create().
@@ -152,9 +153,9 @@ AE_API ae_status ae_start(ae_center *audio);
 AE_API void ae_stop(ae_center *audio);
 
 /**
- * @brief Publish pending graph edits and update active endpoints while running.
- * @note A preparation failure keeps the current plan active. Pending edits can be retried. Removed
- * endpoints are already unbound.
+ * @brief Publish pending graph edits. While running, switch plans at a block boundary.
+ * @note A failed commit keeps the previous plan and its bindings. Pending edits can be retried.
+ * A successful commit finishes unbinding removed endpoints even when the clock is stopped.
  * @param audio Audio center returned by ae_create().
  * @return AE_OK on success, or a negative ae_status on failure.
  */
@@ -235,8 +236,11 @@ AE_API ae_status ae_connect(ae_center *audio, ae_node from, ae_node to);
 AE_API ae_status ae_disconnect(ae_center *audio, ae_node input);
 
 /**
- * @brief Remove a draft node and all of its connections.
- * @note Endpoints unbind immediately, even before the next commit.
+ * @brief Remove a node and its connections from the draft, deferring unbind until publication.
+ * @note Draft lookups and controls stop accepting the handle immediately. Active PCM transfers
+ * and callbacks can continue until the removal is committed. Keep callback data alive until
+ * ae_commit() or ae_start() succeeds or the center is destroyed. Stopping alone does not commit.
+ * Commit before reusing exclusive devices, network tokens or WAV output paths.
  * @param audio Audio center returned by ae_create().
  * @param node Node handle with port index zero.
  * @return AE_OK on success, or a negative ae_status on failure.
@@ -541,7 +545,7 @@ typedef void (*ae_ocallback)(const void *input, size_t frames, ae_spec spec, voi
  * @param audio Audio center returned by ae_create().
  * @param spec Interleaved PCM format on the application side.
  * @param callback Non-NULL worker callback.
- * @param user Application context kept valid until node removal or center destruction.
+ * @param user Keep valid until the removal is committed or the center is destroyed.
  * @param batch Frames per callback, or zero for the largest block at the engine period.
  * @param[out] out Handle of the new node, owned by the center.
  * @return AE_OK on success, or a negative ae_status on failure.
@@ -555,7 +559,7 @@ AE_API ae_status ae_create_icallback(ae_center *audio, ae_spec spec, ae_icallbac
  * @param audio Audio center returned by ae_create().
  * @param spec Interleaved PCM format on the application side.
  * @param callback Non-NULL worker callback.
- * @param user Application context kept valid until node removal or center destruction.
+ * @param user Keep valid until the removal is committed or the center is destroyed.
  * @param batch Frames per callback, or zero for the largest block at the engine period.
  * @param[out] out Handle of the new node, owned by the center.
  * @return AE_OK on success, or a negative ae_status on failure.

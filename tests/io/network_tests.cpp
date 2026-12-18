@@ -791,9 +791,14 @@ void network_loopback()
     check_status(remove_net_destination(send, tx, {}), RetCode::EPARAM);
     check_status(clear_net_destinations(send, tx));
     check_status(remove_net_destination(send, tx, first), RetCode::ECONN);
-    send.remove(tx); // Old running plan still holds the node until its next publication.
+    send.remove(tx);
+    check_status(clear_net_destinations(send, tx), RetCode::ENODE);
+    expect_error(RetCode::BUSY, [&] { create_onet(send, 9, BandWidth::Full, 1); });
+    send.commit();
     check(static_cast<bool>(create_onet(send, 9, BandWidth::Full, 1)), "Reuse the send token after live remove");
     receive.remove(second_rx);
+    expect_error(RetCode::BUSY, [&] { create_inet(receive, 10, BandWidth::Wide, 2); });
+    receive.commit();
     check(static_cast<bool>(create_inet(receive, 10, BandWidth::Wide, 2)), "Reuse the receive token after live remove");
     send.stop();
     receive.stop();
@@ -1237,20 +1242,21 @@ void network_rx_eos()
 void network_eos_priority()
 {
     const PortSpec spec{BandWidth::Full, 1, SampleFormat::F32P};
+    Graph graph;
     Engine engine(BlockPeriod::INR_10MS);
-    ClockedGraph clock(engine);
-    const auto background = engine.emplace_node<FloatSource>(spec.bandwidth, 1, constant_samples(0.5f));
-    const auto receiver = engine.emplace_node<NetRx>(spec);
-    const auto mixer = engine.emplace_node<Mixer>(spec.bandwidth, 1, 2);
-    const auto sink = engine.emplace_node<PacketSink>(spec);
-    connect(engine, background, mixer);
-    connect(engine, receiver[1], mixer, 1);
-    connect(engine, mixer, sink);
-    auto &mix = *engine.node<Mixer>(mixer);
+    ClockedGraph clock(graph, engine);
+    const auto background = graph.emplace_node<FloatSource>(spec.bandwidth, 1, constant_samples(0.5f));
+    const auto receiver = graph.emplace_node<NetRx>(spec);
+    const auto mixer = graph.emplace_node<Mixer>(spec.bandwidth, 1, 2);
+    const auto sink = graph.emplace_node<PacketSink>(spec);
+    connect(graph, background, mixer);
+    connect(graph, receiver[1], mixer, 1);
+    connect(graph, mixer, sink);
+    auto &mix = *graph.node<Mixer>(mixer);
     mix.set_high_priority(1, true);
-    engine.commit();
-    auto &slot = engine.node<NetRx>(receiver)->slot(0);
-    auto &captured = *engine.node<PacketSink>(sink);
+    commit(graph, engine);
+    auto &slot = graph.node<NetRx>(receiver)->slot(0);
+    auto &captured = *graph.node<PacketSink>(sink);
     clock.start();
 
     slot.open(true, true);

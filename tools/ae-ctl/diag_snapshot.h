@@ -23,7 +23,7 @@ bool flag(const Json &object, const char *key);
 /// @brief Own one immutable JSON document. Index entries borrow from that document.
 struct Snapshot
 {
-    /// @brief Parse and validate one version 1 snapshot.
+    /// @brief Parse and validate a diagnostic snapshot.
     /// @throws Error RetCode::INVFMT when the snapshot has an invalid format.
     explicit Snapshot(const std::string &raw_json);
     Snapshot(const Snapshot &) = delete;

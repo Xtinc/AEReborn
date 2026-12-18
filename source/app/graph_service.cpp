@@ -1,5 +1,6 @@
 #include "graph_service.h"
 #include "core/command_queue.h"
+#include "core/graph_compiler.h"
 #include "diag/graph_diagnostics.h"
 #include "plugins/dsp_nodes.h"
 #include <algorithm>
@@ -31,9 +32,9 @@ NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::unique_pt
     if (!binding)
         throw Error(RetCode::EPARAM);
     auto *node = endpoint.get();
-    const bool dirty = engine_.dirty();
-    const auto id = engine_.add_prepared_node(std::move(endpoint));
-    auto remove_node = make_scope_exit([&]() noexcept { engine_.discard_new_node(id, dirty); });
+    const bool dirty = graph_.dirty();
+    const auto id = graph_.add_node(std::move(endpoint), block_period());
+    auto remove_node = make_scope_exit([&]() noexcept { graph_.discard_new_node(id, dirty); });
 
     if (dynamic_cast<TransferBinding *>(binding.get()))
     {
@@ -69,6 +70,21 @@ void GraphService::assert_on_thread() const noexcept
 void GraphService::remove(NodeId node)
 {
     assert_on_thread();
+    // Reserve ownership before editing so allocation failure leaves the entire draft intact.
+    if (find_binding(node))
+        pending_removals_.push_back(graph_.retain_entry(node));
+    graph_.remove_node(node);
+}
+
+void GraphService::finish_removals() noexcept
+{
+    for (const auto &entry : pending_removals_)
+        unbind(entry->id);
+    pending_removals_.clear();
+}
+
+void GraphService::unbind(NodeId node) noexcept
+{
     const auto entry = bindings_.find(node);
     if (entry != bindings_.end())
     {
@@ -88,7 +104,6 @@ void GraphService::remove(NodeId node)
             binding->unbind();
         }
     }
-    engine_.remove_node(node);
 }
 
 NodeBinding *GraphService::find_binding(NodeId node) const noexcept
@@ -100,49 +115,31 @@ NodeBinding *GraphService::find_binding(NodeId node) const noexcept
     return transfer == transfers_.end() ? nullptr : transfer->second.get();
 }
 
-void GraphService::commit()
-{
-    assert_on_thread();
-    if (engine_.state() == Engine::State::Running)
-        apply_plan(false);
-    else if (engine_.commit())
-        record_plan();
-}
-
-void GraphService::start()
-{
-    assert_on_thread();
-    if (engine_.state() == Engine::State::Running)
-        throw Error(RetCode::BUSY);
-    apply_plan(true);
-}
-
-void GraphService::record_plan() const noexcept
-{
-    journal_.record(JournalLevel::Info, "graph", {}, {}, "plan=%llu nodes=%zu conns=%zu",
-                    static_cast<unsigned long long>(engine_.plan_generation()), engine_.plan_nodes().size(),
-                    engine_.plan_connections().size());
-}
-
 void GraphService::apply_plan(bool start_clock)
 {
-    auto plan = engine_.prepare();
-    if (!plan && !start_clock)
+    assert_on_thread();
+    const bool dirty = graph_.dirty();
+    if (!start_clock && !dirty)
         return;
+    const bool running = engine_.state() == Engine::State::Running;
+    if (start_clock && running)
+        throw Error(RetCode::BUSY);
 
-    // Finish all allocations before a backend can start doing I/O.
+    auto plan = dirty ? compile(graph_, block_period()) : nullptr;
+    const auto *current = engine_.current_plan();
+    const auto *next = plan ? plan.get() : current;
+
+    // A stopped commit needs no endpoint transitions. Allocate before starting any I/O.
     std::vector<std::pair<NodeId, NodeBinding *>> joining;
-    std::vector<NodeBinding *> leaving;
-    const auto next = plan ? plan.nodes() : engine_.plan_nodes();
-    for (auto id : next)
-        if (start_clock || !engine_.in_plan(id))
+    if (start_clock || running)
+        for (std::size_t i = 0; i < next->size(); ++i)
+        {
+            const auto id = next->entry_at(i).id;
+            if (running && current->contains(id))
+                continue;
             if (auto *binding = find_binding(id))
                 joining.emplace_back(id, binding);
-    if (!start_clock)
-        for (auto id : engine_.plan_nodes())
-            if (!plan.contains(id))
-                if (auto *binding = find_binding(id))
-                    leaving.push_back(binding);
+        }
 
     std::size_t attempted = 0;
     auto rollback = make_scope_exit([&]() noexcept {
@@ -152,37 +149,52 @@ void GraphService::apply_plan(bool start_clock)
     // Include a partially started endpoint in the rollback.
     while (attempted < joining.size())
         joining[attempted++].second->start();
-    if (plan)
-    {
-        engine_.publish(std::move(plan));
-        record_plan();
-    }
+    std::unique_ptr<RenderPlan> retired;
     if (start_clock)
-    {
-        engine_.start();
-        journal_.record(JournalLevel::Info, "graph", {}, {}, "engine started");
-    }
+        engine_.start(std::move(plan));
+    else
+        retired = engine_.submit(std::move(plan));
     rollback.dismiss();
 
-    for (auto it = leaving.rbegin(); it != leaving.rend(); ++it)
-        (*it)->stop();
+    // Publication is the last fallible operation.
+    if (dirty)
+    {
+        graph_.mark_clean();
+        journal_.record(JournalLevel::Info, "graph", {}, {}, "plan=%llu nodes=%zu conns=%zu",
+                        static_cast<unsigned long long>(engine_.plan_generation()), next->size(), next->routes().size());
+    }
+    if (start_clock)
+        journal_.record(JournalLevel::Info, "graph", {}, {}, "engine started");
+    if (running)
+        stop_departed(*retired, next);
+    finish_removals();
+
     std::sort(joining.begin(), joining.end());
     for (const auto &entry : joining)
         entry.second->on_started();
 }
 
+void GraphService::stop_departed(const RenderPlan &previous, const RenderPlan *next) noexcept
+{
+    for (auto i = previous.size(); i > 0; --i)
+    {
+        const auto id = previous.entry_at(i - 1).id;
+        if (next && next->contains(id))
+            continue;
+        if (auto *binding = find_binding(id))
+            binding->stop();
+    }
+}
+
 void GraphService::stop() noexcept
 {
     assert_on_thread();
-    for (auto it = bindings_.rbegin(); it != bindings_.rend(); ++it)
-        it->second->stop();
-    for (auto &entry : transfers_)
-        entry.second->stop();
-    const bool running = engine_.state() == Engine::State::Running;
+    if (engine_.state() != Engine::State::Running)
+        return;
+    stop_departed(*engine_.current_plan(), nullptr);
     engine_.stop();
-    if (running)
-        journal_.record(JournalLevel::Info, "graph", {}, {}, "engine stopped missed=%llu",
-                        static_cast<unsigned long long>(engine_.missed_periods()));
+    journal_.record(JournalLevel::Info, "graph", {}, {}, "engine stopped missed=%llu",
+                    static_cast<unsigned long long>(engine_.missed_periods()));
 }
 
 void GraphService::set_gain(NodeId matrix, float gain)
@@ -200,7 +212,7 @@ std::string GraphService::dump_json()
     assert_on_thread();
     std::vector<const Backend *> drivers;
     drivers.reserve(bindings_.size() + transfers_.size());
-    for (const auto id : engine_.draft_nodes())
+    for (const auto id : graph_.draft_nodes())
         if (const auto *binding = find_binding(id))
             if (const auto *backend = binding->backend())
                 drivers.push_back(backend);
@@ -209,6 +221,6 @@ std::string GraphService::dump_json()
         if (const auto *binding = static_cast<const GraphService *>(context)->find_binding(id))
             binding->inspect(out);
     };
-    return aereborn::dump_json(engine_, {drivers.data(), drivers.size()},
+    return aereborn::dump_json(graph_, engine_, {drivers.data(), drivers.size()},
                               DiagScope::Draft, inspect_binding, this, journal_.summary());
 }

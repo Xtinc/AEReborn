@@ -180,6 +180,7 @@ static void callback_test(void)
     ae_stop(audio);
     CHECK(read && written);
     CHECK(ae_remove(audio, input) == AE_OK);
+    CHECK(ae_commit(audio) == AE_OK);
     ae_destroy(audio);
 }
 
@@ -276,6 +277,13 @@ static void network_test(void)
     CHECK(ae_remove_net_destination(audio, tx, dest) == AE_OK);
     CHECK(ae_clear_net_destinations(audio, tx) == AE_OK);
     CHECK(ae_set_omute(audio, ae_port(rx, 1), true) == AE_OK);
+    CHECK(ae_remove(audio, rx) == AE_OK);
+    CHECK(ae_remove(audio, rx) == AE_ENODE);
+    CHECK(ae_create_inet(audio, 2, 0, 0, &rx) == AE_BUSY);
+    CHECK(ae_start(audio) == AE_OK);
+    CHECK(ae_create_inet(audio, 2, 0, 0, &rx) == AE_OK);
+    CHECK(ae_remove(audio, tx) == AE_OK);
+    CHECK(ae_set_net_priority(audio, tx, false) == AE_ENODE);
     ae_destroy(audio);
 }
 

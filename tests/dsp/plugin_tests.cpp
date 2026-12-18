@@ -67,48 +67,49 @@ void meter_samples_and_publication()
 
 void stateful_nodes_rejoin()
 {
+    Graph graph;
     Engine engine(period);
-    ClockedGraph clock(engine);
+    ClockedGraph clock(graph, engine);
     const PortSpec mono(rate, 1, SampleFormat::F32P), low(BandWidth::Wide, 1, SampleFormat::F32P);
-    const auto source = engine.emplace_node<FloatSource>(rate, 1, constant_samples(2.0f));
-    const auto meter = engine.emplace_node<Meter>(rate, 1);
-    const auto matrix = engine.emplace_node<Matrix>(rate, 1);
-    const auto convert = engine.emplace_node<Convert>(mono, low);
-    const auto mixed = engine.emplace_node<PacketSink>(mono);
-    const auto resampled = engine.emplace_node<PacketSink>(low);
-    connect(engine, source, meter);
-    connect(engine, source, matrix);
-    connect(engine, matrix, mixed);
-    connect(engine, source, convert);
-    connect(engine, convert, resampled);
-    engine.commit();
+    const auto source = graph.emplace_node<FloatSource>(rate, 1, constant_samples(2.0f));
+    const auto meter = graph.emplace_node<Meter>(rate, 1);
+    const auto matrix = graph.emplace_node<Matrix>(rate, 1);
+    const auto convert = graph.emplace_node<Convert>(mono, low);
+    const auto mixed = graph.emplace_node<PacketSink>(mono);
+    const auto resampled = graph.emplace_node<PacketSink>(low);
+    connect(graph, source, meter);
+    connect(graph, source, matrix);
+    connect(graph, matrix, mixed);
+    connect(graph, source, convert);
+    connect(graph, convert, resampled);
+    commit(graph, engine);
     clock.start();
     clock.advance();
     clock.stop();
-    const auto *probe = engine.node<Meter>(meter);
-    const auto *low_output = engine.node<PacketSink>(resampled);
-    const auto *matrix_output = engine.node<PacketSink>(mixed);
+    const auto *probe = graph.node<Meter>(meter);
+    const auto *low_output = graph.node<PacketSink>(resampled);
+    const auto *matrix_output = graph.node<PacketSink>(mixed);
     const auto old_stats = probe->stats();
     check(low_output->active && old_stats.clip_samples > 0 && old_stats.peak_hold > 1,
           "The first block primes the converter and Meter history");
 
     for (const auto node : {source, meter, matrix, convert})
-        engine.set_paused(node, true);
-    engine.commit();
+        graph.set_paused(node, true);
+    commit(graph, engine);
     check(probe->stats().clip_samples == old_stats.clip_samples,
           "A departed Meter retains its last reading");
-    engine.set_paused(convert, false);
-    engine.commit();
+    graph.set_paused(convert, false);
+    commit(graph, engine);
     clock.start();
     clock.advance();
     check(!low_output->active && low_output->sample(0) == 0,
           "A returning converter does not emit historical FIR tail");
     clock.stop();
 
-    engine.node<Matrix>(matrix)->set_gain(0.5f);
+    graph.node<Matrix>(matrix)->set_gain(0.5f);
     for (const auto node : {source, meter, matrix})
-        engine.set_paused(node, false);
-    engine.commit();
+        graph.set_paused(node, false);
+    commit(graph, engine);
     const auto cleared = probe->stats();
     check(!cleared.active && cleared.peak_hold == 0 && cleared.clip_samples == 0,
           "A returning Meter is reset before it is published");
@@ -585,18 +586,19 @@ void fractional_rate_and_antialias()
     for (const auto target : {BandWidth::CDQuality, BandWidth::Wide})
     {
         const PortSpec input(rate, 2, SampleFormat::F32P), output(target, 2, SampleFormat::F32P);
+        Graph graph;
         Engine engine(period);
-        ClockedGraph clock(engine);
-        const auto signal = engine.emplace_node<FloatSource>(rate, 2, [](std::uint64_t frame, std::size_t ch) {
+        ClockedGraph clock(graph, engine);
+        const auto signal = graph.emplace_node<FloatSource>(rate, 2, [](std::uint64_t frame, std::size_t ch) {
             const auto hz = ch == 0 ? 1000 : 12000;
             return static_cast<float>(0.5 * std::sin(two_pi * hz * frame / 48000));
         });
-        const auto converter = engine.emplace_node<Convert>(input, output);
-        const auto sink = engine.emplace_node<PacketSink>(output);
-        connect(engine, signal, converter);
-        connect(engine, converter, sink);
-        engine.commit();
-        const auto *sample = engine.node<PacketSink>(sink);
+        const auto converter = graph.emplace_node<Convert>(input, output);
+        const auto sink = graph.emplace_node<PacketSink>(output);
+        connect(graph, signal, converter);
+        connect(graph, converter, sink);
+        commit(graph, engine);
+        const auto *sample = graph.node<PacketSink>(sink);
         clock.start();
         std::size_t offset = 0;
         double stop_energy = 0;
@@ -732,19 +734,20 @@ void nlms_echo_and_noise_cancellation()
         return sum;
     };
 
+    Graph graph;
     Engine engine(period);
-    ClockedGraph clock(engine);
+    ClockedGraph clock(graph, engine);
     const PortSpec stereo(rate, 2, SampleFormat::F32P);
-    const auto primary = engine.emplace_node<FloatSource>(rate, 2, echo_sample);
-    const auto reference = engine.emplace_node<FloatSource>(rate, 2, prng_sample);
-    const auto nlms = engine.emplace_node<Nlms>(rate, 2, 16);
-    const auto sink = engine.emplace_node<PacketSink>(stereo);
-    connect(engine, primary, nlms, 0);
-    connect(engine, reference, nlms, 1);
-    connect(engine, nlms, sink);
-    engine.commit();
+    const auto primary = graph.emplace_node<FloatSource>(rate, 2, echo_sample);
+    const auto reference = graph.emplace_node<FloatSource>(rate, 2, prng_sample);
+    const auto nlms = graph.emplace_node<Nlms>(rate, 2, 16);
+    const auto sink = graph.emplace_node<PacketSink>(stereo);
+    connect(graph, primary, nlms, 0);
+    connect(graph, reference, nlms, 1);
+    connect(graph, nlms, sink);
+    commit(graph, engine);
 
-    const auto *out = engine.node<PacketSink>(sink);
+    const auto *out = graph.node<PacketSink>(sink);
     clock.start();
 
     auto energy = [&](std::size_t ch) {
@@ -773,18 +776,19 @@ void nlms_echo_and_noise_cancellation()
 
     // Pausing and rejoining resets learned weights automatically via Node::reset().
     clock.stop();
-    engine.set_paused(nlms, true);
-    engine.commit();
-    engine.set_paused(nlms, false);
-    engine.commit();
+    graph.set_paused(nlms, true);
+    commit(graph, engine);
+    graph.set_paused(nlms, false);
+    commit(graph, engine);
     clock.start();
     clock.advance();
     check(energy(0) > initial_err[0] * 0.1, "Rejoining the plan resets learned weights");
     clock.stop();
 
     // Preserve the desired tone while suppressing delayed interference.
+    Graph anc_graph;
     Engine anc_engine(period);
-    ClockedGraph anc_clock(anc_engine);
+    ClockedGraph anc_clock(anc_graph, anc_engine);
     const PortSpec mono(rate, 1, SampleFormat::F32P);
     auto clean_fn = [](std::uint64_t frame, std::size_t) -> float {
         return static_cast<float>(0.4 * std::sin(two_pi * 440.0 * frame / 48000.0));
@@ -796,15 +800,15 @@ void nlms_echo_and_noise_cancellation()
         const float delayed_noise = frame >= 3 ? 0.8f * noise_fn(frame - 3, ch) : 0.0f;
         return clean_fn(frame, ch) + delayed_noise;
     };
-    const auto anc_primary = anc_engine.emplace_node<FloatSource>(rate, 1, noisy_fn);
-    const auto anc_ref = anc_engine.emplace_node<FloatSource>(rate, 1, noise_fn);
-    const auto anc_nlms = anc_engine.emplace_node<Nlms>(rate, 1, 16);
-    const auto anc_sink = anc_engine.emplace_node<PacketSink>(mono);
-    connect(anc_engine, anc_primary, anc_nlms, 0);
-    connect(anc_engine, anc_ref, anc_nlms, 1);
-    connect(anc_engine, anc_nlms, anc_sink);
-    anc_engine.commit();
-    const auto *anc_out = anc_engine.node<PacketSink>(anc_sink);
+    const auto anc_primary = anc_graph.emplace_node<FloatSource>(rate, 1, noisy_fn);
+    const auto anc_ref = anc_graph.emplace_node<FloatSource>(rate, 1, noise_fn);
+    const auto anc_nlms = anc_graph.emplace_node<Nlms>(rate, 1, 16);
+    const auto anc_sink = anc_graph.emplace_node<PacketSink>(mono);
+    connect(anc_graph, anc_primary, anc_nlms, 0);
+    connect(anc_graph, anc_ref, anc_nlms, 1);
+    connect(anc_graph, anc_nlms, anc_sink);
+    commit(anc_graph, anc_engine);
+    const auto *anc_out = anc_graph.node<PacketSink>(anc_sink);
     anc_clock.start();
     std::uint64_t frame_cursor = 0;
     double noise_before = 0.0, noise_after = 0.0;

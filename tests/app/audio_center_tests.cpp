@@ -339,6 +339,7 @@ void callback_mix_and_diagnostics()
     }
     audio.stop();
     audio.remove(wav_sink);
+    audio.commit();
     check(source.valid && sink.valid, "Both callbacks have the declared thread and buffer contract");
     const auto recorded = read_s16(archive, 48000, 2);
     constexpr std::size_t frame_bytes = 4;
@@ -412,9 +413,12 @@ void callback_live_control()
     wait_for([&] { return source.calls > paused; }, "The resumed source starts again");
     sink.wait_for_levels(sink.delivered, 0, 0);
     audio.remove(high);
+    const auto pending = source.calls.load();
+    wait_for([&] { return source.calls > pending; }, "The running plan still drives a pending callback");
+    audio.commit();
     const auto removed = source.calls.load();
     sink.wait_for_levels(sink.delivered, 8192, 8192);
-    check(source.calls == removed && source.valid && sink.valid, "Removal joins the source during playback");
+    check(source.calls == removed && source.valid && sink.valid, "Committing removal joins the source during playback");
 }
 
 void callback_isolation_and_drain()
@@ -678,6 +682,7 @@ void push_pull_conversion()
     }, "The converted mono signal mixes with stereo WAV at the expected levels");
     audio.stop();
     audio.remove(writer);
+    audio.commit();
     const auto recorded = read_s16(archive, 48000, 2);
     for (std::size_t offset = 0; offset + steady.size() <= recorded.size(); offset += 4)
         if (std::equal(steady.begin(), steady.end(), recorded.begin() + offset))
@@ -809,6 +814,11 @@ void push_pull_concurrency()
     audio.start();
     audio.remove(source);
     audio.remove(sink);
+    const auto pending_pushes = sent.frames.load();
+    const auto pending_pulls = received.frames.load();
+    wait_for([&] { return sent.frames > pending_pushes && received.frames > pending_pulls; },
+             "The old plan retains both transfer handles until publication");
+    audio.commit();
     removed = true;
     wait_for([&] {
         return producer.wait_for(0ms) == std::future_status::ready &&
@@ -863,14 +873,11 @@ void push_pull_during_control_wait()
 
 bool runs_before(const std::string &snapshot, NodeId first, NodeId second)
 {
-    const auto order_start = snapshot.find("\"plan_order\":[");
-    check(order_start != std::string::npos, "Expect the execution order in diagnostics");
-    const auto first_id = order_start + sizeof("\"plan_order\":[") - 1;
-    const auto order_end = snapshot.find(']', first_id);
-    check(order_end != std::string::npos, "Expect the complete execution order");
-    const auto order = ',' + snapshot.substr(first_id, order_end - first_id) + ',';
-    const auto first_position = order.find(',' + std::to_string(first.node()) + ',');
-    const auto second_position = order.find(',' + std::to_string(second.node()) + ',');
+    const auto position = [&](NodeId id) {
+        return snapshot.find("\"node\":" + std::to_string(id.node()) + ",\"operation\":");
+    };
+    const auto first_position = position(first);
+    const auto second_position = position(second);
     return second_position != std::string::npos && first_position < second_position;
 }
 
@@ -921,6 +928,7 @@ void channel_map()
     audio.start();
     advance(audio, 8);
     audio.remove(sink);
+    audio.commit();
     find_steady_level(read_s16(output, 48000, 1), 0, static_cast<std::uint16_t>(-4096), 1);
 }
 
@@ -945,6 +953,7 @@ void wav_routing_and_conversion()
         audio.stop();
         check(audio.journal.summary().errors == 0, "Flushing the pipe succeeds");
         audio.remove(sink);
+        audio.commit();
         const auto log = journal_json(audio.journal);
         check(audio.journal.summary().errors == 1 &&
                   log.find("write failed: " + std::to_string(ends[1])) != std::string::npos,
@@ -1081,6 +1090,7 @@ void wav_routing_and_conversion()
     check(audio.output_spec(downsample) == cd_mono_graph, "Removing a sink keeps the explicit converter");
     audio.remove(added_sink);
     audio.remove(added_source);
+    audio.commit();
     const auto stereo_samples = read_s16(stereo, 48000, 2);
     check(has_signal(stereo_samples) && read_file(stereo) != read_file(input),
           "Single-file recording overwrites an existing WAV with the routed audio");
@@ -1107,6 +1117,7 @@ void wav_routing_and_conversion()
     check(runs_before(center_snapshot(audio), upsample, upmix), "Mono resampling precedes channel duplication");
     advance(audio, 6);
     audio.remove(stereo_sink);
+    audio.commit();
     const auto upmixed_pcm = read_s16(upmixed, 48000, 2);
     check(has_signal(upmixed_pcm), "Upsampled branch contains audio");
     for (std::size_t sample = 0; sample < upmixed_pcm.size(); sample += 4)
@@ -1185,6 +1196,7 @@ void live_control_and_cleanup()
           "Pausing the recorder removes it from the running plan");
     advance(audio, 5);
     audio.remove(sink);
+    audio.commit();
     const auto sound = read_s16(output, 48000, 2);
     check(sound.size() >= 480 * 8 * 4 && has_signal(sound), "The recorder captures the routed signal");
     auto cursor = find_steady_level(sound, 0, 16384);
@@ -1207,9 +1219,10 @@ void live_control_and_cleanup()
               resumed.find(backend_state(monitor_sink, "Running")) != std::string::npos,
           "Both endpoints restart when the recorder rejoins the plan");
 
-    audio.remove(source); // Unbind while the old plan still includes this endpoint.
+    audio.remove(source);
     audio.commit();
     audio.remove(monitor_sink);
+    audio.commit();
     find_steady_level(read_s16(monitor, 48000, 2), 0, 8192);
     const auto missing = output + ".missing";
     expect_error(RetCode::IOFAILED, [&] { create_iwav(audio, missing); }, {"create_iwav", missing});

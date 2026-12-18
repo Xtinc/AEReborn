@@ -107,6 +107,16 @@ def live():
         def once(command):
             return subprocess.run([CLI, str(port), "-c", command], capture_output=True, timeout=5, check=True).stdout
 
+        snapshot_doc = json.loads(original_bytes)
+        assert snapshot_doc["version"] == 2 and "plan_order" not in snapshot_doc
+        schedule = snapshot_doc["render_plan"]
+        assert schedule["buffers"] == 2 and schedule["audio_bytes"] == 3 * 480 * 4, schedule
+        assert schedule["silence_bytes"] == 480 * 4 and schedule["compile_ns"] >= 0
+        assert [(s["inputs"], s["outputs"]) for s in schedule["steps"]] == [
+            ([], [1]), ([1], [2]), ([2], [1]), ([1], [])], schedule
+        plan = once("plan")
+        assert b"Render Plan" in plan and b"2 buffers" in plan and b"compiled in" in plan, plan
+        assert re.search(rb"Matrix +B2 +B1", plan), plan
         assert b"plan=1" in once("log")
         assert b"plan=1" in once("lg graph 1")
         assert b"showing 0" in once("log err")
@@ -294,10 +304,14 @@ def run_peer(responses, commands, requests=None, *, before_port=(), after_port=(
     return result.stdout, result.stderr
 
 
+def render_plan(ids):
+    return dict(steps=[dict(node=node_id) for node_id in ids])
+
+
 def snapshot():
-    return dict(version=1, engine=dict(state="Running", period_ms=10, plan=4, tick=12840,
+    return dict(version=2, engine=dict(state="Running", period_ms=10, plan=4, tick=12840,
                                        tick_us=142, missed_periods=2, dirty=True),
-                nodes=[], connections=[], backends=[], plan_order=[])
+                nodes=[], connections=[], backends=[], render_plan=render_plan([]))
 
 
 def strip_page(page):
@@ -340,7 +354,7 @@ def views():
     assert b"archive.wav" in backends, backends
 
     without_order = json.loads(fixture.read_text())
-    del without_order["plan_order"]
+    del without_order["render_plan"]
     graph, = render(without_order, "graph")
     assert b"Plan Order" not in graph and b"Connections" in graph, graph
 
@@ -389,7 +403,7 @@ def views():
         node(11, "Capture", [], [spec], in_plan=False),
         node(12, "Capture", [], [spec], in_plan=False),
     ]
-    doc["plan_order"] = [5, 8, 3, 4, 9, 6]
+    doc["render_plan"] = render_plan([5, 8, 3, 4, 9, 6])
     doc["connections"] = [
         route(1, [1, 0], [3, 0], False), route(2, [5, 1], [3, 1]), route(3, [5, 0], [3, 2]),
         route(4, [3, 0], [4, 0]), route(5, [4, 0], [6, 0]), route(6, [3, 0], [7, 0], False),
@@ -514,7 +528,7 @@ def views():
 
     plan_ids = range(100, 130)
     long_plan = dict(doc, nodes=[node(id, "Playback", [spec], []) for id in plan_ids],
-                     plan_order=list(plan_ids), connections=[], backends=[])
+                     render_plan=render_plan(plan_ids), connections=[], backends=[])
     plan, = render(long_plan, "g")
     order, _ = plan.split(b"\n\n", 1)
     assert max(map(len, order.splitlines())) <= 90 and b"\n  -> #" in order and b"Off-Plan Nodes" not in plan
@@ -628,7 +642,7 @@ def views():
         node(16, "Meter", [spec], [], in_plan=False),
         node(17, "Meter", [spec], [], in_plan=False, paused=True, alerts=["", None, 5, "clip=2"]),
         node(18, "Matrix", [spec], [spec], in_plan=False, gain=0.300000012)],
-        connections=[route(1, [12, 0], [13, 0])], plan_order=[12, 13])
+        connections=[route(1, [12, 0], [13, 0])], render_plan=render_plan([12, 13]))
     status, nodes, source, meter, custom, legacy_matrix, graph, meters_view, off_plan_nodes, alert_nodes, play_nodes, empty_nodes = render(
         plugins, "st", "ls", "n 12", "n 13", "n 14", "n 18", "g", "meters", "ls off-plan", "ls alerts", "ls play", "ls nonexistent")
     assert re.search(rb"\[!\] #13 Meter +clip=4  nonfinite=1", status) and b"[!] #14 ExampleEQ  first\\x0Aline  second" in status
@@ -677,7 +691,7 @@ def protocol():
 
     raw = json.dumps(snapshot()).encode()
     out, err = run_peer([frame(raw), frame(b"ESTATE diagnostic unavailable\x1b", 0x82), frame(raw),
-                         frame(b"{"), frame(b'{"version":2}'), frame(raw)],
+                         frame(b"{"), frame(b'{"version":1}'), frame(raw)],
                         b"st\nst\nst\nst\nst\nq\n")
     assert b"ESTATE diagnostic unavailable\\x1B" in err and b"Disconnected" not in err, err
     assert b"Invalid diagnostics JSON" in err and b"Unsupported diagnostics schema version" in err, err
@@ -763,7 +777,7 @@ def terminal_modes():
                              device_status=dict(state="online", error="OK", device="Speaker")),
                     ],
                     connections=[dict(id=1, **{"from": [1, 0], "to": [2, 0]}, in_plan=True)],
-                    plan_order=[1, 99, 2],
+                    render_plan=render_plan([1, 99, 2]),
                     backends=[])
     raw_rich = frame(json.dumps(rich_doc, ensure_ascii=False).encode("utf-8"))
     out, err = run_peer([raw_rich] * 4, b"st\ng\nw 100 st\nw 50 st\nw quit\nq\n", before_port=("--color=always",))
@@ -1146,7 +1160,8 @@ def routing():
         assert routes(paused)[(mix, 0)][0] == (mic, 0)
         a("pause @master off")
         a("commit", False)
-        assert not next(n for n in check_plan(6)["nodes"] if n["name"] == "master")["paused"]
+        published = check_plan(6)
+        assert not next(n for n in published["nodes"] if n["name"] == "master")["paused"]
 
         a(f"unlink {mix}")
         assert b"Connect to" in a("connect invalid:12345")
@@ -1162,6 +1177,8 @@ def routing():
         dirty = read()
         assert dirty["engine"]["dirty"] and dirty["engine"]["plan"] == 6
         assert (nodes["master"], 0) not in routes(dirty)
+        assert dirty["render_plan"] == published["render_plan"]
+        assert b"Draft changes pending. Showing the published plan." in a("plan", False)
 
 
 def network_views():

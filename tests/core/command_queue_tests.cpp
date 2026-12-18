@@ -240,17 +240,18 @@ class Meter final : public NodeT<1, 0>
 void command_queue_engine_control()
 {
     constexpr auto rate = BandWidth::Full;
+    Graph graph;
     Engine engine(BlockPeriod::INR_05MS);
     NodeId matrix{}, meter{};
     ConnId output{};
     CommandQueue queue;
     queue.sync([&] {
-        const auto source = engine.emplace_node<FloatSource>(rate, 1, constant_samples(0.25f));
-        matrix = engine.emplace_node<Matrix>(rate, 1);
-        meter = engine.emplace_node<Meter>();
-        engine.connect(source, matrix);
-        output = engine.connect(matrix, meter);
-        engine.commit();
+        const auto source = graph.emplace_node<FloatSource>(rate, 1, constant_samples(0.25f));
+        matrix = graph.emplace_node<Matrix>(rate, 1);
+        meter = graph.emplace_node<Meter>();
+        graph.connect(source, matrix);
+        output = graph.connect(matrix, meter);
+        commit(graph, engine);
         engine.start();
     });
 
@@ -263,10 +264,10 @@ void command_queue_engine_control()
             {
                 queue.sync([&] {
                     const auto generation = engine.plan_generation();
-                    engine.node<Matrix>(matrix)->set_gain(0.25f * (i + 1));
-                    engine.disconnect(output);
-                    output = engine.connect(matrix, meter);
-                    engine.commit();
+                    graph.node<Matrix>(matrix)->set_gain(0.25f * (i + 1));
+                    graph.disconnect(output);
+                    output = graph.connect(matrix, meter);
+                    commit(graph, engine);
                     check(engine.plan_generation() == generation + 1, "A graph edit publishes one plan");
                 });
             }
@@ -277,7 +278,7 @@ void command_queue_engine_control()
 
     queue.stop([&] { engine.stop(); });
     check(engine.plan_generation() == 1 + producers.size() * edits, "Every edit was committed");
-    check(engine.tick_position() > 0 && engine.node<Meter>(meter)->blocks > 0, "The clock processed the graph");
+    check(engine.tick_position() > 0 && graph.node<Meter>(meter)->blocks > 0, "The clock processed the graph");
     check(engine.state() == Engine::State::Ready, "The queue cleanup stopped the clock");
 }
 } // namespace

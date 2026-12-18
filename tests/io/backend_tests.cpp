@@ -102,13 +102,14 @@ void user_capture_samples_and_restart()
     {
         const PortSpec spec{rate, 2, sample.format};
         const auto width = sample_bytes(spec.format);
+        Graph graph;
         Engine engine(period);
-        ClockedGraph clock(engine);
-        const auto from = engine.emplace_node<Capture>(rate, 2, 5ms);
-        const auto to = engine.emplace_node<PacketSink>(PortSpec{rate, 2, SampleFormat::F32P});
-        connect(engine, from, to);
-        engine.commit();
-        const auto *sink = engine.node<PacketSink>(to);
+        ClockedGraph clock(graph, engine);
+        const auto from = graph.emplace_node<Capture>(rate, 2, 5ms);
+        const auto to = graph.emplace_node<PacketSink>(PortSpec{rate, 2, SampleFormat::F32P});
+        connect(graph, from, to);
+        commit(graph, engine);
+        const auto *sink = graph.node<PacketSink>(to);
         bool valid = true;
         UsrCapture source(spec, [&](OBBlock block) noexcept {
             const auto bytes = block.byte_view();
@@ -117,7 +118,7 @@ void user_capture_samples_and_restart()
             for (std::size_t frame = 0; frame < block.frames(); ++frame)
                 std::memcpy(bytes.data() + frame * 2 * width, frame % 2 ? sample.negative : sample.positive, width);
         });
-        source.bind(*engine.node<Capture>(from));
+        source.bind(*graph.node<Capture>(from));
         check(!source.uses_resampler() && source.device_max_frames() == frames, "Same-rate PCM needs no FIR");
         for (int run = 0; run < 2; ++run)
         {

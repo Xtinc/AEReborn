@@ -2,6 +2,7 @@
 #define AEREBORN_DIAG_GRAPH_DIAGNOSTICS_H
 
 #include "core/audio_engine.h"
+#include "core/graph.h"
 #include "diag_journal.h"
 #include "backend/backend.h"
 #include <string>
@@ -23,8 +24,8 @@ using NodeInspectHook = void (*)(NodeId id, DiagWriter &out, void *context);
 /// @brief Return versioned JSON of the engine topology and supplied backends.
 /// @pre Call on the serialized control side with live backends and endpoints.
 /// @note Metrics are sampled independently. WAV backends expose only the configured file name.
-/// @note In Draft scope, plan_order may contain IDs removed from the draft before commit.
-std::string dump_json(const Engine &engine, View<const Backend *const> backends = {},
+/// @note In Draft scope, render_plan.steps may contain IDs removed from the draft before commit.
+std::string dump_json(const Graph &graph, const Engine &engine, View<const Backend *const> backends = {},
                       DiagScope scope = DiagScope::Plan,
                       NodeInspectHook inspect_node = nullptr, void *context = nullptr,
                       DiagJournal::Summary journal = {});

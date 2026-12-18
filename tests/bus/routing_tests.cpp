@@ -12,44 +12,45 @@ void subgroup_and_monitor()
 {
     const auto sample_rate = BandWidth::CDQuality;
     const PortSpec stereo(sample_rate, 2, SampleFormat::F32P);
+    Graph graph;
     Engine engine(period);
-    ClockedGraph clock(engine);
-    const auto input = engine.emplace_node<FloatSource>(sample_rate, 4, [](std::uint64_t frame, std::size_t ch) {
+    ClockedGraph clock(graph, engine);
+    const auto input = graph.emplace_node<FloatSource>(sample_rate, 4, [](std::uint64_t frame, std::size_t ch) {
         return static_cast<float>(static_cast<int>((frame + 3 * ch) % 17) - 8) / 32;
     });
     const auto pair_a =
-        engine.emplace_node<Matrix>(sample_rate, 4, 2, std::initializer_list<float>{1, 0, 0, 0, 0, 1, 0, 0});
+        graph.emplace_node<Matrix>(sample_rate, 4, 2, std::initializer_list<float>{1, 0, 0, 0, 0, 1, 0, 0});
     const auto pair_b =
-        engine.emplace_node<Matrix>(sample_rate, 4, 2, std::initializer_list<float>{0, 0, 1, 0, 0, 0, 0, 1});
-    const auto reference = engine.emplace_node<FloatSource>(sample_rate, 2, sine_samples(sample_rate, 997, 0.125f));
-    const auto subgroup = engine.emplace_node<Mixer>(sample_rate, 2, 2);
-    const auto fader = engine.emplace_node<Matrix>(sample_rate, 2, 0.5f);
-    const auto master = engine.emplace_node<Mixer>(sample_rate, 2, 2);
-    const auto pre = engine.emplace_node<PacketSink>(stereo);
-    const auto post = engine.emplace_node<PacketSink>(stereo);
-    const auto out = engine.emplace_node<PacketSink>(stereo);
-    connect(engine, input, pair_a);
-    connect(engine, input, pair_b);
-    connect(engine, pair_a, subgroup);
-    connect(engine, reference, subgroup, 1);
-    connect(engine, subgroup, pre);
-    connect(engine, subgroup, fader);
-    connect(engine, fader, post);
-    connect(engine, fader, master);
-    connect(engine, pair_b, master, 1);
-    connect(engine, master, out);
-    engine.commit();
-    const auto *source = engine.node<FloatSource>(input);
-    const auto *before = engine.node<PacketSink>(pre);
-    const auto *after = engine.node<PacketSink>(post);
-    const auto *output = engine.node<PacketSink>(out);
+        graph.emplace_node<Matrix>(sample_rate, 4, 2, std::initializer_list<float>{0, 0, 1, 0, 0, 0, 0, 1});
+    const auto reference = graph.emplace_node<FloatSource>(sample_rate, 2, sine_samples(sample_rate, 997, 0.125f));
+    const auto subgroup = graph.emplace_node<Mixer>(sample_rate, 2, 2);
+    const auto fader = graph.emplace_node<Matrix>(sample_rate, 2, 0.5f);
+    const auto master = graph.emplace_node<Mixer>(sample_rate, 2, 2);
+    const auto pre = graph.emplace_node<PacketSink>(stereo);
+    const auto post = graph.emplace_node<PacketSink>(stereo);
+    const auto out = graph.emplace_node<PacketSink>(stereo);
+    connect(graph, input, pair_a);
+    connect(graph, input, pair_b);
+    connect(graph, pair_a, subgroup);
+    connect(graph, reference, subgroup, 1);
+    connect(graph, subgroup, pre);
+    connect(graph, subgroup, fader);
+    connect(graph, fader, post);
+    connect(graph, fader, master);
+    connect(graph, pair_b, master, 1);
+    connect(graph, master, out);
+    commit(graph, engine);
+    const auto *source = graph.node<FloatSource>(input);
+    const auto *before = graph.node<PacketSink>(pre);
+    const auto *after = graph.node<PacketSink>(post);
+    const auto *output = graph.node<PacketSink>(out);
     clock.start();
     std::size_t start = 0;
     for (std::size_t tick = 0; tick < 8; ++tick)
     {
         const bool silent = tick == 3 || tick == 4;
-        engine.set_imute(master[0], silent);
-        engine.set_imute(master[1], silent);
+        graph.set_imute(master[0], silent);
+        graph.set_imute(master[1], silent);
         clock.advance();
         const std::size_t frames = tick % 2 ? 220 : 221;
         check(before->frames == frames && after->frames == frames && output->frames == frames &&
@@ -96,30 +97,31 @@ void parallel_pcm_algorithm()
 {
     const PortSpec dry_spec(rate, 1, SampleFormat::F32P);
     const PortSpec pcm(BandWidth::Wide, 1, SampleFormat::S16LE);
+    Graph graph;
     Engine engine(period);
-    ClockedGraph clock(engine);
-    const auto input = engine.emplace_node<FloatSource>(rate, 1, sine_samples(rate, 875, 0.25f));
-    const auto down = engine.emplace_node<Convert>(dry_spec, pcm);
-    const auto algorithm = engine.emplace_node<HalfPcm>(pcm);
-    const auto up = engine.emplace_node<Convert>(pcm, dry_spec);
-    const auto mix = engine.emplace_node<Mixer>(rate, 1, 2);
-    const auto wet = engine.emplace_node<PacketSink>(dry_spec);
-    const auto output = engine.emplace_node<PacketSink>(dry_spec);
-    connect(engine, input, down);
-    connect(engine, down, algorithm);
-    connect(engine, algorithm, up);
-    connect(engine, up, wet);
-    connect(engine, up, mix, 1);
-    connect(engine, input, mix);
-    connect(engine, mix, output);
-    engine.commit();
-    const auto *filtered = engine.node<PacketSink>(wet);
-    const auto *result = engine.node<PacketSink>(output);
+    ClockedGraph clock(graph, engine);
+    const auto input = graph.emplace_node<FloatSource>(rate, 1, sine_samples(rate, 875, 0.25f));
+    const auto down = graph.emplace_node<Convert>(dry_spec, pcm);
+    const auto algorithm = graph.emplace_node<HalfPcm>(pcm);
+    const auto up = graph.emplace_node<Convert>(pcm, dry_spec);
+    const auto mix = graph.emplace_node<Mixer>(rate, 1, 2);
+    const auto wet = graph.emplace_node<PacketSink>(dry_spec);
+    const auto output = graph.emplace_node<PacketSink>(dry_spec);
+    connect(graph, input, down);
+    connect(graph, down, algorithm);
+    connect(graph, algorithm, up);
+    connect(graph, up, wet);
+    connect(graph, up, mix, 1);
+    connect(graph, input, mix);
+    connect(graph, mix, output);
+    commit(graph, engine);
+    const auto *filtered = graph.node<PacketSink>(wet);
+    const auto *result = graph.node<PacketSink>(output);
     clock.start();
     for (std::size_t tick = 0; tick < 20; ++tick)
     {
         clock.advance();
-        check(engine.node<HalfPcm>(algorithm)->frames == 80 && result->frames == 240 && filtered->frames == 240,
+        check(graph.node<HalfPcm>(algorithm)->frames == 80 && result->frames == 240 && filtered->frames == 240,
               "The PCM algorithm and master run at their own block sizes");
         if (tick > 1)
             for (std::size_t frame = 0; frame < 240; ++frame)
@@ -138,24 +140,25 @@ void live_input_switch()
 {
     const PortSpec stereo(rate, 2, SampleFormat::F32P);
     const PortSpec mono_pcm(rate, 1, SampleFormat::S16LE), stereo_pcm(rate, 2, SampleFormat::F32LE);
+    Graph graph;
     Engine engine(period);
-    ClockedGraph clock(engine);
-    auto input = engine.emplace_node<Capture>(rate, 1, 5ms);
-    auto mapping = engine.emplace_node<Matrix>(rate, 1, 2, std::initializer_list<float>{1, 1});
-    const auto healthy = engine.emplace_node<FloatSource>(rate, 2, sine_samples(rate, 997, 0.125f));
-    const auto fader = engine.emplace_node<Matrix>(rate, 2, 0.5f);
-    const auto mixer = engine.emplace_node<Mixer>(rate, 2, 2);
-    const auto tap = engine.emplace_node<PacketSink>(stereo);
-    const auto master = engine.emplace_node<PacketSink>(stereo);
-    connect(engine, input, mapping);
-    connect(engine, mapping, fader);
-    connect(engine, fader, mixer);
-    connect(engine, healthy, mixer, 1);
-    connect(engine, healthy, tap);
-    connect(engine, mixer, master);
-    engine.commit();
+    ClockedGraph clock(graph, engine);
+    auto input = graph.emplace_node<Capture>(rate, 1, 5ms);
+    auto mapping = graph.emplace_node<Matrix>(rate, 1, 2, std::initializer_list<float>{1, 1});
+    const auto healthy = graph.emplace_node<FloatSource>(rate, 2, sine_samples(rate, 997, 0.125f));
+    const auto fader = graph.emplace_node<Matrix>(rate, 2, 0.5f);
+    const auto mixer = graph.emplace_node<Mixer>(rate, 2, 2);
+    const auto tap = graph.emplace_node<PacketSink>(stereo);
+    const auto master = graph.emplace_node<PacketSink>(stereo);
+    connect(graph, input, mapping);
+    connect(graph, mapping, fader);
+    connect(graph, fader, mixer);
+    connect(graph, healthy, mixer, 1);
+    connect(graph, healthy, tap);
+    connect(graph, mixer, master);
+    commit(graph, engine);
     PushSource first(mono_pcm), second(stereo_pcm);
-    first.bind(*engine.node<Capture>(input));
+    first.bind(*graph.node<Capture>(input));
     first.start();
     Pcm in_mono(mono_pcm, 240), in_stereo(stereo_pcm, 240);
     for (std::size_t frame = 0; frame < 240; ++frame)
@@ -164,9 +167,9 @@ void live_input_switch()
         in_stereo.set(frame, 0, 0.25f);
         in_stereo.set(frame, 1, -0.5f);
     }
-    auto *gain = engine.node<Matrix>(fader);
-    const auto *monitor = engine.node<PacketSink>(tap);
-    const auto *output = engine.node<PacketSink>(master);
+    auto *gain = graph.node<Matrix>(fader);
+    const auto *monitor = graph.node<PacketSink>(tap);
+    const auto *output = graph.node<PacketSink>(master);
     clock.start();
     const auto verify_block = [&](PushSource &source, const Pcm &packet, float left, float right, bool ramp) {
         const auto tick = engine.tick_position();
@@ -187,22 +190,22 @@ void live_input_switch()
     verify_block(first, in_mono, 0.25f, 0.25f, false);
     gain->set_gain(1.0f);
     verify_block(first, in_mono, 0.5f, 0.5f, true);
-    engine.set_imute(mixer[0], true);
+    graph.set_imute(mixer[0], true);
     verify_block(first, in_mono, 0, 0, false);
-    expect_error(RetCode::INVFMT, [&] { engine.replace_node(input, std::make_unique<Capture>(rate, 2, 5ms)); });
+    expect_error(RetCode::INVFMT, [&] { graph.replace_node(input, std::make_unique<Capture>(rate, 2, 5ms)); });
     first.unbind();
-    engine.remove_node(input);
-    engine.remove_node(mapping);
-    input = engine.emplace_node<Capture>(rate, 2, 5ms);
-    mapping = engine.emplace_node<Matrix>(rate, 2, 2, std::initializer_list<float>{0, 1, 1, 0});
-    connect(engine, input, mapping);
-    connect(engine, mapping, fader);
+    graph.remove_node(input);
+    graph.remove_node(mapping);
+    input = graph.emplace_node<Capture>(rate, 2, 5ms);
+    mapping = graph.emplace_node<Matrix>(rate, 2, 2, std::initializer_list<float>{0, 1, 1, 0});
+    connect(graph, input, mapping);
+    connect(graph, mapping, fader);
     const auto tick = engine.tick_position();
     clock.commit();
     check(engine.tick_position() >= tick, "Committing the new source preserves graph time");
-    second.bind(*engine.node<Capture>(input));
+    second.bind(*graph.node<Capture>(input));
     second.start();
-    engine.set_imute(mixer[0], false);
+    graph.set_imute(mixer[0], false);
     verify_block(second, in_stereo, -0.5f, 0.25f, false);
 }
 } // namespace

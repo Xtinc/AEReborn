@@ -60,6 +60,7 @@ aereborn_test_group(bus stream_tests.cpp
     slow_callback_parallel_archive irregular_push_and_pull capture_gaps_keep_playback_timeline priority_mixer_silent_packets
     device_loss_and_rebind restart_shared_outputs)
 
+aereborn_test_group(core graph_compiler_tests.cpp compile_schedule buffer_lifetimes separate_pools pool_limits detached_plan)
 aereborn_test_group(core audio_engine_tests.cpp
     graph_constraints composite_node_id port_activity commit_failure_and_retry clock_boundary_barriers
     fractional_frames_and_ring_wrap port_mute_routing)

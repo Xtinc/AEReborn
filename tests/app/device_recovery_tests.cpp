@@ -198,6 +198,7 @@ void alsa_device_channel_maps()
     audio.stop();
     audio.remove(capture);
     audio.remove(playback);
+    audio.commit();
     input.flags = DevFlags::MEMCPY;
     output.flags = DevFlags::MEMCPY;
     capture = create_idev(audio, input);
@@ -399,6 +400,7 @@ void device_callback_registration()
         check(second == 2, "Clearing the callback suppresses future calls");
         set_device_callback(audio, count_status, &second);
         audio.remove(output);
+        audio.commit();
         check(second == 2, "Removing an online endpoint emits no notification");
         create_odev(audio, with_flags(named, DevFlags::MEMCPY));
         audio.commit();

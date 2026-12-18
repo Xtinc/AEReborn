@@ -24,26 +24,28 @@ static_assert(largest_port[0] == largest_port.base(), "Port zero is the base nod
 
 void graph_constraints()
 {
-    Engine engine(period), other(period);
-    const Engine &draft = engine;
+    Graph other;
+    Graph graph;
+    Engine engine(period);
+    const Graph &draft = graph;
     check(draft.draft_nodes().empty(), "A new engine has no draft nodes");
-    ClockedGraph clock(engine);
+    ClockedGraph clock(graph, engine);
     const auto gate = draft.draft_nodes().front();
     expect_error(RetCode::EPARAM, [] { Engine invalid(static_cast<BlockPeriod>(0)); });
     expect_error(RetCode::ESTATE, [&] { engine.start(); });
-    const auto source = engine.emplace_node<FloatSource>(rate, 1, constant_samples(0.25f));
-    const auto first = engine.emplace_node<Mixer>(rate, 1, 2);
-    const auto second = engine.emplace_node<Matrix>(rate, 1);
-    const auto stereo = engine.emplace_node<Matrix>(rate, 2);
+    const auto source = graph.emplace_node<FloatSource>(rate, 1, constant_samples(0.25f));
+    const auto first = graph.emplace_node<Mixer>(rate, 1, 2);
+    const auto second = graph.emplace_node<Matrix>(rate, 1);
+    const auto stereo = graph.emplace_node<Matrix>(rate, 2);
     const auto foreign = other.emplace_node<FloatSource>(rate, 1, constant_samples(0.25f));
-    const auto sink = engine.emplace_node<PacketSink>(mono);
+    const auto sink = graph.emplace_node<PacketSink>(mono);
     const auto source_name = "Node#" + std::to_string(source.node());
     const auto mixer_name = "Mixer#" + std::to_string(first.node());
     const auto matrix_name = "Matrix#" + std::to_string(second.node());
     const auto stereo_name = "Matrix#" + std::to_string(stereo.node());
     check(draft.draft_nodes() == std::vector<NodeId>{gate, source, first, second, stereo, sink},
           "Draft IDs are ordered and include nodes outside the plan");
-    check(draft.node(source) == engine.node(source) && !draft.paused(second),
+    check(draft.node(source) == graph.node(source) && !draft.paused(second),
           "Const draft lookup returns the current node and initial pause state");
     for (const auto absent : {NodeId{}, foreign})
     {
@@ -51,45 +53,45 @@ void graph_constraints()
                      {"node #" + std::to_string(absent.node()) + " not found"});
         expect_error(RetCode::ENODE, [&] { draft.paused(absent); });
     }
-    const auto input = connect(engine, source, first);
-    connect(engine, first, second);
-    connect(engine, second, sink);
-    expect_error(RetCode::DUPLICATE, [&] { connect(engine, source, first); },
+    const auto input = connect(graph, source, first);
+    connect(graph, first, second);
+    connect(graph, second, sink);
+    expect_error(RetCode::DUPLICATE, [&] { connect(graph, source, first); },
                  {source_name + "[0] -> " + mixer_name + "[0]: already connected"});
-    expect_error(RetCode::INPUTBUSY, [&] { connect(engine, second, first); },
+    expect_error(RetCode::INPUTBUSY, [&] { connect(graph, second, first); },
                  {matrix_name + "[0] -> " + mixer_name + "[0]", "input already connected to " + source_name + "[0]"});
-    expect_error(RetCode::EPORT, [&] { connect(engine, source, first, 2); },
+    expect_error(RetCode::EPORT, [&] { connect(graph, source, first, 2); },
                  {mixer_name + " input port 2 out of range (count=2)"});
-    expect_error(RetCode::INVFMT, [&] { connect(engine, source, stereo); },
+    expect_error(RetCode::INVFMT, [&] { connect(graph, source, stereo); },
                  {source_name + "[0](48000Hz/1ch/F32P) -> " + stereo_name + "[0](48000Hz/2ch/F32P)"});
-    expect_error(RetCode::ENODE, [&] { connect(engine, foreign, first, 1); });
-    expect_error(RetCode::ETYPE, [&] { engine.node<Mixer>(source); },
+    expect_error(RetCode::ENODE, [&] { connect(graph, foreign, first, 1); });
+    expect_error(RetCode::ETYPE, [&] { graph.node<Mixer>(source); },
                  {"node #" + std::to_string(source.node()) + " (Node): unexpected node type"});
-    expect_error(RetCode::INVFMT, [&] { engine.replace_node(first, std::make_unique<Mixer>(rate, 1, 3)); },
+    expect_error(RetCode::INVFMT, [&] { graph.replace_node(first, std::make_unique<Mixer>(rate, 1, 3)); },
                  {"replace " + mixer_name + ": input port count mismatch (2 vs 3)"});
     expect_error(RetCode::INVFMT, [&] {
-        engine.replace_node(second, std::make_unique<Matrix>(rate, 1, 2, std::initializer_list<float>{1, 1}));
+        graph.replace_node(second, std::make_unique<Matrix>(rate, 1, 2, std::initializer_list<float>{1, 1}));
     }, {"replace " + matrix_name + ": output[0] mismatch (48000Hz/1ch/F32P vs 48000Hz/2ch/F32P)"});
-    engine.set_paused(second, true);
+    graph.set_paused(second, true);
     check(draft.paused(second), "Draft queries expose a staged pause before commit");
-    expect_error(RetCode::CYCLE, [&] { connect(engine, second, first, 1); },
+    expect_error(RetCode::CYCLE, [&] { connect(graph, second, first, 1); },
                  {matrix_name + "[0] -> " + mixer_name + "[1]: would create a cycle"});
-    engine.set_paused(second, false);
+    graph.set_paused(second, false);
     check(!draft.paused(second), "Draft queries expose a staged resume before commit");
-    engine.commit();
+    commit(graph, engine);
     clock.start();
     clock.advance();
-    const auto *result = engine.node<PacketSink>(sink);
+    const auto *result = graph.node<PacketSink>(sink);
     check(result->frames == 240 && result->sample(1) > 0, "Rejected edits leave the valid route active");
-    engine.disconnect(input);
+    graph.disconnect(input);
     clock.commit();
     clock.advance();
     check(result->sample(1) == 0, "An unconnected mixer input renders silence");
-    expect_error(RetCode::ECONN, [&] { engine.disconnect(input); },
+    expect_error(RetCode::ECONN, [&] { graph.disconnect(input); },
                  {"disconnect connection #" + std::to_string(input.value) + ": not found"});
-    expect_error(RetCode::ECONN, [&] { engine.disconnect(first[1]); },
+    expect_error(RetCode::ECONN, [&] { graph.disconnect(first[1]); },
                  {"disconnect " + mixer_name + "[1]: input is not connected"});
-    engine.remove_node(stereo);
+    graph.remove_node(stereo);
     expect_error(RetCode::ENODE, [&] { draft.node(stereo); });
     expect_error(RetCode::ENODE, [&] { draft.paused(stereo); });
     check(draft.draft_nodes() == std::vector<NodeId>{gate, source, first, second, sink},
@@ -124,69 +126,70 @@ class SplitSignal final : public NodeT<2, 2>
 
 void composite_node_id()
 {
+    Graph graph;
     Engine engine(period);
-    const auto source = engine.emplace_node<FloatSource>(rate, 1, constant_samples(0.25f));
-    const auto split = engine.emplace_node<SplitSignal>();
-    const auto mix = engine.emplace_node<Mixer>(rate, 1, 2);
-    const auto sink = engine.emplace_node<PacketSink>(mono);
-    engine.connect(source, split[1]);
-    const auto route = engine.connect(split[1], mix[1]);
-    engine.connect(mix, sink.auto_input());
-    engine.commit();
+    const auto source = graph.emplace_node<FloatSource>(rate, 1, constant_samples(0.25f));
+    const auto split = graph.emplace_node<SplitSignal>();
+    const auto mix = graph.emplace_node<Mixer>(rate, 1, 2);
+    const auto sink = graph.emplace_node<PacketSink>(mono);
+    graph.connect(source, split[1]);
+    const auto route = graph.connect(split[1], mix[1]);
+    graph.connect(mix, sink.auto_input());
+    commit(graph, engine);
 
-    expect_error(RetCode::EPORT, [&] { engine.connect(source, mix[NodeId::auto_port]); });
-    expect_error(RetCode::EPORT, [&] { engine.connect(mix, source.auto_input()); }, {"has no input ports"});
-    expect_error(RetCode::EPORT, [&] { engine.connect(source, mix[65536]); });
-    expect_error(RetCode::EPORT, [&] { engine.connect(split[65536], mix); });
-    expect_error(RetCode::EPORT, [&] { engine.connect(sink, source); });
-    expect_error(RetCode::EPORT, [&] { engine.connect(mix, source); });
-    expect_error(RetCode::EPORT, [&] { engine.remove_node(mix[1]); });
-    expect_error(RetCode::EPORT, [&] { engine.replace_node(mix[1], std::make_unique<Mixer>(rate, 1, 2)); });
-    expect_error(RetCode::EPORT, [&] { engine.set_paused(mix[1], true); });
-    expect_error(RetCode::EPORT, [&] { engine.node(mix[1]); });
-    const Engine &draft = engine;
+    expect_error(RetCode::EPORT, [&] { graph.connect(source, mix[NodeId::auto_port]); });
+    expect_error(RetCode::EPORT, [&] { graph.connect(mix, source.auto_input()); }, {"has no input ports"});
+    expect_error(RetCode::EPORT, [&] { graph.connect(source, mix[65536]); });
+    expect_error(RetCode::EPORT, [&] { graph.connect(split[65536], mix); });
+    expect_error(RetCode::EPORT, [&] { graph.connect(sink, source); });
+    expect_error(RetCode::EPORT, [&] { graph.connect(mix, source); });
+    expect_error(RetCode::EPORT, [&] { graph.remove_node(mix[1]); });
+    expect_error(RetCode::EPORT, [&] { graph.replace_node(mix[1], std::make_unique<Mixer>(rate, 1, 2)); });
+    expect_error(RetCode::EPORT, [&] { graph.set_paused(mix[1], true); });
+    expect_error(RetCode::EPORT, [&] { graph.node(mix[1]); });
+    const Graph &draft = graph;
     expect_error(RetCode::EPORT, [&] { draft.node(mix[1]); });
     expect_error(RetCode::EPORT, [&] { draft.paused(mix[1]); });
-    const auto plan = engine.plan_nodes();
-    check(!engine.dirty() && std::find(plan.begin(), plan.end(), mix) != plan.end(),
+    check(!graph.dirty() && engine.current_plan()->contains(mix),
           "Rejected edits leave the graph intact");
-    const auto connections = engine.plan_connections();
+    const auto connections = engine.current_plan()->routes();
     check(connections.size() == 3 && connections[1].id == route && connections[1].from == split[1] &&
               connections[1].to == mix[1],
           "The committed connection preserves both port indices");
 
-    engine.remove_node(split);
-    expect_error(RetCode::ECONN, [&] { engine.disconnect(route); });
-    engine.connect(source, mix[1]);
-    engine.commit();
-    check(engine.plan_connections().size() == 2, "Removing a node clears links at nonzero ports");
+    graph.remove_node(split);
+    expect_error(RetCode::ECONN, [&] { graph.disconnect(route); });
+    graph.connect(source, mix[1]);
+    commit(graph, engine);
+    check(engine.current_plan()->routes().size() == 2, "Removing a node clears links at nonzero ports");
 }
 
 void port_activity()
 {
+    Graph graph;
     Engine engine(period);
-    ClockedGraph clock(engine);
-    const auto input = engine.emplace_node<FloatSource>(rate, 1, constant_samples(0.125f));
-    const auto silence = engine.emplace_node<FloatSource>(rate, 1, constant_samples(0.0f));
-    const auto split = engine.emplace_node<SplitSignal>();
-    const auto mixer = engine.emplace_node<Mixer>(rate, 1, 1);
-    const auto mixed = engine.emplace_node<PacketSink>(mono);
-    const auto direct = engine.emplace_node<PacketSink>(mono);
-    const auto copied = engine.emplace_node<PacketSink>(mono);
-    const auto fanout = engine.emplace_node<PacketSink>(mono);
-    const auto source = engine.emplace_node<PacketSink>(mono);
-    connect(engine, input, source);
-    connect(engine, split, mixer);
-    connect(engine, mixer, mixed);
-    connect(engine, split, direct);
-    engine.connect(split[1], copied);
-    engine.connect(split[1], fanout);
-    engine.commit();
-    const auto *mixed_result = engine.node<PacketSink>(mixed);
-    const auto *direct_result = engine.node<PacketSink>(direct);
-    const auto *copied_result = engine.node<PacketSink>(copied);
-    const auto *fanout_result = engine.node<PacketSink>(fanout);
-    const auto *source_result = engine.node<PacketSink>(source);
+    ClockedGraph clock(graph, engine);
+    const auto input = graph.emplace_node<FloatSource>(rate, 1, constant_samples(0.125f));
+    const auto silence = graph.emplace_node<FloatSource>(rate, 1, constant_samples(0.0f));
+    const auto split = graph.emplace_node<SplitSignal>();
+    const auto mixer = graph.emplace_node<Mixer>(rate, 1, 1);
+    const auto mixed = graph.emplace_node<PacketSink>(mono);
+    const auto direct = graph.emplace_node<PacketSink>(mono);
+    const auto copied = graph.emplace_node<PacketSink>(mono);
+    const auto fanout = graph.emplace_node<PacketSink>(mono);
+    const auto source = graph.emplace_node<PacketSink>(mono);
+    connect(graph, input, source);
+    connect(graph, split, mixer);
+    connect(graph, mixer, mixed);
+    connect(graph, split, direct);
+    graph.connect(split[1], copied);
+    graph.connect(split[1], fanout);
+    commit(graph, engine);
+    const auto *mixed_result = graph.node<PacketSink>(mixed);
+    const auto *direct_result = graph.node<PacketSink>(direct);
+    const auto *copied_result = graph.node<PacketSink>(copied);
+    const auto *fanout_result = graph.node<PacketSink>(fanout);
+    const auto *source_result = graph.node<PacketSink>(source);
     const auto check_gap = [&] {
         check(mixed_result->active && direct_result->active && mixed_result->sample(1) == 0.25f &&
                   direct_result->sample(1) == 0.25f,
@@ -207,11 +210,11 @@ void port_activity()
     clock.start();
     clock.advance();
     check_gap();
-    connect(engine, input, split, 1);
+    connect(graph, input, split, 1);
     clock.commit();
     clock.advance();
     check_signal();
-    auto &copy_enabled = engine.node<SplitSignal>(split)->copy_enabled;
+    auto &copy_enabled = graph.node<SplitSignal>(split)->copy_enabled;
     copy_enabled.store(false, std::memory_order_relaxed);
     clock.advance();
     check(!copied_result->active && copied_result->sample(1) == 0.0f,
@@ -219,17 +222,17 @@ void port_activity()
     copy_enabled.store(true, std::memory_order_relaxed);
     clock.advance();
     check_signal();
-    engine.set_paused(input, true);
+    graph.set_paused(input, true);
     clock.commit();
     clock.advance();
     check_gap();
     check(!source_result->active, "A paused source leaves its directly connected sink inactive");
-    connect(engine, silence, split);
+    connect(graph, silence, split);
     clock.commit();
     clock.advance();
     check(copied_result->active && fanout_result->active && copied_result->sample(1) == 0.0f,
           "An active first input propagates even when its samples are all zero");
-    engine.set_paused(input, false);
+    graph.set_paused(input, false);
     clock.commit();
     clock.advance();
     check_signal();
@@ -261,29 +264,30 @@ class PreparingGain final : public NodeT<1, 1>
 
 void commit_failure_and_retry()
 {
+    Graph graph;
     Engine engine(period);
-    ClockedGraph clock(engine);
-    const auto source = engine.emplace_node<FloatSource>(rate, 1, [](std::uint64_t, std::size_t) { return 0.125f; });
-    const auto sink = engine.emplace_node<PacketSink>(mono);
-    const auto direct = connect(engine, source, sink);
-    check(engine.commit(), "The first commit publishes a plan");
+    ClockedGraph clock(graph, engine);
+    const auto source = graph.emplace_node<FloatSource>(rate, 1, [](std::uint64_t, std::size_t) { return 0.125f; });
+    const auto sink = graph.emplace_node<PacketSink>(mono);
+    const auto direct = connect(graph, source, sink);
+    check(commit(graph, engine), "The first commit publishes a plan");
     const auto original_generation = engine.plan_generation();
-    check(!engine.commit(), "An unchanged commit skips publication");
-    check(engine.plan_generation() == original_generation && !engine.dirty(),
+    check(!commit(graph, engine), "An unchanged commit skips publication");
+    check(engine.plan_generation() == original_generation && !graph.dirty(),
           "An unchanged commit retains the active plan generation");
-    auto *result = engine.node<PacketSink>(sink);
+    auto *result = graph.node<PacketSink>(sink);
     clock.start();
     clock.advance();
     check(result->sample(1) == 0.125f, "The original graph is committed");
-    const auto inserted = engine.emplace_node<PreparingGain>();
-    auto *processor = engine.node<PreparingGain>(inserted);
-    engine.disconnect(direct);
-    connect(engine, source, inserted);
-    connect(engine, inserted, sink);
-    expect_error(RetCode::IOFAILED, [&] { engine.commit(); });
-    const auto old_connections = engine.plan_connections();
+    const auto inserted = graph.emplace_node<PreparingGain>();
+    auto *processor = graph.node<PreparingGain>(inserted);
+    graph.disconnect(direct);
+    connect(graph, source, inserted);
+    connect(graph, inserted, sink);
+    expect_error(RetCode::IOFAILED, [&] { commit(graph, engine); });
+    const auto old_connections = engine.current_plan()->routes();
     check(old_connections.size() == 1 && old_connections[0].id == direct &&
-              engine.plan_generation() == original_generation && engine.dirty(),
+              engine.plan_generation() == original_generation && graph.dirty(),
           "A failed commit preserves the published connections and generation");
     clock.advance();
     check(result->sample(1) == 0.125f && processor->calls == 0, "Failed preparation leaves the old plan live");
@@ -291,18 +295,18 @@ void commit_failure_and_retry()
     clock.commit();
     clock.advance();
     check(result->sample(1) == 0.25f && processor->calls > 0, "Retry publishes the complete new route");
-    engine.set_paused(inserted, true);
+    graph.set_paused(inserted, true);
     clock.commit();
     const auto calls = processor->calls;
     clock.advance();
     check(result->sample(1) == 0 && processor->calls == calls, "Pause drops the branch from the current plan");
-    engine.set_paused(inserted, false);
+    graph.set_paused(inserted, false);
     clock.commit();
     clock.advance();
     check(result->sample(1) == 0.25f && processor->prepares == 2 && processor->resets == 1,
           "Resume resets the processor without preparing it again");
-    engine.set_paused(inserted, true);
-    engine.set_paused(inserted, false);
+    graph.set_paused(inserted, true);
+    graph.set_paused(inserted, false);
     clock.commit();
     check(processor->resets == 1, "A node retained across publication is not reset");
     clock.stop();
@@ -311,19 +315,14 @@ void commit_failure_and_retry()
     auto replacement = std::make_unique<PreparingGain>();
     replacement->fail = false;
     const auto *new_processor = replacement.get();
-    engine.replace_node(inserted, std::move(replacement));
-    const Engine &draft = engine;
+    graph.replace_node(inserted, std::move(replacement));
+    const Graph &draft = graph;
     check(draft.node(inserted) == new_processor && !draft.paused(inserted),
           "Const draft lookup sees the replacement before publication");
-    const auto planned_processor = [&]() -> const Node * {
-        const auto nodes = engine.plan_nodes();
-        const auto position = std::find(nodes.begin(), nodes.end(), inserted);
-        return position == nodes.end() ? nullptr
-                                       : &engine.plan_node_at(static_cast<std::size_t>(position - nodes.begin()));
-    };
+    const auto planned_processor = [&] { return engine.current_plan()->find(inserted)->node.get(); };
     check(planned_processor() == processor, "The active plan keeps the old instance through a draft replacement");
     const auto generation_before_replace = engine.plan_generation();
-    engine.commit();
+    commit(graph, engine);
     check(planned_processor() == new_processor && engine.plan_generation() == generation_before_replace + 1,
           "Publication changes the borrowed instance and generation together");
 }
@@ -356,22 +355,23 @@ class InFlightSink final : public NodeT<1, 0>
 
 void clock_boundary_barriers()
 {
-    for (const bool commit : {false, true})
+    for (const bool submitting : {false, true})
     {
         std::promise<void> entered, release;
         std::atomic<bool> destroyed{false};
+        Graph graph;
         Engine engine(period);
-        const auto sink = engine.emplace_node<InFlightSink>(entered, release.get_future().share(), destroyed);
-        engine.commit();
+        const auto sink = graph.emplace_node<InFlightSink>(entered, release.get_future().share(), destroyed);
+        commit(graph, engine);
         engine.start();
         check(entered.get_future().wait_for(2s) == std::future_status::ready, "The old plan enters rendering");
-        engine.remove_node(sink);
+        graph.remove_node(sink);
         std::promise<void> calling;
         auto started = calling.get_future();
         auto completion = std::async(std::launch::async, [&] {
             calling.set_value();
-            if (commit)
-                engine.commit();
+            if (submitting)
+                commit(graph, engine);
             else
                 engine.stop();
         });
@@ -381,8 +381,8 @@ void clock_boundary_barriers()
         release.set_value();
         completion.get();
         check(blocked && alive, "Control waits until the in-flight block releases the old node");
-        if (!commit)
-            engine.commit();
+        if (!submitting)
+            commit(graph, engine);
         check(destroyed.load(), "Committing the removal releases the node");
     }
 }
@@ -436,103 +436,104 @@ template <std::size_t N> struct WideNode final : NodeT<N, N>
 
 void port_mute_routing()
 {
+    Graph graph;
     Engine engine(period);
-    ClockedGraph clock(engine);
-    const auto src_a = engine.emplace_node<FloatSource>(rate, 1, constant_samples(0.5f));
-    const auto src_b = engine.emplace_node<FloatSource>(rate, 1, constant_samples(0.25f));
-    const auto mixer = engine.emplace_node<Mixer>(rate, 1, 2);
-    const auto direct_a = engine.emplace_node<PacketSink>(mono);
-    const auto direct_b = engine.emplace_node<PacketSink>(mono);
-    const auto mixed_out = engine.emplace_node<PacketSink>(mono);
-    engine.connect(src_a, direct_a);
-    engine.connect(src_a, direct_b);
-    engine.connect(src_a, mixer[0]);
-    engine.connect(src_b, mixer[1]);
-    engine.connect(mixer, mixed_out);
-    engine.node<Mixer>(mixer)->set_high_priority(1, true);
-    engine.commit();
+    ClockedGraph clock(graph, engine);
+    const auto src_a = graph.emplace_node<FloatSource>(rate, 1, constant_samples(0.5f));
+    const auto src_b = graph.emplace_node<FloatSource>(rate, 1, constant_samples(0.25f));
+    const auto mixer = graph.emplace_node<Mixer>(rate, 1, 2);
+    const auto direct_a = graph.emplace_node<PacketSink>(mono);
+    const auto direct_b = graph.emplace_node<PacketSink>(mono);
+    const auto mixed_out = graph.emplace_node<PacketSink>(mono);
+    graph.connect(src_a, direct_a);
+    graph.connect(src_a, direct_b);
+    graph.connect(src_a, mixer[0]);
+    graph.connect(src_b, mixer[1]);
+    graph.connect(mixer, mixed_out);
+    graph.node<Mixer>(mixer)->set_high_priority(1, true);
+    commit(graph, engine);
 
-    const auto &input_mutes = engine.draft_entry(direct_a).input_mutes;
-    const auto &output_mutes = engine.draft_entry(src_a).output_mutes;
-    expect_error(RetCode::ENODE, [&] { engine.set_imute(NodeId::make(999999), true); });
-    expect_error(RetCode::ENODE, [&] { engine.set_omute(NodeId::make(999999), true); });
-    expect_error(RetCode::EPORT, [&] { engine.set_imute(src_a, true); });
-    expect_error(RetCode::EPORT, [&] { engine.set_omute(direct_a, true); });
-    expect_error(RetCode::EPORT, [&] { engine.set_imute(mixer[2], true); });
-    expect_error(RetCode::EPORT, [&] { engine.set_omute(src_a[1], true); });
-    check(!engine.dirty() && !input_mutes.snapshot()[0] && !output_mutes.snapshot()[0],
+    const auto &input_mutes = graph.entry(direct_a).input_mutes;
+    const auto &output_mutes = graph.entry(src_a).output_mutes;
+    expect_error(RetCode::ENODE, [&] { graph.set_imute(NodeId::make(999999), true); });
+    expect_error(RetCode::ENODE, [&] { graph.set_omute(NodeId::make(999999), true); });
+    expect_error(RetCode::EPORT, [&] { graph.set_imute(src_a, true); });
+    expect_error(RetCode::EPORT, [&] { graph.set_omute(direct_a, true); });
+    expect_error(RetCode::EPORT, [&] { graph.set_imute(mixer[2], true); });
+    expect_error(RetCode::EPORT, [&] { graph.set_omute(src_a[1], true); });
+    check(!graph.dirty() && !input_mutes.snapshot()[0] && !output_mutes.snapshot()[0],
           "Invalid port mute calls fail cleanly without dirtying the draft");
 
-    const auto *sink_a = engine.node<PacketSink>(direct_a);
-    const auto *sink_b = engine.node<PacketSink>(direct_b);
-    const auto *sink_mix = engine.node<PacketSink>(mixed_out);
-    const auto *source_a = engine.node<FloatSource>(src_a);
+    const auto *sink_a = graph.node<PacketSink>(direct_a);
+    const auto *sink_b = graph.node<PacketSink>(direct_b);
+    const auto *sink_mix = graph.node<PacketSink>(mixed_out);
+    const auto *source_a = graph.node<FloatSource>(src_a);
     clock.start();
 
     clock.advance();
     clock.advance(); // Allow the priority fade to settle.
     check(sink_a->active && sink_a->sample(0) == 0.5f && sink_b->active && sink_b->sample(0) == 0.5f,
           "Fan-out branches receive the active source");
-    check(sink_mix->active && sink_mix->sample(0) == 0.25f && engine.node<Mixer>(mixer)->suppressed(0),
+    check(sink_mix->active && sink_mix->sample(0) == 0.25f && graph.node<Mixer>(mixer)->suppressed(0),
           "Active high-priority input suppresses normal input");
 
-    engine.set_imute(direct_a, true);
-    check(!engine.dirty() && input_mutes.snapshot()[0], "imute takes effect without dirtying draft");
+    graph.set_imute(direct_a, true);
+    check(!graph.dirty() && input_mutes.snapshot()[0], "imute takes effect without dirtying draft");
     clock.advance();
     check(!sink_a->active && sink_a->sample(0) == 0.0f && sink_b->active && sink_b->sample(0) == 0.5f,
           "imute silences only the targeted input port with zeros");
 
-    engine.set_imute(mixer[1], true);
+    graph.set_imute(mixer[1], true);
     clock.advance();
     clock.advance(); // Allow the priority fade to settle.
-    check(!engine.node<Mixer>(mixer)->suppressed(0) && sink_mix->sample(0) == 0.5f,
+    check(!graph.node<Mixer>(mixer)->suppressed(0) && sink_mix->sample(0) == 0.5f,
           "imute on a Mixer high-priority input releases suppression");
 
     const auto calls_before = source_a->calls;
-    engine.set_imute(direct_a, false);
-    engine.set_omute(src_a, true);
-    check(!engine.dirty() && output_mutes.snapshot()[0], "omute takes effect without dirtying draft");
+    graph.set_imute(direct_a, false);
+    graph.set_omute(src_a, true);
+    check(!graph.dirty() && output_mutes.snapshot()[0], "omute takes effect without dirtying draft");
     clock.advance();
     check(source_a->calls == calls_before + 1 && !sink_a->active && sink_a->sample(0) == 0.0f &&
               !sink_b->active && sink_b->sample(0) == 0.0f && !sink_mix->active && sink_mix->sample(0) == 0.0f,
           "omute silences every downstream branch with zero samples while upstream keeps running");
 
-    engine.set_omute(src_a, false);
-    engine.set_imute(mixer[1], false);
+    graph.set_omute(src_a, false);
+    graph.set_imute(mixer[1], false);
     clock.advance();
     check(sink_a->active && sink_a->sample(0) == 0.5f && sink_b->active && sink_b->sample(0) == 0.5f,
           "Clearing omute immediately restores downstream branches");
 
-    engine.set_imute(direct_a, true);
-    engine.set_omute(src_a, true);
+    graph.set_imute(direct_a, true);
+    graph.set_omute(src_a, true);
     clock.stop();
     engine.reset();
     check(input_mutes.snapshot()[0] && output_mutes.snapshot()[0], "Engine::reset preserves port mute state");
-    engine.replace_node(src_a, std::make_unique<FloatSource>(rate, 1, constant_samples(0.5f)));
-    check(engine.draft_entry(src_a).output_mutes.snapshot().none(), "replace_node starts the replacement unmuted");
+    graph.replace_node(src_a, std::make_unique<FloatSource>(rate, 1, constant_samples(0.5f)));
+    check(graph.entry(src_a).output_mutes.snapshot().none(), "replace_node starts the replacement unmuted");
 
     std::array<PortSpec, max_node_ports> ports;
     ports.fill(mono);
-    const auto wide = engine.emplace_node<WideNode<max_node_ports>>(ports);
-    const auto &entry = engine.draft_entry(wide);
+    const auto wide = graph.emplace_node<WideNode<max_node_ports>>(ports);
+    const auto &entry = graph.entry(wide);
     const auto last = wide[max_node_ports - 1];
-    engine.set_imute(wide, true);
-    engine.set_imute(last, true);
-    engine.set_omute(last, true);
+    graph.set_imute(wide, true);
+    graph.set_imute(last, true);
+    graph.set_omute(last, true);
     const auto inputs = entry.input_mutes.snapshot();
     const auto outputs = entry.output_mutes.snapshot();
     check(inputs[0] && inputs[last.port()] && !outputs[0] && outputs[last.port()],
           "The first and last ports have independent input and output mutes");
-    engine.set_imute(last, false);
-    engine.set_omute(last, false);
+    graph.set_imute(last, false);
+    graph.set_omute(last, false);
     check(entry.input_mutes.snapshot() == PortMask{1} && entry.output_mutes.snapshot().none(),
           "Clearing the highest mute bit preserves other ports");
-    expect_error(RetCode::EPORT, [&] { engine.set_imute(wide[max_node_ports], true); });
-    expect_error(RetCode::EPORT, [&] { engine.set_omute(wide[max_node_ports], true); });
+    expect_error(RetCode::EPORT, [&] { graph.set_imute(wide[max_node_ports], true); });
+    expect_error(RetCode::EPORT, [&] { graph.set_omute(wide[max_node_ports], true); });
 
     std::array<PortSpec, max_node_ports + 1> too_many;
     too_many.fill(mono);
-    expect_error(RetCode::TOOLARGE, [&] { engine.emplace_node<WideNode<max_node_ports + 1>>(too_many); });
+    expect_error(RetCode::TOOLARGE, [&] { graph.emplace_node<WideNode<max_node_ports + 1>>(too_many); });
 }
 } // namespace
 

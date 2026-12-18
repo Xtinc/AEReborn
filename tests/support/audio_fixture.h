@@ -83,9 +83,9 @@ class PacketSink final : public NodeT<1, 0>
     std::vector<float> samples_;
 };
 
-inline ConnId connect(Engine &engine, NodeId from, NodeId to, std::size_t input = 0)
+inline ConnId connect(Graph &graph, NodeId from, NodeId to, std::size_t input = 0)
 {
-    return engine.connect(from, to[input]);
+    return graph.connect(from, to[input]);
 }
 } // namespace test
 } // namespace aereborn

@@ -17,22 +17,23 @@ void slow_callback_parallel_archive()
 {
     TempWave files("slow-listener");
     const auto path = files.path();
+    Graph graph;
     Engine engine(period);
-    ClockedGraph clock(engine);
-    const auto source = engine.emplace_node<FloatSource>(rate, 1, [](std::uint64_t frame, std::size_t) {
+    ClockedGraph clock(graph, engine);
+    const auto source = graph.emplace_node<FloatSource>(rate, 1, [](std::uint64_t frame, std::size_t) {
         return static_cast<float>(frame) / 8192;
     });
-    const auto extra = engine.emplace_node<FloatSource>(rate, 1, [](std::uint64_t, std::size_t) { return -0.25f; });
-    const auto mix = engine.emplace_node<Mixer>(rate, 1, 2);
-    const auto raw = engine.emplace_node<Playback>(rate, 1, 5ms);
-    const auto live = engine.emplace_node<Playback>(rate, 1, 5ms);
-    const auto archive = engine.emplace_node<Playback>(rate, 1, 5ms);
-    connect(engine, source, raw);
-    connect(engine, source, mix);
-    connect(engine, extra, mix, 1);
-    connect(engine, mix, archive);
-    connect(engine, mix, live);
-    engine.commit();
+    const auto extra = graph.emplace_node<FloatSource>(rate, 1, [](std::uint64_t, std::size_t) { return -0.25f; });
+    const auto mix = graph.emplace_node<Mixer>(rate, 1, 2);
+    const auto raw = graph.emplace_node<Playback>(rate, 1, 5ms);
+    const auto live = graph.emplace_node<Playback>(rate, 1, 5ms);
+    const auto archive = graph.emplace_node<Playback>(rate, 1, 5ms);
+    connect(graph, source, raw);
+    connect(graph, source, mix);
+    connect(graph, extra, mix, 1);
+    connect(graph, mix, archive);
+    connect(graph, mix, live);
+    commit(graph, engine);
     constexpr std::size_t ticks = 16;
     Pcm raw_pcm(pcm, ticks * frames), live_pcm(pcm, ticks * frames);
     std::mutex mutex;
@@ -55,9 +56,9 @@ void slow_callback_parallel_archive()
     ScopeExit<decltype(unblock)> release_on_failure(unblock);
     PullSink listener(pcm);
     WavPlayback writer(path, SampleFormat::F32LE);
-    callback.bind(*engine.node<Playback>(raw));
-    listener.bind(*engine.node<Playback>(live));
-    writer.bind(*engine.node<Playback>(archive));
+    callback.bind(*graph.node<Playback>(raw));
+    listener.bind(*graph.node<Playback>(live));
+    writer.bind(*graph.node<Playback>(archive));
     callback.start();
     listener.start();
     writer.start();
@@ -92,24 +93,25 @@ void slow_callback_parallel_archive()
 
 void irregular_push_and_pull()
 {
+    Graph graph;
     Engine engine(period);
-    ClockedGraph clock(engine);
-    const auto source = engine.emplace_node<Capture>(rate, 1, 5ms);
-    const auto bias = engine.emplace_node<FloatSource>(rate, 1, [](std::uint64_t, std::size_t) { return -0.125f; });
-    const auto mix = engine.emplace_node<Mixer>(rate, 1, 2);
-    const auto listener = engine.emplace_node<Playback>(rate, 1, 5ms);
-    const auto monitor = engine.emplace_node<PacketSink>(planar);
-    connect(engine, source, mix);
-    connect(engine, bias, mix, 1);
-    connect(engine, mix, listener);
-    connect(engine, source, monitor);
-    engine.commit();
-    auto &capture = *engine.node<Capture>(source);
-    const auto *dry = engine.node<PacketSink>(monitor);
+    ClockedGraph clock(graph, engine);
+    const auto source = graph.emplace_node<Capture>(rate, 1, 5ms);
+    const auto bias = graph.emplace_node<FloatSource>(rate, 1, [](std::uint64_t, std::size_t) { return -0.125f; });
+    const auto mix = graph.emplace_node<Mixer>(rate, 1, 2);
+    const auto listener = graph.emplace_node<Playback>(rate, 1, 5ms);
+    const auto monitor = graph.emplace_node<PacketSink>(planar);
+    connect(graph, source, mix);
+    connect(graph, bias, mix, 1);
+    connect(graph, mix, listener);
+    connect(graph, source, monitor);
+    commit(graph, engine);
+    auto &capture = *graph.node<Capture>(source);
+    const auto *dry = graph.node<PacketSink>(monitor);
     PushSource push(pcm);
     PullSink pull(pcm);
     push.bind(capture);
-    pull.bind(*engine.node<Playback>(listener));
+    pull.bind(*graph.node<Playback>(listener));
     push.start();
     pull.start();
     clock.start();
@@ -157,20 +159,21 @@ void capture_gaps_keep_playback_timeline()
     }
     write_wave(input_path, wave);
 
+    Graph graph;
     Engine engine(period);
-    ClockedGraph clock(engine);
-    const auto capture = engine.emplace_node<Capture>(rate, 1, 5ms);
-    const auto monitor = engine.emplace_node<PacketSink>(planar);
-    const auto mix = engine.emplace_node<Mixer>(rate, 1, 2);
-    const auto playback = engine.emplace_node<Playback>(rate, 1, 5ms);
-    connect(engine, capture, monitor);
-    connect(engine, capture, mix);
-    connect(engine, mix, playback);
-    engine.commit();
-    auto &source = *engine.node<Capture>(capture);
-    const auto *dry = engine.node<PacketSink>(monitor);
+    ClockedGraph clock(graph, engine);
+    const auto capture = graph.emplace_node<Capture>(rate, 1, 5ms);
+    const auto monitor = graph.emplace_node<PacketSink>(planar);
+    const auto mix = graph.emplace_node<Mixer>(rate, 1, 2);
+    const auto playback = graph.emplace_node<Playback>(rate, 1, 5ms);
+    connect(graph, capture, monitor);
+    connect(graph, capture, mix);
+    connect(graph, mix, playback);
+    commit(graph, engine);
+    auto &source = *graph.node<Capture>(capture);
+    const auto *dry = graph.node<PacketSink>(monitor);
     WavPlayback writer(output_path, SampleFormat::F32LE);
-    writer.bind(*engine.node<Playback>(playback));
+    writer.bind(*graph.node<Playback>(playback));
     writer.start();
     clock.start();
     const auto advance = [&](bool active, const char *message) {
@@ -220,21 +223,22 @@ void capture_gaps_keep_playback_timeline()
 
 void priority_mixer_silent_packets()
 {
+    Graph graph;
     Engine engine(period);
-    ClockedGraph clock(engine);
-    const auto background = engine.emplace_node<FloatSource>(rate, 1, [](std::uint64_t, std::size_t) { return 0.5f; });
-    const auto call = engine.emplace_node<Capture>(rate, 1, 5ms);
-    const auto mixed = engine.emplace_node<Mixer>(rate, 1, 2);
-    const auto monitor = engine.emplace_node<PacketSink>(planar);
-    connect(engine, background, mixed);
-    connect(engine, call, mixed, 1);
-    connect(engine, mixed, monitor);
-    auto &mixer = *engine.node<Mixer>(mixed);
+    ClockedGraph clock(graph, engine);
+    const auto background = graph.emplace_node<FloatSource>(rate, 1, [](std::uint64_t, std::size_t) { return 0.5f; });
+    const auto call = graph.emplace_node<Capture>(rate, 1, 5ms);
+    const auto mixed = graph.emplace_node<Mixer>(rate, 1, 2);
+    const auto monitor = graph.emplace_node<PacketSink>(planar);
+    connect(graph, background, mixed);
+    connect(graph, call, mixed, 1);
+    connect(graph, mixed, monitor);
+    auto &mixer = *graph.node<Mixer>(mixed);
     mixer.set_high_priority(1, true);
-    engine.commit();
-    const auto *result = engine.node<PacketSink>(monitor);
+    commit(graph, engine);
+    const auto *result = graph.node<PacketSink>(monitor);
     PushSource push(pcm);
-    push.bind(*engine.node<Capture>(call));
+    push.bind(*graph.node<Capture>(call));
     push.start();
     clock.start();
     clock.advance();
@@ -268,19 +272,20 @@ void priority_mixer_silent_packets()
 
 void device_loss_and_rebind()
 {
+    Graph graph;
     Engine engine(period);
-    ClockedGraph clock(engine);
-    const auto input = engine.emplace_node<Capture>(rate, 1, 5ms);
-    const auto steady = engine.emplace_node<FloatSource>(rate, 1, [](std::uint64_t frame, std::size_t) {
+    ClockedGraph clock(graph, engine);
+    const auto input = graph.emplace_node<Capture>(rate, 1, 5ms);
+    const auto steady = graph.emplace_node<FloatSource>(rate, 1, [](std::uint64_t frame, std::size_t) {
         return static_cast<float>(frame % 19) / 128;
     });
-    const auto mix = engine.emplace_node<Mixer>(rate, 1, 2);
-    const auto output = engine.emplace_node<Playback>(rate, 1, 5ms);
-    connect(engine, input, mix);
-    connect(engine, steady, mix, 1);
-    connect(engine, mix, output);
-    engine.commit();
-    auto &capture = *engine.node<Capture>(input);
+    const auto mix = graph.emplace_node<Mixer>(rate, 1, 2);
+    const auto output = graph.emplace_node<Playback>(rate, 1, 5ms);
+    connect(graph, input, mix);
+    connect(graph, steady, mix, 1);
+    connect(graph, mix, output);
+    commit(graph, engine);
+    auto &capture = *graph.node<Capture>(input);
     Pcm packet(pcm, frames), rendered(pcm, frames);
     for (std::size_t frame = 0; frame < frames; ++frame)
         packet.set(frame, 0, 0.25f);
@@ -291,7 +296,7 @@ void device_loss_and_rebind()
     PushSource recovered(pcm);
     PullSink listener(pcm);
     device.bind(capture);
-    listener.bind(*engine.node<Playback>(output));
+    listener.bind(*graph.node<Playback>(output));
     device.start();
     listener.start();
     check(device.wait_for_io() && device.run_batch(), "The device supplies its first live block");
@@ -325,24 +330,25 @@ void device_loss_and_rebind()
 
 void restart_shared_outputs()
 {
+    Graph graph;
     Engine engine(period);
-    ClockedGraph clock(engine);
-    const auto input = engine.emplace_node<Capture>(rate, 1, 5ms);
-    const auto reference = engine.emplace_node<FloatSource>(rate, 1, sine_samples(rate, 1000, 0.125f));
-    const auto mix = engine.emplace_node<Mixer>(rate, 1, 2);
-    const auto pull_node = engine.emplace_node<Playback>(rate, 1, 5ms);
-    const auto null_node = engine.emplace_node<Playback>(rate, 1, 5ms);
-    connect(engine, input, mix);
-    connect(engine, reference, mix, 1);
-    connect(engine, mix, pull_node);
-    connect(engine, mix, null_node);
-    engine.commit();
-    auto &discard = *engine.node<Playback>(null_node);
+    ClockedGraph clock(graph, engine);
+    const auto input = graph.emplace_node<Capture>(rate, 1, 5ms);
+    const auto reference = graph.emplace_node<FloatSource>(rate, 1, sine_samples(rate, 1000, 0.125f));
+    const auto mix = graph.emplace_node<Mixer>(rate, 1, 2);
+    const auto pull_node = graph.emplace_node<Playback>(rate, 1, 5ms);
+    const auto null_node = graph.emplace_node<Playback>(rate, 1, 5ms);
+    connect(graph, input, mix);
+    connect(graph, reference, mix, 1);
+    connect(graph, mix, pull_node);
+    connect(graph, mix, null_node);
+    commit(graph, engine);
+    auto &discard = *graph.node<Playback>(null_node);
     PushSource source(pcm);
     PullSink listener(pcm);
     NullBackend sink(SampleFormat::S16LE);
-    source.bind(*engine.node<Capture>(input));
-    listener.bind(*engine.node<Playback>(pull_node));
+    source.bind(*graph.node<Capture>(input));
+    listener.bind(*graph.node<Playback>(pull_node));
     sink.bind(discard);
     Pcm input_pcm(pcm, 2 * frames), output(pcm, frames);
     for (const auto level : {0.25f, -0.5f})

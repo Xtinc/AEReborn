@@ -3,7 +3,8 @@ add_library(aereborn_engine OBJECT
     diag/diag_transport.cpp
     core/command_queue.cpp
     core/audio_engine.cpp
-    core/draft_graph.cpp
+    core/graph.cpp
+    core/graph_compiler.cpp
     core/render_plan.cpp
     core/sinc_resampler.cpp
     core/audio_primitives.cpp

@@ -70,21 +70,21 @@ class MonitoredDuplex
   public:
     explicit MonitoredDuplex(float input_gain)
     {
-        const auto gain = engine_.emplace_node<Matrix>(rate, 1, input_gain);
-        const auto source = engine_.emplace_node<FloatSource>(rate, 1, signal);
-        const auto mix = engine_.emplace_node<Mixer>(rate, 1, 2);
-        const auto tap = engine_.emplace_node<Playback>(rate, 1, 5ms);
-        connect(engine_, capture_, gain);
-        connect(engine_, gain, mix);
-        connect(engine_, source, mix, 1);
-        connect(engine_, mix, playback_);
-        connect(engine_, mix, tap);
-        engine_.commit();
-        monitor_.bind(*engine_.node<Playback>(tap));
+        const auto gain = graph_.emplace_node<Matrix>(rate, 1, input_gain);
+        const auto source = graph_.emplace_node<FloatSource>(rate, 1, signal);
+        const auto mix = graph_.emplace_node<Mixer>(rate, 1, 2);
+        const auto tap = graph_.emplace_node<Playback>(rate, 1, 5ms);
+        connect(graph_, capture_, gain);
+        connect(graph_, gain, mix);
+        connect(graph_, source, mix, 1);
+        connect(graph_, mix, playback_);
+        connect(graph_, mix, tap);
+        commit(graph_, engine_);
+        monitor_.bind(*graph_.node<Playback>(tap));
     }
 
-    Capture &capture() { return *engine_.node<Capture>(capture_); }
-    Playback &playback() { return *engine_.node<Playback>(playback_); }
+    Capture &capture() { return *graph_.node<Capture>(capture_); }
+    Playback &playback() { return *graph_.node<Playback>(playback_); }
 
     void start()
     {
@@ -111,10 +111,11 @@ class MonitoredDuplex
   private:
     static float signal(std::uint64_t frame, std::size_t) { return static_cast<float>(frame % 23) / 64; }
 
+    Graph graph_;
     Engine engine_{period};
-    ClockedGraph clock_{engine_};
-    const NodeId capture_ = engine_.emplace_node<Capture>(rate, 1, 10ms);
-    const NodeId playback_ = engine_.emplace_node<Playback>(rate, 1, 10ms);
+    ClockedGraph clock_{graph_, engine_};
+    const NodeId capture_ = graph_.emplace_node<Capture>(rate, 1, 10ms);
+    const NodeId playback_ = graph_.emplace_node<Playback>(rate, 1, 10ms);
     PullSink monitor_{pcm};
     Pcm block_{pcm, frames};
 };
@@ -211,6 +212,7 @@ void wasapi_device_names()
         const auto id = create_odev(audio, {name, BandWidth::Full, 2, DevFlags::RECOVERSOFT});
         const auto error = stopped_device_error(audio, id);
         audio.remove(id);
+        audio.commit();
         return error;
     };
     const auto implicit = create_default("");
@@ -306,6 +308,7 @@ void wasapi_device(bool input, const std::wstring &id)
                   center_snapshot(audio).find("\"device\":\"" + endpoint_id + '"') != std::string::npos,
               "The name lookup and the bound endpoint report the same ID");
         audio.remove(named);
+        audio.commit();
     }
     if (friendly.size() > 1 && friendly.back() <= 0x7f)
     {

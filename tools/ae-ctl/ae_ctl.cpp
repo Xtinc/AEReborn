@@ -72,7 +72,7 @@ class AeCtl
     enum class Command
     {
         Connect, Disconnect, Help, Quit, Dump, Log, Status, Net, Nodes, Node, Find,
-        Backends, Graph, Devices, Watch, Gain, Imute, Omute, Play, StopPlay,
+        Backends, Graph, Plan, Devices, Watch, Gain, Imute, Omute, Play, StopPlay,
         Link, Unlink, Pause, Diff, Commit, Discard,
         Meters, Meter, Unmeter, MeterReset, Clear
     };
@@ -313,6 +313,7 @@ bool AeCtl::render_view(UiWriter &target, const DiagView &view, Command command,
     case Command::Nodes:    view.render_nodes(target, filter); return true;
     case Command::Backends: view.render_backends(target); return true;
     case Command::Graph:    view.render_graph(target); return true;
+    case Command::Plan:     view.render_plan(target); return true;
     case Command::Meters:   view.render_meters(target); return true;
     case Command::Node:     return view.render_node(target, id);
     default:
@@ -1046,6 +1047,7 @@ const AeCtl::CommandSpec AeCtl::commands_[] = {
     {Command::Node, {"node", "n"}, "<id>", "Inspect one node", nullptr, true},
     {Command::Backends, {"backends", "b"}, "", "List bound and detached backends", nullptr, true},
     {Command::Graph, {"graph", "g"}, "", "Show execution order and routes", nullptr, true},
+    {Command::Plan, {"plan"}, "", "Show published steps, buffer reuse and compile cost", nullptr, true},
     {Command::Watch, {"watch", "w"}, "[ms] <cmd>", "Refresh a view periodically (Space pause, q/Ctrl-C stop)"},
     {Command::Log, {"log", "lg"}, "[err|#id|module] [count]", "Show recent events (default 50), log follow or log clear"},
     {Command::Log, {"log save"}, "<file_path>", "Save the full journal as JSON"},

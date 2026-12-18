@@ -56,7 +56,7 @@ def endpoints(root, i):
 class Renderer(unittest.TestCase):
     def setUp(self):
         self.ref = json.loads(REFERENCE.read_text(encoding="utf-8"))
-        self.doc = dict(version=1, engine=self.ref["engine"], nodes=[], connections=[], backends=[])
+        self.doc = dict(version=self.ref["version"], engine=self.ref["engine"], nodes=[], connections=[], backends=[])
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
         self.dest = pathlib.Path(work.name) / "audio graph.svg"
@@ -187,7 +187,7 @@ class Renderer(unittest.TestCase):
             self.render({**self.ref, key: self.ref[key] + self.ref[key][:1]}, message)
         self.ref["connections"][0]["from"][1] = 999
         self.render(self.ref, "Invalid connection address")
-        self.render(dict(self.doc, version=2), "Unsupported")
+        self.render(dict(self.doc, version=self.doc["version"] + 1), "Unsupported")
         self.doc["nodes"] = [node(1, "Matrix", 1, 1), node(2, "Matrix", 1, 1)]
         self.doc["connections"] = [edge(1, 1, 2), edge(2, 2, 1)]
         self.render(error="cycle")
@@ -228,7 +228,7 @@ class Renderer(unittest.TestCase):
     def test_dump(self):
         self.assertIn("No graph nodes", labels(self.render()))
         before = self.dest.read_bytes()
-        self.render(dict(self.doc, version=2), "Could not render SVG")
+        self.render(dict(self.doc, version=1), "Could not render SVG")
         self.assertEqual(self.dest.read_bytes(), before)
         raw = frame(json.dumps(self.doc).encode())
         _, err = run_peer([raw, frame(b"{}"), raw], f'dump "{self.dest}"\ndump\nq\n'.encode(), cli=EXE)

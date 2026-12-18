@@ -1,6 +1,6 @@
 #include "audio_engine.h"
 
-#include <string>
+#include <utility>
 
 #if AEREBORN_OS_LINUX
 #include <sys/mman.h>
@@ -23,16 +23,11 @@ BlockPeriod checked_period(BlockPeriod period)
 
 } // namespace
 
-void aereborn::throw_unexpected_node_type(NodeId id, const Node &node)
-{
-    throw Error(RetCode::ETYPE, "node #" + std::to_string(id.node()) + " (" + node.type_name() +
-                                   "): unexpected node type");
-}
-
 /// @brief Launch the worker that drives the engine's ticks.
 /// @param engine Engine to drive, kept alive until the worker joins.
-void Engine::Clock::start(Engine &engine)
+std::unique_lock<std::mutex> Engine::Clock::start(Engine &engine)
 {
+    std::unique_lock<std::mutex> startup(mutex_);
     stopping_ = false;
     const auto interval = std::chrono::milliseconds(static_cast<std::uint32_t>(engine.period_));
     const auto first_deadline = std::chrono::steady_clock::now() + interval;
@@ -60,11 +55,12 @@ void Engine::Clock::start(Engine &engine)
             }
         }
     });
+    return startup;
 }
 
 void Engine::Clock::stop() noexcept
 {
-    if (!thread_.joinable())
+    if (!running())
         return;
     {
         const std::lock_guard<std::mutex> lock(mutex_);
@@ -79,7 +75,7 @@ Engine::Engine(BlockPeriod period)
 {
 }
 
-// The clock is destroyed first and joins before the runner or graph is destroyed.
+// The clock is destroyed first and joins before the plan is destroyed.
 Engine::~Engine() = default;
 
 void Engine::require_control_thread() const
@@ -91,174 +87,48 @@ void Engine::require_control_thread() const
 bool Engine::tick(std::chrono::steady_clock::time_point tick_time) noexcept
 {
     const auto tick = position_.load(std::memory_order_relaxed);
-    const bool swapped = runner_.render(period_, tick, tick_time);
+    const auto plan = submitted_.load(std::memory_order_acquire);
+    if (plan)
+    {
+        rendering_ = plan;
+        // The control side may now retire the previous plan.
+        submitted_.store(nullptr, std::memory_order_release);
+    }
+    rendering_->render(tick, tick_time);
     position_.store(tick + 1, std::memory_order_release);
-    return swapped;
+    return plan != nullptr;
 }
 
-NodeId Engine::add_node(std::unique_ptr<Node> instance)
+std::unique_ptr<RenderPlan> Engine::submit(std::unique_ptr<RenderPlan> plan)
 {
     require_control_thread();
-    return graph_.add_node(std::move(instance));
+    if (!plan || plan->period != period_)
+        throw Error(RetCode::EPARAM);
+    if (clock_.running())
+        clock_.submit_and_wait(submitted_, plan.get());
+    return install(std::move(plan));
 }
 
-NodeId Engine::add_prepared_node(std::unique_ptr<Node> instance)
+std::unique_ptr<RenderPlan> Engine::install(std::unique_ptr<RenderPlan> plan) noexcept
 {
-    require_control_thread();
-    return graph_.add_node(std::move(instance), period_);
-}
-
-void Engine::set_name(NodeId id, const std::string &name)
-{
-    require_control_thread();
-    graph_.set_name(id, name);
-}
-
-NodeId Engine::lookup(const std::string &name) const
-{
-    require_control_thread();
-    return graph_.lookup(name);
-}
-
-void Engine::remove_node(NodeId id)
-{
-    require_control_thread();
-    graph_.remove_node(id);
-}
-
-void Engine::replace_node(NodeId id, std::unique_ptr<Node> replacement)
-{
-    require_control_thread();
-    graph_.replace_node(id, std::move(replacement));
-}
-
-void Engine::set_paused(NodeId id, bool paused)
-{
-    require_control_thread();
-    graph_.set_paused(id, paused);
-}
-
-void Engine::set_imute(NodeId input, bool muted)
-{
-    require_control_thread();
-    graph_.set_imute(input, muted);
-}
-
-void Engine::set_omute(NodeId output, bool muted)
-{
-    require_control_thread();
-    graph_.set_omute(output, muted);
-}
-
-const NodeEntry &Engine::draft_entry(NodeId id) const
-{
-    require_control_thread();
-    return graph_.entry(id);
-}
-
-Node *Engine::node(NodeId id)
-{
-    require_control_thread();
-    return graph_.node(id);
-}
-
-const Node *Engine::node(NodeId id) const
-{
-    require_control_thread();
-    return graph_.node(id);
-}
-
-const Node *Engine::find_node(NodeId id) const noexcept
-{
-    assert(clock_engine != this);
-    return graph_.node_if_present(id);
-}
-
-PortSpec Engine::output_spec(NodeId port) const
-{
-    require_control_thread();
-    return graph_.output_spec(port);
-}
-
-bool Engine::paused(NodeId id) const
-{
-    require_control_thread();
-    return graph_.paused(id);
-}
-
-ConnId Engine::connect(NodeId from, NodeId to)
-{
-    require_control_thread();
-    return graph_.connect(from, to);
-}
-
-void Engine::disconnect(ConnId id)
-{
-    require_control_thread();
-    graph_.disconnect(id);
-}
-
-void Engine::disconnect(NodeId to)
-{
-    require_control_thread();
-    graph_.disconnect_input(to);
-}
-
-std::vector<NodeId> Engine::draft_nodes() const
-{
-    require_control_thread();
-    return graph_.draft_nodes();
-}
-
-std::vector<Connection> Engine::draft_connections() const
-{
-    require_control_thread();
-    return graph_.draft_connections();
-}
-
-bool Engine::in_plan(NodeId node) const
-{
-    require_control_thread();
-    return runner_.contains(node);
-}
-
-void Engine::discard_new_node(NodeId id, bool previously_dirty) noexcept
-{
-    graph_.discard_new_node(id, previously_dirty);
-}
-
-Engine::PreparedPlan Engine::prepare()
-{
-    require_control_thread();
-    return graph_.dirty() ? PreparedPlan(graph_.resolve(), period_) : PreparedPlan{};
-}
-
-void Engine::publish(PreparedPlan plan) noexcept
-{
-    assert(clock_engine != this);
-    assert(plan);
-    runner_.publish(std::move(plan.plan_), state_ == State::Running ? &clock_ : nullptr);
+    if (current_)
+        for (const auto &step : current_->steps)
+            step.entry->reset_on_entry = true;
+    for (const auto &step : plan->steps)
+        step.entry->reset_on_entry = false;
+    current_.swap(plan);
     ++plan_generation_;
-    graph_.mark_clean();
-    if (state_ == State::Unprepared)
-        state_ = State::Ready;
+    return plan;
 }
 
-bool Engine::commit()
-{
-    auto plan = prepare();
-    if (!plan)
-        return false;
-    publish(std::move(plan));
-    return true;
-}
-
-void Engine::start()
+void Engine::start(std::unique_ptr<RenderPlan> plan)
 {
     require_control_thread();
-    if (state_ == State::Running)
+    if (clock_.running())
         throw Error(RetCode::BUSY);
-    if (state_ == State::Unprepared)
+    if (plan && plan->period != period_)
+        throw Error(RetCode::EPARAM);
+    if (!plan && !current_)
         throw Error(RetCode::ESTATE);
 #if AEREBORN_OS_LINUX
     static const auto lock_result = [] {
@@ -270,27 +140,26 @@ void Engine::start()
     }();
     (void)lock_result;
 #endif
-    clock_.start(*this);
-    state_ = State::Running;
+    const auto startup = clock_.start(*this);
+    if (plan)
+        install(std::move(plan));
+    rendering_ = current_.get();
 }
 
 void Engine::stop()
 {
     require_control_thread();
-    if (state_ == State::Running)
-    {
-        clock_.stop();
-        state_ = State::Ready;
-    }
+    clock_.stop();
 }
 
 void Engine::reset()
 {
     require_control_thread();
-    if (state_ == State::Running)
+    if (clock_.running())
         throw Error(RetCode::BUSY);
-    runner_.reset(graph_);
-    graph_.reset_nodes();
+    if (current_)
+        for (const auto &step : current_->steps)
+            step.entry->node->reset();
     position_.store(0, std::memory_order_release);
     missed_periods_.store(0, std::memory_order_relaxed);
     last_tick_us_.store(0, std::memory_order_relaxed);
@@ -299,42 +168,15 @@ void Engine::reset()
 Engine::State Engine::state() const
 {
     require_control_thread();
-    return state_;
-}
-
-bool Engine::dirty() const
-{
-    require_control_thread();
-    return graph_.dirty();
+    if (clock_.running())
+        return State::Running;
+    return current_ ? State::Ready : State::Unprepared;
 }
 
 std::uint64_t Engine::plan_generation() const
 {
     require_control_thread();
     return plan_generation_;
-}
-
-View<const NodeId> Engine::plan_nodes() const
-{
-    require_control_thread();
-    return runner_.nodes();
-}
-
-const Node &Engine::plan_node_at(std::size_t index) const
-{
-    return *plan_entry_at(index).node;
-}
-
-const NodeEntry &Engine::plan_entry_at(std::size_t index) const
-{
-    require_control_thread();
-    return runner_.entry_at(index);
-}
-
-View<const Connection> Engine::plan_connections() const
-{
-    require_control_thread();
-    return runner_.connections();
 }
 
 std::uint64_t Engine::tick_position() const noexcept

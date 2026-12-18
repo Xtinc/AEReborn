@@ -1,11 +1,11 @@
 #include "graph_diagnostics.h"
+#include "diag_protocol.h"
 
 #include <cmath>
 #include <iomanip>
 #include <limits>
 #include <locale>
 #include <map>
-#include <set>
 #include <sstream>
 
 using namespace aereborn;
@@ -103,6 +103,35 @@ class JsonDiagWriter final : public DiagWriter
     bool first_ = true;
 };
 
+// Read only immutable layout metadata. The clock may be updating the block views.
+void write_render_plan(JsonDiagWriter &out, const RenderPlan &plan)
+{
+    out.begin_object("render_plan");
+    out.field_uint("compile_ns", plan.compile_ns());
+    out.field_uint("audio_bytes", plan.audio_bytes());
+    out.field_uint("silence_bytes", plan.silence_bytes());
+    out.field_uint("buffers", plan.buffer_count());
+    out.begin_array("steps");
+    for (std::size_t i = 0; i < plan.size(); ++i)
+    {
+        const auto &entry = plan.entry_at(i);
+        out.begin_object();
+        out.field_uint("node", entry.id.node());
+        out.field_string("operation", entry.node->type_name());
+        out.begin_array("inputs");
+        for (std::size_t port = 0; port < entry.inputs.size(); ++port)
+            out.field_uint(nullptr, plan.input_buffer(i, port));
+        out.end_array();
+        out.begin_array("outputs");
+        for (std::size_t port = 0; port < entry.outputs.size(); ++port)
+            out.field_uint(nullptr, plan.output_buffer(i, port));
+        out.end_array();
+        out.end_object();
+    }
+    out.end_array();
+    out.end_object();
+}
+
 void write_spec_fields(JsonDiagWriter &out, PortSpec spec)
 {
     out.field_uint("rate", static_cast<std::uint32_t>(spec.bandwidth));
@@ -191,28 +220,23 @@ std::string aereborn::journal_json(const DiagJournal &journal, std::uint64_t sin
     return out.str();
 }
 
-std::string aereborn::dump_json(const Engine &engine, View<const Backend *const> backends,
+std::string aereborn::dump_json(const Graph &graph, const Engine &engine, View<const Backend *const> backends,
                                DiagScope scope, NodeInspectHook inspect_node, void *context,
                                DiagJournal::Summary journal)
 {
     const bool draft = scope == DiagScope::Draft;
-    const auto plan = engine.plan_nodes();
-    const auto committed_connections = engine.plan_connections();
-    const auto draft_connections = draft ? engine.draft_connections() : std::vector<Connection>{};
+    const auto *plan = engine.current_plan();
+    const auto committed_connections = plan ? plan->routes() : View<const Connection>{};
+    const auto draft_connections = draft ? graph.draft_connections() : std::vector<Connection>{};
     const auto connections = draft ? View<const Connection>{draft_connections.data(), draft_connections.size()}
                                    : committed_connections;
-    std::set<const Node *> plan_nodes;
-    std::set<ConnId> plan_connections;
-    if (draft)
-        for (const auto &connection : committed_connections)
-            plan_connections.insert(connection.id);
 
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << std::boolalpha << std::setprecision(std::numeric_limits<float>::max_digits10);
     JsonDiagWriter writer(out);
     writer.begin_object();
-    writer.field_uint("version", 1);
+    writer.field_uint("version", diag_snapshot_version);
     writer.begin_object("engine");
     writer.field_string("state", state_name(engine.state()));
     writer.field_uint("period_ms", static_cast<std::uint32_t>(engine.block_period()));
@@ -220,43 +244,39 @@ std::string aereborn::dump_json(const Engine &engine, View<const Backend *const>
     writer.field_uint("tick", engine.tick_position());
     writer.field_uint("tick_us", engine.last_tick_us());
     writer.field_uint("missed_periods", engine.missed_periods());
-    writer.field_bool("dirty", engine.dirty());
+    writer.field_bool("dirty", graph.dirty());
     writer.field_uint("journal_seq", journal.seq);
     writer.field_uint("journal_errors", journal.errors);
     writer.end_object();
 
-    writer.begin_array("plan_order");
-    for (std::size_t i = 0; i < plan.size(); ++i)
-    {
-        if (draft)
-            plan_nodes.insert(&engine.plan_node_at(i));
-        writer.field_uint(nullptr, plan[i].node());
-    }
-    writer.end_array();
-
     writer.begin_array("nodes");
     std::map<const Node *, NodeId> endpoint_ids;
-    const auto draft_ids = draft ? engine.draft_nodes() : std::vector<NodeId>{};
-    const auto node_count = draft ? draft_ids.size() : plan.size();
+    const auto draft_ids = draft ? graph.draft_nodes() : std::vector<NodeId>{};
+    const auto node_count = draft ? draft_ids.size() : (plan ? plan->size() : 0);
     for (std::size_t i = 0; i < node_count; ++i)
     {
-        const auto id = draft ? draft_ids[i] : plan[i];
-        const auto &entry = draft ? engine.draft_entry(id) : engine.plan_entry_at(i);
+        const auto &entry = draft ? graph.entry(draft_ids[i]) : plan->entry_at(i);
+        const auto id = entry.id;
         if (!backends.empty())
             endpoint_ids.emplace(entry.node.get(), id);
-        write_json_node(writer, entry, !draft || plan_nodes.count(entry.node.get()) != 0,
-                        draft && engine.paused(id), inspect_node, context);
+        write_json_node(writer, entry, !draft || (plan && plan->find(id) == &entry),
+                        draft && graph.paused(id), inspect_node, context);
     }
     writer.end_array();
 
     writer.begin_array("connections");
+    // Both route lists are ordered by connection ID.
+    std::size_t committed = 0;
     for (const auto &connection : connections)
     {
+        while (committed < committed_connections.size() && committed_connections[committed].id < connection.id)
+            ++committed;
         writer.begin_object();
         writer.field_uint("id", connection.id.value);
         write_json_port(writer, "from", connection.from);
         write_json_port(writer, "to", connection.to);
-        writer.field_bool("in_plan", !draft || plan_connections.count(connection.id) != 0);
+        writer.field_bool("in_plan", committed < committed_connections.size() &&
+                                         committed_connections[committed].id == connection.id);
         writer.end_object();
     }
     writer.end_array();
@@ -270,6 +290,8 @@ std::string aereborn::dump_json(const Engine &engine, View<const Backend *const>
         write_json_backend(writer, *backend, found == endpoint_ids.end() ? NodeId{} : found->second);
     }
     writer.end_array();
+    if (plan)
+        write_render_plan(writer, *plan);
     writer.end_object();
     out << '\n';
     return out.str();
