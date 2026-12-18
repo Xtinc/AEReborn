@@ -190,7 +190,8 @@ class Engine
     /// @pre Pass this engine's most recent nonempty candidate on the control thread.
     void publish(PreparedPlan plan) noexcept;
     /// @brief Prepare and publish a changed draft, retaining the current plan on failure.
-    void commit();
+    /// @return True if a new plan was published.
+    bool commit();
     bool in_plan(NodeId node) const;
 
     /// @brief Undo insertion of a new, still disconnected endpoint.

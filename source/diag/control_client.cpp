@@ -32,7 +32,7 @@ RetCode ControlClient::try_connect() noexcept
     try
     {
         std::string detail;
-        return transport_.connect(target_ip_, target_, detail);
+        return transport_.connect(target_, detail);
     }
     catch (...)
     {
@@ -47,12 +47,12 @@ void ControlClient::monitor()
     std::unique_lock<std::mutex> lock(mutex_);
     while (!stopping_)
     {
-        if (!target_)
+        if (!reconnect_)
         {
             wake_.wait(lock);
             continue;
         }
-        if (wake_.wait_for(lock, delay_) != std::cv_status::timeout || stopping_ || !target_)
+        if (wake_.wait_for(lock, delay_) != std::cv_status::timeout || stopping_ || !reconnect_)
             continue;
         if (transport_.port())
             transport_.check_idle();
@@ -65,10 +65,10 @@ RetCode ControlClient::execute(const std::string &name, const std::string &comma
 {
     // Fail immediately even while a background connect holds the transport lock.
     if (!transport_.port())
-        return target_ ? RetCode::IOFAILED : RetCode::ESTATE;
+        return reconnect_ ? RetCode::IOFAILED : RetCode::ESTATE;
     const std::lock_guard<std::mutex> lock(mutex_);
     if (!transport_.port())
-        return target_ ? RetCode::IOFAILED : RetCode::ESTATE;
+        return reconnect_ ? RetCode::IOFAILED : RetCode::ESTATE;
     try
     {
         std::string reply, detail;
@@ -96,7 +96,7 @@ RetCode ControlClient::set_port_mute(const char *verb, const std::string &name, 
 RetCode ControlClient::update_destination(const char *verb, const std::string &sender, const NetDestination &dest)
 {
     asio::ip::address_v4 ip;
-    if (!dest.port || !parse_ipv4(dest.ip, ip) || !is_unicast(ip))
+    if (!parse_destination(dest, ip))
         return RetCode::EPARAM;
     return execute(sender, control::net_dest_request(verb, ip.to_string(), dest.port, dest.recv_token));
 }
@@ -109,8 +109,8 @@ RetCode ControlClient::connect(const std::string &ip, std::uint16_t port)
     const std::lock_guard<std::mutex> lock(mutex_);
     if (!worker_.joinable())
         worker_ = std::thread(&ControlClient::monitor, this);
-    target_ip_ = ip;
-    target_ = port;
+    target_ = {address, port};
+    reconnect_ = true;
     delay_ = initial_delay;
     wake_.notify_one();
     return try_connect();
@@ -119,8 +119,7 @@ RetCode ControlClient::connect(const std::string &ip, std::uint16_t port)
 void ControlClient::disconnect() noexcept
 {
     const std::lock_guard<std::mutex> lock(mutex_);
-    target_ip_.clear();
-    target_ = 0;
+    reconnect_ = false;
     transport_.disconnect();
     wake_.notify_one();
 }
@@ -149,22 +148,9 @@ RetCode ControlClient::set_omute(const std::string &name, std::size_t port, bool
 
 RetCode ControlClient::set_net_muted(const std::string &receiver, const NetSourceId &source, bool muted)
 {
-    std::string session, gateway;
-    if (!source.session_ip.empty())
-    {
-        asio::ip::address_v4 addr;
-        if (!parse_ipv4(source.session_ip, addr))
-            return RetCode::EPARAM;
-        session = addr.to_string();
-    }
-    if (!source.gateway_ip.empty())
-    {
-        asio::ip::address_v4 addr;
-        if (!parse_ipv4(source.gateway_ip, addr))
-            return RetCode::EPARAM;
-        gateway = addr.to_string();
-    }
-    return execute(receiver, control::net_mute_request(session, gateway, source.send_token, muted));
+    if (!valid_source_ipv4(source.session_ip) || !valid_source_ipv4(source.gateway_ip))
+        return RetCode::EPARAM;
+    return execute(receiver, control::net_mute_request(source.session_ip, source.gateway_ip, source.send_token, muted));
 }
 
 RetCode ControlClient::add_net_destination(const std::string &sender, const NetDestination &dest)

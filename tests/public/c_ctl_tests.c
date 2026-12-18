@@ -96,7 +96,18 @@ int main(int argc, char **argv)
     CHECK(ae_ctl_set_net_muted(ctl, "rx", NULL, "10.0.0.1", 5, true) == AE_OK);
     CHECK(ae_ctl_set_net_muted(ctl, "rx", "", "10.0.0.1", 5, false) == AE_OK);
 
+    /* A rejected target must leave the existing connection usable. */
+    CHECK(ae_ctl_connect(ctl, "0.0.0.0", port) == AE_EPARAM && ae_ctl_connected(ctl));
+    CHECK(ae_ctl_set_gain(ctl, "master", 1.0f) == AE_OK);
+    for (size_t i = 0; i < sizeof(bad_ips) / sizeof(bad_ips[0]); ++i)
+    {
+        CHECK(ae_add_net_destination(audio, tx, bad_ips[i], 19001, 7) == AE_EPARAM);
+        CHECK(ae_ctl_add_net_destination(ctl, "tx", bad_ips[i], 19001, 7) == AE_EPARAM);
+    }
+    CHECK(ae_add_net_destination(audio, tx, NULL, 19001, 7) == AE_EPARAM);
     CHECK(ae_ctl_add_net_destination(ctl, "tx", NULL, 19001, 7) == AE_EPARAM);
+    CHECK(ae_remove_net_destination(audio, tx, "127.0.0.1", 0, 7) == AE_EPARAM);
+    CHECK(ae_ctl_remove_net_destination(ctl, "tx", "127.0.0.1", 0, 7) == AE_EPARAM);
     CHECK(ae_ctl_add_net_destination(ctl, "tx", "127.0.0.1", 19001, 7) == AE_OK);
     CHECK(ae_ctl_add_net_destination(ctl, "tx", "127.0.0.1", 19001, 7) == AE_DUPLICATE);
     CHECK(ae_ctl_remove_net_destination(ctl, "tx", "127.0.0.1", 19002, 7) == AE_ECONN);

@@ -47,6 +47,7 @@ std::string AudioCenter::dump_json()
 
 NetService &AudioCenter::net()
 {
+    assert(commands.on_thread());
     if (!network_)
         throw Error(RetCode::ESTATE);
     return *network_;
@@ -60,6 +61,18 @@ std::uint16_t AudioCenter::configure_network(std::uint16_t port, const std::stri
     else
         network_ = std::make_unique<NetService>(port, session_ip, graph->block_period(), journal);
     return network_->listen_port();
+}
+
+NodeId AudioCenter::create_onet(std::uint8_t token, BandWidth bandwidth, std::size_t channels, NetCodec codec)
+{
+    const auto spec = net_spec(bandwidth, channels);
+    return net().create_tx(*graph, token, spec, codec);
+}
+
+NodeId AudioCenter::create_inet(std::uint8_t token, BandWidth bandwidth, std::size_t channels)
+{
+    const auto spec = net_spec(bandwidth, channels);
+    return net().create_rx(*graph, token, spec);
 }
 
 std::uint16_t AudioCenter::diag_port() const noexcept

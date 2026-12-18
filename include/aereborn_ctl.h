@@ -3,6 +3,8 @@
  * @brief C11 client for controlling an AEReborn service over TCP.
  * Link with aereborn. Each command resolves an exact, case-sensitive UTF-8 node name on the
  * service. Assign names with ae_set_name().
+ * @note Use ae_ctl_open() for a connected client. To retry even when the first connection fails,
+ * use ae_ctl_create() followed by ae_ctl_connect(). Release either client with ae_ctl_destroy().
  * @note Commands serialize on one connection per client and can block. Calls before connecting or
  * after disconnecting return AE_ESTATE. During reconnection they return AE_IOFAILED. Commands are
  * never replayed.

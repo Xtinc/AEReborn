@@ -49,6 +49,13 @@ static void defaults_and_auto_ports(void)
     CHECK(ae_create_nlms(audio, 0, 0, 0, &nlms) == AE_OK);
     CHECK(ae_output_spec(audio, source, &spec) == AE_OK);
     CHECK(spec.rate == 48000 && spec.channels == 2 && spec.format == AE_F32P);
+    ae_node partial;
+    CHECK(ae_create_ipush(audio, (ae_spec){0, 1, 0}, &partial) == AE_OK);
+    CHECK(ae_output_spec(audio, partial, &spec) == AE_OK);
+    CHECK(spec.rate == 48000 && spec.channels == 1 && spec.format == AE_F32P);
+    CHECK(ae_create_ipush(audio, (ae_spec){16000, 0, AE_F32LE}, &partial) == AE_OK);
+    CHECK(ae_output_spec(audio, partial, &spec) == AE_OK);
+    CHECK(spec.rate == 16000 && spec.channels == 2 && spec.format == AE_F32P);
     CHECK(ae_port_auto(0) == 0);
     CHECK(ae_port_auto(ae_port(mixer, 3)) == ae_port_auto(mixer));
     CHECK(ae_port(mixer, AE_PORT_AUTO) == (mixer | 0xFFFFULL));

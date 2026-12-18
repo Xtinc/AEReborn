@@ -164,6 +164,15 @@ auto pcm_transfer(Callback callback, void *user_data, const char *name)
     };
 }
 
+// PCM, callback and WAV endpoints all follow the graph clock.
+template <class Endpoint>
+NodeId add_pcm_endpoint(GraphService &graph, PortSpec spec, std::chrono::microseconds period,
+                        std::unique_ptr<NodeBinding> binding, std::size_t batch = 0)
+{
+    auto endpoint = std::make_unique<Endpoint>(spec.bandwidth, spec.channels, period, batch, EndpointClock::Graph);
+    return graph.add_endpoint(std::move(endpoint), std::move(binding));
+}
+
 template <class Endpoint, class Driver>
 NodeId create_callback_endpoint(GraphService &graph, PortSpec spec, typename Driver::Callback transfer,
                                 std::size_t frames)
@@ -171,17 +180,7 @@ NodeId create_callback_endpoint(GraphService &graph, PortSpec spec, typename Dri
     const auto batch = frames ? frames : max_block_frames(spec.bandwidth, graph.block_period());
     auto binding = std::make_unique<ActiveBinding<Endpoint, Driver>>(spec, std::move(transfer));
     const auto period = frame_duration_ceil(spec.bandwidth, batch);
-    auto endpoint = std::make_unique<Endpoint>(spec.bandwidth, spec.channels, period, batch, EndpointClock::Graph);
-    return graph.add_endpoint(std::move(endpoint), std::move(binding));
-}
-
-template <class Endpoint, class Binding>
-NodeId create_transfer_endpoint(GraphService &graph, PortSpec spec)
-{
-    auto binding = std::make_unique<Binding>(spec);
-    auto endpoint = std::make_unique<Endpoint>(spec.bandwidth, spec.channels, graph.block_duration(), 0,
-                                               EndpointClock::Graph);
-    return graph.add_transfer_endpoint(std::move(endpoint), std::move(binding));
+    return add_pcm_endpoint<Endpoint>(graph, spec, period, std::move(binding), batch);
 }
 
 } // namespace
@@ -203,9 +202,7 @@ NodeId create_iwav(GraphService &graph, const std::string &path, int repeat)
         const auto status = input.ret_code();
         throw Error(status, "create_iwav \"" + path + "\": " + status.what());
     }
-    const auto spec = input.value();
-    auto endpoint = std::make_unique<Capture>(spec.bandwidth, spec.channels, wav_io_period, 0, EndpointClock::Graph);
-    return graph.add_endpoint(std::move(endpoint), std::move(binding));
+    return add_pcm_endpoint<Capture>(graph, input.value(), wav_io_period, std::move(binding));
 }
 
 NodeId create_owav(GraphService &graph, const std::string &path, PortSpec spec, std::chrono::seconds segment_duration)
@@ -214,9 +211,8 @@ NodeId create_owav(GraphService &graph, const std::string &path, PortSpec spec, 
     try
     {
         throw_if_error(WavFile::max_write_frames(spec).ret_code());
-        auto endpoint = std::make_unique<Playback>(spec.bandwidth, spec.channels, wav_io_period, 0, EndpointClock::Graph);
         auto binding = std::make_unique<WavOutputBinding>(graph.journal(), path, spec.format, segment_duration);
-        return graph.add_endpoint(std::move(endpoint), std::move(binding));
+        return add_pcm_endpoint<Playback>(graph, spec, wav_io_period, std::move(binding));
     }
     catch (const Error &error)
     {
@@ -236,12 +232,12 @@ NodeId create_ocallback(GraphService &graph, PortSpec spec, ae_ocallback callbac
 
 NodeId create_ipush(GraphService &graph, PortSpec spec)
 {
-    return create_transfer_endpoint<Capture, PushBinding>(graph, spec);
+    return add_pcm_endpoint<Capture>(graph, spec, graph.block_duration(), std::make_unique<PushBinding>(spec));
 }
 
 NodeId create_opull(GraphService &graph, PortSpec spec)
 {
-    return create_transfer_endpoint<Playback, PullBinding>(graph, spec);
+    return add_pcm_endpoint<Playback>(graph, spec, graph.block_duration(), std::make_unique<PullBinding>(spec));
 }
 
 std::size_t push(GraphService &graph, NodeId node, const void *data, std::size_t frames) noexcept

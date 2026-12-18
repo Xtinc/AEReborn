@@ -120,9 +120,7 @@ ae_status ba_stop_capture(ba_client *client)
 
 size_t ba_push(ba_client *client, const void *data, size_t frames)
 {
-    if (!client || !client->push_node)
-        return 0;
-    return ae_push(client->audio, client->push_node, data, frames);
+    return client ? ae_push(client->audio, client->push_node, data, frames) : 0;
 }
 
 ae_status ba_play_file(ba_client *client, const char *path, int repeat, float gain)

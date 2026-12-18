@@ -252,6 +252,7 @@ void accumulate_ramp(OFBlock output, IFBlock input, double scale) noexcept
 }
 } // namespace
 
+constexpr std::size_t Mixer::default_inputs;
 constexpr std::size_t Mixer::max_inputs;
 
 Mixer::Mixer(BandWidth rate, std::size_t channels, std::size_t inputs)

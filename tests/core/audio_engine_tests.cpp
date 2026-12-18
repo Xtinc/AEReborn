@@ -266,9 +266,9 @@ void commit_failure_and_retry()
     const auto source = engine.emplace_node<FloatSource>(rate, 1, [](std::uint64_t, std::size_t) { return 0.125f; });
     const auto sink = engine.emplace_node<PacketSink>(mono);
     const auto direct = connect(engine, source, sink);
-    engine.commit();
+    check(engine.commit(), "The first commit publishes a plan");
     const auto original_generation = engine.plan_generation();
-    engine.commit();
+    check(!engine.commit(), "An unchanged commit skips publication");
     check(engine.plan_generation() == original_generation && !engine.dirty(),
           "An unchanged commit retains the active plan generation");
     auto *result = engine.node<PacketSink>(sink);

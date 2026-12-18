@@ -54,10 +54,9 @@ std::size_t device_channels(const DevConfig &config, bool capture)
     };
 
     const auto &primary = config.primary_map;
-    auto channels = config.channels;
-    if (!channels)
-        channels = primary.empty() ? 2 : graph_side(primary);
-    else if (!primary.empty() && graph_side(primary) != channels)
+    const auto inferred = primary.empty() ? default_pcm.channels : graph_side(primary);
+    const auto channels = config.channels ? config.channels : inferred;
+    if (!primary.empty() && inferred != channels)
         throw Error(RetCode::EPARAM, "DevConfig.primary_map has invalid dimensions for the graph channel count");
 
     const auto &secondary = config.secondary_map;
@@ -157,10 +156,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
         {
             bindings.erase(entry);
             if (hotplug())
-            {
-                const auto capture = is_capture();
-                service_.hotplug_[capture] = {};
-            }
+                service_.hotplug_[is_capture()] = {};
         }
         endpoint_ = nullptr;
         status_ = Status::Stopped;
@@ -336,9 +332,7 @@ struct DeviceService::DeviceBinding final : NodeBinding
         driver->set_exit_signal([](void *context) noexcept { static_cast<CommandQueue *>(context)->wake(); },
                                 &service_.commands_);
         const auto bind = [&](const DeviceMap &map) {
-            const auto &weights = map.weights;
-            const View<const float> coefficients(weights.data(), weights.size());
-            driver->bind(*endpoint_, coefficients);
+            driver->bind(*endpoint_, {map.weights.data(), map.weights.size()});
         };
 
         try

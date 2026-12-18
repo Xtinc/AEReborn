@@ -75,9 +75,8 @@ template <class Nodes> auto find_node(Nodes &nodes, NodeId id)
 
 PortSpec DraftGraph::output_spec(NodeId port) const
 {
-    const auto &instance = *node(port.base());
-    const auto ports = instance.outputs();
-    return ports[checked_port_index(instance, port, "output", ports.size())];
+    const auto &source = entry(port.base());
+    return source.outputs[checked_port_index(*source.node, port, "output", source.outputs.size())];
 }
 
 void DraftGraph::set_name(NodeId id, const std::string &name)
@@ -208,7 +207,7 @@ bool DraftGraph::paused(NodeId id) const
 
 ConnId DraftGraph::connect(NodeId from, NodeId to)
 {
-    const auto &source = *find_node(nodes_, from.base())->second.entry;
+    const auto &source = entry(from.base());
     const auto &output_spec = source.outputs[checked_port_index(*source.node, from, "output", source.outputs.size())];
     auto &destination = find_node(nodes_, to.base())->second;
     const auto &target = *destination.entry;
@@ -239,7 +238,7 @@ ConnId DraftGraph::connect(NodeId from, NodeId to)
         if (existing == from)
             throw Error(RetCode::DUPLICATE, connection_name() + ": already connected");
         throw Error(RetCode::INPUTBUSY, connection_name() + ": input already connected to " +
-                                          port_name(*find_node(nodes_, existing.base())->second.entry->node, existing));
+                                          port_name(*node(existing.base()), existing));
     }
     if (would_cycle(source.id, target.id))
         throw Error(RetCode::CYCLE, connection_name() + ": would create a cycle");

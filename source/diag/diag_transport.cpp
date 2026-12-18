@@ -35,7 +35,7 @@ template <class Start> RetCode DiagTransport::transfer(Deadline deadline, Start 
 bool aereborn::parse_diag_target(const std::string &ip, asio::ip::address_v4 &address) noexcept
 {
     address = asio::ip::address_v4::loopback();
-    return ip.empty() || (parse_ipv4(ip, address) && is_unicast(address));
+    return ip.empty() || parse_unicast_ipv4(ip, address);
 }
 
 RetCode DiagTransport::connect(const std::string &ip, std::uint16_t port, std::string &detail)
@@ -46,9 +46,14 @@ RetCode DiagTransport::connect(const std::string &ip, std::uint16_t port, std::s
         detail = port ? "expected a unicast IPv4 address" : "port must be nonzero";
         return RetCode::EPARAM;
     }
+    return connect({address, port}, detail);
+}
+
+RetCode DiagTransport::connect(const asio::ip::tcp::endpoint &target, std::string &detail)
+{
     disconnect();
     const auto result = transfer(std::chrono::steady_clock::now() + diag_io_timeout, [&](auto complete) {
-        socket_.async_connect({address, port}, complete);
+        socket_.async_connect(target, complete);
     }, detail);
     if (result)
     {
@@ -62,7 +67,7 @@ RetCode DiagTransport::connect(const std::string &ip, std::uint16_t port, std::s
         }
         socket_.set_option(asio::socket_base::keep_alive(true), error);
         detail.clear();
-        port_ = port;
+        port_ = target.port();
     }
     return result;
 }

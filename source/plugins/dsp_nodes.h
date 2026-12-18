@@ -26,6 +26,10 @@ class Convert final : public NodeT<1, 1>
     /// @throws Error RetCode::EPARAM If either spec is invalid or the channel counts differ.
     Convert(PortSpec input, PortSpec output);
 
+    /// @brief Resample planar float audio without changing the channel count.
+    Convert(BandWidth from, BandWidth to, std::size_t channels)
+        : Convert({from, channels, SampleFormat::F32P}, {to, channels, SampleFormat::F32P}) {}
+
     /// @brief Prepare conversion buffers and reset the resampler for the graph period.
     /// @param period Graph block period used to size the buffers.
     /// @throws Error RetCode::EPARAM for an unsupported period, or RetCode::TOOLARGE if a buffer exceeds its limit.
@@ -110,6 +114,7 @@ class Matrix final : public NodeT<1, 1>
 class Mixer final : public Node
 {
   public:
+    static constexpr std::size_t default_inputs = 8;
     static constexpr std::size_t max_inputs = max_node_ports;
 
     /// @copydoc Node::type_name

@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 namespace aereborn
 {
@@ -57,19 +58,16 @@ class GraphService
     DiagJournal &journal() noexcept { return journal_; }
 
     /// @brief Prepare, bind, and publish an endpoint on the control thread.
-    /// @param binding The initially unbound backend binding to publish on success.
+    /// @note Only TransferBinding instances share ownership with caller-thread PCM transfers.
     /// @throws Error RetCode::EPARAM when an argument is empty.
     NodeId add_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding);
 
-    /// @brief Publish a transfer binding whose lifecycle calls are serialized with caller-thread I/O.
-    NodeId add_transfer_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<TransferBinding> binding);
-
     /// @brief Add a node to the draft graph.
     /// @pre Call on the control thread.
-    NodeId add_node(std::unique_ptr<Node> node);
+    NodeId add_node(std::unique_ptr<Node> node) { return engine().add_node(std::move(node)); }
 
-    void set_name(NodeId id, const std::string &name);
-    NodeId lookup(const std::string &name) const;
+    void set_name(NodeId id, const std::string &name) { engine().set_name(id, name); }
+    NodeId lookup(const std::string &name) const { return engine().lookup(name); }
 
     /// @brief Borrow a draft node as a concrete type on the control thread.
     /// @throws Error RetCode::EPORT for a nonzero port, RetCode::ENODE for an absent node,
@@ -77,14 +75,12 @@ class GraphService
     /// @note Follow the node's contract for concurrent access during rendering.
     template <class T> T &node(NodeId id)
     {
-        assert_on_thread();
-        return *engine_.node<T>(id);
+        return *engine().node<T>(id);
     }
 
     template <class T> const T *find_node(NodeId id) const noexcept
     {
-        assert_on_thread();
-        return dynamic_cast<const T *>(engine_.find_node(id));
+        return dynamic_cast<const T *>(engine().find_node(id));
     }
 
     /// @brief Borrow a draft endpoint's binding on the control thread.
@@ -103,27 +99,25 @@ class GraphService
     {
         return std::chrono::milliseconds(static_cast<std::uint32_t>(block_period()));
     }
-    PortSpec output_spec(NodeId port);
-    bool dirty() const;
-    bool in_plan(NodeId node) const;
+    PortSpec output_spec(NodeId port) const { return engine().output_spec(port); }
+    bool dirty() const { return engine().dirty(); }
+    bool in_plan(NodeId node) const { return engine().in_plan(node); }
 
-    void connect(NodeId from, NodeId to);
-    void disconnect(NodeId to);
+    void connect(NodeId from, NodeId to) { engine().connect(from, to); }
+    void disconnect(NodeId to) { engine().disconnect(to); }
     void remove(NodeId node);
 
     void commit();
     void start();
     void stop() noexcept;
 
-    void set_paused(NodeId node, bool paused);
-    const NodeEntry &draft_entry(NodeId id) const
-    {
-        assert_on_thread();
-        return engine_.draft_entry(id);
-    }
+    void set_paused(NodeId node, bool paused) { engine().set_paused(node, paused); }
+    const NodeEntry &draft_entry(NodeId id) const { return engine().draft_entry(id); }
 
-    void set_imute(NodeId input, bool muted);
-    void set_omute(NodeId output, bool muted);
+    void set_gain(NodeId matrix, float gain);
+    void set_high_priority(NodeId input, bool high);
+    void set_imute(NodeId input, bool muted) { engine().set_imute(input, muted); }
+    void set_omute(NodeId output, bool muted) { engine().set_omute(output, muted); }
 
     /// @brief Retain a transfer binding across a caller-thread transfer or concurrent removal.
     std::shared_ptr<TransferBinding> find_transfer_binding(NodeId node) noexcept
@@ -136,8 +130,7 @@ class GraphService
     /// @brief Atomically edit unbound diagnostic nodes and publish the resulting plan.
     template <class Fn> void edit_nodes(Fn edit)
     {
-        assert_on_thread();
-        engine_.edit_nodes([&] {
+        engine().edit_nodes([&] {
             edit();
             commit();
         });
@@ -147,6 +140,16 @@ class GraphService
 
   private:
     void assert_on_thread() const noexcept;
+    Engine &engine() noexcept
+    {
+        assert_on_thread();
+        return engine_;
+    }
+    const Engine &engine() const noexcept
+    {
+        assert_on_thread();
+        return engine_;
+    }
     NodeBinding *find_binding(NodeId node) const noexcept;
     void record_plan() const noexcept;
     void apply_plan(bool start_clock);

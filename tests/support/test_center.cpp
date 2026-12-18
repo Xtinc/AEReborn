@@ -1,6 +1,5 @@
 #include "test_center.h"
 #include "app/net_service.h"
-#include "plugins/dsp_nodes.h"
 
 using namespace aereborn;
 
@@ -120,12 +119,12 @@ NodeId create_player(TestCenter &center, BandWidth bandwidth, std::size_t channe
 
 RetCode play(TestCenter &center, NodeId player, const std::string &path, int repeat, bool high_priority, float gain)
 {
-    return center.status([&] { PlayerService::play(*center.graph, player, path, repeat, high_priority, gain); });
+    return center.control([&] { PlayerService::play(*center.graph, player, path, repeat, high_priority, gain); });
 }
 
 RetCode stop_play(TestCenter &center, NodeId player, const std::string &path)
 {
-    return center.status([&] { PlayerService::stop_play(*center.graph, player, path); });
+    return center.control([&] { PlayerService::stop_play(*center.graph, player, path); });
 }
 
 NodeId create_mixer(TestCenter &center, BandWidth bandwidth, std::size_t channels, std::size_t inputs)
@@ -140,8 +139,7 @@ NodeId create_matrix(TestCenter &center, BandWidth bandwidth, ae_map map, float 
 
 NodeId create_convert(TestCenter &center, BandWidth from, BandWidth to, std::size_t channels)
 {
-    return add_test_node<Convert>(center, PortSpec{from, channels, SampleFormat::F32P},
-                                  PortSpec{to, channels, SampleFormat::F32P});
+    return add_test_node<Convert>(center, from, to, channels);
 }
 
 NodeId create_nlms(TestCenter &center, BandWidth bandwidth, std::size_t channels, std::size_t filter_length)
@@ -151,64 +149,58 @@ NodeId create_nlms(TestCenter &center, BandWidth bandwidth, std::size_t channels
 
 RetCode set_gain(TestCenter &center, NodeId matrix, float gain)
 {
-    return center.status([&] { center.graph->node<Matrix>(matrix).set_gain(gain); });
+    return center.control([&] { center.graph->set_gain(matrix, gain); });
 }
 
 RetCode set_imute(TestCenter &center, NodeId input, bool muted)
 {
-    return center.status([&] { center.graph->set_imute(input, muted); });
+    return center.control([&] { center.graph->set_imute(input, muted); });
 }
 
 RetCode set_omute(TestCenter &center, NodeId output, bool muted)
 {
-    return center.status([&] { center.graph->set_omute(output, muted); });
+    return center.control([&] { center.graph->set_omute(output, muted); });
 }
 
 RetCode set_high_priority(TestCenter &center, NodeId mixer_port, bool high)
 {
-    return center.status([&] { center.graph->node<Mixer>(mixer_port.base()).set_high_priority(mixer_port.port(), high); });
+    return center.control([&] { center.graph->set_high_priority(mixer_port, high); });
 }
 
 NodeId create_onet(TestCenter &center, std::uint8_t send_token, BandWidth bandwidth, std::size_t channels,
                    NetCodec codec)
 {
-    return center.commands.sync([&] {
-        const auto spec = net_spec(bandwidth, channels);
-        return center.net().create_tx(*center.graph, send_token, spec, codec);
-    });
+    return center.commands.sync([&] { return center.create_onet(send_token, bandwidth, channels, codec); });
 }
 
 NodeId create_inet(TestCenter &center, std::uint8_t recv_token, BandWidth bandwidth, std::size_t channels)
 {
-    return center.commands.sync([&] {
-        const auto spec = net_spec(bandwidth, channels);
-        return center.net().create_rx(*center.graph, recv_token, spec);
-    });
+    return center.commands.sync([&] { return center.create_inet(recv_token, bandwidth, channels); });
 }
 
 RetCode add_net_destination(TestCenter &center, NodeId sender, const NetDestination &dest)
 {
-    return center.status([&] { NetService::add_destination(*center.graph, sender, dest); });
+    return center.control([&] { NetService::add_destination(*center.graph, sender, dest); });
 }
 
 RetCode remove_net_destination(TestCenter &center, NodeId sender, const NetDestination &dest)
 {
-    return center.status([&] { NetService::remove_destination(*center.graph, sender, dest); });
+    return center.control([&] { NetService::remove_destination(*center.graph, sender, dest); });
 }
 
 RetCode clear_net_destinations(TestCenter &center, NodeId sender)
 {
-    return center.status([&] { NetService::clear_destinations(*center.graph, sender); });
+    return center.control([&] { NetService::clear_destinations(*center.graph, sender); });
 }
 
 RetCode set_net_priority(TestCenter &center, NodeId sender, bool high)
 {
-    return center.status([&] { NetService::set_high_priority(*center.graph, sender, high); });
+    return center.control([&] { NetService::set_high_priority(*center.graph, sender, high); });
 }
 
 RetCode set_net_muted(TestCenter &center, NodeId receiver, const NetSourceId &source, bool muted)
 {
-    return center.status([&] { NetService::set_muted(*center.graph, receiver, source, muted); });
+    return center.control([&] { NetService::set_muted(*center.graph, receiver, source, muted); });
 }
 
 } // namespace aereborn

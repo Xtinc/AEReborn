@@ -2388,12 +2388,15 @@ void network_opus_tx()
         check_status(add_net_destination(center, tx, {"127.0.0.1", endpoint.port(), 21}));
         center.start();
 
+        bool audible = false;
         for (std::uint32_t seq = 0; seq <= packets; ++seq)
         {
             udp::endpoint peer;
             std::array<std::uint8_t, net_max_tx_bytes> bytes{};
             std::size_t size = 0;
             wait_for([&] {
+                // The EOS grace period exceeds the pull queue's capacity. Drain it during packet capture.
+                audible |= saw_signal(center, sink, 1, false);
                 asio::error_code error;
                 size = socket.receive_from(asio::buffer(bytes), peer, 0, error);
                 check(!error || error == asio::error::would_block || error == asio::error::try_again,
@@ -2408,7 +2411,6 @@ void network_opus_tx()
                   packet.header.codec == NetCodec::Opus && peer == endpoint && (!eos || size == net_header_size),
                   "Emit the legacy Opus wire header from the configured socket");
         }
-        bool audible = false;
         wait_for([&] {
             audible |= saw_signal(center, sink, 1, false);
             const auto state = center_snapshot(center);

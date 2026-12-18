@@ -363,9 +363,8 @@ PlayerService::Voice &PlayerService::PlayerBinding::find_free_voice(const std::s
         {
             if (!ready)
                 throw Error(RetCode::BUSY);
-            drained = &voice;
-            free = nullptr;
-            break;
+            reclaim_voice(lock, voice);
+            return voice;
         }
         if (ready && !drained)
             drained = &voice;
@@ -400,12 +399,12 @@ void PlayerService::stop_play(GraphService &graph, NodeId player, const std::str
         return;
     }
 
-    auto &voices = binding.voices;
-    const auto found = std::find_if(voices.begin(), voices.end(), [&](const Voice &voice) { return voice.path == path; });
-    if (found == voices.end())
-        return;
-
-    binding.reclaim_voice(lock, *found);
+    for (auto &voice : binding.voices)
+        if (voice.path == path)
+        {
+            binding.reclaim_voice(lock, voice);
+            return;
+        }
 }
 
 PlayerService::~PlayerService()

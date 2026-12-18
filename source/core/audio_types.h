@@ -1,6 +1,7 @@
 #ifndef AEREBORN_CORE_AUDIO_TYPES_H
 #define AEREBORN_CORE_AUDIO_TYPES_H
 
+#include "aereborn.h"
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -21,26 +22,26 @@ class RetCode
     /// @note BUSY and IOFAILED avoid collisions with platform errno macros.
     enum Code : std::int32_t
     {
-        FAILED = -18, ///< Generic unclassified failure
-        EPARAM,       ///< Invalid argument
-        EPORT,        ///< Port index out of range or nonzero port passed to node-level call
-        ETYPE,        ///< Node has a different type
-        ESTATE,       ///< Object is not prepared, committed, or in a valid state
-        BUSY,         ///< Resource busy or control call from engine clock thread
-        INPUTBUSY,    ///< Destination input port already has a source
-        ENODE,        ///< Node does not belong to this engine or was removed
-        ECONN,        ///< Connection does not exist
-        IOFAILED,     ///< Device open, file, or underlying I/O failure
-        INVFMT,       ///< Formats or port layouts do not match
-        TOOLARGE,     ///< Requested capacity, frame count, or port count exceeds limit
-        DUPLICATE,    ///< Name, connection or destination already exists
-        CYCLE,        ///< Connection would create a feedback cycle
-        DEVLOST,      ///< Audio device is no longer available
-        EOS,          ///< Finite stream reached end of stream
-        CANCELLED,    ///< Blocking I/O operation was cancelled
-        TIMEOUT,      ///< Async I/O operation timed out
+        FAILED = AE_FAILED,        ///< Generic unclassified failure
+        EPARAM = AE_EPARAM,        ///< Invalid argument
+        EPORT = AE_EPORT,          ///< Port index out of range or nonzero port passed to node-level call
+        ETYPE = AE_ETYPE,          ///< Node has a different type
+        ESTATE = AE_ESTATE,        ///< Object is not prepared, committed, or in a valid state
+        BUSY = AE_BUSY,            ///< Resource busy or control call from engine clock thread
+        INPUTBUSY = AE_INPUTBUSY,  ///< Destination input port already has a source
+        ENODE = AE_ENODE,          ///< Node does not belong to this engine or was removed
+        ECONN = AE_ECONN,          ///< Connection does not exist
+        IOFAILED = AE_IOFAILED,    ///< Device open, file, or underlying I/O failure
+        INVFMT = AE_INVFMT,        ///< Formats or port layouts do not match
+        TOOLARGE = AE_TOOLARGE,    ///< Requested capacity, frame count, or port count exceeds limit
+        DUPLICATE = AE_DUPLICATE,  ///< Name, connection or destination already exists
+        CYCLE = AE_CYCLE,          ///< Connection would create a feedback cycle
+        DEVLOST = AE_DEVLOST,      ///< Audio device is no longer available
+        EOS = AE_EOS,              ///< Finite stream reached end of stream
+        CANCELLED = AE_CANCELLED,  ///< Blocking I/O operation was cancelled
+        TIMEOUT = AE_TIMEOUT,      ///< Async I/O operation timed out
 
-        OK = 0        ///< Success
+        OK = AE_OK                 ///< Success
     };
 
     constexpr RetCode(Code code = OK) noexcept : code_(code) {}
@@ -131,12 +132,12 @@ enum class BlockPeriod : std::uint32_t
 /// @note F32P stores native planar float32. All other formats store interleaved little-endian PCM.
 enum class SampleFormat : std::uint32_t
 {
-    F32P = 0, ///< Native planar float32
-    S16LE,    ///< Signed 16-bit interleaved little-endian PCM
-    S24_3LE,  ///< Signed 24-bit PCM packed into 3 bytes per sample
-    S24LE,    ///< Signed 24-bit PCM stored in a 4-byte slot per sample
-    S32LE,    ///< Signed 32-bit interleaved little-endian PCM
-    F32LE     ///< 32-bit IEEE float interleaved little-endian PCM
+    F32P = AE_F32P,        ///< Native planar float32
+    S16LE = AE_S16LE,      ///< Signed 16-bit interleaved little-endian PCM
+    S24_3LE = AE_S24_3LE,  ///< Signed 24-bit PCM packed into 3 bytes per sample
+    S24LE = AE_S24LE,      ///< Signed 24-bit PCM stored in a 4-byte slot per sample
+    S32LE = AE_S32LE,      ///< Signed 32-bit interleaved little-endian PCM
+    F32LE = AE_F32LE       ///< 32-bit IEEE float interleaved little-endian PCM
 };
 
 /// @brief Fixed bandwidth, channel count, and format declared by a port or PCM boundary.
@@ -168,6 +169,9 @@ struct PortSpec
     SampleFormat format{};                  ///< Sample storage format.
 };
 
+/// @brief Defaults for interleaved PCM. A hardware format of zero still means automatic selection.
+constexpr PortSpec default_pcm{BandWidth::Full, 2, SampleFormat::S16LE};
+
 /// @brief Unified 64-bit node and port handle.
 /// @note High 48 bits identify the node (0 = empty/invalid). Low 16 bits select the zero-based port
 ///       (default 0, 0xFFFE selects a free input, 0xFFFF indicates overflow).
@@ -175,7 +179,7 @@ struct NodeId
 {
     static constexpr std::uint64_t port_mask = 0xFFFFu;
     static constexpr std::uint64_t max_node = 0xFFFFFFFFFFFFull;
-    static constexpr std::size_t auto_port = port_mask - 1;
+    static constexpr std::size_t auto_port = AE_PORT_AUTO;
     static constexpr std::size_t invalid_port = static_cast<std::size_t>(port_mask); ///< Out-of-range port sentinel.
 
     std::uint64_t raw = 0;

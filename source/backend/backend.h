@@ -306,11 +306,11 @@ struct DeviceMap
 /// @brief Hardware endpoint options. RECOVERSOFT, RECOVERHARD, and HOTPLUG are mutually exclusive.
 enum class DevFlags : std::uint32_t
 {
-    NONE        = 0,       ///< No automatic retries. Default ALSA access is MMAP_INTERLEAVED.
-    RECOVERSOFT = 1u << 0, ///< Wait for unavailable devices and retry I/O failures. Keep running on timeouts.
-    RECOVERHARD = 1u << 1, ///< Also recover on timeouts and reopen periodically.
-    MEMCPY      = 1u << 2, ///< Force ALSA RW_INTERLEAVED. Accepted and ignored on Windows.
-    HOTPLUG     = 1u << 3  ///< Dynamic USB audio slot. While running, the latest compatible arrival takes over.
+    NONE        = 0,              ///< No automatic retries. Default ALSA access is MMAP_INTERLEAVED.
+    RECOVERSOFT = AE_RECOVERSOFT, ///< Wait for unavailable devices and retry I/O failures. Keep running on timeouts.
+    RECOVERHARD = AE_RECOVERHARD, ///< Also recover on timeouts and reopen periodically.
+    MEMCPY      = AE_MEMCPY,      ///< Force ALSA RW_INTERLEAVED. Accepted and ignored on Windows.
+    HOTPLUG     = AE_HOTPLUG      ///< Dynamic USB audio slot. While running, the latest compatible arrival takes over.
 };
 
 /// @brief Combine hardware endpoint flags.

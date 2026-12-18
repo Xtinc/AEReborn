@@ -15,7 +15,7 @@ namespace aereborn
 {
 
 /// @brief Wire audio codec for a network sender.
-enum class NetCodec : std::uint8_t { Pcm = 0, Opus = 1 };
+enum class NetCodec : std::uint8_t { Pcm = AE_PCM, Opus = AE_OPUS };
 
 /// @brief IPv4 unicast destination for a network sender.
 struct NetDestination
@@ -251,9 +251,15 @@ inline bool valid_source_ipv4(const std::string &ip, const char *wildcard = "") 
     return ip == wildcard || parse_ipv4(ip, address);
 }
 
-inline bool is_unicast(const asio::ip::address_v4 &address) noexcept
+inline bool parse_unicast_ipv4(const std::string &ip, asio::ip::address_v4 &address) noexcept
 {
-    return !address.is_unspecified() && !address.is_multicast() && address != asio::ip::address_v4::broadcast();
+    return parse_ipv4(ip, address) && !address.is_unspecified() && !address.is_multicast() &&
+           address != asio::ip::address_v4::broadcast();
+}
+
+inline bool parse_destination(const NetDestination &dest, asio::ip::address_v4 &address) noexcept
+{
+    return dest.port && parse_unicast_ipv4(dest.ip, address);
 }
 
 } // namespace aereborn

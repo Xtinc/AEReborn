@@ -23,20 +23,12 @@ namespace
 using asio::ip::udp;
 using std::chrono::milliseconds;
 
-asio::ip::address_v4 parse_ipv4(const std::string &ip)
+std::uint32_t session_address(const std::string &ip)
 {
     asio::ip::address_v4 address;
-    if (!aereborn::parse_ipv4(ip, address))
+    if (!parse_unicast_ipv4(ip, address))
         throw Error(RetCode::EPARAM);
-    return address;
-}
-
-asio::ip::address_v4 parse_unicast_address(const std::string &ip)
-{
-    const auto address = parse_ipv4(ip);
-    if (!is_unicast(address))
-        throw Error(RetCode::EPARAM);
-    return address;
+    return address.to_uint();
 }
 
 struct Target
@@ -51,14 +43,18 @@ struct Target
 
 Target destination_target(const NetDestination &destination)
 {
-    if (destination.port == 0)
+    asio::ip::address_v4 address;
+    if (!parse_destination(destination, address))
         throw Error(RetCode::EPARAM);
-    return {udp::endpoint(parse_unicast_address(destination.ip), destination.port), destination.recv_token};
+    return {udp::endpoint(address, destination.port), destination.recv_token};
 }
 
 std::uint32_t parse_source_address(const std::string &ip)
 {
-    return ip.empty() ? 0 : parse_ipv4(ip).to_uint();
+    asio::ip::address_v4 address;
+    if (!ip.empty() && !parse_ipv4(ip, address))
+        throw Error(RetCode::EPARAM);
+    return address.to_uint();
 }
 
 // Empty addresses represent wildcard mute rules. No allocation on the network worker.
@@ -698,7 +694,7 @@ void NetService::RxBinding::inspect(DiagWriter &out) const
 }
 
 NetService::NetService(std::uint16_t port, const std::string &session_ip, BlockPeriod period, DiagJournal &journal)
-    : journal_(journal), listen_port_(port), session_ip_(parse_unicast_address(session_ip).to_uint()), period_(period),
+    : journal_(journal), listen_port_(port), session_ip_(session_address(session_ip)), period_(period),
       poll_interval_(net_poll_interval(period))
 {
     try
@@ -845,7 +841,7 @@ void NetService::sync_timer()
 
 void NetService::require_configuration(std::uint16_t port, const std::string &session_ip) const
 {
-    const auto ip = parse_unicast_address(session_ip).to_uint();
+    const auto ip = session_address(session_ip);
     if ((port != 0 && port != listen_port_) || ip != session_ip_)
         throw Error(RetCode::BUSY);
 }

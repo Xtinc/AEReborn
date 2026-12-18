@@ -2,6 +2,9 @@
  * @file aereborn.h
  * @brief C11 interface to the AEReborn audio engine.
  * Link with aereborn. Input endpoints (i) feed the graph and output endpoints (o) consume it.
+ * @note Create a center with ae_create(), create and connect nodes, then call ae_start().
+ * Use ae_commit() for routing changes while running. Finish with ae_destroy(), including on
+ * setup failure. Call ae_stop() only to keep the graph for later use.
  * @note Control operations serialize on a control thread and may block. Finish all external calls
  * before destroying a center.
  * @note Strings are NUL-terminated and borrowed for the call unless stated otherwise. Functions
@@ -84,7 +87,7 @@ enum
 
 /**
  * @brief Audio stream or graph port specification.
- * For interleaved PCM inputs (including WAV output), zero fields independently select
+ * For push, pull, callbacks and WAV recording, zero fields independently select
  * 48000 Hz, two channels and AE_S16LE. Graph outputs still report AE_F32P for planar float.
  * Supported rates in Hz are 8000, 11025, 16000, 22050, 24000, 32000, 44100 and 48000.
  */
@@ -288,7 +291,15 @@ AE_API ae_status ae_create_mixer(ae_center *audio, uint32_t rate, size_t channel
  */
 AE_API ae_status ae_create_matrix(ae_center *audio, uint32_t rate, const ae_map *map, float gain, ae_node *out);
 
-/// @brief Create an identity matrix with linear gain. Zero rate and channels select 48000 Hz and stereo.
+/**
+ * @brief Apply gain without changing the channel layout. Adjust it later with ae_set_gain().
+ * @param audio Audio center returned by ae_create().
+ * @param rate Sample rate in Hz, or zero for 48000.
+ * @param channels Number of channels per frame, or zero for stereo.
+ * @param gain Finite linear gain, with 1.0f for unity.
+ * @param[out] out Handle of the new node, owned by the center.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
 AE_API ae_status ae_create_gain(ae_center *audio, uint32_t rate, size_t channels, float gain, ae_node *out);
 
 /**
@@ -631,6 +642,7 @@ enum
 /**
  * @brief Bind the UDP service before creating network endpoints.
  * @note The same address with port zero or the bound port reuses the binding.
+ * The session IP is required even if ae_create() used the default diagnostic address.
  * @param audio Audio center returned by ae_create().
  * @param port Local UDP port. Zero requests a free port.
  * @param session_ip Unicast IPv4 address placed in outgoing packet headers.

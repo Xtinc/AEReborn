@@ -216,7 +216,13 @@ void passive_registry_allocation_rollback()
     struct Binding final : TransferBinding
     {
         Binding(bool &bound, bool &unbound) : bound(bound), unbound(unbound) {}
-        void bind(NodeId, Node &) override { bound = true; }
+        void bind(NodeId, Node &) override
+        {
+            bound = true;
+            if (fail)
+                throw Error(RetCode::FAILED);
+        }
+        bool fail = false;
         void start() override {}
         void stop() noexcept override {}
         void unbind() noexcept override { unbound = true; }
@@ -230,6 +236,12 @@ void passive_registry_allocation_rollback()
         DiagJournal journal;
         GraphService graph(queue, period, journal);
         graph.commit();
+        bound = unbound = false;
+        auto failing = std::make_unique<Binding>(bound, unbound);
+        failing->fail = true;
+        expect_error(RetCode::FAILED, [&] { graph.add_endpoint(std::make_unique<Sink>(), std::move(failing)); });
+        check(bound && unbound && !graph.dirty(), "A partial transfer bind is rolled back before publication");
+
         bool failed_registration = false;
         for (int at = 0; at < 128; ++at)
         {
@@ -239,7 +251,7 @@ void passive_registry_allocation_rollback()
             auto endpoint = std::make_unique<Sink>();
             NodeId sink;
             if (allocation_fails(at, [&] {
-                    sink = graph.add_transfer_endpoint(std::move(endpoint), std::move(binding));
+                    sink = graph.add_endpoint(std::move(endpoint), std::move(binding));
                 }))
             {
                 check(!graph.dirty(), "Failed registrations must not dirty a clean draft");

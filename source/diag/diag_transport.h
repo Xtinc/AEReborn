@@ -26,6 +26,9 @@ class DiagTransport
     /// @brief Connect to a unicast IPv4 address (empty selects loopback), replacing any existing connection.
     RetCode connect(const std::string &ip, std::uint16_t port, std::string &detail);
 
+    /// @brief Connect to a previously validated target, including on automatic reconnect.
+    RetCode connect(const asio::ip::tcp::endpoint &target, std::string &detail);
+
     /// @brief Close the current connection.
     void disconnect() noexcept;
 

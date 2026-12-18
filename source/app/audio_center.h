@@ -12,6 +12,7 @@ namespace aereborn
 
 class DiagService;
 class NetService;
+enum class NetCodec : std::uint8_t;
 
 class AudioCenter
 {
@@ -26,6 +27,15 @@ class AudioCenter
 
     std::uint16_t diag_port() const noexcept;
 
+    /// @brief Dispatch one synchronous control operation and translate exceptions to a status.
+    template <class Fn> RetCode::Code control(Fn &&fn) const noexcept
+    {
+        return guarded([&] {
+            commands.sync(fn);
+            return RetCode::OK;
+        });
+    }
+
     // Graph and device bindings are created and released on the command worker.
     // Only caller-driven PCM transfers may look up a binding off that thread.
     DiagJournal journal;
@@ -38,10 +48,12 @@ class AudioCenter
 
     // These operations run on the command worker.
     std::string dump_json();
-    NetService &net();
+    NodeId create_onet(std::uint8_t token, BandWidth bandwidth, std::size_t channels, NetCodec codec);
+    NodeId create_inet(std::uint8_t token, BandWidth bandwidth, std::size_t channels);
 
   private:
     explicit AudioCenter(BlockPeriod period);
+    NetService &net();
     std::unique_ptr<NetService> network_;
     std::unique_ptr<DiagService> diag_;
 };

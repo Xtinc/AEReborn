@@ -244,10 +244,13 @@ void Engine::publish(PreparedPlan plan) noexcept
         state_ = State::Ready;
 }
 
-void Engine::commit()
+bool Engine::commit()
 {
-    if (auto plan = prepare())
-        publish(std::move(plan));
+    auto plan = prepare();
+    if (!plan)
+        return false;
+    publish(std::move(plan));
+    return true;
 }
 
 void Engine::start()

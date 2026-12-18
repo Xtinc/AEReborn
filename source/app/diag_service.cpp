@@ -374,24 +374,21 @@ std::string execute_net_control(GraphService &graph, const std::string &verb, Co
 std::string execute_play_control(GraphService &graph, bool play, ControlParser &parser, NodeId named)
 {
     const auto id = parser.target(named);
-    int repeat = 0;
-    bool high_priority = false;
-    float gain = 1.0f;
     if (play)
     {
+        int repeat = 0;
+        bool high_priority = false;
+        float gain = 1.0f;
         const auto repeat_text = parser.next_token();
         const auto high_text = parser.next_token();
         const auto gain_text = parser.next_token();
         if (!parse_diag_int(repeat_text, repeat) || !control::parse_switch(high_text, high_priority) ||
             !parse_diag_float(gain_text, gain))
             throw Error(RetCode::EPARAM, "invalid playback arguments");
+        PlayerService::play(graph, id, parser.rest_path(), repeat, high_priority, gain);
     }
-
-    const auto path = parser.rest_path();
-    if (play)
-        PlayerService::play(graph, id, path, repeat, high_priority, gain);
     else
-        PlayerService::stop_play(graph, id, path);
+        PlayerService::stop_play(graph, id, parser.rest_path());
     return control::ok;
 }
 
@@ -458,7 +455,7 @@ std::string DiagService::execute_control(const std::string &command, NodeId name
         float gain = 0.0f;
         if (!parse_diag_float(value_text, gain))
             throw Error(RetCode::EPARAM, "invalid gain value");
-        graph.node<Matrix>(id).set_gain(gain);
+        graph.set_gain(id, gain);
         return control::ok;
     }
     if (verb == control::imute || verb == control::omute)

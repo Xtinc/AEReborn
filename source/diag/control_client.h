@@ -74,8 +74,8 @@ class ControlClient
     std::mutex mutex_;
     std::condition_variable wake_;
     DiagTransport transport_;
-    std::string target_ip_;
-    std::atomic<std::uint16_t> target_{0};
+    asio::ip::tcp::endpoint target_;
+    std::atomic<bool> reconnect_{false};
     std::chrono::milliseconds delay_{0}; // Set by connect() before releasing the worker.
     bool stopping_ = false;
     std::thread worker_;

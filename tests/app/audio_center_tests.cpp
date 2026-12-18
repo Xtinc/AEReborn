@@ -980,7 +980,7 @@ void wav_routing_and_conversion()
             });
         }, "WAV worker exits autonomously on broken pipe");
         // Restarting immediately must join the exiting worker before resetting reported.
-        const auto restart_code = audio.status([&] { audio.graph->binding<NodeBinding>(sink).start(); });
+        const auto restart_code = audio.control([&] { audio.graph->binding<NodeBinding>(sink).start(); });
         check(restart_code == RetCode::IOFAILED, "Restarting a failed WAV output reports IOFAILED");
         audio.stop();
         const auto log = journal_json(audio.journal);

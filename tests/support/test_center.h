@@ -4,6 +4,7 @@
 #include "app/audio_center.h"
 #include "app/audio_io.h"
 #include "net/net_protocol.h"
+#include "plugins/dsp_nodes.h"
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -29,35 +30,27 @@ class TestCenter final : public AudioCenter
     void start();
     void stop() noexcept;
     void set_paused(NodeId node, bool paused);
-
-    template <class Fn> RetCode status(Fn &&fn)
-    {
-        return guarded([&] {
-            commands.sync(fn);
-            return RetCode::OK;
-        });
-    }
 };
 
 NodeId create_iwav(TestCenter &center, const std::string &path, int repeat = 0);
-NodeId create_owav(TestCenter &center, const std::string &path, PortSpec spec = {BandWidth::Full, 2, SampleFormat::S16LE},
+NodeId create_owav(TestCenter &center, const std::string &path, PortSpec spec = default_pcm,
                    std::chrono::seconds segment_duration = std::chrono::seconds(0));
 NodeId create_icallback(TestCenter &center, PortSpec spec, ae_icallback callback, void *user_data = nullptr,
                         std::size_t frames = 0);
 NodeId create_ocallback(TestCenter &center, PortSpec spec, ae_ocallback callback, void *user_data = nullptr,
                         std::size_t frames = 0);
-NodeId create_ipush(TestCenter &center, PortSpec spec = {BandWidth::Full, 2, SampleFormat::S16LE});
-NodeId create_opull(TestCenter &center, PortSpec spec = {BandWidth::Full, 2, SampleFormat::S16LE});
+NodeId create_ipush(TestCenter &center, PortSpec spec = default_pcm);
+NodeId create_opull(TestCenter &center, PortSpec spec = default_pcm);
 
 NodeId create_mixer(TestCenter &center, BandWidth bandwidth = BandWidth::Full,
-                    std::size_t channels = 2, std::size_t inputs = 8);
+                    std::size_t channels = default_pcm.channels, std::size_t inputs = Mixer::default_inputs);
 
 NodeId create_matrix(TestCenter &center, BandWidth bandwidth, ae_map map, float gain = 1.0f);
 
-NodeId create_convert(TestCenter &center, BandWidth from, BandWidth to, std::size_t channels = 2);
+NodeId create_convert(TestCenter &center, BandWidth from, BandWidth to, std::size_t channels = default_pcm.channels);
 
 NodeId create_nlms(TestCenter &center, BandWidth bandwidth = BandWidth::Full,
-                   std::size_t channels = 2, std::size_t filter_length = 64);
+                   std::size_t channels = default_pcm.channels, std::size_t filter_length = Nlms::default_taps);
 
 RetCode set_gain(TestCenter &center, NodeId matrix, float gain);
 
@@ -75,7 +68,7 @@ NodeId create_odev(TestCenter &center, DevConfig config = {});
 
 void set_device_callback(TestCenter &center, ae_device_callback callback, void *user_data = nullptr);
 
-NodeId create_player(TestCenter &center, BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2);
+NodeId create_player(TestCenter &center, BandWidth bandwidth = BandWidth::Full, std::size_t channels = default_pcm.channels);
 
 RetCode play(TestCenter &center, NodeId player, const std::string &path,
              int repeat = 0, bool high_priority = false, float gain = 1.0f);
@@ -85,7 +78,7 @@ RetCode stop_play(TestCenter &center, NodeId player, const std::string &path = {
 // Network audio
 
 NodeId create_onet(TestCenter &center, std::uint8_t send_token,
-                   BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2,
+                   BandWidth bandwidth = BandWidth::Full, std::size_t channels = default_pcm.channels,
                    NetCodec codec = NetCodec::Pcm);
 
 RetCode add_net_destination(TestCenter &center, NodeId sender, const NetDestination &dest);
@@ -97,7 +90,7 @@ RetCode clear_net_destinations(TestCenter &center, NodeId sender);
 RetCode set_net_priority(TestCenter &center, NodeId sender, bool high);
 
 NodeId create_inet(TestCenter &center, std::uint8_t recv_token,
-                   BandWidth bandwidth = BandWidth::Full, std::size_t channels = 2);
+                   BandWidth bandwidth = BandWidth::Full, std::size_t channels = default_pcm.channels);
 
 RetCode set_net_muted(TestCenter &center, NodeId receiver, const NetSourceId &source, bool muted);
 
