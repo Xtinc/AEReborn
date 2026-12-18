@@ -9,7 +9,6 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <exception>
 #include <fstream>
 #include <initializer_list>
@@ -39,6 +38,8 @@ namespace control = aereborn::control_command;
 namespace
 {
 
+using DiagEndpoint = asio::ip::tcp::endpoint;
+
 struct Target
 {
     NodeId id;
@@ -64,8 +65,8 @@ class AeCtl
     {
         set_terminal_utf8(mode == UiMode::Rich);
     }
-    void run(const std::string &ip, std::uint16_t initial_port);
-    int run_once(const std::string &ip, std::uint16_t initial_port, const std::string &command);
+    void run(const DiagEndpoint &target);
+    int run_once(const DiagEndpoint &target, const std::string &command);
     void help();
 
   private:
@@ -121,7 +122,7 @@ class AeCtl
     bool render_to(UiWriter &target, Command command, const std::string &filter, std::uint64_t id,
                    std::string &err_out);
     void render(Command command, const std::string &filter = {}, std::uint64_t id = 0);
-    bool connect(const std::string &ip, std::uint16_t port, bool quiet = false);
+    bool connect(const DiagEndpoint &target, bool quiet = false);
     void dump(const std::string &path);
     void save_file(const std::string &path, const std::string &data);
     bool read_journal(Json &doc, std::string &err, const std::string &command = control::log);
@@ -142,13 +143,16 @@ std::string strip_hash_prefix(const std::string &text)
     return !text.empty() && text.front() == '#' ? text.substr(1) : text;
 }
 
-bool parse_endpoint(const std::string &text, std::string &ip, std::uint16_t &port)
+bool parse_endpoint(const std::string &text, DiagEndpoint &target)
 {
     const auto colon = text.find(':');
-    if (colon == 0)
+    asio::ip::address_v4 address;
+    std::uint16_t port;
+    if (colon == std::string::npos || colon == 0 || !parse_diag_target(text.substr(0, colon), address) ||
+        !parse_diag_u16_port(text.substr(colon + 1), port))
         return false;
-    ip = colon == std::string::npos ? "127.0.0.1" : text.substr(0, colon);
-    return parse_diag_u16_port(colon == std::string::npos ? text : text.substr(colon + 1), port);
+    target = DiagEndpoint(address, port);
+    return true;
 }
 
 bool parse_gain_arg(const std::string &text, float &value)
@@ -199,14 +203,11 @@ void AeCtl::print_banner()
     ui_.blank();
 }
 
-void AeCtl::run(const std::string &ip, std::uint16_t initial_port)
+void AeCtl::run(const DiagEndpoint &target)
 {
     if (stdin_is_tty() && stdout_is_tty())
         print_banner();
-    if (initial_port)
-        connect(ip, initial_port);
-    else
-        ui_.line("Use connect <port> or connect <ip>:<port>, devices for local audio devices, or help.");
+    connect(target);
     LineEditor editor(&AeCtl::complete);
     std::string line;
     for (;;)
@@ -233,10 +234,9 @@ void AeCtl::run(const std::string &ip, std::uint16_t initial_port)
     discard_edits();
 }
 
-int AeCtl::run_once(const std::string &ip, std::uint16_t initial_port, const std::string &command)
+int AeCtl::run_once(const DiagEndpoint &target, const std::string &command)
 {
-    failed_ = false;
-    if (initial_port && !connect(ip, initial_port, true))
+    if (!connect(target, true))
         return 1;
     dispatch(command, false);
     ui_.flush();
@@ -261,7 +261,7 @@ bool AeCtl::request(std::string &reply, const std::string &control, const std::s
     if (result)
         return true;
     if (!port && result == RetCode::ESTATE)
-        detail += ". Run connect <port> or connect <ip>:<port> first.";
+        detail += ". Run connect <ip>:<port> first.";
     auto msg = detail.empty() ? "diagnostics request failed" : terminal_text(detail);
     if (port && !client_.port())
     {
@@ -275,20 +275,17 @@ bool AeCtl::request(std::string &reply, const std::string &control, const std::s
     return false;
 }
 
-bool AeCtl::connect(const std::string &ip, std::uint16_t port, bool quiet)
+bool AeCtl::connect(const DiagEndpoint &target, bool quiet)
 {
     std::string detail;
-    const auto endpoint = terminal_text(ip) + ":" + std::to_string(port);
-    const auto result = client_.connect(ip, port, detail);
-    // Invalid addresses are rejected before the transport closes the old session.
-    if (result || !client_.port())
-        discard_edits();
+    endpoint_ = target.address().to_string() + ":" + std::to_string(target.port());
+    const auto result = client_.connect(target, detail);
+    discard_edits();
     if (!result)
     {
-        error("Connect to " + endpoint + " failed: " + terminal_text(detail));
+        error("Connect to " + endpoint_ + " failed: " + terminal_text(detail));
         return false;
     }
-    endpoint_ = endpoint;
     if (!quiet)
     {
         ui_.line("Connected " + endpoint_);
@@ -1037,7 +1034,7 @@ void AeCtl::stop_play_command(std::istream &input)
 }
 
 const AeCtl::CommandSpec AeCtl::commands_[] = {
-    {Command::Connect, {"connect", "c"}, "[ip:]<port>", "Connect to a diagnostics service", "Session"},
+    {Command::Connect, {"connect", "c"}, "<ip>:<port>", "Connect to a diagnostics service", "Session"},
     {Command::Disconnect, {"disconnect", "dc"}, "", "Disconnect"},
     {Command::Devices, {"devices", "dev"}, "", "List local audio devices, even when disconnected", nullptr, true},
     {Command::Status, {"status", "st"}, "", "Show engine health, alerts and active voices", "Inspect", true},
@@ -1406,12 +1403,11 @@ bool AeCtl::dispatch(const std::string &line, bool interactive)
     input >> arg >> extra;
     if (command == Command::Connect)
     {
-        std::string ip;
-        std::uint16_t port;
-        if (extra.empty() && parse_endpoint(arg, ip, port))
-            connect(ip, port);
+        DiagEndpoint target;
+        if (extra.empty() && parse_endpoint(arg, target))
+            connect(target);
         else
-            error("Usage: connect <port> or connect <ip>:<port> (1-65535)");
+            error("Usage: connect <ip>:<port> (1-65535)");
         return true;
     }
 
@@ -1439,58 +1435,58 @@ bool AeCtl::dispatch(const std::string &line, bool interactive)
     return true;
 }
 
+struct Options
+{
+    UiMode mode = UiMode::Plain;
+    DiagEndpoint target;
+    const char *command = nullptr;
+    bool help = false;
+};
+
+bool parse_options(int argc, char **argv, Options &options)
+{
+    for (int i = 1; i < argc; ++i)
+    {
+        const std::string arg = argv[i];
+        if (arg == "-r" || arg == "--rich")
+            options.mode = UiMode::Rich;
+        else if (arg == "-h" || arg == "--help")
+            options.help = true;
+        else if (arg == "-c" || arg == "--cmd")
+        {
+            if (options.command || i + 1 >= argc)
+                return false;
+            options.command = argv[++i];
+        }
+        else if (options.target.port() || !parse_endpoint(arg, options.target))
+            return false;
+    }
+    return options.help || options.target.port();
+}
+
 } // namespace
 
 int main(int argc, char **argv)
 {
     try
     {
-        constexpr auto usage = "Usage: ae-ctl [-r|--rich|--color=auto|always|never] [-c|--cmd <command>] [[ip:]port]\n";
-        UiMode mode = UiMode::Plain;
-        std::string ip;
-        std::uint16_t port = 0;
-        bool show_help = false;
-        bool has_cmd = false;
-        std::string one_shot;
-        for (int i = 1; i < argc; ++i)
+        constexpr auto usage = "Usage: ae-ctl [-r|--rich] <ip>:<port> [-c|--cmd <command>]\n"
+                               "       ae-ctl [-r|--rich] -h|--help\n";
+        Options options;
+        if (!parse_options(argc, argv, options))
         {
-            const std::string arg = argv[i];
-            if (arg == "-r" || arg == "--rich" || arg == "--color=always")
-                mode = UiMode::Rich;
-            else if (arg == "--color=never")
-                mode = UiMode::Plain;
-            else if (arg == "--color=auto")
-            {
-                const char *no_color = std::getenv("NO_COLOR");
-                const bool disable = no_color && *no_color;
-                mode = stdout_is_tty() && !disable ? UiMode::Rich : UiMode::Plain;
-            }
-            else if (arg == "-h" || arg == "--help")
-                show_help = true;
-            else if (arg == "-c" || arg == "--cmd")
-            {
-                if (has_cmd || i + 1 >= argc)
-                {
-                    std::cerr << usage;
-                    return 1;
-                }
-                has_cmd = true;
-                one_shot = argv[++i];
-            }
-            else if (port || !parse_endpoint(arg, ip, port))
-            {
-                std::cerr << usage;
-                return 1;
-            }
+            std::cerr << usage;
+            return 1;
         }
 #ifdef _WIN32
-        if (mode == UiMode::Rich)
+        if (options.mode == UiMode::Rich)
             configure_rich_console();
 #endif
-        if (show_help)
+        AeCtl app(options.mode);
+        if (options.help)
         {
             std::cout << usage;
-            AeCtl(mode).help();
+            app.help();
             return 0;
         }
 #ifdef _WIN32
@@ -1502,10 +1498,9 @@ int main(int argc, char **argv)
             return 1;
         }
 #endif
-        AeCtl app(mode);
-        if (has_cmd)
-            return app.run_once(ip, port, one_shot);
-        app.run(ip, port);
+        if (options.command)
+            return app.run_once(options.target, options.command);
+        app.run(options.target);
         return 0;
     }
     catch (const std::exception &error)

@@ -20,11 +20,13 @@ void append(Text &result, const std::common_type_t<Text> &value, const char *sep
     }
 }
 
-enum class QueueLabel { Percent, WithFrames, WithCapacity };
+enum class QueueLabel { Bar, PercentOnly, WithFrames, WithCapacity };
 
 enum class NodeView { Generic, Endpoint, Matrix, Mixer, Player, NetTx, NetRx, Meter };
 
 std::string text(const Json &object, const char *key, const char *fallback = "-");
+bool has_node_name(const Json &node);
+void append_node_name(Table::Row &row, const Json &node, bool show_names);
 std::string name_suffix(const Json &node);
 std::string node_label(const Json &node);
 std::string fixed(double value, int digits, bool sign = false);
@@ -38,8 +40,8 @@ std::string section_count(std::size_t count);
 std::string fmt_spec(const Json &port, bool omit_f32p = false);
 StyledText styled_error_count(const std::string &label, std::uint64_t count);
 StyledText styled_queue_bar(const Glyphs &glyphs, const Json &frames, std::uint64_t capacity,
-                                   QueueLabel label = QueueLabel::Percent);
-StyledText styled_queue_bar(const Glyphs &glyphs, const Json &queue, QueueLabel label = QueueLabel::Percent);
+                                   QueueLabel label = QueueLabel::Bar);
+StyledText styled_queue_bar(const Glyphs &glyphs, const Json &queue, QueueLabel label = QueueLabel::Bar);
 StyledText styled_meter_bar(const Glyphs &glyphs, const Json &meter, int cells = 12);
 std::string fmt_dbfs(const Json &value, const char *unit = "dB");
 std::string fmt_count(std::uint64_t count);
@@ -72,7 +74,7 @@ std::string endpoint_backend(const Json &driver, const std::string &unavailable,
 void add_alert(Table &alerts, const std::string &source, const std::string &message);
 void render_alerts(UiWriter &ui, const Table &alerts);
 std::string token_text(const Json &endpoint, const char *key);
-std::string tx_identity(const Json &tx, const char *spacing);
+std::string tx_identity(const Json &tx);
 StyledText tx_node_summary(const Json &node);
 StyledText rx_node_summary(const Json &rx);
 void render_tx_node(UiWriter &ui, const Json &node);

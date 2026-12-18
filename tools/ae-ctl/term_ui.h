@@ -124,7 +124,7 @@ class Table
     {
         ColumnSpec(const char *heading, Column layout = Text, std::size_t min_width = 0)
             : heading(heading), layout(layout), min_width(min_width) {}
-        const char *heading;
+        const char *heading; // nullptr omits this column from the table layout.
         Column layout;
         std::size_t min_width;
     };
@@ -136,6 +136,7 @@ class Table
 
     void set_header(Row headings);
     void right_align(std::size_t index) { layout_[index] = Numeric; }
+    Row make_row() const;
     void add_row(Row row);
     std::size_t size() const { return rows_.size(); }
     void render(UiWriter &ui, std::size_t indent = 0, bool limit_width = true,

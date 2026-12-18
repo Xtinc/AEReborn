@@ -356,6 +356,7 @@ void DiagView::render_nodes(UiWriter &ui, const std::string &type_filter) const
         const Json *driver;
     };
     std::vector<MatchedNode> matched;
+    bool has_names = false;
     for (const auto &entry : snapshot_.nodes)
     {
         const auto &value = *entry.second;
@@ -383,32 +384,25 @@ void DiagView::render_nodes(UiWriter &ui, const std::string &type_filter) const
                 continue;
         }
         matched.push_back({entry.first, &value, &driver});
+        has_names = has_names || has_node_name(value);
     }
     if (matched.empty())
     {
         ui.line(StyledText("No matching nodes.", Style::Dim));
         return;
     }
-    const bool has_names = std::any_of(matched.begin(), matched.end(),
-        [](const MatchedNode &entry) { return !text(*entry.node, "name", "").empty(); });
-    auto table = has_names
-        ? Table({{"ID", Table::Numeric}, "TYPE", {"NAME", Table::WrapFirst}, "STATE", "IO", "SPEC", "SUMMARY"})
-        : Table({{"ID", Table::Numeric}, "TYPE", "STATE", "IO", "SPEC", "SUMMARY"});
+    Table table({{"ID", Table::Numeric}, "TYPE", {has_names ? "NAME" : nullptr, Table::WrapFirst},
+                 "STATE", "IO", "SPEC", "SUMMARY"});
     for (const auto &entry : matched)
     {
         const auto &value = *entry.node;
         const auto &driver = *entry.driver;
         const auto io = std::to_string(count(field(value, "inputs"))) + "->" +
                         std::to_string(count(field(value, "outputs")));
-        Table::Row row;
-        row.reserve(has_names ? 7 : 6);
+        auto row = table.make_row();
         row.push_back(std::to_string(entry.id));
         row.push_back(text(value, "type"));
-        if (has_names)
-        {
-            const auto name = text(value, "name", "");
-            row.push_back(name.empty() ? "-" : name);
-        }
+        append_node_name(row, value, has_names);
         row.push_back(styled_node_state(value));
         row.push_back(io);
         row.push_back(node_spec(value, false));
@@ -450,7 +444,7 @@ static void render_node_header(UiWriter &ui, std::uint64_t id, const Json &value
         line += "  " + styled_badge("OFFLINE", Style::Dim);
     else if (view != NodeView::Generic && tx.is_object())
     {
-        line += "  " + tx_identity(tx, "  ");
+        line += "  " + tx_identity(tx);
         if (flag(tx, "high_priority"))
             line += "  " + styled_badge("HIGH", Style::Warn);
     }

@@ -82,15 +82,10 @@ static void append_endpoint_status(Table &endpoints, const Glyphs &glyphs, const
         const auto state = text(driver, "state");
         append(info, styled_badge(state, state_style(state)), " ");
     }
-    Table::Row row;
-    row.reserve(has_names ? 8 : 7);
+    auto row = endpoints.make_row();
     row.push_back(id);
     row.push_back(text(value, "type"));
-    if (has_names)
-    {
-        const auto name = text(value, "name", "");
-        row.push_back(name.empty() ? "-" : name);
-    }
+    append_node_name(row, value, has_names);
     row.push_back(styled_node_state(value));
     row.push_back(styled_queue_bar(glyphs, queue));
     row.push_back(StyledText(std::move(family), state_style(unavailable)));
@@ -112,6 +107,7 @@ void DiagView::render_status(UiWriter &ui, bool detailed) const
         std::string target;
     };
     std::vector<EndpointEntry> endpoint_entries;
+    bool has_names = false;
     Table players({{"NODE", Table::Numeric}, "PHASE", "PRIO", {"GAIN", Table::Numeric}, {"QUEUE", Table::Fixed},
                    {"FILE", Table::Fixed}});
     Table meters = make_meters_table();
@@ -160,7 +156,10 @@ void DiagView::render_status(UiWriter &ui, bool detailed) const
             add_alert(alerts, '#' + id + ' ' + text(value, "type"), alert);
         }
         if (detailed)
+        {
             endpoint_entries.push_back({id, &value, &driver, std::move(target)});
+            has_names = has_names || has_node_name(value);
+        }
     }
     for (const auto *driver : snapshot_.detached_backends)
     {
@@ -206,13 +205,8 @@ void DiagView::render_status(UiWriter &ui, bool detailed) const
     render_alerts(ui, alerts);
     if (!endpoint_entries.empty())
     {
-        const bool has_names = std::any_of(endpoint_entries.begin(), endpoint_entries.end(),
-            [](const EndpointEntry &ep) { return !text(*ep.node, "name", "").empty(); });
-        auto endpoints = has_names
-            ? Table({{"ID", Table::Numeric}, "TYPE", {"NAME", Table::WrapFirst}, "STATE", {"QUEUE", Table::Fixed},
-                     {"BACKEND", Table::Fixed}, {"TARGET", Table::Fixed}, "INFO"})
-            : Table({{"ID", Table::Numeric}, "TYPE", "STATE", {"QUEUE", Table::Fixed},
-                     {"BACKEND", Table::Fixed}, {"TARGET", Table::Fixed}, "INFO"});
+        Table endpoints({{"ID", Table::Numeric}, "TYPE", {has_names ? "NAME" : nullptr, Table::WrapFirst},
+                         "STATE", {"QUEUE", Table::Fixed}, {"BACKEND", Table::Fixed}, {"TARGET", Table::Fixed}, "INFO"});
         for (auto &ep : endpoint_entries)
             append_endpoint_status(endpoints, ui.glyphs(), ep.id, *ep.node, *ep.driver, std::move(ep.target), has_names);
         ui.section("Endpoints & Devices", section_count(endpoints.size()));
@@ -313,14 +307,14 @@ void DiagView::render_plan(UiWriter &ui) const
     ui.line("  " + std::to_string(steps.size()) + " steps, " + std::to_string(number(engine, "period_ms")) +
             " ms period, compiled in " + fixed(number(plan, "compile_ns") / 1000.0, 2) + " us");
     ui.line("  " + std::to_string(number(plan, "buffers")) + " buffers, " +
-            std::to_string(number(plan, "audio_bytes")) + " bytes including " +
-            std::to_string(number(plan, "silence_bytes")) + " bytes of shared silence");
+            std::to_string(number(plan, "audio_bytes")) + " B incl. " +
+            std::to_string(number(plan, "silence_bytes")) + " B shared (S = silence)");
     const auto buffers = [](const Json &step, const char *key) {
         std::string labels;
         for (const auto &value : array_field(step, key))
         {
             const auto slot = number(value);
-            append(labels, slot ? "B" + std::to_string(slot) : "silence", " ");
+            append(labels, slot ? "B" + std::to_string(slot) : "S", " ");
         }
         return labels.empty() ? "-" : labels;
     };

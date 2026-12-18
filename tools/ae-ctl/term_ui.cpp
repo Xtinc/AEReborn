@@ -488,6 +488,8 @@ Table::Table(std::initializer_list<ColumnSpec> columns)
     headings.reserve(columns.size());
     for (const auto &column : columns)
     {
+        if (!column.heading)
+            continue;
         layout_.push_back(column.layout);
         min_widths_.push_back(column.min_width);
         headings.emplace_back(column.heading);
@@ -502,6 +504,13 @@ void Table::set_header(Row headings)
         for (auto &span : heading.spans_)
             span.style = Style::Header;
     header_ = std::move(headings);
+}
+
+Table::Row Table::make_row() const
+{
+    Row row;
+    row.reserve(layout_.size());
+    return row;
 }
 
 void Table::add_row(Row row)

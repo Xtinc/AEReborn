@@ -15,6 +15,20 @@ std::string text(const Json &object, const char *key, const char *fallback)
     return value.is_string() ? terminal_text(value.get_ref<const std::string &>()) : fallback;
 }
 
+bool has_node_name(const Json &node)
+{
+    const auto *name = field(node, "name").get_ptr<const Json::string_t *>();
+    return name && !name->empty();
+}
+
+void append_node_name(Table::Row &row, const Json &node, bool show_names)
+{
+    if (!show_names)
+        return;
+    const auto name = text(node, "name", "");
+    row.emplace_back(name.empty() ? "-" : name);
+}
+
 std::string name_suffix(const Json &node)
 {
     const auto name = text(node, "name", "");
@@ -148,14 +162,17 @@ StyledText styled_queue_bar(const Glyphs &glyphs, const Json &frames, std::uint6
     if (percent < 0)
         return StyledText(label == QueueLabel::WithCapacity && capacity ? "cap=" + std::to_string(capacity) + "f" : "-",
                           Style::Dim);
-    const auto filled = (percent + 5) / 10;
     const bool boundary = percent <= 10 || percent >= 90;
+    const StyledText percentage(fmt_pct(percent), boundary ? Style::Warn : Style::Plain);
+    if (label == QueueLabel::PercentOnly)
+        return percentage;
+    const auto filled = (percent + 5) / 10;
     const auto fill_style = boundary ? Style::Warn : Style::Ok;
     auto result = StyledText(glyphs.bar_open);
     result.repeat(glyphs.bar_fill, filled, fill_style).repeat(glyphs.bar_empty, 10 - filled, Style::Dim);
     result += std::string(glyphs.bar_close) + ' ';
-    result += StyledText(fmt_pct(percent), boundary ? Style::Warn : Style::Plain);
-    if (label != QueueLabel::Percent)
+    result += percentage;
+    if (label != QueueLabel::Bar)
     {
         result += " (" + std::to_string(number(frames));
         if (label == QueueLabel::WithCapacity)
@@ -535,7 +552,7 @@ void append_voice_rows(Table &table, const PlayerView &player, const Glyphs &gly
                               const std::string &node_prefix)
 {
     const bool detailed = node_prefix.empty();
-    const auto label = detailed ? QueueLabel::WithFrames : QueueLabel::Percent;
+    const auto label = detailed ? QueueLabel::WithFrames : QueueLabel::Bar;
     for (std::size_t i = 0; i < player.voices.size(); ++i)
     {
         const auto &voice = player.voices[i];

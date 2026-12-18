@@ -71,41 +71,47 @@ def host_port(host):
     return int(match[1])
 
 
+def endpoint(port):
+    return f"127.0.0.1:{port}"
+
+
 def prompt(port):
     return f"ae:{port}> ".encode()
 
 
 def live():
-    for help_args in (("--help",), ("-h",), ("-r", "--help"), ("--color=never", "--help")):
+    for help_args in (("--help",), ("-h",), ("-r", "--help")):
         result = subprocess.run([CLI, *help_args], capture_output=True, timeout=5, check=True)
         assert b"Usage:" in result.stdout and b"dump" in result.stdout and b"watch" in result.stdout
         assert b"gain" in result.stdout and b"imute" in result.stdout and b"omute" in result.stdout
-        assert b"omute" in result.stdout and b"meters" in result.stdout
+        assert b"meters" in result.stdout
         assert b"log save <file_path>" in result.stdout and b"--with-log" not in result.stdout
         assert b"ae>" not in result.stdout
-    for args in (("0",), ("70000",), ("example.com",), ("-1",), ("123x",), ("dev",), ("devices",),
-                 ("12345", "status"), ("12345", "dump", "graph.json"), ("12345", "12345"),
-                 ("-c",), ("--cmd",), ("--color=invalid",)):
+        assert b"connect <ip>:<port>" in result.stdout and b"--color" not in result.stdout
+    target = endpoint(12345)
+    for args in ((), ("12345",), (":12345",), ("127.0.0.1",), ("127.0.0.1:",), (endpoint(0),),
+                 (endpoint(65536),), (endpoint("123x"),), ("example.com:12345",), ("0.0.0.0:12345",),
+                 (target, "status"), (target, target), ("-c", "status"), (target, "-c"), (target, "--cmd"),
+                 (target, "-c", "", "--cmd", "status"),
+                 ("--color=never", target), ("--color=auto", target), ("--color=always", target)):
         result = subprocess.run([CLI, *args], input=b"", capture_output=True, timeout=5)
-        assert result.returncode == 1 and b"Usage:" in result.stderr, result
-    res = subprocess.run([CLI, "-c", "status"], capture_output=True, timeout=5)
-    assert res.returncode == 1 and b"not connected" in res.stderr, res
-    res = subprocess.run([CLI, "-c", "   "], capture_output=True, timeout=5)
-    assert res.returncode == 1 and b"Command must not be empty" in res.stderr, res
+        assert result.returncode == 1 and b"Usage:" in result.stderr and b"<ip>:<port>" in result.stderr, result
     with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
         path = pathlib.Path(directory)
         original = path / "original.json"
         first = stack.enter_context(Process(HOST, str(original)))
         port = host_port(first)
+        res = subprocess.run([CLI, endpoint(port), "-c", "   "], capture_output=True, timeout=5)
+        assert res.returncode == 1 and b"Command must not be empty" in res.stderr, res
         original_bytes = original.read_bytes()
         # One-shot mode: raw dump without prompt/rule, and case-insensitive command execution.
-        one_dump = subprocess.run([CLI, str(port), "-c", "dump"], capture_output=True, timeout=5, check=True)
+        one_dump = subprocess.run([CLI, endpoint(port), "-c", "dump"], capture_output=True, timeout=5, check=True)
         assert one_dump.stdout == original_bytes and not one_dump.stderr, one_dump
-        one_status = subprocess.run([CLI, "--cmd", "STATUS", f"127.0.0.1:{port}"], capture_output=True, timeout=5, check=True)
+        one_status = subprocess.run([CLI, "--cmd", "STATUS", endpoint(port)], capture_output=True, timeout=5, check=True)
         assert b"Engine  READY" in one_status.stdout and b"ae:" not in one_status.stdout and not one_status.stderr
         assert b"Audio Engine Diagnostics" not in one_status.stdout
         def once(command):
-            return subprocess.run([CLI, str(port), "-c", command], capture_output=True, timeout=5, check=True).stdout
+            return subprocess.run([CLI, endpoint(port), "-c", command], capture_output=True, timeout=5, check=True).stdout
 
         snapshot_doc = json.loads(original_bytes)
         assert snapshot_doc["version"] == 2 and "plan_order" not in snapshot_doc
@@ -133,7 +139,7 @@ def live():
         assert b"cleared" in once("log clear")
         assert b"showing 0" in once("log")
         saved = path / "snapshot with spaces.json"
-        cli = stack.enter_context(Process(CLI, str(port)))
+        cli = stack.enter_context(Process(CLI, endpoint(port)))
         report = cli.until(prompt(port))
         assert report.startswith(f"Connected 127.0.0.1:{port}\nEngine  READY".encode()), report
         cli.send("LS MATRIX")
@@ -208,7 +214,7 @@ def live():
         assert b"No meters attached." in cli.until(prompt(port))
         if sys.platform.startswith("linux"):
             once("log clear")
-            follower = stack.enter_context(Process(CLI, str(port), "-c", "log follow err"))
+            follower = stack.enter_context(Process(CLI, endpoint(port), "-c", "log follow err"))
             header_part = follower.until(b"DETAIL\n")
             assert b"showing 0" in header_part, header_part
             hdr_line = header_part.splitlines()[-1]
@@ -236,11 +242,12 @@ def live():
         assert b"Not connected." in cli.until(b"ae> ")
         cli.send("graph")
         assert b"not connected" in cli.until(b"ae> ")
-        cli.send("c 70000")
-        assert b"Usage: connect <port>" in cli.until(b"ae> ")
+        for invalid in ("12345", ":12345", "127.0.0.1:70000"):
+            cli.send(f"c {invalid}")
+            assert b"Usage: connect <ip>:<port>" in cli.until(b"ae> ")
         second = stack.enter_context(Process(HOST, str(path / "other.json")))
         port = host_port(second)
-        cli.send(f"c 127.0.0.1:{port}")
+        cli.send(f"c {endpoint(port)}")
         assert b"Engine  READY" in cli.until(prompt(port))
         cli.send("g")
         report = cli.until(prompt(port))
@@ -294,7 +301,7 @@ def run_peer(responses, commands, requests=None, *, before_port=(), after_port=(
         thread = threading.Thread(target=peer, daemon=True)
         thread.start()
         try:
-            result = subprocess.run([cli or CLI, *before_port, str(port), *after_port], input=commands,
+            result = subprocess.run([cli or CLI, *before_port, endpoint(port), *after_port], input=commands,
                                     capture_output=True, timeout=12)
         finally:
             finished.set()
@@ -780,7 +787,7 @@ def terminal_modes():
                     render_plan=render_plan([1, 99, 2]),
                     backends=[])
     raw_rich = frame(json.dumps(rich_doc, ensure_ascii=False).encode("utf-8"))
-    out, err = run_peer([raw_rich] * 4, b"st\ng\nw 100 st\nw 50 st\nw quit\nq\n", before_port=("--color=always",))
+    out, err = run_peer([raw_rich] * 4, b"st\ng\nw 100 st\nw 50 st\nw quit\nq\n", before_port=("--rich",))
     assert b"\x1b[1;31m(105.0%)\x1b[0m" in out, out
     assert b"\x1b[33m" + ("█" * 10).encode() + b"\x1b[0m" in out, out
     assert "麦克风".encode("utf-8") in out, out
@@ -798,10 +805,6 @@ def terminal_modes():
         return sum(2 if ord(ch) >= 0x2E80 else 1 for ch in s)
     assert disp_width(row_cn[:row_cn.rindex("-")]) == disp_width(row_en[:row_en.rindex("-")]), (row_cn, row_en)
 
-    # Verify --color=auto disables rich styling when stdout is piped (non-TTY).
-    out_auto, err_auto = run_peer([raw_rich, raw_rich], b"st\nq\n", before_port=("--color=auto",))
-    assert not err_auto and b"\x1b[" not in out_auto, out_auto
-
     # Verify interactive TTY features (tab completion, history, cursor edit, Ctrl-C, watch stop) via pty on POSIX.
     try:
         import fcntl
@@ -818,30 +821,18 @@ def terminal_modes():
         listener.settimeout(10)
         port = listener.getsockname()[1]
 
-        def pty_peer():
+        def pty_peer(response):
             with listener.accept()[0] as conn:
                 conn.settimeout(10)
                 while True:
                     try:
-                        hdr = recv_exact(conn, 8)
+                        recv_exact(conn, 8)
+                        conn.sendall(response)
                     except (AssertionError, OSError):
                         return
-                    if not hdr:
-                        return
-                    try:
-                        conn.sendall(raw_rich)
-                    except OSError:
-                        return
 
-        peer_thread = threading.Thread(target=pty_peer, daemon=True)
-        peer_thread.start()
-        master, slave = pty.openpty()
-        try:
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-            proc = subprocess.Popen([CLI, "-r", str(port)], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
-            os.close(slave)
-            slave = -1
-
+        @contextlib.contextmanager
+        def terminal(response, *flags):
             pending = bytearray()
 
             def read_until(marker, timeout=5.0):
@@ -862,6 +853,28 @@ def terminal_modes():
                     assert chunk, bytes(pending)
                     pending.extend(chunk)
 
+            peer = threading.Thread(target=pty_peer, args=(response,), daemon=True)
+            peer.start()
+            master, slave = pty.openpty()
+            proc = None
+            try:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                proc = subprocess.Popen([CLI, *flags, endpoint(port)], stdin=slave, stdout=slave, stderr=slave)
+                os.close(slave)
+                slave = -1
+                yield master, read_until, pending
+                os.write(master, b"quit\r")
+                assert proc.wait(timeout=5) == 0
+            finally:
+                if proc and proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if slave >= 0:
+                    os.close(slave)
+                os.close(master)
+                peer.join(timeout=5)
+
+        with terminal(raw_rich, "-r") as (master, read_until, pending):
             pty_rule = ("─" * 80).encode("utf-8") + b"\x1b[0m\r\n"
             raw_prompt = f"\x1b[1;36mae:{port}>\x1b[0m ".encode()
             next_prompt = pty_rule + raw_prompt
@@ -911,37 +924,24 @@ def terminal_modes():
             stopped = read_until(raw_prompt)
             assert b"\x1b[?7h\x1b[?25h\x1b[?1049l" in stopped and b"Stopped watching st" in stopped, stopped
             assert pty_rule not in stopped, stopped
-            # Quit cleanly
-            os.write(master, b"quit\r")
-            assert proc.wait(timeout=5) == 0
-        finally:
-            if slave >= 0:
-                os.close(slave)
-            os.close(master)
-        peer_thread.join(timeout=5)
 
-    # Verify interactive Plain TTY startup without port shows ASCII banner and omits duplicate title.
-    master, slave = pty.openpty()
-    try:
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-        proc = subprocess.Popen([CLI], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
-        os.close(slave)
-        slave = -1
-        buf = bytearray()
-        end = time.monotonic() + 5.0
-        while b"ae> " not in buf:
-            rem = end - time.monotonic()
-            assert rem > 0, bytes(buf)
-            if select.select([master], [], [], rem)[0]:
-                buf.extend(os.read(master, 4096))
-        assert b"/_/ \\_\\ |___|" in buf and b"Audio Engine Diagnostics - ae-ctl v" in buf, buf
-        assert b"Use connect <port>" in buf and b"AEReborn diagnostics" not in buf, buf
-        os.write(master, b"q\r")
-        assert proc.wait(timeout=5) == 0
-    finally:
-        if slave >= 0:
-            os.close(slave)
-        os.close(master)
+        # Exercise the compact sender table and full IPv4 addresses at 80 columns.
+        source = dict(session_ip="192.168.100.124", gateway_ip="192.168.200.254", send_token=255,
+                      high=True, phase="draining", rate=48000, channels=2, codec="opus",
+                      buffered_ms=15, target_ms=22, jitter_avg_ms=4.1, jitter_max_ms=11.2, clock_ppm=123.4)
+        rx = dict(id=11, type="NetRx", in_plan=True, inputs=[], outputs=[spec],
+                  net_rx=dict(recv_token=1, sources=[source]))
+        plain_doc = dict(snapshot(), nodes=[dict(tx, name="tx.monitor"), rx])
+        with terminal(frame(json.dumps(plain_doc).encode())) as (master, read_until, _):
+            buf = read_until(prompt(port))
+            assert rb"/_/ \_\ |___|" in buf and b"Audio Engine Diagnostics - ae-ctl v" in buf, buf
+            assert b"Connected " in buf and b"AEReborn diagnostics" not in buf, buf
+            os.write(master, b"net\r")
+            read_until(b"Network ")
+            page = read_until(prompt(port))
+            assert max(map(len, page.splitlines())) <= 80, page
+            assert b"tx.monitor" in page and b"50%" in page and b"[#####-----]" not in page, page
+            assert b"ip=192.168.100.124  gw=192.168.200.254" in page and b"jit=4.1/11.2ms" in page, page
 
 
 def meter_commands():
@@ -1068,13 +1068,15 @@ def control_commands():
 
 
 def routing():
-    result = subprocess.run([CLI, "-c", "link 1 2"], capture_output=True, timeout=5)
-    assert result.returncode == 1 and b"interactive session" in result.stderr
     with Process(HOST, "--routing") as host, contextlib.ExitStack() as stack:
         port = host_port(host)
+        result = subprocess.run([CLI, endpoint(port), "-c", "link 1 2"], capture_output=True, timeout=5)
+        assert result.returncode == 1 and b"interactive session" in result.stderr
+        plan = subprocess.check_output([CLI, endpoint(port), "-c", "plan"], timeout=5)
+        assert b"S = silence" in plan and re.search(rb"Mixer +B\d+ B\d+ S +B\d+", plan), plan
 
         def session():
-            cli = stack.enter_context(Process(CLI, str(port)))
+            cli = stack.enter_context(Process(CLI, endpoint(port)))
             cli.until(prompt(port))
 
             def command(line, pending=True):
@@ -1083,7 +1085,7 @@ def routing():
             return command
 
         def read():
-            return json.loads(subprocess.check_output([CLI, str(port), "-c", "dump"], timeout=5))
+            return json.loads(subprocess.check_output([CLI, endpoint(port), "-c", "dump"], timeout=5))
 
         def routes(doc):
             return {tuple(c["to"]): (tuple(c["from"]), c["id"]) for c in doc["connections"]}
@@ -1164,9 +1166,9 @@ def routing():
         assert not next(n for n in published["nodes"] if n["name"] == "master")["paused"]
 
         a(f"unlink {mix}")
-        assert b"Connect to" in a("connect invalid:12345")
+        assert b"Usage: connect" in a("connect invalid:12345")
         assert b"@mic:0 -> Empty" in a("diff")
-        assert b"Discarded" in a(f"connect {port}", False)
+        assert b"Discarded" in a(f"connect {endpoint(port)}", False)
         assert b"No pending" in a("diff", False)
         a("pause @master on")
         host.send("dirty")
@@ -1193,7 +1195,7 @@ def network_views():
                           destinations=[dict(ip="192.168.1.11", port=9000, recv_token=0),
                                         dict(ip="192.168.1.12", port=9001, recv_token=1)]))
     pcm_tx = dict(tx, id=10, net_tx=dict(tx["net_tx"], send_token=254, codec="pcm", packet_period_ms=5))
-    source = dict(session_ip="192.168.100.124", gateway_ip="10.0.0.1", send_token=3, phase="priming",
+    source = dict(session_ip="192.168.100.124", gateway_ip="192.168.200.254", send_token=3, phase="priming",
                   high=True, rate=16000, channels=1, codec="opus", target_ms=22.0, buffered_ms=15.0,
                   jitter_buffer_ms=15.0, playout_buffer_ms=0.0, clock_ppm=-1500.0, drift_ppm=-1800.0,
                   jitter_avg_ms=4.1, jitter_max_ms=11.2, overflow_drops=2, wsola_expansions=5, wsola_compressions=8,
@@ -1208,7 +1210,7 @@ def network_views():
     second_rx = dict(rx, id=12, net_rx=dict(recv_token=1, listen_port=9000, receive_errors=6, sources=[]))
 
     view, = render(dict(snapshot(), nodes=[tx]), "net")
-    assert b"udp=:9000  session=192.168.1.20" in view and b"rx_err=" not in view
+    assert b"udp=:9000  ip=192.168.1.20" in view and b"rx_err=" not in view
     assert b"Senders (1)" in view and b"Receivers (" not in view and b"192.168.1.11" not in view
     view, = render(dict(snapshot(), nodes=[rx]), "net")
     assert view.startswith(b"Network udp=:9000\n") and b"rx_err=5" in view and b"Senders (" not in view
@@ -1220,34 +1222,33 @@ def network_views():
     assert alerts.startswith(b"Alerts (5)") and alerts in status
     assert b"rx_err=6" in alerts and alerts.count(b"rx_err=") == 1
     assert b"send_err=3  ovf=10ms (480f)" in alerts and b"drop(codec/inv/src)=0/2/0" in alerts
-    assert b"tok=3  session=192.168.100.124  gw=10.0.0.1" in alerts and b"clk=-1500.0ppm" in alerts
-    assert all(part in alerts for part in (b"ovf=2", b"underrun=1ms (48f)", b"rebuf=1"))
-    # Long warnings continue under the message, leaving the node column empty.
-    first, last = alerts.splitlines()[-2:]
-    assert first.index(b"tok=3") == last.index(last.lstrip()), alerts
+    assert b"[0] tok=3  rebuf=1" in alerts and b"clk=-1500.0ppm" in alerts
+    assert b"underrun=1ms (48f)  ovf=2" in alerts
+    assert b"ip=" not in alerts and b"gw=" not in alerts and len(alerts.splitlines()) == 6, alerts
     assert b"Endpoints & Devices" not in status
-    assert b"Active Sources (2)" in view and b"standby" not in view
-    assert b"session=192.168.100.124 gw=10.0.0.1" in view and b"from=192.168.100.123" in view
+    assert b"standby" not in view
+    address = b"ip=192.168.100.124  gw=192.168.200.254"
+    assert address in view and b"ip=192.168.100.123" in view and view.count(b"gw=") == 1, view
     assert b"opus/10ms" in view and b"pcm/5ms" in view
     assert b"16k/1ch opus" in view and b"48k/2ch pcm" in view
-    assert b"[HIGH]" in view and b"jit(p50/p99)=4.1/11.2ms" in view and b"clk=-1500.0ppm" in view
+    assert b"[HIGH]" in view and b"jit=4.1/11.2ms" in view and b"clk=-1500.0ppm" in view
     assert view.count(b"SPEC") == 2 and b"PRIO" in view and b"F32P" not in view
     assert re.search(rb"12 +IN-PLAN +1 +48k/2ch +0\n", view), view
-    assert b"Network udp=:9000  session=192.168.1.20" in status and b"jit_p99=11.2ms" in status
+    assert b"Network udp=:9000  ip=192.168.1.20" in status and b"jit_p99=11.2ms" in status
     assert b"tok=255  opus  10ms" in status and b"tok=254  pcm  5ms" in status
-    assert b"NetTx" in nodes and b"NetRx" in nodes and b"q: 20%  tok=255 opus 10ms" in nodes and b"tok=0  src=3" in nodes
+    assert b"NetTx" in nodes and b"NetRx" in nodes and b"q: 20%  tok=255  dst=2" in nodes and b"tok=0  src=3" in nodes
     assert b"(1 draining, 1 priming)" in nodes and b"draining" in view and b"draining" in rx_node
     assert b"NetTx" in senders and b"NetRx" not in senders and b"NetRx" in receivers and b"NetTx" not in receivers
     assert b"IN-PLAN  48k/2ch F32P  tok=255  opus  10ms  [HIGH]" in tx_node and b"Destinations (2)" in tx_node
     assert b"tok=254  pcm  5ms" in pcm_node
     assert b"[##--------]  20% (192/960)" in tx_node
     assert re.search(rb"192\.168\.1\.12\s+9001\s+1", tx_node), tx_node
-    assert b"Sources (3)" in rx_node and b"from=0.0.0.0" in rx_node
+    assert b"Sources (3)" in rx_node and b"ip=0.0.0.0" in rx_node
     assert b"16k/1ch opus" in rx_node and b"48k/2ch pcm" in rx_node
-    assert b"buf=15.0/22.0ms (jb=15.0 po=0.0)  clk=-1500.0ppm  drift=-1800.0ppm" in rx_node
-    assert b"jit(p50/p99)=4.1/11.2ms  wsola(exp/cmp)=5/8" in rx_node
+    assert b"buf=15.0/22.0ms (jb=15.0 po=0.0)  clk=-1500.0ppm" in rx_node
+    assert b"jit(p50/p99)=4.1/11.2ms  drift=-1800.0ppm  wsola(exp/cmp)=5/8" in rx_node
     assert b"rebuf=1  underrun=1ms (48f)  ovf=2  conceal=3" in rx_node
-    assert b"session=192.168.100.124  gw=10.0.0.1" in rx_node
+    assert address in rx_node and rx_node.count(b"gw=") == 1
     assert b"-ppm" not in rx_node and b"underrun=0" not in rx_node
     _, tx_sections = tx_node.split(b"\n\n", 1)
     check_sections(tx_sections, b"Routing", b"Tx", b"Destinations")
@@ -1255,9 +1256,16 @@ def network_views():
     check_sections(rx_sections, b"Routing", b"Drops", b"Sources (3)", b"  | [1]", b"  | [2]")
     assert re.search(rb"\n\nSenders .*\n  ID  STATE", view), view
     assert re.search(rb"\n\nReceivers .*\n  ID  STATE", view), view
-    assert re.search(rb"\n\nActive Sources .*\n  \| #11 .*\n  \|      buf=.*\n\n  \| #11 ", view), view
+    # The source index stays the same as in node details when standby sources are skipped.
+    sources = view.split(b"Active Sources (2)  jit=p50/p99\n", 1)[1].split(b"\n\n")
+    assert len(sources) == 2
+    for group, index in zip(sources, (0, 2)):
+        heading, metrics = group.splitlines()
+        assert heading.startswith(f"  | #11[{index}]  tok=".encode()) and b"ip=" in heading, heading
+        assert metrics.startswith(b"  |         ") and b"buf=" in metrics and b"jit=" in metrics, metrics
+    for report, width in ((view, 80), (nodes, 80), (rx_node, 80), (status, 105), (tx_node, 105)):
+        assert max(map(len, report.splitlines())) <= width, report
     assert re.search(rb"^  net +Show network audio", help_text, re.M), help_text
-    assert max(len(line) for report in (view, status, nodes, tx_node, rx_node) for line in report.splitlines()) <= 105
 
     # Mixed named/unnamed senders and receivers keep pure numeric ID column and add a NAME column.
     named_doc = dict(snapshot(), nodes=[dict(tx, name="tx.main"), pcm_tx, dict(rx, name="rx.main"), second_rx])
@@ -1269,12 +1277,12 @@ def network_views():
     assert re.match(rb"^ +11  rx\.main  IN-PLAN", rx_tbl[1]) and re.match(rb"^ +12  - +IN-PLAN", rx_tbl[2]), rx_tbl
     assert b"@tx.main" not in b"\n".join(tx_tbl) and b"@rx.main" not in b"\n".join(rx_tbl)
 
-    drift_only = dict(source, overflow_drops=0, rebuffer_count=0, underrun_frames=0, session_ip="10.0.0.1")
+    drift_only = dict(source, overflow_drops=0, rebuffer_count=0, underrun_frames=0, session_ip=source["gateway_ip"])
     below_threshold = dict(drift_only, send_token=8, clock_ppm=1499.9)
     rx = dict(rx, net_rx=dict(rx["net_rx"], dropped_invalid_packets=0, sources=[drift_only, below_threshold]))
     overflow_tx = dict(tx, net_tx=dict(tx["net_tx"], send_errors=0))
     status, alert_nodes = render(dict(snapshot(), nodes=[overflow_tx, rx, second_rx]), "status", "nodes alerts")
-    assert b"tok=3  from=10.0.0.1" in status and b"tok=8" not in status
+    assert b"[0] tok=3  clk=" in status and b"tok=8" not in status
     assert re.findall(rb"^ *(\d+) +Net[TR]x", alert_nodes, re.M) == [b"9", b"11"], alert_nodes
 
     healthy_tx = dict(tx, queue=dict(capacity=960, frames=0, overflow=0),
@@ -1294,7 +1302,7 @@ def network_views():
     healthy_rx["net_rx"]["sources"] = [sparse]
     net, rx_node = render(healthy, "net", "n 11")
     for report in (net, rx_node):
-        assert b"jit_p99=4.5ms" in report and b"from=10.0.0.5" in report
+        assert b"jit_p99=4.5ms" in report and b"ip=10.0.0.5" in report
         assert not any(key in report for key in (b"clk=", b"buf=", b"drift=", b"-ms", b"-ppm"))
 
 
@@ -1307,20 +1315,20 @@ def network_loopback():
         log = host.until(b"READY")
         send_diag, receive_diag = re.findall(rb"PORT=(\d+)", log)
         tx_id, rx_id = re.search(rb"TX_NODE=(\d+) RX_NODE=(\d+)", log).groups()
-        for port, node_id, command, node_marker in ((send_diag, tx_id, b"net", b"Destinations (1)"),
-                                                    (receive_diag, rx_id, b"net", b"Sources (1)")):
-            result = subprocess.run([CLI, port.decode()],
-                input=b"status\n" + command + b"\nnodes net\nnode " + node_id + b"\nq\n",
+        for port, node_id, node_marker in ((send_diag, tx_id, b"Destinations (1)"),
+                                           (receive_diag, rx_id, b"Sources (1)")):
+            result = subprocess.run([CLI, endpoint(port.decode())],
+                input=b"status\nnet\nnodes net\nnode " + node_id + b"\nq\n",
                 capture_output=True, timeout=8)
             out = result.stdout
             assert result.returncode == 0 and not result.stderr, result
             udp = send_port if port == send_diag else receive_port
             assert f"udp=:{udp}".encode() in out and node_marker in out, out
             if port == send_diag:
-                assert b"session=127.0.0.2" in out and b"tok=9" in out and b"rx_err=" not in out, out
+                assert b"ip=127.0.0.2" in out and b"tok=9" in out and b"rx_err=" not in out, out
             else:
-                assert b"session=127.0.0.2  gw=127.0.0.1" in out and b"tok=7" in out, out
-                assert b"(jb=" in out and b" po=" in out and b"Network udp=:" + str(udp).encode() + b"  session=" not in out, out
+                assert b"ip=127.0.0.2  gw=127.0.0.1" in out and b"tok=7" in out, out
+                assert b"(jb=" in out and b" po=" in out and b"Network udp=:" + str(udp).encode() + b"  ip=" not in out, out
         host.finish()
 
 
@@ -1333,19 +1341,19 @@ def devices():
     heading = rb"DIRECTION +DEVICE +SELECTOR"
     unavailable = b"Hardware audio enumeration is unavailable in this build"
     for flags in ([], ["--rich"]):
-        shell = subprocess.run([CLI, *flags], input=b"help\ndev extra\ndevices\ndev\nwatch 100 dev\nq\n",
-                               capture_output=True, timeout=5, check=True)
-        out = SGR.sub(b"", shell.stdout)
+        stdout, stderr = run_peer([frame(json.dumps(snapshot()).encode())],
+                                  b"dc\nhelp\ndev extra\ndevices\ndev\nwatch 100 dev\nq\n", before_port=flags)
+        out = SGR.sub(b"", stdout)
         intro, help_text, _, full, short, watched, _ = out.split(b"ae> ")
-        assert b"connect <port>" in intro and b"AEReborn diagnostics" not in intro and b"Audio Engine Diagnostics" not in intro
+        assert b"Disconnected." in intro and b"Audio Engine Diagnostics" not in intro
         assert b"devices (dev)" in help_text
         check_sections(help_text.rsplit(b"\n\n", 1)[0],
                        b"Session", b"Inspect", b"Control", b"Graph edits", b"Meters", b"Shell")
-        assert b"Unexpected arguments for dev" in shell.stderr and b"not connected" not in shell.stderr
-        if unavailable in shell.stderr:
-            assert shell.stderr.count(unavailable) == 3 and b"Watching" not in watched
+        assert b"Unexpected arguments for dev" in stderr and b"not connected" not in stderr
+        if unavailable in stderr:
+            assert stderr.count(unavailable) == 3 and b"Watching" not in watched
             continue
-        assert (b"\x1b[2;1mDIRECTION" in shell.stdout) == bool(flags)
+        assert (b"\x1b[2;1mDIRECTION" in stdout) == bool(flags)
         watch_heading, watch_rule, watch_page = watched.split(b"\n", 2)
         assert b"Watching  dev  every 100 ms  #1" in watch_heading, watched
         assert watch_rule == (("─" if flags else "-") * 105).encode("utf-8"), watch_rule
