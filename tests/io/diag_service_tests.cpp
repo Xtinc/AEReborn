@@ -481,6 +481,22 @@ void diag_controls()
     };
 
     Client client(server.port);
+    // Raw frames bypass the CLI's checks. Reject invalid edits without publishing
+    // an earlier unlink or allowing other control verbs in the batch.
+    const auto target = node_text(mixer) + " 0";
+    const auto unlink = "commit 1 unlink " + target;
+    const auto link = " link " + node_text(player) + " 0 " + target;
+    execute(client, "commit 1", "EPARAM");
+    execute(client, "commit -1", "EPARAM");
+    execute(client, "commit 1" + link, "INPUTBUSY");
+    execute(client, unlink + " unlink " + target, "EPARAM");
+    execute(client, unlink + link + link, "EPARAM");
+    execute(client, unlink + " gain " + node_text(matrix) + " 0", "EPARAM");
+    execute(client, unlink + link + " pause 281474976710655 on", "ENODE");
+    execute(client, unlink + " link " + node_text(player) + " 99 " + target, "EPORT");
+    execute(client, "commit 1" + link, "INPUTBUSY");
+    check_plan(1, false);
+
     // Error validation for target node types, ports, and addresses.
     execute(client, "gain " + node_text(mixer) + " 0.5", "ETYPE");
     execute(client, "gain 281474976710655 0.5", "ENODE");

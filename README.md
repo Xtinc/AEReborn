@@ -26,7 +26,6 @@ cmake --build build/release --config Release --parallel
 | --- | --- | --- |
 | `AEREBORN_BUILD_SHARED` | `ON` | `ON` 构建动态库；`OFF` 构建静态库（适合以子项目源码方式接入） |
 | `AEREBORN_BUILD_CLI` | 顶层 `ON` / 子项目 `OFF` | 构建独立的 `ae-ctl`，无需部署音频动态库即可运行 |
-| `AEREBORN_BUILD_RENDER_GRAPH` | `OFF` | 开启后通过 Node.js 打包独立的 `render_graph` 可执行文件 |
 | `AEREBORN_ENABLE_OPUS` | `ON` | 将 Opus 静态编入库。关闭后网络只支持 PCM |
 | `BUILD_TESTING` | `OFF` | 构建测试并启用 CTest |
 
@@ -54,7 +53,7 @@ Windows 应用链接对应编译器的导入库，并把 `aereborn.dll` 放到�
 
 ### 方式二：作为 CMake 子项目接入源码
 
-作为子项目引入时默认关闭 `ae-ctl` 和 `render_graph`，可按需选择静态库或动态库：
+作为子项目引入时默认关闭 `ae-ctl`。下面的示例选择静态库。
 
 ```cmake
 cmake_minimum_required(VERSION 3.16)
@@ -187,8 +186,7 @@ cmake --build build/examples
 | `source/plugins/` | Convert、Matrix、Mixer、Player 和图侧端点。 |
 | `source/backend/` | 设备枚举与热插拔监听、ALSA、WASAPI、WAV、Null、PCM 推拉及回调后端。 |
 | `source/diag/` | 图快照、诊断协议、TCP 控制客户端与自动重连。 |
-| `tools/ae-ctl/` | 查看运行中引擎的命令行工具。 |
-| `tools/render_graph/` | 将 JSON 快照渲染为 SVG 的工具及其布局测试。 |
+| `tools/ae-ctl/` | 查看运行中的引擎，编辑路由，提交执行计划，导出 JSON 快照或 SVG 音频图。 |
 | `examples/`、`tests/` | 示例、自动化测试、实机测试和测试素材。 |
 
 ### 一次修改如何生效
@@ -196,7 +194,7 @@ cmake --build build/examples
 1. `AudioCenter` 直接持有命令队列和各服务。宿主和插件共用同一条控制线程。`GraphService` 统一注册端点。普通绑定由图独占，推拉绑定单独登记，允许在调用期间共享所有权。`push()` 和 `pull()` 在调用线程取得绑定，释放表锁后传输音频。
 2. `DraftGraph` 保存节点、连线和暂停状态。`Engine` 从草稿生成渲染计划并准备所需资源。准备失败时保留原计划。诊断探针通过同一个提交入口修改图，提交前失败会回滚探针修改。
 3. `start()` 和运行中的 `commit()` 共用端点切换流程。运行中先按新计划顺序启动新增绑定，启动抛出异常时只逆序停止本轮尝试启动的绑定，旧计划继续运行，草稿可重试。成功后在块边界发布，再按旧计划逆序停止退出的绑定，最后按节点 ID 顺序发送启动通知。`remove()` 仍立即解绑，不参与提交回滚。回滚只恢复绑定的运行状态，无法撤销新端点启动期间已经发生的 I/O 或用户回调。
-4. 时钟线程按计划处理音频块。后端和网络会话通过缓冲与图交接数据。`ae-ctl` 按需请求快照或操作电平探针，`render_graph` 离线读取 JSON 并生成 SVG。
+4. 时钟线程按计划处理音频块。后端和网络会话通过缓冲与图交接数据。`ae-ctl` 按需请求快照、导出音频图或操作电平探针。
 
 销毁宿主时先关闭诊断服务，让正在等待控制队列的请求结束。控制线程处理完已接受的命令后，停止设备监听和网络工作线程，再销毁图。此时绑定仍可访问设备、网络和播放器服务，完成解绑后再释放这些服务。
 
@@ -206,7 +204,7 @@ cmake --build build/examples
 
 `ae_create(diag_ip, diag_port, period_ms, out)` 在指定 IPv4 地址监听 TCP。传入 `NULL` 或空串时绑定 `127.0.0.1`，传入 `0.0.0.0` 时监听所有 IPv4 网卡。端口传 0 时由系统分配，用 `ae_diag_port(audio)` 查询实际端口。绑定或监听失败时，`ae_create()` 返回 `AE_IOFAILED`，输出指针保持不变。创建成功的实例始终有非零诊断端口。
 
-**控制协议使用明文且没有身份验证。** 跨机部署时请绑定受控内网地址，用防火墙限制来源。能连接该端口的客户端可以修改音量、静音状态和网络音频发送目标，也可以控制宿主可读取的 WAV 文件播放。
+**控制协议使用明文且没有身份验证。** 跨机部署时请绑定受控内网地址，用防火墙限制来源。能连接该端口的客户端可以改线、暂停节点、提交执行计划、修改音量、静音状态和网络音频发送目标，也可以控制宿主可读取的 WAV 文件播放。
 
 ### 按名称控制
 
@@ -237,16 +235,25 @@ ae_status adjust(void)
 
 ### 临时查看和导出
 
-假设端口是 `12345`，运行 `./build/tools/ae-ctl/ae-ctl 12345` 进入交互界面。下面的命令依次查看状态、列出节点和保存快照。
+假设端口是 `12345`，运行 `./build/bin/ae-ctl 12345` 进入交互界面。下面的命令依次查看状态、列出节点、保存快照和导出音频图。
 
 ```text
 ae:12345> status
 ae:12345> nodes
 ae:12345> dump graph.json
+ae:12345> dump graph.svg
 ae:12345> quit
 ```
 
-回到终端后运行 `./build/tools/render_graph/render_graph graph.json`，生成 `graph.svg`。导出后可关闭音频程序，随时重新渲染。在交互界面中单独输入 `dump` 可直接查看原始 JSON。
+单独输入 `dump` 会在终端打印原始 JSON。指定文件时，`.svg` 后缀（不区分大小写）会让 `ae-ctl` 自动布局并保存 SVG，其他后缀或无后缀均保存原始 JSON。每次 `dump` 都向服务请求一次新快照。文件保存在运行 `ae-ctl` 的机器上，含空格的路径可用引号包围。
+
+也可用单次命令直接导出图片。
+
+```sh
+./build/bin/ae-ctl 12345 -c "dump graph.svg"
+```
+
+SVG 从左向右排列音频图，未进入执行计划的节点单独放在下方。卡片的 `#编号` 对应节点 ID，例如 `#3 Matrix` 可用 `node 3` 查看详情。有名称的卡片带有 `data-name` 属性。线路宽度反映声道数，图例只列出当前图使用的样式。`Empty` 表示端口没有连接，`Off-plan` 表示有连接但未进入当前执行计划。
 
 ### 内存诊断日志
 
@@ -260,7 +267,7 @@ ae:12345> quit
 | `log device` | 按模块筛选，支持 graph、device、net、player、wav、diag |
 | `log follow [err\|#id\|module]` | 每 500 毫秒增量流式输出（支持过滤），按 q 或 Ctrl+C 退出 |
 | `log clear` | 清空该实例的记录和计数，保留递增序号 |
-| `dump graph.json --with-log` | 分两次请求保存快照和同目录的 `graph.log.json` |
+| `log save graph.log.json` | 将当前保留的全部日志保存为 JSON，不受终端默认显示 50 条的限制 |
 
 快照中的 `engine.journal_seq` 是最后写入的序号，`journal_errors` 是仍保留的错误数。诊断协议的 `REQ_EXEC` 支持 `log [since_seq]` 和 `log-clear`。查询只返回序号大于游标的记录，下一次使用 `next_seq - 1` 作为游标。`dropped` 表示上次清空以来因容量不足而覆盖的条数。
 
@@ -285,34 +292,26 @@ imute @"main mix":1 on
 
 `net` 只列出网络相关的告警、收发节点和活跃来源。`buf` 表示当前/目标缓冲时长，`jit(p50/p99)` 同时显示中位数和 P99。对接收节点使用 `node <id>` 可查看全部来源、缓冲明细（`jb`/`po`）和 `wsola(exp/cmp)` 实际伸缩次数。
 
-控制命令可在运行中调整节点状态，无需提交草稿。`gain <id> <value>` 设置 `Matrix` 的线性增益，也支持 `dB` 后缀。`imute <id>[:port] on|off` 和 `omute <id>[:port] on|off` 分别控制输入和输出端口静音，省略端口时默认为 0。对 `NetRx` 使用 `omute` 时，端口 0 控制普通音频，端口 1 控制高优先级音频。
+音量、静音和播放控制立即生效，无需提交草稿。`gain <id> <value>` 设置 `Matrix` 的线性增益，也支持 `dB` 后缀。`imute <id>[:port] on|off` 和 `omute <id>[:port] on|off` 分别控制输入和输出端口静音，省略端口时默认为 0。对 `NetRx` 使用 `omute` 时，端口 0 控制普通音频，端口 1 控制高优先级音频。
+
+**改线和暂停节点**需要在同一个交互会话中操作。用 `link <输出> <输入>` 接到空闲输入，用 `unlink <输入>` 断开指定输入，用 `pause <节点> on|off` 暂停或恢复节点。端口默认取 0。下面把节点 10 的输入 2 换接到节点 8 的输出 0。
+
+```text
+unlink 10:2
+link 8 10:2
+diff
+commit
+```
+
+提示符中的 `*` 表示本地有待提交的修改。`diff` 查看变更，`discard` 放弃全部暂存修改。`graph` 和 `dump` 仍读取宿主快照。只有显式 `unlink` 的输入会断开，其他连接保持原样。提交成功后整批变更在音频块边界一起生效。若宿主有未提交的草稿或计划版本已变，服务端会拒绝提交。详见[改线和提交](docs/ae-ctl-routing.md)。
 
 手动添加的 `meter` 探针会在断开后继续测量，可用 `meters`（简写 `ms`）汇总查看全部探针的电平条与读数，或用 `node <id>` 查看电平与异常详情。用 `unmeter <id>` 移除指定探针，或用 `unmeter all` 移除该宿主的全部诊断探针。
 
-默认使用 ASCII 界面。加上 `-r`/`--rich` 或 `--color=always` 可启用 ANSI 高亮、UTF-8 分隔线、进度条以及中文等可打印 UTF-8 文本显示，`--color=auto` 会在交互终端自动启用（遵循 `NO_COLOR`）。Rich 模式下可用 `clear`（简写 `cls`）清屏，交互终端下会自动适配当前窗口宽度。所有模式均保留 `dump` 的原始 JSON 字节。
+默认使用 ASCII 界面。加上 `-r`/`--rich` 或 `--color=always` 可启用 ANSI 高亮、UTF-8 分隔线、进度条以及中文等可打印 UTF-8 文本显示，`--color=auto` 会在交互终端自动启用（遵循 `NO_COLOR`）。Rich 模式下可用 `clear`（简写 `cls`）清屏，交互终端下会自动适配当前窗口宽度。所有模式下，`dump` 的 JSON 输出均保留原始字节。
 
 在交互界面输入 `devices`（简写 `dev`），可直接列出本机的 ALSA 硬件 PCM 或 WASAPI 活动端点，无需连接诊断服务。按 `DIRECTION` 列选中所需设备后，将 `SELECTOR` 列的值填入 `ae_dev_config.name`。应用也可以直接调用 `ae_enumerate_devices()` 获取这份列表。
 
 Visual Studio 等多配置生成器将程序写入配置子目录，例如 `build/bin/Release/ae-ctl.exe`。
-
-### render_graph
-
-在 Linux 或 Windows 上使用 Node.js 18+ 和 npm 构建。Windows 打包还需 Windows SDK 中的 `mt.exe`。PowerShell 中可用 `npm.cmd` 执行 npm 命令。
-
-```sh
-npm --prefix tools/render_graph ci
-cmake -S . -B build -DAEREBORN_BUILD_RENDER_GRAPH=ON
-cmake --build build --target render_graph
-./build/bin/render_graph tools/render_graph/fixtures/sankey_reference.json build/reference.svg
-```
-
-已有旧版 `build/` 时也需要先执行配置命令，更新其中的 `render_graph` 目标。构建结束会打印产物的完整路径。程序位于构建目录的 `bin/` 下，Windows 文件名为 `render_graph.exe`。
-
-也可直接运行 `npm --prefix tools/render_graph run build:exe`，产物写入 `build/tools/render_graph/`。打包时会下载并校验 QuickJS-ng 0.18.0，缓存保存在构建目录的 `quickjs-ng-0.18.0/` 下。使用本地 QuickJS-ng 时，在 npm 打包命令后追加 `-- /absolute/path/to/qjs`，并把 `LICENSE` 和 `LICENSE.mimalloc` 放在 qjs 同一目录。
-
-打包后的程序内置运行时，可在对应系统和架构上直接执行。省略目标路径时，程序在 JSON 同目录生成同名 SVG。支持 `--help` 和 `--licenses`。也可直接用 `node tools/render_graph/render_graph.js INPUT.json [OUTPUT.svg]` 渲染交互命令 `dump` 保存的快照。卡片标题同时显示名称和编号。SVG 中有名称的卡片带有 `data-name` 属性。快照的可选 `positions` 也支持用 `"@master": [30, 40]` 指定卡片位置，同一张卡片优先采用编号对应的位置。名称取自快照顶层的 `name` 字段，重名时请用编号定位。图中每张卡片的 `#编号` 对应 `ae-ctl` 的节点 ID。例如看到 `#3 Matrix` 时，可输入 `node 3` 查看详情。线路宽度反映声道数，图例只列出当前图使用的样式。`Empty` 表示端口没有连接，`Off-plan` 表示有连接但未进入当前执行计划。
-
-两个工具共用 [混合场景快照](tests/data/mixed_snapshot.json) 做回归测试。
 
 ## 音频图与运行约定
 
@@ -382,5 +381,5 @@ ctest --test-dir build -C Release -LE hardware --output-on-failure
 
 - 业务接口和分支应有明确的调用需求，测试沿实际入口验证业务契约。改动集中在受影响的接口和实现，沿用周围代码风格，注释优先说明约束和原因。优先复用已有测试，在具体回归缺少覆盖时补充用例。
 - 音频测试检查实际帧数、声道数和输出值。路由测试使用测试源，经 Convert、Mixer、Matrix 和测试收端验证显式连接，设备交接使用 Capture / Playback。格式转换用独立的字节参照，混音和重采样用独立的数值参照。各场景独立注册到 CTest，共用准备和断言工具以及路由驱动逻辑。
-- CTest 按 `app`、`core`、`dsp`、`bus`、`io`、`public` 和 `regression` 分组。用 `ctest --test-dir build -C Release -L public --output-on-failure` 验证公共接口。Python 3 可用时，CTest 也会运行 `ae-ctl` 的集成测试。渲染器测试用 `npm --prefix tools/render_graph test` 运行。
+- CTest 按 `app`、`core`、`dsp`、`bus`、`io`、`public` 和 `regression` 分组。用 `ctest --test-dir build -C Release -L public --output-on-failure` 验证公共接口。检测到 Python 3 时，CTest 也会运行 `ae-ctl` 的集成测试，可用 `ctest --test-dir build -C Release -L svg --output-on-failure` 单独验证 SVG 导出。
 - 实机用例带 `hardware` 标签，缺少设备配置时跳过。Linux 用 `AEREBORN_ALSA_CAPTURE_PCM` 或 `AEREBORN_ALSA_PLAYBACK_PCM` 指定 PCM，Windows 用 `AEREBORN_WASAPI_CAPTURE_ID` 或 `AEREBORN_WASAPI_PLAYBACK_ID` 指定端点。USB 插拔测试可将 `AEREBORN_USB_HOTPLUG` 设为 `capture` 或 `playback`，再用 `ctest --test-dir build -C Release -R '^io.usb_hotplug_hardware$' -V` 按提示操作。MSVC 的分配回归测试使用 Release。

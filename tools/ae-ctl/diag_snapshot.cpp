@@ -56,7 +56,7 @@ Snapshot::Snapshot(const std::string &raw_json) : doc(Json::parse(raw_json, null
         throw Error(RetCode::INVFMT, "Invalid diagnostics JSON");
     if (!field(doc, "version").is_number_integer() || field(doc, "version") != 1)
         throw Error(RetCode::INVFMT, "Unsupported diagnostics schema version (expected 1)");
-    if (!field(doc, "engine").is_object() || !field(doc, "plan_order").is_array() ||
+    if (!field(doc, "engine").is_object() || (doc.contains("plan_order") && !field(doc, "plan_order").is_array()) ||
         !field(doc, "nodes").is_array() || !field(doc, "connections").is_array() ||
         !field(doc, "backends").is_array())
         throw Error(RetCode::INVFMT, "Invalid diagnostics snapshot: missing engine or graph data");
@@ -84,7 +84,7 @@ Snapshot::Snapshot(const std::string &raw_json) : doc(Json::parse(raw_json, null
         route_index[number(to[0])].inputs.emplace(number(to[1]), &value);
         planned_connections += flag(value, "in_plan");
     }
-    for (const auto &value : doc["plan_order"])
+    for (const auto &value : array_field(doc, "plan_order"))
         if (!number(value))
             throw Error(RetCode::INVFMT, "Invalid diagnostics snapshot: invalid plan node ID");
 }

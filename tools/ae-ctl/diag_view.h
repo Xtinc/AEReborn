@@ -29,6 +29,7 @@ class DiagView
     bool render_node(UiWriter &ui, std::uint64_t node_id) const;
     void render_backends(UiWriter &ui) const;
     void render_graph(UiWriter &ui) const;
+    std::string graph_svg() const;
     void render_meters(UiWriter &ui) const;
 
   private:

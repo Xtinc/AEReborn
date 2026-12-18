@@ -67,8 +67,9 @@ int main(int argc, char **argv)
         return 1;
     using namespace aereborn;
     TestCenter center("", 0);
+    const bool routing = std::string(argv[1]) == "--routing";
     const auto source = create_ipush(center, {BandWidth::Full, 1, SampleFormat::S16LE});
-    const auto mixer = create_mixer(center, BandWidth::Full, 1, 1);
+    const auto mixer = create_mixer(center, BandWidth::Full, 1, routing ? 3 : 1);
     const auto matrix = create_matrix(center, BandWidth::Full, ae_map{1, 1, nullptr}, 0.5f);
     center.set_name(mixer, "main mix");
     center.set_name(matrix, "master");
@@ -76,6 +77,22 @@ int main(int argc, char **argv)
     center.connect(source, mixer);
     center.connect(mixer, matrix);
     center.connect(matrix, sink);
+    if (routing)
+    {
+        const auto other = create_ipush(center, {BandWidth::Full, 1, SampleFormat::S16LE});
+        center.set_name(source, "mic");
+        center.set_name(other, "player");
+        center.connect(other, mixer[1]);
+        center.start();
+        std::cout << "PORT=" << center.diag_port() << " READY" << std::endl;
+        std::string command;
+        while (std::getline(std::cin, command) && command == "dirty")
+        {
+            center.disconnect(matrix);
+            std::cout << "DIRTY" << std::endl;
+        }
+        return 0;
+    }
     center.commit();
 
     std::ofstream snapshot(argv[1], std::ios::binary);

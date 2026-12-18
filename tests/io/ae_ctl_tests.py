@@ -12,7 +12,6 @@ import threading
 import time
 
 
-CASE, CLI, HOST = sys.argv[1:]
 RULE = b"\n" + b"-" * 72 + b"\n"
 RICH_RULE = b"\n" + b"\x1b[2m" + ("─" * 72).encode() + b"\x1b[0m\n"
 SGR = re.compile(rb"\x1b\[[0-9;]+m")
@@ -82,6 +81,7 @@ def live():
         assert b"Usage:" in result.stdout and b"dump" in result.stdout and b"watch" in result.stdout
         assert b"gain" in result.stdout and b"imute" in result.stdout and b"omute" in result.stdout
         assert b"omute" in result.stdout and b"meters" in result.stdout
+        assert b"log save <file_path>" in result.stdout and b"--with-log" not in result.stdout
         assert b"ae>" not in result.stdout
     for args in (("0",), ("70000",), ("example.com",), ("-1",), ("123x",), ("dev",), ("devices",),
                  ("12345", "status"), ("12345", "dump", "graph.json"), ("12345", "12345"),
@@ -111,10 +111,15 @@ def live():
         assert b"plan=1" in once("lg graph 1")
         assert b"showing 0" in once("log err")
         assert b"showing 0" in once("log #2")
-        once(f'dump "{path / "with journal.json"}" --with-log')
-        assert (path / "with journal.json").read_bytes() == original_bytes
-        journal = json.loads((path / "with journal.log.json").read_bytes())
+        journal_path = path / "saved journal.json"
+        assert b"Wrote" in once(f'log save "{journal_path}"')
+        journal = json.loads(journal_path.read_bytes())
         assert journal["entries"][0]["module"] == "graph"
+        once(f'dump "{path / "audio map.SVG"}"')
+        svg = (path / "audio map.SVG").read_bytes()
+        assert b"<svg " in svg and b"main mix" in svg and b"master" in svg, svg
+        assert not (path / "audio map.log.json").exists()
+        assert not (path / "audio map.json").exists()
         assert b"cleared" in once("log clear")
         assert b"showing 0" in once("log")
         saved = path / "snapshot with spaces.json"
@@ -124,12 +129,23 @@ def live():
         cli.send("LS MATRIX")
         report = cli.until(prompt(port))
         assert b"Matrix" in report and b"Mixer" not in report and b"gain=0.50" in report, report
-        for empty_path in ('""', "''", "--with-log"):
-            cli.send(f"dump {empty_path}")
+        for invalid in ('""', "''", "--with-log", f'"{saved}" --with-log', f'{saved} --with-log'):
+            cli.send(f"dump {invalid}")
             report = cli.until(prompt(port))
-            assert b"Usage: dump [file_path] [--with-log]" in report and original_bytes not in report, report
+            assert b"Usage: dump [file_path]" in report and original_bytes not in report, report
+        assert not saved.exists() and not pathlib.Path(str(saved) + " --with-log").exists()
+        for invalid in ("", '""', "''"):
+            cli.send(f"log save {invalid}")
+            assert b"Usage: log save <file_path>" in cli.until(prompt(port))
+        cli.send(f"lg SAVE '{journal_path}'")
+        assert b"Wrote" in cli.until(prompt(port))
+        assert json.loads(journal_path.read_bytes())["entries"] == []
         cli.send(f'dump "{saved}"')
         assert b"Wrote" in cli.until(prompt(port))
+        assert saved.read_bytes() == original_bytes
+        cli.send(f'dump "{saved.with_suffix(".svg")}"')
+        assert b"Wrote" in cli.until(prompt(port))
+        assert saved.with_suffix(".svg").read_bytes() == svg
         assert saved.read_bytes() == original_bytes
         matrix = next(node["id"] for node in json.loads(original_bytes)["nodes"] if node["type"] == "Matrix")
         mixer = next(node["id"] for node in json.loads(original_bytes)["nodes"] if node["type"] == "Mixer")
@@ -239,7 +255,7 @@ def frame(payload, opcode=0x81):
     return struct.pack("!2sBBI", b"AE", 1, opcode, len(payload)) + payload
 
 
-def run_peer(responses, commands, requests=None, *, before_port=(), after_port=()):
+def run_peer(responses, commands, requests=None, *, before_port=(), after_port=(), cli=None, exit_code=0):
     if requests is None:
         requests = [frame(b"", 0x01)] * len(responses)
     assert len(requests) == len(responses)
@@ -268,13 +284,13 @@ def run_peer(responses, commands, requests=None, *, before_port=(), after_port=(
         thread = threading.Thread(target=peer, daemon=True)
         thread.start()
         try:
-            result = subprocess.run([CLI, *before_port, str(port), *after_port], input=commands,
+            result = subprocess.run([cli or CLI, *before_port, str(port), *after_port], input=commands,
                                     capture_output=True, timeout=12)
         finally:
             finished.set()
             thread.join(timeout=11)
         assert not thread.is_alive() and not error, error
-    assert result.returncode == 0, result
+    assert result.returncode == exit_code, result
     return result.stdout, result.stderr
 
 
@@ -322,6 +338,11 @@ def views():
     assert re.search(rb"Playback +IN-PLAN +.*waiting", nodes) and b"[----------]" not in status
     assert b"removed" in graph.lower(), graph
     assert b"archive.wav" in backends, backends
+
+    without_order = json.loads(fixture.read_text())
+    del without_order["plan_order"]
+    graph, = render(without_order, "graph")
+    assert b"Plan Order" not in graph and b"Connections" in graph, graph
 
     doc = snapshot()
     spec = dict(rate=44100, channels=2, format="F32P")
@@ -382,6 +403,20 @@ def views():
                        dict(node=None, type="WavCapture", state="Stopped", active=True, device=spec,
                             max_frames=441, fir=True, file="intro.wav", error="EOS"),
                        dict(node=25, type="PullSink", state="Stopped", device=converted, max_frames=110)]
+
+    # Saving requests only the journal and preserves every entry and the original bytes.
+    with tempfile.TemporaryDirectory() as directory:
+        output = pathlib.Path(directory) / "all events.json"
+        command = ("-c", f'log save "{output}"')
+        events = [dict(seq=i, detail="测试") for i in range(1, 61)]
+        journal = json.dumps(dict(entries=events, next_seq=61), ensure_ascii=False).encode() + b"\n"
+        out, err = run_peer([frame(journal)], b"", [frame(b"log", 2)], after_port=command)
+        assert b"Wrote" in out and not err and output.read_bytes() == journal
+        _, err = run_peer([frame(b"{}")], b"", [frame(b"log", 2)], after_port=command, exit_code=1)
+        assert b"Invalid journal response" in err and output.read_bytes() == journal
+        _, err = run_peer([frame(journal)], b"", [frame(b"log", 2)],
+                          after_port=("-c", f'log save "{directory}"'), exit_code=1)
+        assert b"Could not write" in err
 
     # Direct, clear, and node-detail queries must reject damaged journal replies.
     raw = frame(json.dumps(dict(doc, engine=dict(doc["engine"], journal_seq=1))).encode())
@@ -1018,6 +1053,117 @@ def control_commands():
     assert err.count(b"Usage: stop <player_id> [path]") == 6, err
 
 
+def routing():
+    result = subprocess.run([CLI, "-c", "link 1 2"], capture_output=True, timeout=5)
+    assert result.returncode == 1 and b"interactive session" in result.stderr
+    with Process(HOST, "--routing") as host, contextlib.ExitStack() as stack:
+        port = host_port(host)
+
+        def session():
+            cli = stack.enter_context(Process(CLI, str(port)))
+            cli.until(prompt(port))
+
+            def command(line, pending=True):
+                cli.send(line)
+                return cli.until(f"ae:{port}*> ".encode() if pending else prompt(port))
+            return command
+
+        def read():
+            return json.loads(subprocess.check_output([CLI, str(port), "-c", "dump"], timeout=5))
+
+        def routes(doc):
+            return {tuple(c["to"]): (tuple(c["from"]), c["id"]) for c in doc["connections"]}
+
+        def check_plan(plan):
+            doc = read()
+            assert doc["engine"]["plan"] == plan and not doc["engine"]["dirty"], doc["engine"]
+            return doc
+
+        a, b = session(), session()
+        before = check_plan(1)
+        nodes = {n["name"]: n["id"] for n in before["nodes"]}
+        mix, mic, player = (nodes[key] for key in ("main mix", "mic", "player"))
+        original = routes(before)
+        assert b"Use unlink first" in a('link @player @"main mix"', False)
+        assert b"Invalid input" in a(f"unlink #{mix}:3", False)
+        assert b"Unknown node" in a("pause @absent on", False)
+        assert b"Usage" in a("link @mic", False)
+        assert b"Usage" in a("pause @master yes", False)
+        assert b"No pending" in a("commit", False)
+
+        # A new branch on a free input must preserve all existing connection IDs.
+        a(f"link #{mic}:0 {mix}:2")
+        assert b"Empty -> @mic:0" in a("diff")
+        assert routes(check_plan(1)) == original
+        assert b"Committed plan 2" in a("commit", False)
+        added = routes(check_plan(2))
+        assert added.pop((mix, 2))[0] == (mic, 0) and added == original
+        a(f"unlink {mix}:2")
+        a("commit", False)
+        assert routes(check_plan(3)) == original
+
+        # A net no-op releases the snapshot. Unrelated edges survive a two-input swap.
+        a(f"link @mic {mix}:2")
+        assert b"Use unlink first" in a(f"link @player {mix}:2")
+        assert b"No pending" in a(f"unlink {mix}:2", False)
+        a(f"unlink {mix}")
+        assert b"not connected" in a(f"unlink {mix}")
+        assert b"Invalid output" in a(f"link @player:99 {mix}")
+        assert b"@mic:0 -> Empty" in a("diff")
+        a(f"link @player {mix}")
+        a(f"unlink {mix}")
+        assert b"No pending" in a(f"link @mic {mix}", False)
+        a("pause @master on")
+        assert b"No pending" in a("pause @master off", False)
+        b("pause @master on")
+        a('unlink @"main mix":0')
+        a(f"unlink {mix}:1")
+        a('link @player @"main mix"')
+        a(f"link #{mic} #{mix}:1")
+        diff = a("diff")
+        assert diff.count(b" -> ") == 2 and b"@mic:0 -> @player:0" in diff, diff
+        assert routes(check_plan(3)) == original
+        assert b"Committed plan 4" in a("commit", False)
+        swapped = routes(check_plan(4))
+        assert swapped[(mix, 0)][0] == (player, 0) and swapped[(mix, 1)][0] == (mic, 0)
+        assert all(swapped[k] == v for k, v in original.items() if k[0] != mix)
+        assert b"plan changed" in b("commit")
+        assert b"pause off -> on" in b("diff")
+        b("discard", False)
+
+        # Engine-side cycle rejection rolls back the preceding disconnect.
+        a(f"unlink {mix}")
+        a(f"link @master {mix}")
+        assert b"CYCLE" in a("commit")
+        assert routes(check_plan(4)) == swapped
+        assert b"@player:0 -> @master:0" in a("diff")
+        a(f"unlink {mix}")
+        a(f"link @mic {mix}")
+        a("pause @master on")
+        a("commit", False)
+        paused = check_plan(5)
+        assert next(n for n in paused["nodes"] if n["name"] == "master")["paused"]
+        assert routes(paused)[(mix, 0)][0] == (mic, 0)
+        a("pause @master off")
+        a("commit", False)
+        assert not next(n for n in check_plan(6)["nodes"] if n["name"] == "master")["paused"]
+
+        a(f"unlink {mix}")
+        assert b"Connect to" in a("connect invalid:12345")
+        assert b"@mic:0 -> Empty" in a("diff")
+        assert b"Discarded" in a(f"connect {port}", False)
+        assert b"No pending" in a("diff", False)
+        a("pause @master on")
+        host.send("dirty")
+        host.until(b"DIRTY")
+        assert b"uncommitted changes" in a("commit")
+        assert b"uncommitted changes" in b("pause @master on", False)
+        a("discard", False)
+        dirty = read()
+        assert dirty["engine"]["dirty"] and dirty["engine"]["plan"] == 6
+        assert (nodes["master"], 0) not in routes(dirty)
+
+
 def network_views():
     view, status = render(snapshot(), "net", "status")
     assert b"Network not configured (no NetTx/NetRx nodes)." in view and b"Network" not in status
@@ -1177,7 +1323,7 @@ def devices():
         assert b"connect <port>" in intro and b"AEReborn diagnostics" not in intro and b"Audio Engine Diagnostics" not in intro
         assert b"devices (dev)" in help_text
         check_sections(help_text.rsplit(b"\n\n", 1)[0],
-                       b"Session", b"Inspect", b"Control", b"Meters", b"Shell")
+                       b"Session", b"Inspect", b"Control", b"Graph edits", b"Meters", b"Shell")
         assert b"Unexpected arguments for dev" in shell.stderr and b"not connected" not in shell.stderr
         if unavailable in shell.stderr:
             assert shell.stderr.count(unavailable) == 3 and b"Watching" not in watched
@@ -1201,5 +1347,7 @@ def devices():
                 assert row[device:selector].strip() and row[selector:].strip(), row
 
 
-{"live": live, "views": views, "protocol": protocol, "terminal": terminal_modes, "network": network, "devices": devices,
- "meter": meter_commands, "control": control_commands}[CASE]()
+if __name__ == "__main__":
+    CASE, CLI, HOST = sys.argv[1:]
+    {"live": live, "views": views, "protocol": protocol, "terminal": terminal_modes, "network": network, "devices": devices,
+     "meter": meter_commands, "control": control_commands, "routing": routing}[CASE]()

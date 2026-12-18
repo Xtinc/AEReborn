@@ -30,7 +30,6 @@ class DiagMeters
     std::string remove_meters(MeterSet::iterator first, MeterSet::iterator last);
     // Remove stale IDs in the selected range and return its first remaining entry.
     MeterSet::iterator prune_meters(MeterSet::iterator first, MeterSet::iterator last);
-    void require_clean_draft() const;
 
     GraphService &graph_;
     MeterSet diag_meters_;

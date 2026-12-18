@@ -1,5 +1,3 @@
 /build
 /vendor
-/tools/node_modules/
-/tools/render_graph/node_modules/
 /tests/data/*.wav

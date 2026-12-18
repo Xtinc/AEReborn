@@ -117,9 +117,15 @@ inline std::string id_reply(NodeId id)
     return "id=" + std::to_string(id.node());
 }
 
+inline bool parse_reply_number(const std::string &reply, const std::string &prefix, std::uint64_t &value)
+{
+    return reply.compare(0, prefix.size(), prefix) == 0 && parse_diag_decimal(reply.substr(prefix.size()), value);
+}
+
 inline NodeId parse_id_reply(const std::string &reply)
 {
-    return reply.compare(0, 3, "id=") == 0 ? parse_diag_node_id(reply.substr(3)) : NodeId{};
+    std::uint64_t id;
+    return parse_reply_number(reply, "id=", id) ? NodeId::make(id) : NodeId{};
 }
 
 // Named frames carry the target separately. Legacy commands put the numeric ID after the verb.
@@ -142,14 +148,15 @@ inline std::string detach_request(NodeId id)
     return id ? diag_verb(detach, id) : std::string(detach) + ' ' + all;
 }
 
-inline bool reply_number(const std::string &reply, const std::string &prefix, std::uint64_t &value)
-{
-    return reply.compare(0, prefix.size(), prefix) == 0 && parse_diag_decimal(reply.substr(prefix.size()), value);
-}
 } // namespace meter_command
 
 namespace control_command
 {
+constexpr char commit[] = "commit";
+constexpr char plan_prefix[] = "plan=";
+constexpr char link[] = "link";
+constexpr char unlink[] = "unlink";
+constexpr char pause[] = "pause";
 constexpr char log[] = "log";
 constexpr char log_clear[] = "log-clear";
 constexpr char find_prefix[] = "find ";

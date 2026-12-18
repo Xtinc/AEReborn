@@ -17,7 +17,9 @@
 #include <exception>
 #include <iterator>
 #include <locale>
+#include <map>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -267,23 +269,10 @@ NodeId parse_target_id(const std::string &text)
     return id;
 }
 
-bool parse_mute_state(const std::string &text)
+void require_clean_draft(const GraphService &graph)
 {
-    bool muted = false;
-    if (!control::parse_switch(text, muted))
-        throw Error(RetCode::EPARAM, "invalid mute state");
-    return muted;
-}
-
-NodeId parse_port_target(NodeId id, const std::string &text, bool is_input)
-{
-    std::size_t port = 0;
-    const auto result = parse_diag_port(text, port);
-    if (!result)
-        throw Error(result, result == RetCode::EPARAM
-                                ? (is_input ? "invalid input port" : "invalid output port")
-                                : result.what());
-    return id[port];
+    if (graph.dirty())
+        throw Error(RetCode::ESTATE, "draft has uncommitted changes");
 }
 
 struct ControlParser
@@ -315,6 +304,26 @@ struct ControlParser
         return named ? named : parse_target_id(next_token());
     }
 
+    NodeId port(bool is_input, NodeId named = {})
+    {
+        const auto id = target(named);
+        std::size_t index;
+        const auto result = parse_diag_port(next_token(), index);
+        if (result == RetCode::EPARAM)
+            throw Error(result, is_input ? "invalid input port" : "invalid output port");
+        if (!result)
+            throw Error(result);
+        return id[index];
+    }
+
+    bool switch_state(const char *error)
+    {
+        bool enabled;
+        if (!control::parse_switch(next_token(), enabled))
+            throw Error(RetCode::EPARAM, error);
+        return enabled;
+    }
+
     std::string rest_path()
     {
         // Consume exactly one separator. All remaining bytes belong to the path, except NUL is invalid.
@@ -326,6 +335,62 @@ struct ControlParser
 
     std::istringstream input;
 };
+
+// One REQ_EXEC carries the base plan and all edits. Parsing, version checks and
+// publication run in a single control-queue task, with no per-session server draft.
+std::string execute_commit(GraphService &graph, ControlParser &parser)
+{
+    std::uint64_t plan;
+    if (!parse_diag_decimal(parser.next_token(), plan))
+        throw Error(RetCode::EPARAM, "invalid base plan");
+    require_clean_draft(graph);
+    const auto current = graph.plan_generation();
+    if (current != plan)
+        throw Error(RetCode::ESTATE, "plan changed to " + std::to_string(current) +
+                                         ". Review diff, discard and edit again.");
+
+    std::set<NodeId> removals;
+    std::map<NodeId, NodeId> links;
+    std::map<NodeId, bool> pauses;
+    std::string op;
+    while (parser.read_token(op))
+    {
+        if (op == control::unlink)
+        {
+            if (!removals.insert(parser.port(true)).second)
+                throw Error(RetCode::EPARAM, "duplicate unlink");
+        }
+        else if (op == control::link)
+        {
+            const auto from = parser.port(false);
+            if (!links.emplace(parser.port(true), from).second)
+                throw Error(RetCode::EPARAM, "duplicate link input");
+        }
+        else if (op == control::pause)
+        {
+            const auto node = parse_target_id(parser.next_token());
+            const bool paused = parser.switch_state("invalid pause state");
+            if (!pauses.emplace(node, paused).second)
+                throw Error(RetCode::EPARAM, "duplicate pause");
+        }
+        else
+            throw Error(RetCode::EPARAM, "unknown graph edit");
+    }
+    if (removals.empty() && links.empty() && pauses.empty())
+        throw Error(RetCode::EPARAM, "empty commit");
+
+    graph.edit_nodes([&] {
+        // Only unlink explicitly selected inputs in the draft. Applying those
+        // removals first avoids transient cycles when swapping routes.
+        for (auto to : removals)
+            graph.disconnect(to);
+        for (const auto &link : links)
+            graph.connect(link.second, link.first);
+        for (const auto &pause : pauses)
+            graph.set_paused(pause.first, pause.second);
+    });
+    return control::plan_prefix + std::to_string(graph.plan_generation());
+}
 
 std::string execute_net_control(GraphService &graph, const std::string &verb, ControlParser &parser, NodeId named)
 {
@@ -393,6 +458,8 @@ std::string DiagService::execute_control(const std::string &command, NodeId name
     if (!parser.read_token(verb))
         throw Error(RetCode::EPARAM, "unknown control command");
 
+    if (!named && verb == control::commit)
+        return execute_commit(graph, parser);
     if (!named && (verb == control::log || verb == control::log_clear))
     {
         std::string token, extra;
@@ -428,10 +495,9 @@ std::string DiagService::execute_control(const std::string &command, NodeId name
     }
     if (verb == meter::attach)
     {
-        const auto id = parser.target(named);
-        const auto port_text = parser.next_token();
+        const auto from = parser.port(false, named);
         parser.require_end();
-        return meters_.attach(parse_port_target(id, port_text, false));
+        return meters_.attach(from);
     }
     if (verb == control::gain)
     {
@@ -447,12 +513,9 @@ std::string DiagService::execute_control(const std::string &command, NodeId name
     if (verb == control::imute || verb == control::omute)
     {
         const bool is_input = verb == control::imute;
-        const auto id = parser.target(named);
-        const auto port_text = parser.next_token();
-        const auto state_text = parser.next_token();
+        const auto port = parser.port(is_input, named);
+        const bool muted = parser.switch_state("invalid mute state");
         parser.require_end();
-        const auto port = parse_port_target(id, port_text, is_input);
-        const bool muted = parse_mute_state(state_text);
         if (is_input)
             graph.set_imute(port, muted);
         else
@@ -468,12 +531,6 @@ std::string DiagService::execute_control(const std::string &command, NodeId name
 }
 
 constexpr std::size_t max_diag_meters = 16;
-
-void DiagMeters::require_clean_draft() const
-{
-    if (graph_.dirty())
-        throw Error(RetCode::ESTATE, "draft has uncommitted changes");
-}
 
 DiagMeters::MeterSet::iterator DiagMeters::prune_meters(MeterSet::iterator first, MeterSet::iterator last)
 {
@@ -494,7 +551,7 @@ DiagMeters::MeterSet::iterator DiagMeters::prune_meters(MeterSet::iterator first
 
 std::string DiagMeters::attach(NodeId from)
 {
-    require_clean_draft();
+    require_clean_draft(graph_);
     const auto spec = graph_.output_spec(from);
     if (!graph_.in_plan(from))
         throw Error(RetCode::ESTATE, "source node is not in the current plan");
@@ -523,7 +580,7 @@ std::string DiagMeters::attach(NodeId from)
 
 std::string DiagMeters::detach(NodeId id)
 {
-    require_clean_draft();
+    require_clean_draft(graph_);
     const auto first = diag_meters_.find(id);
     if (first == diag_meters_.end())
         throw Error(RetCode::EPARAM, "node is not a diagnostic meter");
@@ -532,7 +589,7 @@ std::string DiagMeters::detach(NodeId id)
 
 std::string DiagMeters::detach_all()
 {
-    require_clean_draft();
+    require_clean_draft(graph_);
     return remove_meters(diag_meters_.begin(), diag_meters_.end());
 }
 

@@ -198,7 +198,8 @@ class Engine
     void discard_new_node(NodeId id, bool previously_dirty) noexcept;
 
     /// @brief Restore topology if a control-only edit fails before publication.
-    /// @pre The edit may only add or remove unbound nodes and their connections.
+    /// @pre Only change connections, pause flags or unbound node membership.
+    /// NodeEntry objects are shared with the saved draft and must not be edited in place.
     template <class Fn> void edit_nodes(Fn edit)
     {
         require_control_thread();

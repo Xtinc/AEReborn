@@ -300,6 +300,8 @@ void DiagView::render_graph(UiWriter &ui) const
 void DiagView::render_plan_order(UiWriter &ui) const
 {
     const auto &engine = snapshot_.doc["engine"];
+    if (!snapshot_.doc.contains("plan_order"))
+        return;
     const auto &plan = snapshot_.doc["plan_order"];
     ui.section("Plan Order", "(plan=#" + std::to_string(number(engine, "plan")) + ", " +
         std::to_string(plan.size()) + " nodes)");

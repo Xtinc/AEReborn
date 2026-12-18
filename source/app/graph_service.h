@@ -101,6 +101,7 @@ class GraphService
     }
     PortSpec output_spec(NodeId port) const { return engine().output_spec(port); }
     bool dirty() const { return engine().dirty(); }
+    std::uint64_t plan_generation() const { return engine().plan_generation(); }
     bool in_plan(NodeId node) const { return engine().in_plan(node); }
 
     void connect(NodeId from, NodeId to) { engine().connect(from, to); }
@@ -127,7 +128,7 @@ class GraphService
         return it == transfers_.end() ? nullptr : it->second;
     }
 
-    /// @brief Atomically edit unbound diagnostic nodes and publish the resulting plan.
+    /// @brief Atomically edit routes, pause flags or unbound nodes and publish once.
     template <class Fn> void edit_nodes(Fn edit)
     {
         engine().edit_nodes([&] {

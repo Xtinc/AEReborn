@@ -3,6 +3,7 @@
 #include "diag/diag_transport.h"
 #include "diag_format.h"
 #include "diag_view.h"
+#include "graph_edits.h"
 #include "term_input.h"
 #include "term_ui.h"
 #include <cctype>
@@ -16,6 +17,7 @@
 #include <iostream>
 #include <limits>
 #include <locale>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -71,6 +73,7 @@ class AeCtl
     {
         Connect, Disconnect, Help, Quit, Dump, Log, Status, Net, Nodes, Node, Find,
         Backends, Graph, Devices, Watch, Gain, Imute, Omute, Play, StopPlay,
+        Link, Unlink, Pause, Diff, Commit, Discard,
         Meters, Meter, Unmeter, MeterReset, Clear
     };
 
@@ -94,11 +97,14 @@ class AeCtl
 
     static const CommandSpec *find_command(const std::string &name);
     static LineEditor::Completion complete(const std::string &prefix);
-    bool dispatch(const std::string &line, bool allow_empty = true);
+    bool dispatch(const std::string &line, bool interactive = true);
     bool request(std::string &reply, const std::string &control = {}, const std::string &name = {},
                  std::string *err_out = nullptr);
     bool send_control(const Target &target, const char *verb, const std::string &command);
     static Target read_target(std::istream &input, bool allow_port = false);
+    void edit_command(const CommandSpec &spec, std::istream &input);
+    void commit_edits();
+    void discard_edits();
     bool lookup(const std::string &name, NodeId &id);
     void meter_command(Command command, std::istream &input);
     void meter_attach(const Target &from, bool has_extra);
@@ -116,7 +122,8 @@ class AeCtl
                    std::string &err_out);
     void render(Command command, const std::string &filter = {}, std::uint64_t id = 0);
     bool connect(const std::string &ip, std::uint16_t port, bool quiet = false);
-    void dump(const std::string &path, bool with_log);
+    void dump(const std::string &path);
+    void save_file(const std::string &path, const std::string &data);
     bool read_journal(Json &doc, std::string &err, const std::string &command = control::log);
     void log_command(std::istream &input);
     void print_banner();
@@ -125,6 +132,7 @@ class AeCtl
     UiWriter ui_;
     UiWriter err_ui_;
     DiagTransport client_;
+    std::unique_ptr<GraphEdits> edits_;
     std::string endpoint_;
     bool failed_ = false;
 };
@@ -212,16 +220,17 @@ void AeCtl::run(const std::string &ip, std::uint16_t initial_port)
                 ui_.rule();
         }
         const auto port = client_.port();
-        auto prompt = port ? StyledText("ae:" + std::to_string(port) + '>', Style::Accent)
+        auto prompt = port ? StyledText("ae:" + std::to_string(port) + (edits_ ? "*>" : ">"), Style::Accent)
                            : StyledText("ae>", Style::Dim);
         prompt += " ";
         if (!editor.read_line(ui_, prompt, line))
-            return;
+            break;
         ui_.begin_page();
         err_ui_.begin_page();
         if (!dispatch(line))
-            return;
+            break;
     }
+    discard_edits();
 }
 
 int AeCtl::run_once(const std::string &ip, std::uint16_t initial_port, const std::string &command)
@@ -253,8 +262,12 @@ bool AeCtl::request(std::string &reply, const std::string &control, const std::s
         return true;
     if (!port && result == RetCode::ESTATE)
         detail += ". Run connect <port> or connect <ip>:<port> first.";
-    const auto disconnected = port && !client_.port() ? "Disconnected from " + endpoint_ + ". " : "";
-    const auto msg = disconnected + (detail.empty() ? "diagnostics request failed" : terminal_text(detail));
+    auto msg = detail.empty() ? "diagnostics request failed" : terminal_text(detail);
+    if (port && !client_.port())
+    {
+        discard_edits();
+        msg = "Disconnected from " + endpoint_ + ". " + msg;
+    }
     if (err_out)
         *err_out = msg;
     else
@@ -266,7 +279,11 @@ bool AeCtl::connect(const std::string &ip, std::uint16_t port, bool quiet)
 {
     std::string detail;
     const auto endpoint = terminal_text(ip) + ":" + std::to_string(port);
-    if (!client_.connect(ip, port, detail))
+    const auto result = client_.connect(ip, port, detail);
+    // Invalid addresses are rejected before the transport closes the old session.
+    if (result || !client_.port())
+        discard_edits();
+    if (!result)
     {
         error("Connect to " + endpoint + " failed: " + terminal_text(detail));
         return false;
@@ -443,13 +460,37 @@ static void render_journal_stream_row(UiWriter &ui, const Json &e, const Journal
     ui.wrapped(line, detail_indent + 12 <= ui.width() ? detail_indent : 2);
 }
 
+// Both exports take the rest of the line as a path, including spaces and Windows separators.
+static bool read_output_path(std::istream &input, std::string &path)
+{
+    std::getline(input >> std::ws, path);
+    path.erase(path.find_last_not_of(" \t\r\n") + 1);
+    if (path.empty())
+        return true;
+    if (path.front() == '"' || path.front() == '\'')
+    {
+        if (path.size() < 3 || path.back() != path.front())
+            return false;
+        path = path.substr(1, path.size() - 2);
+        return true;
+    }
+    // Reject option-like tokens instead of silently creating a file with a flag in its name.
+    return path.compare(0, 2, "--") != 0 && path.find(" --") == std::string::npos &&
+           path.find("\t--") == std::string::npos;
+}
+
+static bool parse_journal(const std::string &raw, Json &doc)
+{
+    doc = Json::parse(raw, nullptr, false);
+    return field(doc, "entries").is_array() && number(doc, "next_seq");
+}
+
 bool AeCtl::read_journal(Json &doc, std::string &err, const std::string &command)
 {
     std::string raw;
     if (!request(raw, command, {}, &err))
         return false;
-    doc = Json::parse(raw, nullptr, false);
-    if (field(doc, "entries").is_array() && number(doc, "next_seq"))
+    if (parse_journal(raw, doc))
         return true;
     err = "Invalid journal response";
     return false;
@@ -457,10 +498,23 @@ bool AeCtl::read_journal(Json &doc, std::string &err, const std::string &command
 
 void AeCtl::log_command(std::istream &input)
 {
-    constexpr auto usage = "Usage: log [err|#id|module] [count] | log follow [err|#id|module] | log clear";
+    constexpr auto usage = "Usage: log [err|#id|module] [count] | log follow [err|#id|module] | log save <file_path> | log clear";
     std::string filter, second, extra;
-    input >> filter >> second >> extra;
+    input >> filter;
     filter = lower(filter);
+    if (filter == "save")
+    {
+        std::string path, raw;
+        if (!read_output_path(input, path) || path.empty())
+            return error("Usage: log save <file_path>");
+        if (!request(raw, control::log))
+            return;
+        Json doc;
+        if (!parse_journal(raw, doc))
+            return error("Invalid journal response");
+        return save_file(path, raw);
+    }
+    input >> second >> extra;
     if (!extra.empty())
         return error(usage);
     if (filter == "clear")
@@ -591,7 +645,7 @@ void AeCtl::write_watch_header(UiWriter &target, const WatchFrame &frame)
     target.rule(target.width());
 }
 
-void AeCtl::dump(const std::string &path, bool with_log)
+void AeCtl::dump(const std::string &path)
 {
     std::string raw;
     if (!request(raw))
@@ -601,21 +655,32 @@ void AeCtl::dump(const std::string &path, bool with_log)
         ui_.raw(raw);
         return;
     }
-    const auto save = [&](const std::string &path) {
-        std::ofstream file(path, std::ios::binary);
-        file.write(raw.data(), static_cast<std::streamsize>(raw.size()));
-        file.close();
-        if (!file)
-            error("Could not write " + terminal_text(path));
-        else
-            ui_.line("Wrote " + std::to_string(raw.size()) + " bytes to " + terminal_text(path));
-        return static_cast<bool>(file);
-    };
-    if (save(path) && with_log && request(raw, control::log))
+    const auto dot = path.rfind('.');
+    const auto ext = dot == std::string::npos ? std::string{} : lower(path.substr(dot));
+    if (ext == ".svg")
     {
-        const auto end = path.size() >= 5 && path.compare(path.size() - 5, 5, ".json") == 0 ? path.size() - 5 : path.size();
-        save(path.substr(0, end) + ".log.json");
+        try
+        {
+            raw = DiagView(raw).graph_svg();
+        }
+        catch (const std::exception &failure)
+        {
+            error("Could not render SVG: " + terminal_text(failure.what()));
+            return;
+        }
     }
+    save_file(path, raw);
+}
+
+void AeCtl::save_file(const std::string &path, const std::string &data)
+{
+    std::ofstream file(path, std::ios::binary);
+    file.write(data.data(), static_cast<std::streamsize>(data.size()));
+    file.close();
+    if (!file)
+        error("Could not write " + terminal_text(path));
+    else
+        ui_.line("Wrote " + std::to_string(data.size()) + " bytes to " + terminal_text(path));
 }
 
 static void render_devices(UiWriter &ui, const std::vector<DeviceInfo> &devices)
@@ -689,6 +754,75 @@ Target AeCtl::read_target(std::istream &input, bool allow_port)
     return {parse_diag_node_id(strip_hash_prefix(arg)), {}, port};
 }
 
+void AeCtl::discard_edits()
+{
+    if (edits_)
+    {
+        edits_.reset();
+        ui_.line(StyledText("Discarded pending changes.", Style::Warn));
+    }
+}
+
+void AeCtl::commit_edits()
+{
+    std::string reply;
+    if (!request(reply, edits_->request()))
+    {
+        if (!client_.port())
+            error("Commit result unknown. Reconnect and check graph before retrying.");
+        return;
+    }
+    edits_.reset();
+    std::uint64_t plan;
+    if (!parse_reply_number(reply, control::plan_prefix, plan))
+        error("Invalid commit response. Check graph before retrying.");
+    else
+        ui_.line("Committed plan " + std::to_string(plan));
+}
+
+void AeCtl::edit_command(const CommandSpec &spec, std::istream &input)
+{
+    const bool link = spec.command == Command::Link;
+    const bool pause = spec.command == Command::Pause;
+    const auto from = link ? read_target(input, true) : Target{};
+    const auto target = read_target(input, !pause);
+    std::string state, extra;
+    bool paused = false;
+    if (pause)
+        input >> state;
+    if (!target || (link && !from) || (pause && !control::parse_switch(lower(state), paused)) || input >> extra)
+    {
+        error(std::string("Usage: ") + *spec.names.begin() + ' ' + spec.arguments);
+        return;
+    }
+    try
+    {
+        if (!edits_)
+        {
+            std::string raw;
+            if (!request(raw))
+                return;
+            edits_ = std::make_unique<GraphEdits>(raw);
+        }
+        const auto id = edits_->resolve(target.id, target.name);
+        if (pause)
+            edits_->pause(id, paused);
+        else
+        {
+            const auto source = link ? edits_->resolve(from.id, from.name)[from.port] : NodeId{};
+            edits_->set_input(id[target.port], source);
+        }
+        const auto count = edits_->size();
+        ui_.line(count ? "Pending changes: " + std::to_string(count) : "No pending changes.");
+    }
+    catch (const Error &failure)
+    {
+        error(terminal_text(failure.what()));
+    }
+    if (edits_ && !edits_->size())
+        edits_.reset();
+}
+
 void AeCtl::meter_command(Command command, std::istream &input)
 {
     std::string arg, extra;
@@ -748,7 +882,7 @@ void AeCtl::meter_detach(const std::string &arg, bool has_extra)
     if (!request(reply, meter::detach_request(id)))
         return;
     std::uint64_t removed = 0;
-    if (meter::reply_number(reply, meter::count_prefix, removed))
+    if (parse_reply_number(reply, meter::count_prefix, removed))
         ui_.line("Removed " + std::to_string(removed) + " meter(s)");
     else
         error("Invalid unmeter response");
@@ -914,12 +1048,19 @@ const AeCtl::CommandSpec AeCtl::commands_[] = {
     {Command::Graph, {"graph", "g"}, "", "Show execution order and routes", nullptr, true},
     {Command::Watch, {"watch", "w"}, "[ms] <cmd>", "Refresh a view periodically (Space pause, q/Ctrl-C stop)"},
     {Command::Log, {"log", "lg"}, "[err|#id|module] [count]", "Show recent events (default 50), log follow or log clear"},
-    {Command::Dump, {"dump"}, "[file_path [--with-log]]", "Print or save the original JSON"},
+    {Command::Log, {"log save"}, "<file_path>", "Save the full journal as JSON"},
+    {Command::Dump, {"dump"}, "[file_path]", "Print JSON or save a .json or .svg file"},
     {Command::Gain, {"gain"}, "<id> <value>", "Set Matrix gain (linear or dB)", "Control"},
     {Command::Imute, {"imute"}, "<id>[:port] on|off", "Mute or unmute a node input port"},
     {Command::Omute, {"omute"}, "<id>[:port] on|off", "Mute or unmute a node output port"},
     {Command::Play, {"play"}, "<id> <path> [repeat=<n>] [high] [gain=<v>]", "Play a server-side WAV file on a Player node"},
     {Command::StopPlay, {"stop", "stopplay"}, "<id> [path]", "Stop one or all voices on a Player node"},
+    {Command::Link, {"link"}, "<from>[:port] <to>[:port]", "Stage a route to an empty input", "Graph edits"},
+    {Command::Unlink, {"unlink"}, "<to>[:port]", "Stage removal of an input route"},
+    {Command::Pause, {"pause"}, "<id> on|off", "Stage node pause or resume"},
+    {Command::Diff, {"diff"}, "", "Show pending changes in this session"},
+    {Command::Commit, {"commit"}, "", "Publish all pending changes together"},
+    {Command::Discard, {"discard"}, "", "Drop pending changes in this session"},
     {Command::Meters, {"meters", "ms"}, "", "List attached meters and live levels", "Meters", true},
     {Command::Meter, {"meter", "m"}, "<id>[:port]", "Attach to an active F32P output"},
     {Command::Unmeter, {"unmeter", "um"}, "<id>|all", "Remove diagnostic meters"},
@@ -1146,7 +1287,7 @@ LineEditor::Completion AeCtl::complete(const std::string &prefix)
         add_match("all");
     else if (cmd == Command::Log)
     {
-        for (const auto *option : {"err", "follow", "clear"})
+        for (const auto *option : {"err", "follow", "save", "clear"})
             add_match(option);
         for (const auto *module : journal_modules)
             add_match(module);
@@ -1160,13 +1301,13 @@ LineEditor::Completion AeCtl::complete(const std::string &prefix)
     return result;
 }
 
-bool AeCtl::dispatch(const std::string &line, bool allow_empty)
+bool AeCtl::dispatch(const std::string &line, bool interactive)
 {
     std::istringstream input(line);
     std::string name, arg, extra;
     if (!(input >> name))
     {
-        if (!allow_empty)
+        if (!interactive)
             error("Command must not be empty.");
         return true;
     }
@@ -1178,6 +1319,25 @@ bool AeCtl::dispatch(const std::string &line, bool allow_empty)
         return true;
     }
     const auto command = spec->command;
+    const bool stage = command == Command::Link || command == Command::Unlink || command == Command::Pause;
+    if (stage || command == Command::Diff || command == Command::Commit || command == Command::Discard)
+    {
+        if (!interactive)
+            error("Graph edits require a single interactive session. Run ae-ctl without -c.");
+        else if (stage)
+            edit_command(*spec, input);
+        else if (input >> extra)
+            error("Unexpected arguments for " + name);
+        else if (!edits_)
+            ui_.line("No pending changes.");
+        else if (command == Command::Diff)
+            edits_->diff(ui_);
+        else if (command == Command::Commit)
+            commit_edits();
+        else
+            discard_edits();
+        return true;
+    }
     if (command == Command::Log)
     {
         log_command(input);
@@ -1185,34 +1345,10 @@ bool AeCtl::dispatch(const std::string &line, bool allow_empty)
     }
     if (command == Command::Dump)
     {
-        const auto trim_right = [](std::string &text, const char *chars) {
-            const auto last = text.find_last_not_of(chars);
-            text.resize(last == std::string::npos ? 0 : last + 1);
-        };
-        bool with_log = false;
-        std::getline(input >> std::ws, arg);
-        if (!arg.empty())
-        {
-            trim_right(arg, " \t\r\n");
-            constexpr char with_log_flag[] = "--with-log";
-            constexpr std::size_t flag_size = sizeof(with_log_flag) - 1;
-            if (arg == with_log_flag ||
-                (arg.size() > flag_size && arg.compare(arg.size() - flag_size, flag_size, with_log_flag) == 0 &&
-                 (arg[arg.size() - flag_size - 1] == ' ' || arg[arg.size() - flag_size - 1] == '\t')))
-            {
-                with_log = true;
-                arg.resize(arg.size() - flag_size);
-                trim_right(arg, " \t");
-            }
-            if (arg.size() >= 2 && (arg.front() == '"' || arg.front() == '\'') && arg.back() == arg.front())
-                arg = arg.substr(1, arg.size() - 2);
-            if (arg.empty())
-            {
-                error("Usage: dump [file_path] [--with-log]");
-                return true;
-            }
-        }
-        dump(arg, with_log);
+        if (read_output_path(input, arg))
+            dump(arg);
+        else
+            error("Usage: dump [file_path]");
         return true;
     }
     if (command == Command::Watch)
@@ -1288,6 +1424,7 @@ bool AeCtl::dispatch(const std::string &line, bool allow_empty)
         if (client_.port())
         {
             client_.disconnect();
+            discard_edits();
             ui_.line("Disconnected.");
         }
         else

@@ -13,7 +13,6 @@ endif()
 option(AEREBORN_BUILD_SHARED "Build aereborn as a shared library (OFF builds a static library)" ON)
 option(AEREBORN_ENABLE_OPUS "Enable Opus network audio" ON)
 option(AEREBORN_BUILD_CLI "Build ae-ctl" ${aereborn_top_level})
-option(AEREBORN_BUILD_RENDER_GRAPH "Build render_graph executable" ON)
 option(BUILD_TESTING "Build AEReborn tests" OFF)
 
 # Only Linux and Windows are supported.
