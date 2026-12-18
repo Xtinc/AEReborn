@@ -35,19 +35,7 @@ cmake --build build/release --config Release --parallel
 
 ### 方式一：直接使用编译好的动态库和 C 头文件
 
-把 `include/aereborn.h`、`include/aereborn_ctl.h` 与构建产物 `libaereborn.so`（或 Windows 下的 `aereborn.dll` 及导入库）拷贝给调用方即可。`examples/` 本身就是一个将 AEReborn 作为外部库引入的独立工程：
-
-```sh
-cmake -S examples -B build/examples -DAEREBORN_LIB_DIR="$PWD/build/release/bin"
-cmake --build build/examples
-```
-
-也可以直接用编译器链接：
-
-```sh
-cc -std=c11 examples/board_audio/board_audio_service.c -Iinclude -Lbuild/release/bin -laereborn -lpthread -o build/board_audio_service
-LD_LIBRARY_PATH="$PWD/build/release/bin" ./build/board_audio_service 192.168.1.10
-```
+把 `include/aereborn.h`、`include/aereborn_ctl.h` 与构建产物 `libaereborn.so`（或 Windows 下的 `aereborn.dll` 及导入库）拷贝给调用方即可。
 
 Windows 应用链接对应编译器的导入库，并把 `aereborn.dll` 放到可执行文件旁或系统可搜索的目录。
 
@@ -105,18 +93,11 @@ ae_status start_stream(ae_center *audio, ae_node *input, ae_node *output)
 
 建图和控制返回 `ae_status`，成功为 `AE_OK`，仅成功时写入输出参数。引擎和控制客户端都用 `ae_strerror(rc)` 查询错误说明。自动选择输入时，端口全满返回 `AE_INPUTBUSY`，没有输入返回 `AE_EPORT`。`ae_port` 仅用于显式下标，传入 65534 或更大的值会得到无效端口。
 
-Windows 下链接预编译的静态 `aereborn.lib` 时，为示例工程添加 `-DAEREBORN_STATIC=ON`，使 C 头文件关闭 DLL 导入声明。
-
-独立示例工程位于 `examples/`，包含 C11 的[对讲发送](examples/intercom_sender.c)和[对讲接收](examples/intercom_receiver.c)，以及 Linux 下的 C [板卡服务](examples/board_audio/board_audio_service.c)。可使用预编译动态库或源码子项目两种方式构建：
+`examples/` 直接编译仓库中的 AEReborn 源码，默认构建[板卡服务和客户端](#linux-板卡双声卡音频服务)。[对讲发送](examples/intercom_sender.c)和[对讲接收](examples/intercom_receiver.c)可按需构建，启用 Opus 时在配置命令中追加 `-DAEREBORN_ENABLE_OPUS=ON`。
 
 ```sh
-# 方式一：链接已编译好的动态库
-cmake -S examples -B build/examples -DAEREBORN_LIB_DIR="$PWD/build/release/bin"
-cmake --build build/examples
-
-# 方式二：作为源码子项目静态链接
-cmake -S examples -B build/examples-static -DAEREBORN_SOURCE_DIR="$PWD" -DAEREBORN_BUILD_SHARED=OFF
-cmake --build build/examples-static
+cmake -S examples -B build/examples
+cmake --build build/examples --target intercom_sender intercom_receiver
 ```
 
 ### 网络音频收发
@@ -139,41 +120,41 @@ ae_start(audio);
 
 ### Linux 板卡双声卡音频服务
 
-[板卡服务](examples/board_audio/board_audio_service.c) 同时打开 `hw:APE,0` 和 `hw:FSCBT1104QI,0` 的采集和播放端点，使用 48 kHz 双声道音频图和 10 ms 处理周期。ALSA 后端协商硬件采样格式。
+[板卡服务](examples/board_audio/board_service.c) 同时打开 `hw:APE,0` 和 `hw:FSCBT1104QI,0` 的采集和播放端点，使用 48 kHz 双声道音频图和 10 ms 处理周期。ALSA 后端协商硬件采样格式。
 
 - 发送时，APE 采集双声道，FSCBT1104QI 采集单声道并复制到左右声道。两路相加后乘以 0.5，送到 PCM 发送节点 `tx`（发送令牌 66）。启动时目标列表为空。
 - 接收时，`rx` 在 UDP 19000 接收令牌为 88 的音频。播放混音器 `playback` 的输入 0 接 `rx[0]`，输入 1 接本地 `player[0]`，经 `playback_gain` 矩阵（初始增益 1.0）后送到两张声卡，高优先级端口未接入。本地 WAV 不送入网络发送节点。
 
-在 Linux 环境中先构建 `libaereborn.so`，再独立构建 `examples/`。以下假设本板 IPv4 地址为 `192.168.1.10`，对端运行同样的服务，地址为 `192.168.1.20`。
+从仓库根目录运行以下命令。服务和 SDK 各自静态链接 AEReborn，无需部署 `libaereborn.so`。板卡和客户端架构不同时，用各自的工具链和独立的构建目录分别编译。
 
 ```sh
-cmake -S examples -B build/examples -DAEREBORN_LIB_DIR="$PWD/build/release/bin"
-cmake --build build/examples --target board_audio_service
-./build/examples/board_audio_service 192.168.1.10
+cmake -S examples -B build/board -DCMAKE_BUILD_TYPE=Release
+cmake --build build/board --target board_service --parallel
+# 在板卡上指定本机 IPv4，监听 TCP 17900 和 UDP 19000
+./build/board/board_service 192.168.1.10
 ```
 
-服务启动时播放器空闲。板卡服务将控制端口绑定到启动时指定的 IPv4 地址。控制进程通过 `ae_ctl_open("192.168.1.10", 17900, &ctl)` 连接后，可复用上面的 `dest`，调用 `ae_ctl_add_net_destination(ctl, "tx", dest)` 添加发送目标，调用 `ae_ctl_play(ctl, "player", "/audio/prompt.wav", 0, false, 1.0f)` 播放一次，调用 `ae_ctl_stop_play(ctl, "player", NULL)` 停止全部播放。SDK 只下发指令和路径，WAV 文件需已在板卡上。
+服务支持 Ctrl+C 和 SIGTERM 停止。声卡离线时会自动重试，可用 `ae-ctl 192.168.1.10:17900 -c backends` 检查四个端点的实际状态。重启服务后需要重新下发目标。
 
-服务支持 Ctrl+C 和 SIGTERM 停止。声卡离线时会自动重试，可用 `./build/bin/ae-ctl 192.168.1.10:17900 -c backends` 检查四个端点的实际状态。重启服务后需要重新下发目标。
+### 客户端 SDK 和全功能 demo
 
-### 板卡示例 SDK（`examples/board_audio/`）
-
-[板卡用户 SDK](examples/board_audio/board_audio_sdk.h) 是基于 `aereborn.h` 与 `aereborn_ctl.h` 封装的独立 C11 库，支持在同机或局域网内连接 `board_audio_service`。SDK 预定义了网络令牌、默认 TCP 控制端口（17900）和音频端口（19000），内部自动建立本地网络收发节点，对外提供：
-
-- `ba_create` / `ba_destroy` / `ba_connected`：传 `NULL` 或零初始化配置即可使用默认值（48 kHz 双声道 S16LE），按需设置 `on_capture` 回调及自定义采样率/声道/格式。
-- `ba_start_capture` / `ba_stop_capture`：控制后台服务将采集音频推流到 SDK 接收端并经 `on_capture` 回调交付；销毁时自动取消订阅。
-- `ba_push`：将本地 PCM 推入 SDK 发送节点，发送到后台服务的 `rx` 播放。
-- `ba_play_file` / `ba_stop_file`：控制后台 `player` 播放/停止板卡上的 WAV 文件。
-- `ba_set_mute`：控制 `APE` / `FSC` 两张声卡对应输入输出端点的静音（`ba_endpoint`）。
-- `ba_set_capture_gain` / `ba_set_playback_gain`：控制采集（`tx_gain`）和播放（`playback_gain`）总增益。
+[公共头文件](examples/board_audio/include/board_audio_sdk.h) 只依赖标准 C 头文件。交付时手动选取该头文件、构建生成的 SDK 动态库（Linux 下为 `build/client/libboard_audio_sdk.so`，Windows 下还需导入库）和 [demo 源码](examples/board_audio/board_audio_demo.c)。旧客户端应将 `ae_spec`、`ae_status`、`AE_OK` 和 `AE_S16LE` 分别改为 `ba_spec`、`ba_status`、`BA_OK` 和 `BA_S16LE` 后重新编译。错误信息由 `ba_strerror` 提供。
 
 ```sh
-cmake -S examples -B build/examples -DAEREBORN_LIB_DIR="$PWD/build/release/bin"
-cmake --build build/examples
-./build/examples/board_audio_demo 192.168.1.10 192.168.1.20
+cmake -S examples -B build/client -DCMAKE_BUILD_TYPE=Release
+cmake --build build/client --target board_audio_demo --config Release --parallel
+
+# Linux 下直接运行构建出的 demo
+./build/client/board_audio_demo 192.168.1.10 192.168.1.20 /audio/prompt.wav
 ```
 
-示例中第一个地址是板卡的 `service_ip`，第二个是客户端接收采集流的 `local_ip`，最后可追加板卡上的 WAV 路径。省略两个地址时均使用 `127.0.0.1`，适用于以回环地址启动的服务。`ba_config.control_port` 和 `service_udp_port` 为零时分别使用 17900 和 19000。
+三个参数依次是板卡 IPv4、板卡能访问的客户端 IPv4、板卡上已有的 WAV 文件路径。回环测试时服务和客户端地址都填 `127.0.0.1`。客户端使用动态分配的 UDP 端口接收采集流。
+
+demo 检查连接、开启采集并降低增益，推送一秒 500 Hz 双声道 PCM，再循环播放板卡 WAV，依次静音和恢复四个端点，最后停止文件和采集。
+
+采集回调直接写入当前工作目录的 `capture.pcm`，每次运行都会覆盖同名文件。文件为 48 kHz、双声道交错、S16LE 裸 PCM，可用 `ffplay -f s16le -ar 48000 -ac 2 capture.pcm` 试听。
+
+建议在刚启动的独占服务上演示，程序会修改全局设置，正常结束时四个端点均解除静音，采集和播放增益分别恢复到启动值 0.5 和 1.0。
 
 ## 项目结构
 

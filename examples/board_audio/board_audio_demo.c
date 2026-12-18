@@ -1,67 +1,145 @@
 #define _POSIX_C_SOURCE 200809L
 #include "board_audio_sdk.h"
 
-#include "../example.h"
-#include "board_audio_samples.h"
+#include <math.h>
+#include <stdio.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <time.h>
+#endif
 
-static void on_audio(const void *data, size_t frames, ae_spec spec, void *user)
+static void sleep_ms(int ms)
 {
-    (void)data;
-    (void)spec;
-    *(size_t *)user += frames;
+#ifdef _WIN32
+    Sleep(ms);
+#else
+    struct timespec delay = {ms / 1000, (ms % 1000) * 1000000L};
+    nanosleep(&delay, NULL);
+#endif
 }
+
+/* Default PCM: 48 kHz, stereo, interleaved S16LE. */
+static FILE *capture;
+
+static void on_audio(const void *data, size_t frames, ba_spec spec, void *user)
+{
+    (void)user;
+    fwrite(data, sizeof(int16_t) * spec.channels, frames, capture);
+}
+
+/* At 48 kHz, this 10 ms stereo block contains exactly five cycles. */
+static bool send_tone(ba_client *client)
+{
+    int16_t pcm[480 * 2];
+    for (int i = 0; i < 480; ++i)
+        pcm[2 * i] = pcm[2 * i + 1] = (int16_t)(6000 * sin(2 * 3.141592653589793 * i / 96));
+
+    for (int block = 0; block < 100; ++block)
+    {
+        if (ba_push(client, pcm, 480) != 480)
+            return false;
+        sleep_ms(10);
+    }
+    return true;
+}
+
+#define CHECK(call)                                                 \
+    do                                                              \
+    {                                                               \
+        ba_status status = (call);                                  \
+        if (status != BA_OK)                                        \
+        {                                                           \
+            fprintf(stderr, "%s: %s\n", #call, ba_strerror(status)); \
+            goto cleanup;                                           \
+        }                                                           \
+    } while (0)
 
 int main(int argc, char **argv)
 {
-    if (argc > 4)
+    if (argc != 4)
     {
-        fprintf(stderr, "Usage: %s [<service_ipv4> <local_ipv4>] [board.wav]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <board_ipv4> <client_ipv4> <board.wav>\n", argv[0]);
         return 1;
     }
-    const char *wav_path = argc == 2 || argc == 4 ? argv[argc - 1] : NULL;
+
+    const char *wav = argv[3];
+    capture = fopen("capture.pcm", "wb");
+    if (!capture)
+    {
+        perror("capture.pcm");
+        return 1;
+    }
+
+    ba_config config = {0};
+    config.service_ip = argv[1];
+    config.local_ip = argv[2];
+    config.on_capture = on_audio;
+
     ba_client *client = NULL;
-    ae_status status = AE_OK;
-    size_t captured_frames = 0;
+    bool playing = false;
+    int result = 1;
 
-    /* Zero-init selects defaults: 127.0.0.1:17900, UDP 19000, 48 kHz stereo S16LE. */
-    ba_config cfg = {0};
-    if (argc >= 3)
+    CHECK(ba_create(&config, &client));
+    if (!ba_connected(client))
     {
-        cfg.service_ip = argv[1];
-        cfg.local_ip = argv[2];
-    }
-    cfg.on_capture = on_audio;
-    cfg.on_capture_user = &captured_frames;
-
-    AE_CHECK(ba_create(&cfg, &client));
-    AE_CHECK(ba_set_capture_gain(client, 0.5f));
-    AE_CHECK(ba_set_playback_gain(client, 0.8f));
-    AE_CHECK(ba_set_mute(client, BA_APE_IN, false));
-    AE_CHECK(ba_set_mute(client, BA_FSC_IN, false));
-    AE_CHECK(ba_set_mute(client, BA_APE_OUT, false));
-    AE_CHECK(ba_set_mute(client, BA_FSC_OUT, false));
-    AE_CHECK(ba_start_capture(client));
-
-    if (wav_path)
-        AE_CHECK(ba_play_file(client, wav_path, 0, 1.0f));
-
-    /* Push 1 second of 440 Hz stereo tone to board playback while callback receives capture. */
-    int16_t tx_buf[480 * 2];
-    double phase = 0.0;
-    for (int block = 0; block < 100; ++block)
-    {
-        fill_sine_s16(tx_buf, 480, 2, 48000, 440.0, 6000.0, &phase);
-        (void)ba_push(client, tx_buf, 480);
-        sleep_ms(10);
+        fprintf(stderr, "Board disconnected\n");
+        goto cleanup;
     }
 
-    if (wav_path)
-        AE_CHECK(ba_stop_file(client, NULL));
-    AE_CHECK(ba_stop_capture(client));
+    puts("1. Record to capture.pcm and lower capture/playback gains");
+    CHECK(ba_start_capture(client));
+    CHECK(ba_set_capture_gain(client, 0.25f));
+    CHECK(ba_set_playback_gain(client, 0.5f));
+
+    puts("2. Send one second of 500 Hz stereo PCM");
+    if (!send_tone(client))
+    {
+        fprintf(stderr, "Incomplete PCM write\n");
+        goto cleanup;
+    }
+
+    puts("3. Loop the WAV on the board");
+    CHECK(ba_play_file(client, wav, -1, 1.0f));
+    playing = true;
+    sleep_ms(1000);
+
+    puts("4. Mute and unmute each endpoint in turn");
+    const char *names[] = {"APE input", "FSC input", "APE output", "FSC output"};
+    for (int i = BA_APE_IN; i <= BA_FSC_OUT; ++i)
+    {
+        ba_endpoint endpoint = (ba_endpoint)i;
+        printf("   %s muted for 500 ms\n", names[i]);
+        CHECK(ba_set_mute(client, endpoint, true));
+        sleep_ms(500);
+        CHECK(ba_set_mute(client, endpoint, false));
+        sleep_ms(500);
+    }
+
+    puts("5. Stop the WAV and capture");
+    CHECK(ba_stop_file(client, wav));
+    playing = false;
+    CHECK(ba_stop_capture(client));
+    result = 0;
 
 cleanup:
+    if (playing && ba_stop_file(client, wav) != BA_OK)
+        result = 1;
+    if (client)
+    {
+        /* Restore the board's startup gains, including on failure. */
+        if (ba_set_capture_gain(client, 0.5f) != BA_OK)
+            result = 1;
+        if (ba_set_playback_gain(client, 1.0f) != BA_OK)
+            result = 1;
+    }
+    /* Wait for the last callback before closing the file. */
     ba_destroy(client);
-    if (status == AE_OK)
-        printf("Demo finished: received %zu frames via callback.\n", captured_frames);
-    return status != AE_OK;
+    int write_error = ferror(capture);
+    if (fclose(capture) != 0 || write_error)
+    {
+        fprintf(stderr, "Failed to write capture.pcm\n");
+        return 1;
+    }
+    return result;
 }

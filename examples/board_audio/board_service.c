@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "board_audio_graph.h"
+#include "../example.h"
 #include <pthread.h>
 #include <signal.h>
 

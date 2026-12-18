@@ -1,8 +1,8 @@
 #ifndef BOARD_AUDIO_GRAPH_H
 #define BOARD_AUDIO_GRAPH_H
 
-#include "board_audio_sdk.h"
-#include "../example.h"
+#define BA_DEFAULT_CONTROL_PORT 17900u
+#define BA_DEFAULT_SERVICE_UDP_PORT 19000u
 
 #define BA_LOOPBACK_IP "127.0.0.1"
 #define BA_TX_TOKEN 66u
