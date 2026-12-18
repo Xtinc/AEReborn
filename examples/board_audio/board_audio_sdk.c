@@ -10,8 +10,7 @@ struct ba_client
     ae_ctl *ctl;
     ae_node push_node;
     char local_ip[sizeof("255.255.255.255")];
-    uint16_t local_udp_port;
-    bool has_capture_cb;
+    ae_net_destination capture_dest;
 };
 
 const char *ba_strerror(ae_status status)
@@ -39,29 +38,31 @@ ae_status ba_create(const ba_config *config, ba_client **out)
     client = calloc(1, sizeof(*client));
     if (!client)
         return AE_FAILED;
-    memcpy(client->local_ip, local_ip, length + 1);
 
     ae_status status;
     AE_TRY(ae_create(NULL, 0, 0, &client->audio));
-    AE_TRY(ae_configure_network(client->audio, 0, client->local_ip, &client->local_udp_port));
+    AE_TRY(ae_configure_network(client->audio, local_ip, 0, &client->capture_dest.port));
 
     /* Write path: ba_push() -> NetTx -> board_audio_service rx. */
     ae_node tx_node = 0;
     AE_TRY(ae_create_ipush(client->audio, spec, &client->push_node));
     AE_TRY(ae_create_onet(client->audio, BA_TX_TOKEN, spec.rate, spec.channels, AE_PCM, &tx_node));
     AE_TRY(ae_connect(client->audio, client->push_node, tx_node));
-    AE_TRY(ae_add_net_destination(client->audio, tx_node, service_ip, udp_port, BA_RX_TOKEN));
+    const ae_net_destination board = {service_ip, udp_port, BA_RX_TOKEN};
+    AE_TRY(ae_add_net_destination(client->audio, tx_node, board));
 
     /* Read path: board_audio_service tx -> NetRx -> on_capture callback. */
     if (cfg->on_capture)
     {
+        memcpy(client->local_ip, local_ip, length + 1);
+        client->capture_dest.ip = client->local_ip;
+        client->capture_dest.token = BA_RX_TOKEN;
         ae_node rx_node, cb_node;
-        AE_TRY(ae_create_inet(client->audio, BA_RX_TOKEN, spec.rate, spec.channels, &rx_node));
+        AE_TRY(ae_create_inet(client->audio, client->capture_dest.token, spec.rate, spec.channels, &rx_node));
         (void)ae_set_name(client->audio, rx_node, "sdk.rx");
         AE_TRY(ae_create_ocallback(client->audio, spec, cfg->on_capture, cfg->on_capture_user, 0, &cb_node));
         AE_TRY(ae_connect(client->audio, rx_node, cb_node));
         (void)ae_set_name(client->audio, cb_node, "sdk.callback");
-        client->has_capture_cb = true;
     }
 
     (void)ae_set_name(client->audio, client->push_node, "sdk.push");
@@ -83,7 +84,7 @@ void ba_destroy(ba_client *client)
     if (!client)
         return;
 
-    if (client->has_capture_cb && ba_connected(client))
+    if (ba_connected(client))
         (void)ba_stop_capture(client);
 
     ae_ctl_destroy(client->ctl);
@@ -100,11 +101,10 @@ ae_status ba_start_capture(ba_client *client)
 {
     if (!client)
         return AE_EPARAM;
-    if (!client->has_capture_cb)
+    if (!client->capture_dest.ip)
         return AE_ESTATE;
 
-    ae_status status = ae_ctl_add_net_destination(client->ctl, BA_NODE_TX, client->local_ip,
-                                                  client->local_udp_port, BA_RX_TOKEN);
+    ae_status status = ae_ctl_add_net_destination(client->ctl, BA_NODE_TX, client->capture_dest);
     return status == AE_DUPLICATE ? AE_OK : status;
 }
 
@@ -112,9 +112,10 @@ ae_status ba_stop_capture(ba_client *client)
 {
     if (!client)
         return AE_EPARAM;
+    if (!client->capture_dest.ip)
+        return AE_OK;
 
-    ae_status status = ae_ctl_remove_net_destination(client->ctl, BA_NODE_TX, client->local_ip,
-                                                     client->local_udp_port, BA_RX_TOKEN);
+    ae_status status = ae_ctl_remove_net_destination(client->ctl, BA_NODE_TX, client->capture_dest);
     return status == AE_ECONN ? AE_OK : status;
 }
 

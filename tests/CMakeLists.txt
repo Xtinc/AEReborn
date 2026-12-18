@@ -89,8 +89,7 @@ set(network_tests
     network_rx_deadline network_rx_gap_early_plc network_rx_low_latency_steady network_rx_pending_fade
     network_rx_steady_jitter network_rx_window_recovery network_rx_overflow
     network_wsola_time_scaler network_rx_wsola_burst_recovery network_rx_delay_step_no_starvation
-    network_mute_window
-    network_standby_lru network_legacy_receive)
+    network_source_identity network_standby_lru network_legacy_receive)
 if(AEREBORN_ENABLE_OPUS)
     list(APPEND network_tests network_opus_codec network_opus_tx network_opus_receive network_opus_loss)
 endif()

@@ -35,7 +35,6 @@ struct SourceSnapshot
     SourceKey key;
     const char *phase;
     bool high;
-    bool muted;
     BandWidth rate;
     std::size_t channels;
     NetCodec codec;
@@ -53,18 +52,17 @@ struct SourceSnapshot
 class SourceSession
 {
   public:
-    SourceSession(SourceKey key, NetRx &receiver, RxScratch &scratch, std::size_t slot, BlockPeriod period, bool muted)
+    SourceSession(SourceKey key, NetRx &receiver, RxScratch &scratch, std::size_t slot, BlockPeriod period)
         : key(key), receiver_(receiver), slot_(receiver.slot(slot)), output_(receiver.spec()),
           engine_duration_(static_cast<std::uint32_t>(period)),
           block_frames_(max_block_frames(output_.bandwidth, period)),
-          pipeline_(receiver, slot_, scratch), muted_(muted)
+          pipeline_(receiver, slot_, scratch)
     {
     }
 
     bool receive(const AudioPacket &packet, NetTimePoint now);
     bool receive_eos(const PacketHeader &header, NetTimePoint now) noexcept;
     void pump(NetTimePoint now) noexcept; // The session has left standby.
-    void set_muted(bool muted, NetTimePoint now) noexcept;
     bool standby() const noexcept { return phase_ == Phase::Standby; }
     NetTimePoint last_arrival() const noexcept { return last_arrival_; }
     NetTimePoint idle_deadline() const noexcept { return last_arrival_ + net_idle_timeout; }
@@ -186,9 +184,8 @@ class SourceSession
     }
     std::size_t priming_frames() const noexcept
     {
-        // Muted sources keep the adaptive target ready even before first playout.
         const double engine_ms = engine_duration_.count();
-        const double target = initial_ && !muted_ ? Histogram::floor_ms(packet_ms_, engine_ms) : histogram_.target_ms();
+        const double target = initial_ ? Histogram::floor_ms(packet_ms_, engine_ms) : histogram_.target_ms();
         return std::max(frames_ceil_from_ms(rate(), std::max(target, engine_ms)),
                         pipeline_.required_input(block_frames_, asrc_.scale()));
     }
@@ -213,7 +210,6 @@ class SourceSession
     std::uint32_t highest_sequence_ = 0;
     EndMarker end_;
     bool initial_ = true;
-    bool muted_ = false;
     bool high_ = false;
     bool recovery_pending_ = false;
     Phase phase_ = Phase::Standby;

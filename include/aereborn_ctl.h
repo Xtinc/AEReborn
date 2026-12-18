@@ -110,42 +110,22 @@ AE_API ae_status ae_ctl_set_imute(ae_ctl *ctl, const char *name, size_t port, bo
 AE_API ae_status ae_ctl_set_omute(ae_ctl *ctl, const char *name, size_t port, bool muted);
 
 /**
- * @brief Add or remove a receiver mute rule.
- * @note Any matching rule keeps a source muted. Removing a rule leaves other rules intact.
- * @param ctl Control client returned by ae_ctl_create() or ae_ctl_open().
- * @param receiver Exact UTF-8 name of the network receiver.
- * @param session_ip Source IPv4 in the packet header, or NULL or empty to match any.
- * @param gateway_ip UDP peer IPv4, or NULL or empty to match any.
- * @param send_token Exact sender token, including zero.
- * @param muted True to add the rule, false to remove it.
- * @return AE_OK on success, or a negative ae_status on failure.
- */
-AE_API ae_status ae_ctl_set_net_muted(ae_ctl *ctl, const char *receiver, const char *session_ip,
-                                          const char *gateway_ip, uint8_t send_token, bool muted);
-
-/**
  * @brief Add a UDP destination identified by IP, port and receive token.
  * @param ctl Control client returned by ae_ctl_create() or ae_ctl_open().
  * @param sender Exact UTF-8 name of the network sender.
- * @param ip Destination unicast IPv4 address in dotted decimal.
- * @param port Nonzero destination UDP port.
- * @param recv_token Receive token at the destination.
+ * @param dest Destination address, UDP port and receive token.
  * @return AE_OK on success, AE_DUPLICATE for an existing destination, or a control error.
  */
-AE_API ae_status ae_ctl_add_net_destination(ae_ctl *ctl, const char *sender, const char *ip,
-                                                uint16_t port, uint8_t recv_token);
+AE_API ae_status ae_ctl_add_net_destination(ae_ctl *ctl, const char *sender, ae_net_destination dest);
 
 /**
  * @brief Remove one exact UDP destination.
  * @param ctl Control client returned by ae_ctl_create() or ae_ctl_open().
  * @param sender Exact UTF-8 name of the network sender.
- * @param ip Destination unicast IPv4 address in dotted decimal.
- * @param port Nonzero destination UDP port.
- * @param recv_token Receive token at the destination.
+ * @param dest Destination address, UDP port and receive token.
  * @return AE_OK on success, AE_ECONN if absent, or a control error.
  */
-AE_API ae_status ae_ctl_remove_net_destination(ae_ctl *ctl, const char *sender, const char *ip,
-                                                   uint16_t port, uint8_t recv_token);
+AE_API ae_status ae_ctl_remove_net_destination(ae_ctl *ctl, const char *sender, ae_net_destination dest);
 
 /**
  * @brief End outgoing streams and clear all destinations.

@@ -162,7 +162,6 @@ inline std::string find_request(const std::string &name)
 constexpr char gain[] = "gain";
 constexpr char imute[] = "imute";
 constexpr char omute[] = "omute";
-constexpr char net_mute[] = "net-mute";
 constexpr char net_add[] = "net-add";
 constexpr char net_remove[] = "net-remove";
 constexpr char net_clear[] = "net-clear";
@@ -170,7 +169,6 @@ constexpr char play[] = "play";
 constexpr char stop_play[] = "stop-play";
 constexpr char on[] = "on";
 constexpr char off[] = "off";
-constexpr char wildcard[] = "*";
 constexpr char ok[] = "ok";
 
 inline bool parse_switch(const std::string &text, bool &enabled) noexcept
@@ -191,20 +189,9 @@ inline std::string port_mute_request(const char *verb, std::size_t port, bool mu
     return diag_verb(verb, id) + ' ' + std::to_string(port) + ' ' + (muted ? on : off);
 }
 
-inline std::string net_mute_request(const std::string &session_ip, const std::string &gateway_ip,
-                                    std::uint8_t send_token, bool muted, NodeId id = {})
+inline std::string net_dest_request(const char *verb, ae_net_destination dest)
 {
-    return diag_verb(net_mute, id) + ' ' +
-           (session_ip.empty() ? std::string(wildcard) : session_ip) + ' ' +
-           (gateway_ip.empty() ? std::string(wildcard) : gateway_ip) + ' ' + std::to_string(send_token) + ' ' +
-           (muted ? on : off);
-}
-
-inline std::string net_dest_request(const char *verb, const std::string &ip,
-                                    std::uint16_t port, std::uint8_t recv_token)
-{
-    return std::string(verb) + ' ' + ip + ' ' +
-           std::to_string(port) + ' ' + std::to_string(recv_token);
+    return std::string(verb) + ' ' + dest.ip + ' ' + std::to_string(dest.port) + ' ' + std::to_string(dest.token);
 }
 
 inline std::string play_request(int repeat, bool high_priority, float gain, const std::string &path, NodeId id = {})

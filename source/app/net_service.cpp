@@ -12,7 +12,6 @@
 #include <exception>
 #include <memory>
 #include <mutex>
-#include <tuple>
 #include <utility>
 
 using namespace aereborn;
@@ -41,52 +40,21 @@ struct Target
     }
 };
 
-Target destination_target(const NetDestination &destination)
+Target destination_target(ae_net_destination destination)
 {
     asio::ip::address_v4 address;
     if (!parse_destination(destination, address))
         throw Error(RetCode::EPARAM);
-    return {udp::endpoint(address, destination.port), destination.recv_token};
+    return {udp::endpoint(address, destination.port), destination.token};
 }
 
-std::uint32_t parse_source_address(const std::string &ip)
-{
-    asio::ip::address_v4 address;
-    if (!ip.empty() && !parse_ipv4(ip, address))
-        throw Error(RetCode::EPARAM);
-    return address.to_uint();
-}
-
-// Empty addresses represent wildcard mute rules. No allocation on the network worker.
-std::array<char, 16> format_source_address(std::uint32_t ip, bool any = false) noexcept
+std::array<char, 16> format_source_address(std::uint32_t ip) noexcept
 {
     std::array<char, 16> value{};
-    if (!any)
-        std::snprintf(value.data(), value.size(), "%u.%u.%u.%u",
-                      ip >> 24, (ip >> 16) & 255u, (ip >> 8) & 255u, ip & 255u);
+    std::snprintf(value.data(), value.size(), "%u.%u.%u.%u",
+                  ip >> 24, (ip >> 16) & 255u, (ip >> 8) & 255u, ip & 255u);
     return value;
 }
-
-struct MuteRule
-{
-    std::uint32_t session_ip;
-    std::uint32_t gateway_ip;
-    std::uint8_t send_token;
-    bool any_session;
-    bool any_gateway;
-
-    bool matches(const SourceKey &source) const noexcept
-    {
-        return send_token == source.send_token && (any_session || session_ip == source.session_ip) &&
-               (any_gateway || gateway_ip == source.gateway_ip);
-    }
-
-    bool operator==(const MuteRule &other) const noexcept
-    {
-        return std::tie(session_ip, gateway_ip, send_token, any_session, any_gateway) ==
-               std::tie(other.session_ip, other.gateway_ip, other.send_token, other.any_session, other.any_gateway);
-    }
-};
 
 } // namespace
 
@@ -281,24 +249,28 @@ class NetService::TxBinding final : public EndpointBinding<NetTx>, private TxSes
     }
     void remove(const Target *target)
     {
-        const bool all = !target;
         service_.sync([&] {
-            const auto now = NetClock::now();
-            const auto entry = all ? destinations_.end() :
-                                     std::find(destinations_.begin(), destinations_.end(), *target);
-            if (!all && entry == destinations_.end())
-                throw Error(RetCode::ECONN);
-            if (all || destinations_.size() == 1)
+            if (target)
             {
-                if (active())
-                    deactivate(now);
-                destinations_.clear();
-                service_.sync_timer();
-                return;
+                const auto entry = std::find(destinations_.begin(), destinations_.end(), *target);
+                if (entry == destinations_.end())
+                    throw Error(RetCode::ECONN);
+                if (destinations_.size() > 1)
+                {
+                    if (session_.streaming())
+                        send_datagram(NetClock::now(), 0, {&*entry, 1});
+                    destinations_.erase(entry);
+                    return;
+                }
             }
-            if (session_.streaming())
-                send_datagram(now, 0, {&*entry, 1});
-            destinations_.erase(entry);
+
+            // Removing the last destination and clearing the list both end the stream.
+            const bool was_active = active();
+            if (was_active)
+                deactivate(NetClock::now());
+            destinations_.clear();
+            if (was_active)
+                service_.sync_timer();
         });
     }
     void set_high(bool high) noexcept { high_.store(high, std::memory_order_release); }
@@ -446,7 +418,6 @@ class NetService::RxBinding final : public EndpointBinding<NetRx>
     void receive_datagram(View<const std::uint8_t> datagram, std::uint32_t gateway_ip, NetTimePoint now);
     void service(NetTimePoint now, bool poll_due) noexcept override;
     Wakeup wakeup() const noexcept override;
-    void set_muted(const NetSourceId &source, bool muted);
     void inspect(DiagWriter &out) const override;
 
   private:
@@ -481,7 +452,6 @@ class NetService::RxBinding final : public EndpointBinding<NetRx>
     }
     void release_token() noexcept override { service_.receivers_by_token_[token_] = nullptr; }
 
-    bool is_muted(const SourceKey &source) const noexcept;
     void close_endpoint() noexcept override
     {
         if (!online_)
@@ -496,7 +466,6 @@ class NetService::RxBinding final : public EndpointBinding<NetRx>
     }
 
     std::array<std::unique_ptr<SourceSession>, NetRx::slot_count> sessions_;
-    std::vector<MuteRule> mute_rules_;
     std::uint64_t unsupported_ = 0;
     std::uint64_t invalid_ = 0;
     std::uint64_t source_drops_ = 0;
@@ -559,8 +528,7 @@ void NetService::RxBinding::receive_datagram(View<const std::uint8_t> datagram, 
                 service_.journal_.record(JournalLevel::Warn, "net", id_, RetCode::BUSY, "source slots full");
             return;
         }
-        created = std::make_unique<SourceSession>(source, *endpoint_, service_.rx_scratch_, available, service_.period_,
-                                                  is_muted(source));
+        created = std::make_unique<SourceSession>(source, *endpoint_, service_.rx_scratch_, available, service_.period_);
         target = created.get();
     }
 
@@ -613,32 +581,6 @@ Wakeup NetService::RxBinding::wakeup() const noexcept
     return next;
 }
 
-bool NetService::RxBinding::is_muted(const SourceKey &source) const noexcept
-{
-    return std::any_of(mute_rules_.begin(), mute_rules_.end(),
-                       [&](const MuteRule &rule) { return rule.matches(source); });
-}
-
-void NetService::RxBinding::set_muted(const NetSourceId &source, bool muted)
-{
-    const MuteRule selector{parse_source_address(source.session_ip), parse_source_address(source.gateway_ip),
-                            source.send_token, source.session_ip.empty(), source.gateway_ip.empty()};
-    service_.sync([&] {
-        const auto rule = std::find(mute_rules_.begin(), mute_rules_.end(), selector);
-        if (muted == (rule != mute_rules_.end()))
-            return;
-        if (muted)
-            mute_rules_.push_back(selector);
-        else
-            mute_rules_.erase(rule);
-        const auto now = NetClock::now();
-        for (auto &session : sessions_)
-            if (session && selector.matches(session->key))
-                session->set_muted(muted || is_muted(session->key), now);
-        service_.sync_timer();
-    });
-}
-
 void NetService::RxBinding::inspect(DiagWriter &out) const
 {
     const auto &snap = snapshot_;
@@ -649,16 +591,6 @@ void NetService::RxBinding::inspect(DiagWriter &out) const
     out.field_uint("dropped_invalid_packets", snap.invalid);
     out.field_uint("dropped_sources", snap.dropped_sources);
     out.field_uint("receive_errors", snap.errors);
-    out.begin_array("mute_rules");
-    for (const auto &rule : mute_rules_)
-    {
-        out.begin_object();
-        out.field_string("session_ip", format_source_address(rule.session_ip, rule.any_session).data());
-        out.field_string("gateway_ip", format_source_address(rule.gateway_ip, rule.any_gateway).data());
-        out.field_uint("send_token", rule.send_token);
-        out.end_object();
-    }
-    out.end_array();
     out.begin_array("sources");
     for (std::size_t i = 0; i < snap.count; ++i)
     {
@@ -669,7 +601,6 @@ void NetService::RxBinding::inspect(DiagWriter &out) const
         out.field_uint("send_token", source.key.send_token);
         out.field_string("phase", source.phase);
         out.field_bool("high", source.high);
-        out.field_bool("muted", source.muted);
         out.field_uint("rate", static_cast<std::uint32_t>(source.rate));
         out.field_uint("channels", source.channels);
         out.field_string("codec", net_codec_name(source.codec));
@@ -749,7 +680,7 @@ void NetService::shutdown() noexcept
 
 void NetService::capture_snapshot()
 {
-    // Refresh live counters and sessions in one NetIO turn. Destinations and mute rules
+    // Refresh live counters and sessions in one NetIO turn. Destinations
     // only change via synchronous control commands, so inspect() reads them directly.
     sync([this] {
         for (auto *binding : bindings_)
@@ -861,12 +792,12 @@ NodeId NetService::create_rx(GraphService &graph, std::uint8_t token, PortSpec s
     return graph.add_endpoint(std::make_unique<NetRx>(spec), std::move(binding));
 }
 
-void NetService::add_destination(GraphService &graph, NodeId sender, const NetDestination &destination)
+void NetService::add_destination(GraphService &graph, NodeId sender, ae_net_destination destination)
 {
     graph.binding<TxBinding>(sender).add(destination_target(destination));
 }
 
-void NetService::remove_destination(GraphService &graph, NodeId sender, const NetDestination &destination)
+void NetService::remove_destination(GraphService &graph, NodeId sender, ae_net_destination destination)
 {
     auto &binding = graph.binding<TxBinding>(sender);
     const auto target = destination_target(destination);
@@ -881,9 +812,4 @@ void NetService::clear_destinations(GraphService &graph, NodeId sender)
 void NetService::set_high_priority(GraphService &graph, NodeId sender, bool high)
 {
     graph.binding<TxBinding>(sender).set_high(high);
-}
-
-void NetService::set_muted(GraphService &graph, NodeId receiver, const NetSourceId &source, bool muted)
-{
-    graph.binding<RxBinding>(receiver).set_muted(source, muted);
 }

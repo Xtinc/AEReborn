@@ -2,7 +2,6 @@
 #define AEREBORN_DIAG_CONTROL_CLIENT_H
 
 #include "diag/diag_transport.h"
-#include "net/net_protocol.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -49,12 +48,9 @@ class ControlClient
     RetCode set_imute(const std::string &name, std::size_t port, bool muted);
     RetCode set_omute(const std::string &name, std::size_t port, bool muted);
 
-    /// Empty IPv4 addresses match any address. The sender token is always exact.
-    RetCode set_net_muted(const std::string &receiver, const NetSourceId &source, bool muted);
-
     /// Destinations require a unicast IPv4 address and a nonzero UDP port.
-    RetCode add_net_destination(const std::string &sender, const NetDestination &dest);
-    RetCode remove_net_destination(const std::string &sender, const NetDestination &dest);
+    RetCode add_net_destination(const std::string &sender, ae_net_destination dest);
+    RetCode remove_net_destination(const std::string &sender, ae_net_destination dest);
     RetCode clear_net_destinations(const std::string &sender);
 
     /// Play a server-local WAV file on a named Player node.
@@ -69,7 +65,7 @@ class ControlClient
     void monitor();
     RetCode execute(const std::string &name, const std::string &command);
     RetCode set_port_mute(const char *verb, const std::string &name, std::size_t port, bool muted);
-    RetCode update_destination(const char *verb, const std::string &sender, const NetDestination &dest);
+    RetCode update_destination(const char *verb, const std::string &sender, ae_net_destination dest);
 
     std::mutex mutex_;
     std::condition_variable wake_;

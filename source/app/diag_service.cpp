@@ -336,22 +336,6 @@ std::string execute_net_control(GraphService &graph, const std::string &verb, Co
         NetService::clear_destinations(graph, id);
         return control::ok;
     }
-    if (verb == control::net_mute)
-    {
-        const auto session = parser.next_token();
-        const auto gateway = parser.next_token();
-        const auto token_text = parser.next_token();
-        const auto state_text = parser.next_token();
-        parser.require_end();
-        std::uint8_t token = 0;
-        if (!parse_diag_token(token_text, token))
-            throw Error(RetCode::EPARAM, "invalid send token");
-        const bool muted = parse_mute_state(state_text);
-        const NetSourceId source{session == control::wildcard ? std::string{} : session,
-                                 gateway == control::wildcard ? std::string{} : gateway, token};
-        NetService::set_muted(graph, id, source, muted);
-        return control::ok;
-    }
 
     const auto ip = parser.next_token();
     const auto port_text = parser.next_token();
@@ -363,7 +347,9 @@ std::string execute_net_control(GraphService &graph, const std::string &verb, Co
     std::uint8_t token = 0;
     if (!parse_diag_token(token_text, token))
         throw Error(RetCode::EPARAM, "invalid receive token");
-    const NetDestination destination{ip, port, token};
+    if (ip.find('\0') != std::string::npos)
+        throw Error(RetCode::EPARAM, "invalid destination address");
+    const ae_net_destination destination{ip.c_str(), port, token};
     if (verb == control::net_add)
         NetService::add_destination(graph, id, destination);
     else
@@ -473,8 +459,7 @@ std::string DiagService::execute_control(const std::string &command, NodeId name
             graph.set_omute(port, muted);
         return control::ok;
     }
-    if (verb == control::net_mute || verb == control::net_add || verb == control::net_remove ||
-        verb == control::net_clear)
+    if (verb == control::net_add || verb == control::net_remove || verb == control::net_clear)
         return execute_net_control(graph, verb, parser, named);
     if (verb == control::play || verb == control::stop_play)
         return execute_play_control(graph, verb == control::play, parser, named);

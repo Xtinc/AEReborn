@@ -197,7 +197,7 @@ void SourceSession::restart_playout(NetTimePoint now) noexcept
     recovery_pending_ = false;
     phase_ = Phase::Priming;
     const auto priming_delay = std::max(NetClock::duration(engine_duration_), net_duration_from_ms(histogram_.target_ms()));
-    playout_deadline_ = muted_ ? NetTimePoint::max() : now + priming_delay;
+    playout_deadline_ = now + priming_delay;
 }
 
 void SourceSession::rebuffer(NetTimePoint now) noexcept
@@ -223,29 +223,6 @@ void SourceSession::configure_format(const AudioPacket &packet)
     asrc_.reset();
     recovery_pending_ = false;
     initial_ = true;
-}
-
-void SourceSession::set_muted(bool muted, NetTimePoint now) noexcept
-{
-    if (muted_ == muted)
-        return;
-    muted_ = muted;
-    if (standby())
-        return;
-    if (muted_ && end_.received)
-    {
-        enter_standby();
-        return;
-    }
-
-    restart_playout(now);
-    if (muted_)
-        trim();
-    else
-    {
-        jitter_.skip_gap();
-        pump(now);
-    }
 }
 
 SourceSession::Admission SourceSession::admit_packet(
@@ -349,7 +326,7 @@ bool SourceSession::receive(const AudioPacket &packet, NetTimePoint now)
     const bool steady_arrival = forward && !recovery_arrival &&
                                 now - last_arrival_ >= net_duration_from_ms(0.5 * packet_ms_);
     // The controller weights updates by media duration, so skip bursts and coarse WSOLA transitions.
-    if (phase_ == Phase::Playing && !muted_ && steady_arrival && !missing() &&
+    if (phase_ == Phase::Playing && steady_arrival && !missing() &&
         pipeline_.wsola_idle() && slot_.status().online &&
         sequence - jitter_.next_sequence() == jitter_.contiguous().packets)
         update_asrc(packet, now);
@@ -358,7 +335,7 @@ bool SourceSession::receive(const AudioPacket &packet, NetTimePoint now)
     last_arrival_ = now;
     if (!draining)
         trim();
-    if (!muted_ && (phase_ != Phase::Playing || slot_.available() < receiver_.refill_frames()))
+    if (phase_ != Phase::Playing || slot_.available() < receiver_.refill_frames())
         pump(now);
     return true;
 }
@@ -371,13 +348,8 @@ bool SourceSession::receive_eos(const PacketHeader &header, NetTimePoint now) no
         (end_.received && !net_sequence_before(end_.sequence, end_sequence)) ||
         (phase_ == Phase::Draining && end_sequence == jitter_.next_sequence()))
         return false;
-    if (muted_)
-        enter_standby();
-    else
-    {
-        end_ = {end_sequence, true};
-        pump(now);
-    }
+    end_ = {end_sequence, true};
+    pump(now);
     return true;
 }
 
@@ -390,55 +362,34 @@ void SourceSession::trim() noexcept
     const auto dynamic_cap_ms = std::min(net_max_buffer_ms(packet_ms_, engine_ms),
                                          keep + std::max(net_trim_headroom_ms, keep));
     const auto cap_ms = std::max(dynamic_cap_ms, priming_cap_ms);
-    if (muted_)
-    {
-        const auto ready = std::max(packet_frames_, priming_frames());
-        const auto cap = frames_ceil_from_ms(rate(), cap_ms);
-        while (jitter_.buffered_frames() > ready)
-        {
-            jitter_.skip_gap();
-            JitterBuffer::QueuedPacket oldest;
-            jitter_.front(&oldest);
-            const auto buffered = jitter_.buffered_frames();
-            // Packet sizes can change. Preserve enough frames after removing this packet.
-            if (buffered <= cap && buffered - oldest.frames < ready)
-                break;
-            jitter_.advance();
-        }
-        return;
-    }
-
     const auto slot_ms = playout_buffer_ms(slot_.available());
     if (!jitter_.buffered_frames() || queued_ms() + slot_ms <= cap_ms)
         return;
 
+    double limit_ms = priming_cap_ms;
+    std::size_t min_frames = 0;
     if (slot_.status().online)
     {
         // Preserve frames already queued for the graph and leave two packets above the target.
         const auto trim_target = std::min(cap_ms - packet_ms_, keep + 2.0 * packet_ms_);
-        const auto limit_ms = std::max(0.0, trim_target - slot_ms);
-        jitter_.skip_gap();
+        limit_ms = std::max(0.0, trim_target - slot_ms);
         reset_processing();
         pipeline_.arm_fade_in();
         histogram_.break_timing();
-        while (jitter_buffer_ms() > limit_ms)
-        {
-            jitter_.advance();
-            jitter_.skip_gap();
-            ++stats_.overflow;
-        }
-        return;
+    }
+    else
+    {
+        if (jitter_buffer_ms() <= limit_ms)
+            return;
+        min_frames = std::max(packet_frames_, priming_frames());
     }
 
-    if (jitter_buffer_ms() <= priming_cap_ms)
-        return;
-    const auto ready = std::max(packet_frames_, priming_frames());
     jitter_.skip_gap();
-    while (jitter_buffer_ms() > priming_cap_ms)
+    while (jitter_buffer_ms() > limit_ms)
     {
         JitterBuffer::QueuedPacket oldest;
         if (jitter_.front(&oldest) != JitterBuffer::Next::Packet ||
-            jitter_.buffered_frames() - oldest.frames < ready)
+            jitter_.buffered_frames() - oldest.frames < min_frames)
             break;
         jitter_.advance();
         jitter_.skip_gap();
@@ -577,13 +528,11 @@ void SourceSession::pump(NetTimePoint now) noexcept
             return;
     }
     else if (!end_.received && now >= silence_deadline() && !slot_.available() && !pipeline_.buffered_frames() &&
-             (muted_ || phase_ == Phase::Priming || jitter_.front(nullptr) != JitterBuffer::Next::Packet))
+             (phase_ == Phase::Priming || jitter_.front(nullptr) != JitterBuffer::Next::Packet))
     {
         enter_standby();
         return;
     }
-    if (muted_)
-        return;
     if (phase_ == Phase::Priming && !try_start_playing(now))
         return;
 
@@ -660,7 +609,7 @@ SourceSnapshot SourceSession::snapshot() const noexcept
     const auto jitter_buffer = queued_ms();
     const auto playout_buffer = playout_buffer_ms(slot_.available());
     const auto spec = pipeline_.spec();
-    return {key, names[static_cast<unsigned>(phase_)], high_, muted_, spec.bandwidth, spec.channels, pipeline_.codec(),
+    return {key, names[static_cast<unsigned>(phase_)], high_, spec.bandwidth, spec.channels, pipeline_.codec(),
             histogram_.target_ms(), jitter_buffer, playout_buffer, asrc_.clock_ppm(), asrc_.drift_ppm(),
             histogram_.median_ms(), histogram_.tail_ms(), slot_.underrun_frames(), stats_};
 }

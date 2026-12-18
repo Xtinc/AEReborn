@@ -61,15 +61,6 @@ static std::string source_losses(const Json &source, std::uint64_t rate)
     return losses;
 }
 
-static std::string source_flags(const Json &source)
-{
-    const bool high = flag(source, "high");
-    const bool muted = flag(source, "muted");
-    if (high && muted)
-        return " [HIGH, MUTE]";
-    return high ? " [HIGH]" : muted ? " [MUTE]" : "";
-}
-
 std::string token_text(const Json &endpoint, const char *key)
 {
     return "tok=" + std::to_string(number(endpoint, key));
@@ -130,7 +121,7 @@ static void render_source(UiWriter &ui, const std::string &label, const Json &so
     const auto bar = StyledText("  ") + StyledText(ui.glyphs().bar_hold, Style::Dim);
     const std::size_t continuation = label.size() + 6;
     auto heading = bar + " " + StyledText(label, Style::Accent) + "  " + token_text(source, "send_token") +
-        "  " + styled_state(text(source, "phase")) + StyledText(source_flags(source), Style::Warn) +
+        "  " + styled_state(text(source, "phase")) + StyledText(flag(source, "high") ? " [HIGH]" : "", Style::Warn) +
         "  " + fmt_spec(source, true);
     append(heading, text(source, "codec", ""), " ");
     ui.wrapped(heading + "  " + source_address(source, detailed ? "  " : " "), continuation);
@@ -303,15 +294,15 @@ void DiagView::render_net(UiWriter &ui) const
             [](const NetworkEndpoint &ep) { return !text(ep.node, "name", "").empty(); });
         auto table = has_names
             ? Table({{"ID", Table::Numeric}, {"NAME", Table::WrapFirst}, "STATE", {"TOK", Table::Numeric}, "SPEC",
-                     {"SRC", Table::Numeric}, {"MUTES", Table::Numeric}})
+                     {"SRC", Table::Numeric}})
             : Table({{"ID", Table::Numeric}, "STATE", {"TOK", Table::Numeric}, "SPEC",
-                     {"SRC", Table::Numeric}, {"MUTES", Table::Numeric}});
+                     {"SRC", Table::Numeric}});
         for (const auto &receiver : net.receivers)
         {
             const auto &rx = receiver.data;
             const auto &sources = array_field(rx, "sources");
             Table::Row row;
-            row.reserve(has_names ? 7 : 6);
+            row.reserve(has_names ? 6 : 5);
             row.push_back(std::to_string(receiver.id));
             if (has_names)
             {
@@ -322,7 +313,6 @@ void DiagView::render_net(UiWriter &ui) const
             row.push_back(std::to_string(number(rx, "recv_token")));
             row.push_back(node_spec(receiver.node, false));
             row.push_back(std::to_string(sources.size()));
-            row.push_back(std::to_string(count(field(rx, "mute_rules"))));
             table.add_row(std::move(row));
             for (const auto &source : sources)
                 if (active_phase(field(source, "phase")))
@@ -380,15 +370,13 @@ StyledText tx_node_summary(const Json &node)
 StyledText rx_node_summary(const Json &rx)
 {
     const auto &sources = array_field(rx, "sources");
-    std::size_t playing = 0, priming = 0, draining = 0, muted = 0;
+    std::size_t playing = 0, priming = 0, draining = 0;
     for (const auto &source : sources)
     {
         const auto &phase = field(source, "phase");
         if (!active_phase(phase))
             continue;
-        if (flag(source, "muted"))
-            ++muted;
-        else if (phase == "playing")
+        if (phase == "playing")
             ++playing;
         else if (phase == "draining")
             ++draining;
@@ -403,8 +391,6 @@ StyledText rx_node_summary(const Json &rx)
         append(phases, StyledText(std::to_string(draining) + " draining", Style::Ok), ", ");
     if (priming)
         append(phases, StyledText(std::to_string(priming) + " priming", Style::Warn), ", ");
-    if (muted)
-        append(phases, StyledText(std::to_string(muted) + " muted", Style::Warn), ", ");
     if (!phases.empty())
         result += " (" + phases + ")";
     return result;
@@ -441,21 +427,6 @@ void render_rx_node(UiWriter &ui, const Json &node)
     {
         ui.section("Drops");
         ui.wrapped("  " + StyledText(drops, Style::Error), 2);
-    }
-    const auto &rules = array_field(rx, "mute_rules");
-    if (!rules.empty())
-    {
-        ui.section("Mute Rules", section_count(rules.size()));
-        Table table({{"#", Table::Numeric}, "SESSION_IP", "GATEWAY_IP", {"SEND_TOK", Table::Numeric}});
-        for (std::size_t i = 0; i < rules.size(); ++i)
-        {
-            const auto &rule = rules[i];
-            const auto session = text(rule, "session_ip", "");
-            const auto gateway = text(rule, "gateway_ip", "");
-            table.add_row({std::to_string(i), session.empty() ? "*" : session,
-                gateway.empty() ? "*" : gateway, std::to_string(number(rule, "send_token"))});
-        }
-        table.render(ui, 2);
     }
     const auto &sources = array_field(rx, "sources");
     const auto rate = playout_rate(node);

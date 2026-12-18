@@ -265,16 +265,17 @@ static void network_test(void)
     uint16_t port = 0;
     CHECK(ae_create(NULL, 0, 0, &audio) == AE_OK);
     CHECK(ae_create_inet(audio, 2, 0, 0, &rx) == AE_ESTATE);
-    CHECK(ae_configure_network(audio, 0, NULL, &port) == AE_EPARAM && !port);
-    CHECK(ae_configure_network(audio, 0, "127.0.0.1", &port) == AE_OK && port);
-    CHECK(ae_configure_network(audio, port, "127.0.0.1", NULL) == AE_OK);
+    CHECK(ae_configure_network(audio, NULL, 0, &port) == AE_EPARAM && !port);
+    CHECK(ae_configure_network(audio, "127.0.0.1", 0, &port) == AE_OK && port);
+    CHECK(ae_configure_network(audio, "127.0.0.1", port, NULL) == AE_OK);
     CHECK(ae_create_inet(audio, 2, 0, 0, &rx) == AE_OK);
     CHECK(ae_create_onet(audio, 1, 0, 0, AE_PCM, &tx) == AE_OK);
     CHECK(ae_set_net_priority(audio, tx, true) == AE_OK);
-    CHECK(ae_add_net_destination(audio, tx, "127.0.0.1", port, 2) == AE_OK);
-    CHECK(ae_remove_net_destination(audio, tx, "127.0.0.1", port, 2) == AE_OK);
+    const ae_net_destination dest = {"127.0.0.1", port, 2};
+    CHECK(ae_add_net_destination(audio, tx, dest) == AE_OK);
+    CHECK(ae_remove_net_destination(audio, tx, dest) == AE_OK);
     CHECK(ae_clear_net_destinations(audio, tx) == AE_OK);
-    CHECK(ae_set_net_muted(audio, rx, NULL, NULL, 1, true) == AE_OK);
+    CHECK(ae_set_omute(audio, ae_port(rx, 1), true) == AE_OK);
     ae_destroy(audio);
 }
 

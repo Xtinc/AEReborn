@@ -118,6 +118,24 @@ cmake -S examples -B build/examples-static -DAEREBORN_SOURCE_DIR="$PWD" -DAEREBO
 cmake --build build/examples-static
 ```
 
+### 网络音频收发
+
+每个音频中心只需配置一次 UDP 服务。下面将已有的 48 kHz 双声道音源 `source` 发往对端的接收节点，省略错误处理。
+
+```c
+const ae_net_destination dest = {.ip = "192.168.1.20", .port = 19000, .token = 88};
+ae_node tx;
+ae_configure_network(audio, "192.168.1.10", 0, NULL);
+ae_create_onet(audio, 66, 48000, 2, AE_PCM, &tx);
+ae_add_net_destination(audio, tx, dest);
+ae_connect(audio, source, tx);
+ae_start(audio);
+```
+
+对端调用 `ae_configure_network(audio, "192.168.1.20", 19000, NULL)`，用 `ae_create_inet(audio, 88, 48000, 2, &rx)` 创建接收节点，连接播放设备后启动。目标的 `token` 与接收令牌 88 一致。发送令牌 66 用于[区分音频来源](docs/network-receive.md)。运行中可用 `ae_remove_net_destination(audio, tx, dest)` 停止向该目标发送，无需提交音频图。
+
+升级时请用新头文件重新编译所有调用方。`ae_configure_network` 的地址参数移到了端口之前，本地和远程增删目标都改为按值传入 `ae_net_destination`。接收端静音按输出端口控制，同一端口的所有来源一起生效。
+
 ### Linux 板卡双声卡音频服务
 
 [板卡服务](examples/board_audio/board_audio_service.c) 同时打开 `hw:APE,0` 和 `hw:FSCBT1104QI,0` 的采集和播放端点，使用 48 kHz 双声道音频图和 10 ms 处理周期。ALSA 后端协商硬件采样格式。
@@ -133,13 +151,13 @@ cmake --build build/examples --target board_audio_service
 ./build/examples/board_audio_service 192.168.1.10
 ```
 
-服务启动时播放器空闲。板卡服务将控制端口绑定到启动时指定的 IPv4 地址。控制进程通过 `ae_ctl_open("192.168.1.10", 17900, &ctl)` 连接后，可调用 `ae_ctl_add_net_destination(ctl, "tx", "192.168.1.20", 19000, 88)` 管理发送目标，调用 `ae_ctl_play(ctl, "player", "/audio/prompt.wav", 0, false, 1.0f)` 播放一次，调用 `ae_ctl_stop_play(ctl, "player", NULL)` 停止全部播放。SDK 只下发指令和路径，WAV 文件需已在板卡上。
+服务启动时播放器空闲。板卡服务将控制端口绑定到启动时指定的 IPv4 地址。控制进程通过 `ae_ctl_open("192.168.1.10", 17900, &ctl)` 连接后，可复用上面的 `dest`，调用 `ae_ctl_add_net_destination(ctl, "tx", dest)` 添加发送目标，调用 `ae_ctl_play(ctl, "player", "/audio/prompt.wav", 0, false, 1.0f)` 播放一次，调用 `ae_ctl_stop_play(ctl, "player", NULL)` 停止全部播放。SDK 只下发指令和路径，WAV 文件需已在板卡上。
 
 服务支持 Ctrl+C 和 SIGTERM 停止。声卡离线时会自动重试，可用 `./build/bin/ae-ctl 192.168.1.10:17900 -c backends` 检查四个端点的实际状态。重启服务后需要重新下发目标。
 
 ### 板卡示例 SDK（`examples/board_audio/`）
 
-[板卡用户 SDK](examples/board_audio/board_audio_sdk.h) 是基于 `aereborn.h` 与 `aereborn_ctl.h` 封装的独立 C11 库，支持同机或跨机连接 `board_audio_service`。SDK 预定义了网络令牌、默认 TCP 控制端口（17900）和音频端口（19000），内部自动建立本地网络收发节点，对外提供：
+[板卡用户 SDK](examples/board_audio/board_audio_sdk.h) 是基于 `aereborn.h` 与 `aereborn_ctl.h` 封装的独立 C11 库，支持在同机或局域网内连接 `board_audio_service`。SDK 预定义了网络令牌、默认 TCP 控制端口（17900）和音频端口（19000），内部自动建立本地网络收发节点，对外提供：
 
 - `ba_create` / `ba_destroy` / `ba_connected`：传 `NULL` 或零初始化配置即可使用默认值（48 kHz 双声道 S16LE），按需设置 `on_capture` 回调及自定义采样率/声道/格式。
 - `ba_start_capture` / `ba_stop_capture`：控制后台服务将采集音频推流到 SDK 接收端并经 `on_capture` 回调交付；销毁时自动取消订阅。
@@ -252,7 +270,7 @@ ae:12345> quit
 
 `status` 显示引擎耗时、告警、设备与已挂载探针概况。`DIRTY` 表示草稿有待提交的修改。`IN-PLAN` 表示节点在当前执行计划中，设备是否在线需看后端状态。队列为 `-` 表示没有可用读数，`0%` 表示队列为空或占用率四舍五入为零。
 
-用 `find master` 查询 ID。`node`、`watch node`、`gain`、`imute`、`omute`、`netmute`、`play`、`stop` 和 `meter` 支持 `@名称`。名称中有空格或冒号时用双引号包住名称，端口写在引号外。纯数字名称也要加 `@`，例如 `node @123`。
+用 `find master` 查询 ID。`node`、`watch node`、`gain`、`imute`、`omute`、`play`、`stop` 和 `meter` 支持 `@名称`。名称中有空格或冒号时用双引号包住名称，端口写在引号外。纯数字名称也要加 `@`，例如 `node @123`。
 
 ```text
 find "main mix"
@@ -265,9 +283,9 @@ imute @"main mix":1 on
 
 从 `status` 的 `Alerts` 找到节点编号后，输入 `node <id>` 查看路由和具体读数。例如，`#6 Playback` 的设备报错可用 `node 6` 查看实际设备、配置名称和驱动错误。`nodes [filter]` 列出节点，支持按类型名（或前缀）、`net`、`in-plan`、`off-plan`、`paused` 和 `alerts` 过滤；`backends` 列出后端，`graph` 查看执行顺序与路由，`watch [ms] <cmd>`（简写 `w`）按间隔持续刷新只读视图（按 `Space` 暂停/继续，`q` 或 `Ctrl-C` 停止；Rich 交互终端下使用备用屏幕、同步输出与行级差分避免闪烁）。
 
-`net` 只列出网络相关的告警、收发节点和活跃来源。`buf` 表示当前/目标缓冲时长，`jit(p50/p99)` 同时显示中位数和 P99。对接收节点使用 `node <id>` 可查看全部来源、缓冲明细（`jb`/`po`）、`wsola(exp/cmp)` 实际伸缩次数和静音规则。
+`net` 只列出网络相关的告警、收发节点和活跃来源。`buf` 表示当前/目标缓冲时长，`jit(p50/p99)` 同时显示中位数和 P99。对接收节点使用 `node <id>` 可查看全部来源、缓冲明细（`jb`/`po`）和 `wsola(exp/cmp)` 实际伸缩次数。
 
-控制命令可在运行中调整节点状态且不提交草稿：`gain <id> <value>` 设置 `Matrix` 的线性增益（也支持 `dB` 后缀，如 `gain 3 -6dB` 或 `gain 3 0`）；`imute <id>[:port] on|off` 与 `omute <id>[:port] on|off` 分别对任意节点的输入或输出端口执行硬切换静音（省略端口默认为 `0`，不自动推导方向）；`netmute <id> <session_ip|*> <gateway_ip|*> <send_token> on|off` 用于增删 `NetRx` 的远端来源静音规则（`*` 表示通配任意地址）。
+控制命令可在运行中调整节点状态，无需提交草稿。`gain <id> <value>` 设置 `Matrix` 的线性增益，也支持 `dB` 后缀。`imute <id>[:port] on|off` 和 `omute <id>[:port] on|off` 分别控制输入和输出端口静音，省略端口时默认为 0。对 `NetRx` 使用 `omute` 时，端口 0 控制普通音频，端口 1 控制高优先级音频。
 
 手动添加的 `meter` 探针会在断开后继续测量，可用 `meters`（简写 `ms`）汇总查看全部探针的电平条与读数，或用 `node <id>` 查看电平与异常详情。用 `unmeter <id>` 移除指定探针，或用 `unmeter all` 移除该宿主的全部诊断探针。
 

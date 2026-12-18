@@ -639,18 +639,27 @@ enum
     AE_OPUS                   ///< Opus, when enabled at build time.
 };
 
+/// @brief One UDP audio destination. The address is borrowed only during the call.
+typedef struct ae_net_destination
+{
+    const char *ip;               ///< Destination unicast IPv4 address in dotted decimal.
+    uint16_t port;                ///< Nonzero destination UDP port.
+    uint8_t token;                ///< Receive token at the destination.
+} ae_net_destination;
+
 /**
  * @brief Bind the UDP service before creating network endpoints.
  * @note The same address with port zero or the bound port reuses the binding.
  * The session IP is required even if ae_create() used the default diagnostic address.
  * @param audio Audio center returned by ae_create().
+ * @param session_ip Unicast IPv4 address carried in outgoing packets to identify the sender
+ * behind NAT. The receiver combines it with the UDP peer IP and send token.
  * @param port Local UDP port. Zero requests a free port.
- * @param session_ip Unicast IPv4 address placed in outgoing packet headers.
  * @param[out] bound_port Actual bound port, or NULL to omit it.
  * @return AE_OK on success, AE_EPARAM for an invalid address, AE_IOFAILED on bind failure, AE_BUSY
  * for a conflicting configuration, or another error.
  */
-AE_API ae_status ae_configure_network(ae_center *audio, uint16_t port, const char *session_ip, uint16_t *bound_port);
+AE_API ae_status ae_configure_network(ae_center *audio, const char *session_ip, uint16_t port, uint16_t *bound_port);
 
 /**
  * @brief Create a network sender with one planar float input.
@@ -683,23 +692,19 @@ AE_API ae_status ae_create_inet(ae_center *audio, uint8_t recv_token, uint32_t r
  * @brief Add a UDP destination identified by IP, port and receive token.
  * @param audio Audio center returned by ae_create().
  * @param sender Network sender handle.
- * @param ip Destination unicast IPv4 address in dotted decimal.
- * @param port Nonzero destination UDP port.
- * @param recv_token Receive token at the destination.
+ * @param dest Destination address, UDP port and receive token.
  * @return AE_OK on success, AE_DUPLICATE for an existing destination, or a control error.
  */
-AE_API ae_status ae_add_net_destination(ae_center *audio, ae_node sender, const char *ip, uint16_t port, uint8_t recv_token);
+AE_API ae_status ae_add_net_destination(ae_center *audio, ae_node sender, ae_net_destination dest);
 
 /**
  * @brief Remove one exact UDP destination.
  * @param audio Audio center returned by ae_create().
  * @param sender Network sender handle.
- * @param ip Destination unicast IPv4 address in dotted decimal.
- * @param port Nonzero destination UDP port.
- * @param recv_token Receive token at the destination.
+ * @param dest Destination address, UDP port and receive token.
  * @return AE_OK on success, AE_ECONN if absent, or a control error.
  */
-AE_API ae_status ae_remove_net_destination(ae_center *audio, ae_node sender, const char *ip, uint16_t port, uint8_t recv_token);
+AE_API ae_status ae_remove_net_destination(ae_center *audio, ae_node sender, ae_net_destination dest);
 
 /**
  * @brief End outgoing streams and clear all destinations.
@@ -717,20 +722,6 @@ AE_API ae_status ae_clear_net_destinations(ae_center *audio, ae_node sender);
  * @return AE_OK on success, or a negative ae_status on failure.
  */
 AE_API ae_status ae_set_net_priority(ae_center *audio, ae_node sender, bool high);
-
-/**
- * @brief Add or remove a receiver mute rule.
- * @note Any matching rule keeps a source muted. Removing a rule leaves other rules intact.
- * @param audio Audio center returned by ae_create().
- * @param receiver Network receiver handle.
- * @param session_ip Source IPv4 in the packet header, or NULL or empty to match any.
- * @param gateway_ip UDP peer IPv4, or NULL or empty to match any.
- * @param send_token Exact sender token, including zero.
- * @param muted True to add the rule, false to remove it.
- * @return AE_OK on success, or a negative ae_status on failure.
- */
-AE_API ae_status ae_set_net_muted(ae_center *audio, ae_node receiver, const char *session_ip,
-                                  const char *gateway_ip, uint8_t send_token, bool muted);
 
 /** @} */
 

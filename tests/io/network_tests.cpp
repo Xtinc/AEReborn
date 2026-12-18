@@ -727,8 +727,8 @@ void network_loopback()
     check_status(set_net_priority(send, matrix, true), RetCode::ETYPE);
     check_status(add_net_destination(send, tx, {"239.1.2.3", port, 9}), RetCode::EPARAM);
     check_status(add_net_destination(send, tx, {"127.0.0.1", 0, 9}), RetCode::EPARAM);
-    const NetDestination first{"127.0.0.1", port, 9};
-    const NetDestination second{"127.0.0.1", port, 10};
+    const ae_net_destination first{"127.0.0.1", port, 9};
+    const ae_net_destination second{"127.0.0.1", port, 10};
     check_status(add_net_destination(send, tx, first));
     check_status(add_net_destination(send, tx, first), RetCode::DUPLICATE);
     check_status(add_net_destination(send, tx, second));
@@ -744,10 +744,7 @@ void network_loopback()
     receive.connect(first_rx[1], sink1);
     receive.connect(second_rx[0], sink2);
     receive.connect(second_rx[1], sink3);
-    check_status(set_net_muted(receive, first_rx, {"not-an-ip", "", 9}, true), RetCode::EPARAM);
-    check_status(set_net_muted(receive, first_rx, {"", "::1", 9}, true), RetCode::EPARAM);
-    check_status(set_net_muted(receive, first_rx, {"", "", 9}, true));
-    check_status(set_net_muted(receive, first_rx, {"127.0.0.1", "127.0.0.2", 10}, true));
+    check_status(set_omute(receive, first_rx[1], true));
     check_status(set_net_priority(send, tx, true));
     receive.start();
     send.start();
@@ -770,26 +767,22 @@ void network_loopback()
         muted_signal |= saw_signal(receive, sink1, 2, false);
         return normal && fanout;
     }, "Two tokens, fan-out, high and normal ports, and 48 kHz mono to 16 kHz stereo");
-    check(!muted_signal, "A source can be muted before it first appears");
+    check(!muted_signal, "Muting the high-priority output leaves the normal port and other receivers audible");
     const auto json = center_snapshot(receive);
-    check(json.find("\"net_rx\"") != std::string::npos && json.find("\"muted\":true") != std::string::npos,
-          "Diagnostic source state is visible");
-    check(json.find("\"mute_rules\":[{\"session_ip\":\"\",\"gateway_ip\":\"\",\"send_token\":9},"
-                    "{\"session_ip\":\"127.0.0.1\",\"gateway_ip\":\"127.0.0.2\",\"send_token\":10}]") != std::string::npos, "Report wildcard and exact mute rules");
     check(json.find("\"sources\":[{\"session_ip\":\"127.0.0.1\",\"gateway_ip\":\"127.0.0.1\"") != std::string::npos,
           "Report source addresses in dotted decimal");
 
-    check_status(set_net_muted(receive, first_rx, {"", "", 9}, false));
+    check_status(set_omute(receive, first_rx[1], false));
     wait_for([&] {
         feed();
         return saw_signal(receive, sink1, 2, true);
-    }, "Clear pre-mute while streaming");
+    }, "Restore the high-priority output while streaming");
     check_status(set_net_priority(send, tx, false));
     wait_for([&] {
         feed();
         return saw_signal(receive, sink2, 2, true);
     }, "Apply priority change without committing");
-    const NetDestination incomplete[]{{"", port, 9}, {"", port, 0}, {"", 0, 9}};
+    const ae_net_destination incomplete[]{{"", port, 9}, {"", port, 0}, {"", 0, 9}};
     for (const auto &destination : incomplete)
         check_status(remove_net_destination(send, tx, destination), RetCode::EPARAM);
     check_status(add_net_destination(send, tx, first), RetCode::DUPLICATE);
@@ -940,8 +933,8 @@ void network_tx_pacing()
     const auto source = create_ipush(center, spec);
     const auto tx = create_onet(center, 14, spec.bandwidth, spec.channels);
     center.connect(source, tx);
-    const NetDestination dest_a{"127.0.0.1", socket_a.local_endpoint().port(), 21};
-    const NetDestination dest_b{"127.0.0.1", socket_b.local_endpoint().port(), 22};
+    const ae_net_destination dest_a{"127.0.0.1", socket_a.local_endpoint().port(), 21};
+    const ae_net_destination dest_b{"127.0.0.1", socket_b.local_endpoint().port(), 22};
     check_status(add_net_destination(center, tx, dest_a));
     check_status(add_net_destination(center, tx, dest_b));
     center.start();
@@ -1437,36 +1430,36 @@ void network_rx_window_recovery()
         return false;
     }, "Resume PCM after losing an entire reorder window");
 
-    constexpr std::uint8_t second_source = 6;
-    const auto second_snapshot = [&] {
-        const auto snapshot = center_snapshot(center);
-        const auto start = snapshot.find("\"send_token\":6,");
-        return start == std::string::npos ? std::string{} : snapshot.substr(start);
-    };
-    std::array<std::uint8_t, net_header_size + 96> one_ms_bytes{};
-    const auto send_second = [&](std::uint32_t seq) {
-        encode_net_header(one_ms_bytes.data(), {second_source, 7, 1, BandWidth::Full, seq, 0, 1000 + seq, false});
-        check(socket.send_to(asio::buffer(one_ms_bytes), destination) == one_ms_bytes.size(), "Send 1 ms PCM");
+    // A late arrival raises the target above the duration of an entire 1 ms packet window.
+    constexpr auto period = BlockPeriod::INR_05MS;
+    NetRx receiver({BandWidth::Full, 1, SampleFormat::F32P});
+    receiver.prepare(period);
+    RxScratch scratch;
+    scratch.prepare(receiver.packet_capacity());
+    SourceSession session({}, receiver, scratch, 0, period);
+    std::array<std::uint8_t, 96> pcm{};
+    auto now = NetTimePoint{} + 10s;
+    const auto deliver = [&](std::uint32_t seq) {
+        const AudioPacket packet{{6, 7, 1, BandWidth::Full, seq, 0, 1000 + seq, false}, 48, {pcm.data(), pcm.size()}};
+        check(session.receive(packet, now), "Accept 1 ms PCM");
     };
     for (std::uint32_t seq = 0; seq < 10; ++seq)
-        send_second(seq);
-    wait_for([&] { return second_snapshot().find("\"phase\":\"playing\"") != std::string::npos; },
-             "Start a second 1 ms source before reprime");
-    const NetSourceId source{"", "", second_source};
-    check_status(set_net_muted(center, rx, source, true));
+        deliver(seq);
+    now += 280ms;
+    deliver(10);
 
-    // Build a target above the window's 256 ms capacity with a late arrival, then fill the window out of order.
-    std::this_thread::sleep_for(280ms);
-    const auto window_end = 10 + static_cast<std::uint32_t>(JitterBuffer::slots);
-    send_second(10);
-    send_second(window_end - 1);
-    for (std::uint32_t seq = 11; seq < window_end - 1; ++seq)
-        send_second(seq);
-    wait_for([&] { return snapshot_number(second_snapshot(), "buffered_ms") == 256.0; },
-             "Fill all 256 reorder slots while muted");
-    check(snapshot_number(second_snapshot(), "target_ms") > 256.0, "Target exceeds the full reorder window");
-    check_status(set_net_muted(center, rx, source, false));
-    check(second_snapshot().find("\"phase\":\"playing\"") != std::string::npos,
+    // Restart the sequence and deliver the last packet early to exercise reordering while priming.
+    constexpr std::uint32_t first = net_restart_gap + 11;
+    constexpr std::uint32_t last = first + JitterBuffer::slots - 1;
+    deliver(first);
+    deliver(last);
+    for (auto seq = first + 1; seq < last - 1; ++seq)
+        deliver(seq);
+    const auto before = session.snapshot();
+    check(before.target > JitterBuffer::slots && before.jitter_buffer == JitterBuffer::slots - 1 &&
+              std::string(before.phase) == "priming", "Wait for the last gap when the target exceeds the window");
+    deliver(last - 1);
+    check(std::string(session.snapshot().phase) == "playing",
           "Play immediately when a full contiguous window cannot reach the target");
 }
 
@@ -1753,7 +1746,7 @@ void network_rx_rate_recovery()
         rx.prepare(period);
         RxScratch scratch;
         scratch.prepare(rx.packet_capacity());
-        SourceSession session({}, rx, scratch, 0, period, false);
+        SourceSession session({}, rx, scratch, 0, period);
         std::array<float, 960> normal{}, high{};
         const OBBlock outputs[]{{reinterpret_cast<std::uint8_t *>(normal.data()), spec, 48 * engine_ms},
                                 {reinterpret_cast<std::uint8_t *>(high.data()), spec, 48 * engine_ms}};
@@ -2052,76 +2045,35 @@ void network_rx_steady_jitter()
     }
 }
 
-void network_mute_window()
+void network_source_identity()
 {
     asio::io_context io;
-    udp::socket socket(io, udp::endpoint(udp::v4(), 0));
-    TestCenter center("", 0, BlockPeriod::INR_10MS);
+    udp::socket first(io, udp::endpoint(udp::v4(), 0));
+    udp::socket remapped(io, udp::endpoint(udp::v4(), 0));
+    TestCenter center("", 0, BlockPeriod::INR_05MS);
     const auto destination = configure_loopback(center);
-    const auto rx = create_inet(center, 7);
-    const auto sink = create_opull(center, {BandWidth::Full, 2, SampleFormat::S16LE});
-    const NetSourceId source{"0.0.0.0", "127.0.0.1", 5};
-    center.connect(rx[1], sink);
+    const auto rx = create_inet(center, 7, BandWidth::Full, 1);
+    center.connect(rx, create_opull(center, {BandWidth::Full, 1, SampleFormat::S16LE}));
     center.start();
 
-    std::array<std::uint8_t, net_header_size + 960> bytes{};
-    const auto send = [&](std::uint32_t seq) {
-        const auto timestamp =
-            std::chrono::duration_cast<std::chrono::milliseconds>(NetClock::now().time_since_epoch()).count();
-        encode_net_header(bytes.data(), {5, 7, 2, BandWidth::Full, seq, 0, static_cast<std::uint64_t>(timestamp), true});
-        check(socket.send_to(asio::buffer(bytes), destination) == bytes.size(), "Send test PCM");
+    // Two devices share the same observed IP and token. A NAT port change must not create a third source.
+    std::array<std::uint8_t, net_header_size + 480> bytes{};
+    const auto send = [&](udp::socket &socket, std::uint32_t session_ip, std::uint32_t seq) {
+        encode_net_header(bytes.data(), {5, 7, 1, BandWidth::Full, seq, session_ip, 1000 + 5 * seq, false});
+        check(socket.send_to(asio::buffer(bytes), destination) == bytes.size(), "Send PCM behind a shared gateway");
     };
-    send(0);
-    send(1);
-    send(2);
-    wait_for([&] { return center_snapshot(center).find("\"phase\":\"playing\"") != std::string::npos; },
-             "Start a live high-priority source");
-    check_status(set_net_muted(center, rx, source, true));
-    check(center_snapshot(center).find("\"mute_rules\":[{\"session_ip\":\"0.0.0.0\",\"gateway_ip\":\"127.0.0.1\",\"send_token\":5}]") !=
-              std::string::npos,
-          "A literal zero address is reported as an exact selector");
-
-    for (std::size_t i = net_header_size + 1; i < bytes.size(); i += 2)
-        bytes[i] = 32;
-    send(3);
-    wait_for([&] { return center_snapshot(center).find("\"jitter_buffer_ms\":5,") != std::string::npos; },
-             "Receive one packet while muted");
-    check_status(set_net_muted(center, rx, source, true));
-    check(center_snapshot(center).find("\"buffered_ms\":5,\"jitter_buffer_ms\":5,\"playout_buffer_ms\":0") != std::string::npos,
-          "Repeating the mute rule preserves the buffered packet");
-    const NetSourceId wildcard{"", "", 5};
-    check_status(set_net_muted(center, rx, wildcard, true));
-    check_status(set_net_muted(center, rx, source, false));
-    check(center_snapshot(center).find("\"muted\":true") != std::string::npos,
-          "Removing the exact rule keeps the matching wildcard mute in effect");
-    check_status(set_net_muted(center, rx, wildcard, false));
-    check(center_snapshot(center).find("\"phase\":\"priming\"") != std::string::npos,
-          "One 5 ms packet is insufficient to unmute a 10 ms graph");
-    check_status(set_net_muted(center, rx, source, true));
-
-    for (std::uint32_t seq = 4; seq < 14; ++seq)
-        send(seq);
-    bytes[3] = 0;
-    check(socket.send_to(asio::buffer(bytes), destination) == bytes.size(), "Send an invalid header after the burst");
-    wait_for([&] { return center_snapshot(center).find("\"dropped_invalid_packets\":1") != std::string::npos; },
-             "Process the burst while the source is muted");
-    check(center_snapshot(center).find("\"overflow_drops\":0") != std::string::npos,
-          "Muted trimming leaves the overflow counter clear");
-    check(!saw_signal(center, sink, 2, false), "The muted high-priority source stays silent");
-
-    check_status(set_net_muted(center, rx, source, false));
-    check(center_snapshot(center).find("\"phase\":\"playing\"") != std::string::npos,
-          "Unmute resumes the buffered source inside the control command");
-    constexpr std::size_t block_frames = 480;
-    std::array<std::uint8_t, block_frames * 4> block{};
+    send(first, 0xC0A8010A, 0);
+    send(first, 0xC0A8010B, 0);
+    send(remapped, 0xC0A8010A, 1);
+    send(first, 0xC0A8010B, 1);
     wait_for([&] {
-        if (io::pull(*center.graph, sink, block.data(), block_frames) != block_frames)
-            return false;
-        return std::any_of(block.begin(), block.end(), [](std::uint8_t byte) { return byte != 0; });
-    }, "Play buffered PCM without another UDP packet");
-    for (std::size_t frame = block_frames / 2; frame < block_frames; ++frame)
-        check(block[frame * 4 + 1] > 8 && block[frame * 4 + 3] > 8,
-              "The first audible block has PCM beyond the first 5 ms");
+        const auto state = center_snapshot(center);
+        const auto playing = [&](const std::string &ip) {
+            return state.find("\"session_ip\":\"" + ip + "\",\"gateway_ip\":\"127.0.0.1\","
+                              "\"send_token\":5,\"phase\":\"playing\"") != std::string::npos;
+        };
+        return playing("192.168.1.10") && playing("192.168.1.11");
+    }, "Track both devices independently across a UDP port change");
 }
 
 void network_standby_lru()
@@ -2632,7 +2584,7 @@ int main(int argc, char **argv)
                                   {"network_wsola_time_scaler", network_wsola_time_scaler},
                                   {"network_rx_wsola_burst_recovery", network_rx_wsola_burst_recovery},
                                   {"network_rx_delay_step_no_starvation", network_rx_delay_step_no_starvation},
-                                  {"network_mute_window", network_mute_window},
+                                  {"network_source_identity", network_source_identity},
                                   {"network_standby_lru", network_standby_lru},
                                   {"network_legacy_receive", network_legacy_receive},
 #ifdef AEREBORN_TEST_OPUS

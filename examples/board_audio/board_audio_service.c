@@ -78,7 +78,7 @@ int main(int argc, char **argv)
     ae_center *audio = NULL;
     ae_status status;
     AE_CHECK(ae_create(argv[1], BA_DEFAULT_CONTROL_PORT, 0, &audio));
-    AE_CHECK(ae_configure_network(audio, BA_DEFAULT_SERVICE_UDP_PORT, argv[1], NULL));
+    AE_CHECK(ae_configure_network(audio, argv[1], BA_DEFAULT_SERVICE_UDP_PORT, NULL));
     AE_TRY(start_board_graph(audio));
     printf("Board audio running, UDP %u, receive token %u, control %s:%u\n",
            BA_DEFAULT_SERVICE_UDP_PORT, BA_RX_TOKEN, argv[1], BA_DEFAULT_CONTROL_PORT);

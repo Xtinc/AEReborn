@@ -82,28 +82,14 @@ ae_status ae_ctl_set_omute(ae_ctl *ctl, const char *name, size_t port, bool mute
     return call_ctl(ctl, name, [&] { return ctl->set_omute(name, port, muted); });
 }
 
-ae_status ae_ctl_set_net_muted(ae_ctl *ctl, const char *receiver, const char *session_ip,
-                               const char *gateway_ip, uint8_t send_token, bool muted)
+ae_status ae_ctl_add_net_destination(ae_ctl *ctl, const char *sender, ae_net_destination dest)
 {
-    return call_ctl(ctl, receiver, [&] {
-        return ctl->set_net_muted(receiver, source_id(session_ip, gateway_ip, send_token), muted);
-    });
+    return call_ctl(ctl, sender, [&] { return ctl->add_net_destination(sender, dest); });
 }
 
-ae_status ae_ctl_add_net_destination(ae_ctl *ctl, const char *sender, const char *ip,
-                                     uint16_t port, uint8_t recv_token)
+ae_status ae_ctl_remove_net_destination(ae_ctl *ctl, const char *sender, ae_net_destination dest)
 {
-    return call_ctl(ctl, sender, [&] {
-        return ctl->add_net_destination(sender, destination(ip, port, recv_token));
-    });
-}
-
-ae_status ae_ctl_remove_net_destination(ae_ctl *ctl, const char *sender, const char *ip,
-                                        uint16_t port, uint8_t recv_token)
-{
-    return call_ctl(ctl, sender, [&] {
-        return ctl->remove_net_destination(sender, destination(ip, port, recv_token));
-    });
+    return call_ctl(ctl, sender, [&] { return ctl->remove_net_destination(sender, dest); });
 }
 
 ae_status ae_ctl_clear_net_destinations(ae_ctl *ctl, const char *sender)

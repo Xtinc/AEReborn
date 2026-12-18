@@ -309,7 +309,7 @@ ae_status ae_stop_play(ae_center *audio, ae_node player, const char *path)
     });
 }
 
-ae_status ae_configure_network(ae_center *audio, uint16_t port, const char *session_ip, uint16_t *bound_port)
+ae_status ae_configure_network(ae_center *audio, const char *session_ip, uint16_t port, uint16_t *bound_port)
 {
     return control(audio, [&] {
         const auto bound = audio->configure_network(port, required(session_ip));
@@ -332,40 +332,24 @@ ae_status ae_create_inet(ae_center *audio, uint8_t token, uint32_t rate, size_t 
     });
 }
 
-ae_status ae_add_net_destination(ae_center *audio, ae_node sender, const char *ip, uint16_t port, uint8_t recv_token)
+ae_status ae_add_net_destination(ae_center *audio, ae_node sender, ae_net_destination dest)
 {
-    return control(audio, [&] {
-        NetService::add_destination(*audio->graph, {sender}, destination(ip, port, recv_token));
-    });
+    return control(audio, [&] { NetService::add_destination(*audio->graph, {sender}, dest); });
 }
 
-ae_status ae_remove_net_destination(ae_center *audio, ae_node sender, const char *ip, uint16_t port, uint8_t recv_token)
+ae_status ae_remove_net_destination(ae_center *audio, ae_node sender, ae_net_destination dest)
 {
-    return control(audio, [&] {
-        NetService::remove_destination(*audio->graph, {sender}, destination(ip, port, recv_token));
-    });
+    return control(audio, [&] { NetService::remove_destination(*audio->graph, {sender}, dest); });
 }
 
 ae_status ae_clear_net_destinations(ae_center *audio, ae_node sender)
 {
-    return control(audio, [&] {
-        NetService::clear_destinations(*audio->graph, {sender});
-    });
+    return control(audio, [&] { NetService::clear_destinations(*audio->graph, {sender}); });
 }
 
 ae_status ae_set_net_priority(ae_center *audio, ae_node sender, bool high)
 {
-    return control(audio, [&] {
-        NetService::set_high_priority(*audio->graph, {sender}, high);
-    });
-}
-
-ae_status ae_set_net_muted(ae_center *audio, ae_node receiver, const char *session_ip,
-                           const char *gateway_ip, uint8_t send_token, bool muted)
-{
-    return control(audio, [&] {
-        NetService::set_muted(*audio->graph, {receiver}, source_id(session_ip, gateway_ip, send_token), muted);
-    });
+    return control(audio, [&] { NetService::set_high_priority(*audio->graph, {sender}, high); });
 }
 
 } // extern "C"

@@ -93,12 +93,12 @@ RetCode ControlClient::set_port_mute(const char *verb, const std::string &name, 
     return execute(name, control::port_mute_request(verb, port, muted));
 }
 
-RetCode ControlClient::update_destination(const char *verb, const std::string &sender, const NetDestination &dest)
+RetCode ControlClient::update_destination(const char *verb, const std::string &sender, ae_net_destination dest)
 {
     asio::ip::address_v4 ip;
     if (!parse_destination(dest, ip))
         return RetCode::EPARAM;
-    return execute(sender, control::net_dest_request(verb, ip.to_string(), dest.port, dest.recv_token));
+    return execute(sender, control::net_dest_request(verb, dest));
 }
 
 RetCode ControlClient::connect(const std::string &ip, std::uint16_t port)
@@ -146,19 +146,12 @@ RetCode ControlClient::set_omute(const std::string &name, std::size_t port, bool
     return set_port_mute(control::omute, name, port, muted);
 }
 
-RetCode ControlClient::set_net_muted(const std::string &receiver, const NetSourceId &source, bool muted)
-{
-    if (!valid_source_ipv4(source.session_ip) || !valid_source_ipv4(source.gateway_ip))
-        return RetCode::EPARAM;
-    return execute(receiver, control::net_mute_request(source.session_ip, source.gateway_ip, source.send_token, muted));
-}
-
-RetCode ControlClient::add_net_destination(const std::string &sender, const NetDestination &dest)
+RetCode ControlClient::add_net_destination(const std::string &sender, ae_net_destination dest)
 {
     return update_destination(control::net_add, sender, dest);
 }
 
-RetCode ControlClient::remove_net_destination(const std::string &sender, const NetDestination &dest)
+RetCode ControlClient::remove_net_destination(const std::string &sender, ae_net_destination dest)
 {
     return update_destination(control::net_remove, sender, dest);
 }

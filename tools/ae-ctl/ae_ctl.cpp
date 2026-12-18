@@ -5,7 +5,6 @@
 #include "diag_view.h"
 #include "term_input.h"
 #include "term_ui.h"
-#include "net/net_protocol.h"
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -71,7 +70,7 @@ class AeCtl
     enum class Command
     {
         Connect, Disconnect, Help, Quit, Dump, Log, Status, Net, Nodes, Node, Find,
-        Backends, Graph, Devices, Watch, Gain, Imute, Omute, NetMute, Play, StopPlay,
+        Backends, Graph, Devices, Watch, Gain, Imute, Omute, Play, StopPlay,
         Meters, Meter, Unmeter, MeterReset, Clear
     };
 
@@ -107,7 +106,6 @@ class AeCtl
     void meter_reset(const std::string &arg, bool has_extra);
     void gain_command(std::istream &input);
     void port_mute_command(bool is_input, std::istream &input);
-    void net_mute_command(std::istream &input);
     void play_command(std::istream &input);
     void stop_play_command(std::istream &input);
     void watch_command(std::istream &input);
@@ -823,26 +821,6 @@ void AeCtl::port_mute_command(bool is_input, std::istream &input)
              std::to_string(target.port) + (muted ? "] muted" : "] unmuted"));
 }
 
-void AeCtl::net_mute_command(std::istream &input)
-{
-    constexpr auto usage = "Usage: netmute <netrx_id> <session_ip|*> <gateway_ip|*> <send_token> on|off";
-    std::string session, gateway, token_text, state_text, extra;
-    const auto target = read_target(input);
-    input >> session >> gateway >> token_text >> state_text >> extra;
-    std::uint8_t token = 0;
-    bool muted = false;
-    if (!target || !valid_source_ipv4(session, control::wildcard) || !valid_source_ipv4(gateway, control::wildcard) ||
-        !parse_diag_token(token_text, token) || !control::parse_switch(lower(state_text), muted) || !extra.empty())
-    {
-        error(usage);
-        return;
-    }
-    if (!send_control(target, "netmute", control::net_mute_request(session, gateway, token, muted, target.id)))
-        return;
-    ui_.line("NetRx " + target.label() + (muted ? " muted " : " unmuted ") +
-             session + ' ' + gateway + " tok=" + std::to_string(token));
-}
-
 // Treat backslashes literally, including the leading pair of a UNC path.
 static bool read_path(std::istream &input, std::string &path, bool optional = false)
 {
@@ -940,7 +918,6 @@ const AeCtl::CommandSpec AeCtl::commands_[] = {
     {Command::Gain, {"gain"}, "<id> <value>", "Set Matrix gain (linear or dB)", "Control"},
     {Command::Imute, {"imute"}, "<id>[:port] on|off", "Mute or unmute a node input port"},
     {Command::Omute, {"omute"}, "<id>[:port] on|off", "Mute or unmute a node output port"},
-    {Command::NetMute, {"netmute"}, "<id> <ip|*> <gw|*> <tok> on|off", "Mute or unmute a NetRx remote source"},
     {Command::Play, {"play"}, "<id> <path> [repeat=<n>] [high] [gain=<v>]", "Play a server-side WAV file on a Player node"},
     {Command::StopPlay, {"stop", "stopplay"}, "<id> [path]", "Stop one or all voices on a Player node"},
     {Command::Meters, {"meters", "ms"}, "", "List attached meters and live levels", "Meters", true},
@@ -1256,11 +1233,6 @@ bool AeCtl::dispatch(const std::string &line, bool allow_empty)
     if (command == Command::Imute || command == Command::Omute)
     {
         port_mute_command(command == Command::Imute, input);
-        return true;
-    }
-    if (command == Command::NetMute)
-    {
-        net_mute_command(input);
         return true;
     }
     if (command == Command::Play)

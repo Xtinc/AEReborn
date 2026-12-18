@@ -81,7 +81,7 @@ def live():
         result = subprocess.run([CLI, *help_args], capture_output=True, timeout=5, check=True)
         assert b"Usage:" in result.stdout and b"dump" in result.stdout and b"watch" in result.stdout
         assert b"gain" in result.stdout and b"imute" in result.stdout and b"omute" in result.stdout
-        assert b"netmute" in result.stdout and b"meters" in result.stdout
+        assert b"omute" in result.stdout and b"meters" in result.stdout
         assert b"ae>" not in result.stdout
     for args in (("0",), ("70000",), ("example.com",), ("-1",), ("123x",), ("dev",), ("devices",),
                  ("12345", "status"), ("12345", "dump", "graph.json"), ("12345", "12345"),
@@ -951,8 +951,6 @@ def control_commands():
         (b"imute 2:1 off", b"imute 2 1 off", b"ok"),
         (b"omute 1 on", b"omute 1 0 on", b"ok"),
         (b"omute #5:1 OFF", b"omute 5 1 off", b"ok"),
-        (b"netmute 11 * 10.0.0.1 3 on", b"net-mute 11 * 10.0.0.1 3 on", b"ok"),
-        (b"netmute #11 192.168.1.5 * 255 OFF", b"net-mute 11 192.168.1.5 * 255 off", b"ok"),
         (b"play 4 /tmp/a.wav", b"play 4 0 off 1 /tmp/a.wav", b"ok"),
         (b'play #4 "/tmp/my sound.wav" repeat=2 high gain=0.5', b"play 4 2 on 0.5 /tmp/my sound.wav", b"ok"),
         (b"play 4 /tmp/b.wav repeat=-1 high=off gain=0dB", b"play 4 -1 off 1 /tmp/b.wav", b"ok"),
@@ -970,7 +968,6 @@ def control_commands():
         frame(b"gain 3 1", 0x02),
         frame(b"imute 2 0 on", 0x02),
         frame(b"omute 1 0 on", 0x02),
-        frame(b"net-mute 11 * 10.0.0.1 3 on", 0x02),
         frame(b"play 4 0 off 1 /tmp/a.wav", 0x02),
         frame(b"stop-play 4", 0x02),
     ]
@@ -982,19 +979,15 @@ def control_commands():
         frame(b"unexpected"),
         frame(b"unexpected"),
         frame(b"unexpected"),
-        frame(b"unexpected"),
     ]
     commands = [command for command, _, _ in exchanges] + [
-        b"gain 2 0.5", b"imute 1 on", b"gain 3 1", b"imute 2 on", b"omute 1 on", b"netmute 11 * 10.0.0.1 3 on",
+        b"gain 2 0.5", b"imute 1 on", b"gain 3 1", b"imute 2 on", b"omute 1 on",
         b"play 4 /tmp/a.wav", b"stop 4",
         b"gain", b"gain 3", b"gain 3 0.5 extra", b"gain bad 0.5", b"gain 3:0 0.5",
         b"gain 3 nan", b"gain 3 inf", b"gain 3 db", b"gain 3 1000db",
         b"imute", b"imute 2", b"imute bad on", b"imute 2: on", b"imute 2:65535 on",
         b"imute 2 maybe", b"imute 2 on extra",
         b"omute", b"omute 1", b"omute 1:0 yes", b"omute 1 off extra",
-        b"netmute", b"netmute 11 * 10.0.0.1 3", b"netmute 11:0 * 10.0.0.1 3 on",
-        b"netmute 11 bad 10.0.0.1 3 on", b"netmute 11 * 10.0.0.1 256 on",
-        b"netmute 11 * 10.0.0.1 3 maybe", b"netmute 11 * 10.0.0.1 3 on extra",
         b"play", b"play 4", b'play 4 ""', b'play 4 "/tmp/a.wav', b'play 4 "/tmp/a.wav"high',
         b"play 4 /tmp/a.wav bad", b"play 4 /tmp/a.wav high high",
         b"play 4 /tmp/a.wav gain=-1", b"play 4 /tmp/a.wav repeat=abc",
@@ -1008,23 +1001,19 @@ def control_commands():
     assert b"Matrix #3 gain=0.501187\n" in out, out
     assert b"Node #2 I[0] muted\n" in out and b"Node #2 I[1] muted\n" in out and b"Node #2 I[1] unmuted\n" in out, out
     assert b"Node #1 O[0] muted\n" in out and b"Node #5 O[1] unmuted\n" in out, out
-    assert b"NetRx #11 muted * 10.0.0.1 tok=3\n" in out, out
-    assert b"NetRx #11 unmuted 192.168.1.5 * tok=255\n" in out, out
     assert b"Player #4 playing /tmp/a.wav\n" in out, out
     assert b"Player #4 playing /tmp/my sound.wav repeat=2 [HIGH] gain=0.5\n" in out, out
     assert b"Player #4 playing /tmp/b.wav repeat=loop\n" in out, out
     assert b"Player #4 stopped all voices\n" in out and b"Player #4 stopped /tmp/my sound.wav\n" in out, out
     assert b"gain <id> <value>" in out and b"imute <id>[:port] on|off" in out and b"omute <id>[:port] on|off" in out, out
-    assert b"netmute <id> <ip|*> <gw|*> <tok> on|off" in out, out
     assert b"play <id> <path>" in out and b"stop <id> [path] (stopplay)" in out, out
     assert b"ETYPE unexpected node type" in err and b"EPORT Capture#1 input port 0" in err and b"Disconnected" not in err, err
     assert all(msg in err for msg in (b"Invalid gain response", b"Invalid imute response",
-                                      b"Invalid omute response", b"Invalid netmute response",
+                                      b"Invalid omute response",
                                       b"Invalid play response", b"Invalid stop response")), err
     assert err.count(b"Usage: gain <node_id> <linear|dB>") == 9, err
     assert err.count(b"Usage: imute <node_id>[:<input_port>] on|off") == 7, err
     assert err.count(b"Usage: omute <node_id>[:<output_port>] on|off") == 4, err
-    assert err.count(b"Usage: netmute <netrx_id> <session_ip|*> <gateway_ip|*> <send_token> on|off") == 7, err
     assert err.count(b"Usage: play <player_id> <path> [repeat=<n>] [high] [gain=<linear|dB>]") == 9, err
     assert err.count(b"Usage: stop <player_id> [path]") == 6, err
 
@@ -1042,7 +1031,7 @@ def network_views():
                                         dict(ip="192.168.1.12", port=9001, recv_token=1)]))
     pcm_tx = dict(tx, id=10, net_tx=dict(tx["net_tx"], send_token=254, codec="pcm", packet_period_ms=5))
     source = dict(session_ip="192.168.100.124", gateway_ip="10.0.0.1", send_token=3, phase="priming",
-                  high=True, muted=True, rate=16000, channels=1, codec="opus", target_ms=22.0, buffered_ms=15.0,
+                  high=True, rate=16000, channels=1, codec="opus", target_ms=22.0, buffered_ms=15.0,
                   jitter_buffer_ms=15.0, playout_buffer_ms=0.0, clock_ppm=-1500.0, drift_ppm=-1800.0,
                   jitter_avg_ms=4.1, jitter_max_ms=11.2, overflow_drops=2, wsola_expansions=5, wsola_compressions=8,
                   concealed_packets=3, rebuffer_count=1, underrun_frames=48)
@@ -1052,7 +1041,6 @@ def network_views():
                   phase="draining", codec="pcm")
     rx = dict(id=11, type="NetRx", in_plan=True, paused=False, inputs=[], outputs=[spec, spec],
               net_rx=dict(recv_token=0, listen_port=9000, receive_errors=5, dropped_invalid_packets=2,
-                          mute_rules=[dict(session_ip="", gateway_ip="10.0.0.1", send_token=3)],
                           sources=[source, standby, direct]))
     second_rx = dict(rx, id=12, net_rx=dict(recv_token=1, listen_port=9000, receive_errors=6, sources=[]))
 
@@ -1079,19 +1067,18 @@ def network_views():
     assert b"session=192.168.100.124 gw=10.0.0.1" in view and b"from=192.168.100.123" in view
     assert b"opus/10ms" in view and b"pcm/5ms" in view
     assert b"16k/1ch opus" in view and b"48k/2ch pcm" in view
-    assert b"[HIGH, MUTE]" in view and b"jit(p50/p99)=4.1/11.2ms" in view and b"clk=-1500.0ppm" in view
+    assert b"[HIGH]" in view and b"jit(p50/p99)=4.1/11.2ms" in view and b"clk=-1500.0ppm" in view
     assert view.count(b"SPEC") == 2 and b"PRIO" in view and b"F32P" not in view
-    assert re.search(rb"12 +IN-PLAN +1 +48k/2ch +0 +0\n", view), view
+    assert re.search(rb"12 +IN-PLAN +1 +48k/2ch +0\n", view), view
     assert b"Network udp=:9000  session=192.168.1.20" in status and b"jit_p99=11.2ms" in status
     assert b"tok=255  opus  10ms" in status and b"tok=254  pcm  5ms" in status
     assert b"NetTx" in nodes and b"NetRx" in nodes and b"q: 20%  tok=255 opus 10ms" in nodes and b"tok=0  src=3" in nodes
-    assert b"(1 draining, 1 muted)" in nodes and b"draining" in view and b"draining" in rx_node
+    assert b"(1 draining, 1 priming)" in nodes and b"draining" in view and b"draining" in rx_node
     assert b"NetTx" in senders and b"NetRx" not in senders and b"NetRx" in receivers and b"NetTx" not in receivers
     assert b"IN-PLAN  48k/2ch F32P  tok=255  opus  10ms  [HIGH]" in tx_node and b"Destinations (2)" in tx_node
     assert b"tok=254  pcm  5ms" in pcm_node
     assert b"[##--------]  20% (192/960)" in tx_node
     assert re.search(rb"192\.168\.1\.12\s+9001\s+1", tx_node), tx_node
-    assert b"Mute Rules (1)" in rx_node and re.search(rb"\*\s+10\.0\.0\.1\s+3", rx_node), rx_node
     assert b"Sources (3)" in rx_node and b"from=0.0.0.0" in rx_node
     assert b"16k/1ch opus" in rx_node and b"48k/2ch pcm" in rx_node
     assert b"buf=15.0/22.0ms (jb=15.0 po=0.0)  clk=-1500.0ppm  drift=-1800.0ppm" in rx_node
@@ -1102,7 +1089,7 @@ def network_views():
     _, tx_sections = tx_node.split(b"\n\n", 1)
     check_sections(tx_sections, b"Routing", b"Tx", b"Destinations")
     _, rx_sections = rx_node.split(b"\n\n", 1)
-    check_sections(rx_sections, b"Routing", b"Drops", b"Mute Rules", b"Sources (3)", b"  | [1]", b"  | [2]")
+    check_sections(rx_sections, b"Routing", b"Drops", b"Sources (3)", b"  | [1]", b"  | [2]")
     assert re.search(rb"\n\nSenders .*\n  ID  STATE", view), view
     assert re.search(rb"\n\nReceivers .*\n  ID  STATE", view), view
     assert re.search(rb"\n\nActive Sources .*\n  \| #11 .*\n  \|      buf=.*\n\n  \| #11 ", view), view
@@ -1137,7 +1124,7 @@ def network_views():
     assert re.search(rb"\[----------\]   0% +18\.4k +-", view), view
     assert all(marker not in status for marker in (b"Alerts", b"send_err="))
     assert b"[HIGH]" not in tx_node
-    assert b"Drops" not in rx_node and b"Mute Rules" not in rx_node
+    assert b"Drops" not in rx_node
     assert b"ovf=" not in tx_node and b"err=" not in tx_node
     # A partial report should only show metrics actually present in the snapshot.
     sparse = dict(send_token=7, session_ip="10.0.0.5", phase="playing", jitter_max_ms=4.5)
@@ -1158,7 +1145,7 @@ def network_loopback():
         send_diag, receive_diag = re.findall(rb"PORT=(\d+)", log)
         tx_id, rx_id = re.search(rb"TX_NODE=(\d+) RX_NODE=(\d+)", log).groups()
         for port, node_id, command, node_marker in ((send_diag, tx_id, b"net", b"Destinations (1)"),
-                                                    (receive_diag, rx_id, b"net", b"Mute Rules (1)")):
+                                                    (receive_diag, rx_id, b"net", b"Sources (1)")):
             result = subprocess.run([CLI, port.decode()],
                 input=b"status\n" + command + b"\nnodes net\nnode " + node_id + b"\nq\n",
                 capture_output=True, timeout=8)
@@ -1171,14 +1158,6 @@ def network_loopback():
             else:
                 assert b"session=127.0.0.2  gw=127.0.0.1" in out and b"tok=7" in out, out
                 assert b"(jb=" in out and b" po=" in out and b"Network udp=:" + str(udp).encode() + b"  session=" not in out, out
-                ctrl = subprocess.run([CLI, port.decode()],
-                    input=b"netmute " + rx_id + b" * 127.0.0.1 9 on\nnode " + rx_id +
-                          b"\nnetmute " + rx_id + b" * 127.0.0.1 9 off\nnode " + rx_id + b"\nq\n",
-                    capture_output=True, timeout=8)
-                assert ctrl.returncode == 0 and not ctrl.stderr, ctrl
-                assert b"NetRx #" + rx_id + b" muted * 127.0.0.1 tok=9" in ctrl.stdout, ctrl.stdout
-                assert b"Mute Rules (2)" in ctrl.stdout and b"Mute Rules (1)" in ctrl.stdout, ctrl.stdout
-                assert b"NetRx #" + rx_id + b" unmuted * 127.0.0.1 tok=9" in ctrl.stdout, ctrl.stdout
         host.finish()
 
 

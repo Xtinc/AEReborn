@@ -122,7 +122,7 @@ BA_API ae_status ba_start_capture(ba_client *client);
 
 /**
  * @brief Ask board_audio_service to stop sending captured network audio to this SDK client.
- * @note Idempotent: calling when already stopped succeeds with AE_OK.
+ * @note Returns AE_OK when already stopped or when no capture callback was configured.
  * @param client SDK client handle.
  * @return AE_OK on success, or a negative ae_status on failure.
  */

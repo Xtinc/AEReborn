@@ -37,7 +37,7 @@ int main(int argc, char **argv)
     ae_center *conflict = NULL;
     CHECK(ae_create("", port, 0, &conflict) == AE_IOFAILED && conflict == NULL);
 
-    CHECK(ae_configure_network(audio, 0, "127.0.0.1", NULL) == AE_OK);
+    CHECK(ae_configure_network(audio, "127.0.0.1", 0, NULL) == AE_OK);
     ae_node mixer = 0, matrix = 0, player = 0, player_sink = 0, tx = 0, rx = 0, found = 0;
     const ae_map mono = {1, 1, NULL};
     const ae_spec stereo_pcm = {48000, 2, AE_S16LE};
@@ -93,26 +93,36 @@ int main(int argc, char **argv)
     CHECK(ae_ctl_set_imute(ctl, "mix", 1, false) == AE_OK);
     CHECK(ae_ctl_set_omute(ctl, "rx", 1, true) == AE_OK);
     CHECK(ae_ctl_set_omute(ctl, "rx", 1, false) == AE_OK);
-    CHECK(ae_ctl_set_net_muted(ctl, "rx", NULL, "10.0.0.1", 5, true) == AE_OK);
-    CHECK(ae_ctl_set_net_muted(ctl, "rx", "", "10.0.0.1", 5, false) == AE_OK);
 
     /* A rejected target must leave the existing connection usable. */
     CHECK(ae_ctl_connect(ctl, "0.0.0.0", port) == AE_EPARAM && ae_ctl_connected(ctl));
     CHECK(ae_ctl_set_gain(ctl, "master", 1.0f) == AE_OK);
     for (size_t i = 0; i < sizeof(bad_ips) / sizeof(bad_ips[0]); ++i)
     {
-        CHECK(ae_add_net_destination(audio, tx, bad_ips[i], 19001, 7) == AE_EPARAM);
-        CHECK(ae_ctl_add_net_destination(ctl, "tx", bad_ips[i], 19001, 7) == AE_EPARAM);
+        const ae_net_destination invalid = {bad_ips[i], 19001, 7};
+        CHECK(ae_add_net_destination(audio, tx, invalid) == AE_EPARAM);
+        CHECK(ae_ctl_add_net_destination(ctl, "tx", invalid) == AE_EPARAM);
     }
-    CHECK(ae_add_net_destination(audio, tx, NULL, 19001, 7) == AE_EPARAM);
-    CHECK(ae_ctl_add_net_destination(ctl, "tx", NULL, 19001, 7) == AE_EPARAM);
-    CHECK(ae_remove_net_destination(audio, tx, "127.0.0.1", 0, 7) == AE_EPARAM);
-    CHECK(ae_ctl_remove_net_destination(ctl, "tx", "127.0.0.1", 0, 7) == AE_EPARAM);
-    CHECK(ae_ctl_add_net_destination(ctl, "tx", "127.0.0.1", 19001, 7) == AE_OK);
-    CHECK(ae_ctl_add_net_destination(ctl, "tx", "127.0.0.1", 19001, 7) == AE_DUPLICATE);
-    CHECK(ae_ctl_remove_net_destination(ctl, "tx", "127.0.0.1", 19002, 7) == AE_ECONN);
-    CHECK(ae_ctl_remove_net_destination(ctl, "tx", "127.0.0.1", 19001, 7) == AE_OK);
-    CHECK(ae_ctl_add_net_destination(ctl, "tx", "127.0.0.1", 19003, 9) == AE_OK);
+    const ae_net_destination no_ip = {NULL, 19001, 7};
+    const ae_net_destination no_port = {"127.0.0.1", 0, 7};
+    CHECK(ae_add_net_destination(audio, tx, no_ip) == AE_EPARAM);
+    CHECK(ae_ctl_add_net_destination(ctl, "tx", no_ip) == AE_EPARAM);
+    CHECK(ae_remove_net_destination(audio, tx, no_port) == AE_EPARAM);
+    CHECK(ae_ctl_remove_net_destination(ctl, "tx", no_port) == AE_EPARAM);
+
+    const ae_net_destination dest = {"127.0.0.1", 19001, 7};
+    const ae_net_destination other = {"127.0.0.1", 19002, 7};
+    CHECK(ae_ctl_add_net_destination(ctl, "tx", dest) == AE_OK);
+    CHECK(ae_ctl_add_net_destination(ctl, "tx", dest) == AE_DUPLICATE);
+    CHECK(ae_ctl_remove_net_destination(ctl, "tx", other) == AE_ECONN);
+    CHECK(ae_remove_net_destination(audio, tx, dest) == AE_OK);
+    /* The caller may reuse the address buffer once the local call returns. */
+    char address[] = "127.0.0.1";
+    const ae_net_destination temporary = {address, dest.port, dest.token};
+    CHECK(ae_add_net_destination(audio, tx, temporary) == AE_OK);
+    address[0] = '\0';
+    CHECK(ae_ctl_remove_net_destination(ctl, "tx", dest) == AE_OK);
+    CHECK(ae_ctl_add_net_destination(ctl, "tx", dest) == AE_OK);
     CHECK(ae_ctl_clear_net_destinations(ctl, "tx") == AE_OK);
 
     CHECK(ae_ctl_play(NULL, "player", wav_path, 0, false, 1.0f) == AE_EPARAM);

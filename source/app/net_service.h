@@ -35,11 +35,10 @@ class NetService
 
     NodeId create_tx(GraphService &graph, std::uint8_t token, PortSpec spec, NetCodec codec);
     NodeId create_rx(GraphService &graph, std::uint8_t token, PortSpec spec);
-    static void add_destination(GraphService &graph, NodeId sender, const NetDestination &destination);
-    static void remove_destination(GraphService &graph, NodeId sender, const NetDestination &destination);
+    static void add_destination(GraphService &graph, NodeId sender, ae_net_destination destination);
+    static void remove_destination(GraphService &graph, NodeId sender, ae_net_destination destination);
     static void clear_destinations(GraphService &graph, NodeId sender);
     static void set_high_priority(GraphService &graph, NodeId sender, bool high);
-    static void set_muted(GraphService &graph, NodeId receiver, const NetSourceId &source, bool muted);
 
   private:
     class NetBinding;

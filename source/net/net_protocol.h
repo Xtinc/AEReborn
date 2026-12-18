@@ -17,22 +17,6 @@ namespace aereborn
 /// @brief Wire audio codec for a network sender.
 enum class NetCodec : std::uint8_t { Pcm = AE_PCM, Opus = AE_OPUS };
 
-/// @brief IPv4 unicast destination for a network sender.
-struct NetDestination
-{
-    std::string ip;
-    std::uint16_t port = 0;
-    std::uint8_t recv_token = 0;
-};
-
-/// @brief Remote sender selector. An empty IPv4 string matches any address in that field.
-struct NetSourceId
-{
-    std::string session_ip;      ///< Header IPv4 in dotted decimal.
-    std::string gateway_ip;      ///< UDP peer IPv4 in dotted decimal.
-    std::uint8_t send_token = 0; ///< Exact sender token.
-};
-
 using NetClock = std::chrono::steady_clock;
 using NetTimePoint = NetClock::time_point;
 
@@ -236,28 +220,22 @@ inline void configure_udp_socket(asio::ip::udp::socket &socket) noexcept
 #endif
 }
 
-inline bool parse_ipv4(const std::string &ip, asio::ip::address_v4 &address) noexcept
+inline bool parse_unicast_ipv4(const char *ip, asio::ip::address_v4 &address) noexcept
 {
-    if (ip.empty() || ip.find('\0') != std::string::npos)
+    if (!ip || !*ip)
         return false;
     asio::error_code error;
     address = asio::ip::make_address_v4(ip, error);
-    return !error;
-}
-
-inline bool valid_source_ipv4(const std::string &ip, const char *wildcard = "") noexcept
-{
-    asio::ip::address_v4 address;
-    return ip == wildcard || parse_ipv4(ip, address);
+    return !error && !address.is_unspecified() && !address.is_multicast() &&
+           address != asio::ip::address_v4::broadcast();
 }
 
 inline bool parse_unicast_ipv4(const std::string &ip, asio::ip::address_v4 &address) noexcept
 {
-    return parse_ipv4(ip, address) && !address.is_unspecified() && !address.is_multicast() &&
-           address != asio::ip::address_v4::broadcast();
+    return ip.find('\0') == std::string::npos && parse_unicast_ipv4(ip.c_str(), address);
 }
 
-inline bool parse_destination(const NetDestination &dest, asio::ip::address_v4 &address) noexcept
+inline bool parse_destination(ae_net_destination dest, asio::ip::address_v4 &address) noexcept
 {
     return dest.port && parse_unicast_ipv4(dest.ip, address);
 }

@@ -81,9 +81,9 @@ NodeId create_onet(TestCenter &center, std::uint8_t send_token,
                    BandWidth bandwidth = BandWidth::Full, std::size_t channels = default_pcm.channels,
                    NetCodec codec = NetCodec::Pcm);
 
-RetCode add_net_destination(TestCenter &center, NodeId sender, const NetDestination &dest);
+RetCode add_net_destination(TestCenter &center, NodeId sender, ae_net_destination dest);
 
-RetCode remove_net_destination(TestCenter &center, NodeId sender, const NetDestination &dest);
+RetCode remove_net_destination(TestCenter &center, NodeId sender, ae_net_destination dest);
 
 RetCode clear_net_destinations(TestCenter &center, NodeId sender);
 
@@ -92,7 +92,6 @@ RetCode set_net_priority(TestCenter &center, NodeId sender, bool high);
 NodeId create_inet(TestCenter &center, std::uint8_t recv_token,
                    BandWidth bandwidth = BandWidth::Full, std::size_t channels = default_pcm.channels);
 
-RetCode set_net_muted(TestCenter &center, NodeId receiver, const NetSourceId &source, bool muted);
 
 inline std::string center_snapshot(AudioCenter &center)
 {

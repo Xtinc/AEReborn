@@ -178,12 +178,12 @@ NodeId create_inet(TestCenter &center, std::uint8_t recv_token, BandWidth bandwi
     return center.commands.sync([&] { return center.create_inet(recv_token, bandwidth, channels); });
 }
 
-RetCode add_net_destination(TestCenter &center, NodeId sender, const NetDestination &dest)
+RetCode add_net_destination(TestCenter &center, NodeId sender, ae_net_destination dest)
 {
     return center.control([&] { NetService::add_destination(*center.graph, sender, dest); });
 }
 
-RetCode remove_net_destination(TestCenter &center, NodeId sender, const NetDestination &dest)
+RetCode remove_net_destination(TestCenter &center, NodeId sender, ae_net_destination dest)
 {
     return center.control([&] { NetService::remove_destination(*center.graph, sender, dest); });
 }
@@ -196,11 +196,6 @@ RetCode clear_net_destinations(TestCenter &center, NodeId sender)
 RetCode set_net_priority(TestCenter &center, NodeId sender, bool high)
 {
     return center.control([&] { NetService::set_high_priority(*center.graph, sender, high); });
-}
-
-RetCode set_net_muted(TestCenter &center, NodeId receiver, const NetSourceId &source, bool muted)
-{
-    return center.control([&] { NetService::set_muted(*center.graph, receiver, source, muted); });
 }
 
 } // namespace aereborn

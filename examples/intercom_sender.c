@@ -29,7 +29,8 @@ int main(int argc, char **argv)
         AE_CHECK(ae_create_onet(audio, 66, 0, spec.channels, AE_PCM, &tx));
     else
         AE_CHECK(opus);
-    AE_CHECK(ae_add_net_destination(audio, tx, argv[3], (uint16_t)dest, 88));
+    const ae_net_destination target = {argv[3], (uint16_t)dest, 88};
+    AE_CHECK(ae_add_net_destination(audio, tx, target));
     AE_CHECK(ae_connect(audio, source, tx));
     AE_CHECK(ae_start(audio));
     printf("Sending %s to %s:%d (token=88). Press Enter to stop.\n", argv[5], argv[3], dest);

@@ -152,9 +152,6 @@ void control_client_validation_and_controls()
     check(client.set_imute("", 0, true) == RetCode::EPARAM, "Invalid imute node returns EPARAM");
     check(client.set_imute("mixer", NodeId::invalid_port, true) == RetCode::EPORT, "Overflowed port returns EPORT");
     check(client.set_omute("", 0, true) == RetCode::EPARAM, "Invalid omute node returns EPARAM");
-    check(client.set_net_muted("rx", {"127.0.0.1 1 on", "", 3}, true) == RetCode::EPARAM,
-          "Whitespace injection in session_ip is rejected");
-    check(client.set_net_muted("rx", {"", "bad-ip", 3}, true) == RetCode::EPARAM, "Invalid gateway_ip is rejected");
     check(client.add_net_destination("tx", {"127.0.0.1 5000 1", 5000, 1}) == RetCode::EPARAM,
           "Whitespace injection in destination IP is rejected");
     check(client.add_net_destination("tx", {"224.0.0.1", 5000, 1}) == RetCode::EPARAM, "Multicast IP is rejected");
@@ -172,7 +169,6 @@ void control_client_validation_and_controls()
     check(client.set_gain("missing", 0.5f) == RetCode::ENODE, "set_gain on missing node returns ENODE");
     check(client.set_imute("mixer", 2, true) == RetCode::EPORT, "Out-of-range input port returns EPORT");
     check(client.set_omute("matrix", 1, true) == RetCode::EPORT, "Out-of-range output port returns EPORT");
-    check(client.set_net_muted("mixer", {"", "10.0.0.1", 3}, true) == RetCode::ETYPE, "set_net_muted on Mixer returns ETYPE");
     check(client.add_net_destination("mixer", {"127.0.0.1", 5000, 1}) == RetCode::ETYPE,
           "add_net_destination on Mixer returns ETYPE");
     check(client.remove_net_destination("tx", {"127.0.0.1", 5000, 1}) == RetCode::ECONN,
@@ -183,7 +179,7 @@ void control_client_validation_and_controls()
     check(client.play("player", wav_path) == RetCode::ESTATE, "play before start returns ESTATE");
     check(client.stop_play("mixer") == RetCode::ETYPE, "stop_play on Mixer returns ETYPE");
 
-    // Successful gain, mute, net mute, and destination controls.
+    // Successful gain, port mute, and destination controls.
     check(client.set_gain("matrix", 0.25f) == RetCode::OK, "set_gain succeeds");
     check(center_snapshot(center).find("\"gain\":0.25") != std::string::npos, "Gain updated in snapshot");
     check(client.set_imute("mixer", 1, true) == RetCode::OK, "set_imute succeeds");
@@ -191,15 +187,8 @@ void control_client_validation_and_controls()
     check(client.set_imute("mixer", 1, false) == RetCode::OK, "set_imute off succeeds");
     check(client.set_omute("rx", 1, false) == RetCode::OK, "set_omute off succeeds");
 
-    check(client.set_net_muted("rx", {"", "10.0.0.1", 3}, true) == RetCode::OK, "Add wildcard NetRx mute rule");
-    check(center_snapshot(center).find("\"gateway_ip\":\"10.0.0.1\",\"send_token\":3") != std::string::npos,
-          "Snapshot exposes NetRx mute rule");
-    check(client.set_net_muted("rx", {"", "10.0.0.1", 3}, false) == RetCode::OK, "Remove NetRx mute rule");
-    check(center_snapshot(center).find("\"gateway_ip\":\"10.0.0.1\"") == std::string::npos,
-          "NetRx mute rule removed");
-
-    const NetDestination dest1{"127.0.0.1", 19001, 7};
-    const NetDestination dest2{"127.0.0.1", 19002, 8};
+    const ae_net_destination dest1{"127.0.0.1", 19001, 7};
+    const ae_net_destination dest2{"127.0.0.1", 19002, 8};
     check(client.add_net_destination("tx", dest1) == RetCode::OK, "add_net_destination adds first target");
     check(client.add_net_destination("tx", dest1) == RetCode::DUPLICATE, "Duplicate destination returns DUPLICATE");
     check(client.add_net_destination("tx", dest2) == RetCode::OK, "add_net_destination adds second target");
@@ -346,7 +335,7 @@ void control_client_live_audio_and_reconnect()
     };
 
     // Add destination dynamically via SDK and wait for real audio to arrive.
-    const NetDestination dest{"127.0.0.1", rx_udp_port, 7};
+    const ae_net_destination dest{"127.0.0.1", rx_udp_port, 7};
     check(sender_ctl.add_net_destination("tx", dest) == RetCode::OK, "Add live UDP destination via SDK");
     wait_for([&] { return pump_and_peak() > 4000; }, "Audio arrives after add_net_destination");
 
@@ -357,10 +346,10 @@ void control_client_live_audio_and_reconnect()
         return p > 1000 && p < 3000;
     }, "Lowered gain takes effect on live audio");
 
-    // Mute remote source via SDK -> silence.
-    check(receiver_ctl.set_net_muted("rx", {"127.0.0.2", "", 5}, true) == RetCode::OK, "Mute NetRx source via SDK");
+    // Mute the receiver output while the stream keeps running.
+    check(receiver_ctl.set_omute("rx", 0, true) == RetCode::OK, "Mute NetRx output via SDK");
     wait_for_silence("NetRx mute silences live audio");
-    check(receiver_ctl.set_net_muted("rx", {"127.0.0.2", "", 5}, false) == RetCode::OK, "Unmute NetRx source via SDK");
+    check(receiver_ctl.set_omute("rx", 0, false) == RetCode::OK, "Unmute NetRx output via SDK");
     wait_for([&] { return pump_and_peak() > 1000; }, "NetRx unmute restores live audio");
 
     // Clear destinations via SDK -> receiver drains to silence.
