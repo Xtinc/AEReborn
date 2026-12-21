@@ -29,6 +29,7 @@ bool has_node_name(const Json &node);
 void append_node_name(Table::Row &row, const Json &node, bool show_names);
 std::string name_suffix(const Json &node);
 std::string node_label(const Json &node);
+std::string fmt_number(double value);
 std::string fixed(double value, int digits, bool sign = false);
 std::string decimal(const Json &object, const char *key, int digits, bool sign = false);
 std::string lower(std::string value);
@@ -82,6 +83,18 @@ void render_rx_node(UiWriter &ui, const Json &node);
 StyledText mixer_tags(const Json &slot, bool bracketed, bool muted);
 std::string format_node_alerts(const Json &node, bool bracketed);
 bool priority_outputs(const std::string &type);
+
+struct MatrixMap
+{
+    struct Row
+    {
+        std::string label, expression;
+    };
+    explicit MatrixMap(const Json &node, UiMode mode = UiMode::Rich);
+
+    std::vector<Row> rows;
+    bool identity = false;
+};
 
 struct PlayerView
 {

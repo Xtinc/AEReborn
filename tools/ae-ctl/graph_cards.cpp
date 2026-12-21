@@ -1,4 +1,5 @@
 #include "graph_model.h"
+#include "diag_format.h"
 #include "diag_view.h"
 #include "core/audio_primitives.h"
 #include <algorithm>
@@ -144,7 +145,7 @@ Lines backend_lines(const Json &b, const Json &node = null_value)
     return lines;
 }
 
-Lines details(const Json &node, const Json &backend)
+Lines details(const Json &node, const Json &backend, const MatrixMap &map)
 {
     Lines lines;
     const auto &in = item(field(node, "inputs"), 0), &out = item(field(node, "outputs"), 0);
@@ -169,6 +170,21 @@ Lines details(const Json &node, const Json &backend)
     {
         if (number(in, "channels") != number(out, "channels"))
             lines.push_back(numeric(in, "channels") + "ch -> " + numeric(out, "channels") + "ch");
+        constexpr Index per_line = 8;
+        for (Index first = 0; !map.identity && first < map.rows.size(); first += per_line)
+        {
+            const auto end = std::min(first + per_line, map.rows.size());
+            string range, labels;
+            if (map.rows.size() > per_line)
+            {
+                range = " " + to_string(first + 1);
+                if (end > first + 1)
+                    range += "–" + to_string(end);
+            }
+            for (Index i = first; i < end; ++i)
+                append(labels, map.rows[i].label, ", ");
+            lines.push_back("Map" + range + " [" + labels + "]");
+        }
         lines.push_back("Gain " + decimal(real(gain), 2, false) + (gain == 0 ? " [MUTE]" : ""));
     }
     else if (!in.is_null() && !out.is_null() && spec(in) != spec(out))
@@ -250,7 +266,8 @@ void describe(Card &c, const Json &node, const Json &backend, bool running)
         c.title += " [token " + token.dump() + "]";
     c.rows.push_back({c.title, "node-title", 19, 12});
     double y = 32;
-    for (const auto &line : details(node, backend))
+    const MatrixMap map(node);
+    for (const auto &line : details(node, backend, map))
     {
         c.rows.push_back({line, "detail", y});
         y += 12;
@@ -289,6 +306,8 @@ void describe(Card &c, const Json &node, const Json &backend, bool running)
     }
     if (field(node, "gain").is_number())
         tip << "\nGain: " << decimal(real(field(node, "gain")), 9);
+    for (Index output = 0; output < map.rows.size(); ++output)
+        tip << "\nOut " << output + 1 << " <- " << map.rows[output].expression;
     const auto &q = field(node, "queue");
     c.has_queue = q.is_object();
     if (c.has_queue)

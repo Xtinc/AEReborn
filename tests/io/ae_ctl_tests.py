@@ -415,7 +415,7 @@ def views():
              device_status=dict(state="failed", error="IOFAILED", device=guid)),
         node(3, "Mixer", [spec] * 8, [spec],
              slots=[slot(suppressed=True), slot(high=True), slot(muted=True), slot(muted=True)] + [slot()] * 4),
-        node(4, "Matrix", [spec], [mono], gain=0.0, summary="gain=0.00 [MUTE]"),
+        node(4, "Matrix", [spec], [mono], weights=[0.5, -0.25], gain=0.0, summary="gain=0.00 [MUTE]"),
         node(5, "Player", [], [spec, spec], paused=True, player=player,
              player_status=dict(online=True, voices=[
                  dict(phase="playing", file="alarm.wav", high=True, gain=0.8),
@@ -503,6 +503,7 @@ def views():
     assert b"F32P" in mixer.splitlines()[0] and b"F32P" not in b"\n".join(mixer.splitlines()[1:])
     assert b"gain=0.00 [MUTE]" in matrix.splitlines()[0] and matrix.count(b"gain=") == 1, matrix
     assert b"\nState\n" not in matrix and b"\nRouting\n" in matrix, matrix
+    assert b"\nChannel Map\n  Out 1  <-  In 1 * 0.5 - In 2 * 0.25\n" in matrix, matrix
 
     assert b"[PAUSE*]  44.1k/2ch F32P" in player_view and b"Voices (2/8 active, cap=1920f)" in player_view
     assert b"[######----]  60% (1152)" in player_view and b"playing [OFFLINE]" in player_view
@@ -691,7 +692,7 @@ def views():
     assert b"[!] clip=4  nonfinite=1" in meter and b"peak=0.2500  rms=0.1768  hold=0.5000" in meter, meter
     assert b"clip=4  nonfinite=1" in meter, meter
     assert b"gain=0.3" in legacy_matrix.splitlines()[0] and legacy_matrix.count(b"gain=") == 1, legacy_matrix
-    assert b"\nState\n" not in legacy_matrix
+    assert b"\nState\n" not in legacy_matrix and b"Channel Map" not in legacy_matrix
     assert b"\n\nLevels live\n  z_first=1  a_second=-\n\nState\n" in custom
     assert b'z_mode="on\\x1B"  b_count=3  a_missing=-  extra=2.5e-10' in custom
     columns, left, right = custom.split(b"\nChannels\n")[1].splitlines()

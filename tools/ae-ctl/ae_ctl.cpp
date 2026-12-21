@@ -171,14 +171,6 @@ bool parse_gain_arg(const std::string &text, float &value)
     return parse_diag_float(text, value);
 }
 
-std::string format_gain(float value)
-{
-    std::ostringstream out;
-    out.imbue(std::locale::classic());
-    out << std::defaultfloat << std::setprecision(6) << (value == 0.0f ? 0.0f : value);
-    return out.str();
-}
-
 void AeCtl::print_banner()
 {
     const auto version = std::string("ae-ctl v") + AEREBORN_VERSION + " (" + __DATE__ + ")";
@@ -927,7 +919,7 @@ void AeCtl::gain_command(std::istream &input)
     }
     if (!send_control(target, "gain", control::gain_request(gain, target.id)))
         return;
-    auto line = StyledText("Matrix " + target.label() + " gain=" + format_gain(gain));
+    auto line = StyledText("Matrix " + target.label() + " gain=" + fmt_number(gain));
     if (gain == 0.0f)
         line += " " + styled_badge("MUTE", Style::Warn);
     ui_.line(std::move(line));
@@ -1011,7 +1003,7 @@ void AeCtl::play_command(std::istream &input)
     if (high_priority)
         line += " " + styled_badge("HIGH", Style::Accent);
     if (gain != 1.0f)
-        line += " gain=" + format_gain(gain);
+        line += " gain=" + fmt_number(gain);
     ui_.line(std::move(line));
 }
 

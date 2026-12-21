@@ -156,6 +156,28 @@ class Renderer(unittest.TestCase):
         self.assertNotIn("steady:", find(root, "node-2").findtext("title"))
         self.assertIsNone(root.find(".//*[@class='target']"))
 
+    def test_matrix(self):
+        def matrix(i, rows):
+            return dict(id=i, type="Matrix", in_plan=True, gain=1,
+                        inputs=[dict(SPEC, channels=len(rows[0]))], outputs=[dict(SPEC, channels=len(rows))],
+                        weights=list(itertools.chain.from_iterable(rows)))
+
+        self.doc["nodes"] = [
+            matrix(1, [[0] * 6, [0] * 6, [0, 0, 0, 0, 1, 0], [0, 0, 0, 0, 0, 1]]),
+            matrix(2, [[1, 0], [0, 1]]),
+            matrix(3, [[0.5, 0.5], [-1, 0]]),
+            matrix(4, [[1]] * 8 + [[0], [1]]),
+        ]
+        root = self.render()
+        bypass = find(root, "node-1")
+        self.assertIn("Map [–, –, 5, 6]", labels(bypass))
+        self.assertIn("Out 1 <- Silence\nOut 2 <- Silence\nOut 3 <- In 5\nOut 4 <- In 6", bypass.findtext("title"))
+        self.assertFalse(any(s.startswith("Map") for s in labels(find(root, "node-2"))))
+        mix = find(root, "node-3")
+        self.assertIn("Map [Mix, Mix]", labels(mix))
+        self.assertIn("Out 1 <- In 1 × 0.5 + In 2 × 0.5\nOut 2 <- -In 1", mix.findtext("title"))
+        self.assertIn("Map 9–10 [–, 1]", labels(find(root, "node-4")))
+
     def test_mute_and_suppression(self):
         rx = node(1, "NetRx", 0, 2)
         mixer = node(2, "Mixer", 2, 1, slots=[{}, dict(suppressed=True)])

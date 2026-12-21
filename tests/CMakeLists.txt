@@ -115,7 +115,7 @@ if(TARGET ae-ctl)
                 "$<TARGET_FILE:ae-ctl>" "$<TARGET_FILE:aereborn_ae_ctl_host>")
             set_tests_properties(io.ae_ctl_${case} PROPERTIES LABELS io TIMEOUT 25)
         endforeach()
-        foreach(case automatic all_ports backend player network mute_and_suppression parallel invalid mixed
+        foreach(case automatic all_ports backend player network matrix mute_and_suppression parallel invalid mixed
                      reference meter names dump)
             add_test(NAME io.ae_ctl_svg_${case} COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/io/ae_ctl_svg_tests.py" "$<TARGET_FILE:ae-ctl>" Renderer.test_${case})

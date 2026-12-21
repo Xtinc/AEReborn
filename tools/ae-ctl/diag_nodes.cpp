@@ -1,8 +1,5 @@
 #include "diag_format.h"
 #include "diag_view.h"
-#include <iomanip>
-#include <locale>
-#include <sstream>
 #include <utility>
 
 namespace aereborn
@@ -79,12 +76,7 @@ static std::string diagnostic_value(const Json &value)
     if (value.is_string())
         return quote_terminal(terminal_text(value.get_ref<const std::string &>()));
     if (value.is_number_float())
-    {
-        std::ostringstream out;
-        out.imbue(std::locale::classic());
-        out << std::defaultfloat << std::setprecision(6) << value.get<double>();
-        return out.str();
-    }
+        return fmt_number(value.get<double>());
     return terminal_text(value.dump(-1, ' ', true));
 }
 
@@ -545,6 +537,18 @@ void DiagView::render_node_routing(UiWriter &ui, std::uint64_t id, const Json &v
     table.render(ui, 2, true, "(unconnected)");
 }
 
+static void render_matrix_node(UiWriter &ui, const Json &value)
+{
+    const MatrixMap map(value, ui.mode());
+    if (map.rows.empty())
+        return;
+    ui.section("Channel Map");
+    Table table({Table::Fixed, Table::Fixed, Table::Text});
+    for (std::size_t i = 0; i < map.rows.size(); ++i)
+        table.add_row({"Out " + std::to_string(i + 1), "<-", map.rows[i].expression});
+    table.render(ui, 2);
+}
+
 static void render_player_node(UiWriter &ui, const Json &value)
 {
     const PlayerView player(value);
@@ -701,6 +705,8 @@ static void render_node_runtime(UiWriter &ui, const Json &value, NodeView view, 
         render_generic_node(ui, value);
         break;
     case NodeView::Matrix:
+        render_matrix_node(ui, value);
+        break;
     case NodeView::Mixer:
         break;
     }

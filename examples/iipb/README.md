@@ -42,6 +42,8 @@ DSP 名称在 [algorithm.h](algorithm.h) 中用 `DSP_NAME` 指定，示例使用
 
 执行 `node @bypass.delay` 可查看毫秒数和实际帧数。算法超时时仅第 1、2 路补静音，第 3、4 路和 APE 继续播放。可用 `nodes UserDSP` 查看摘要。
 
+用 `n @bypass` 和 `n @mono` 查看两条支路各自的声道映射。`dump iipb.svg` 导出的图中，`bypass` 显示 `Map [–, –, 5, 6]`，`mono` 显示 `Map [1, 1, –, –]`。两条支路的空位都补零，混音后得到四路播放信号。
+
 ## 占位算法与录音
 
 占位算法取 USB 第 1 路作为单声道输出。每次启动后收到第一块输入时会覆盖工作目录中的 `iipb_input.pcm`。该文件为 48 kHz、S16_LE、8 声道交错裸 PCM，每帧依次为 USB 1–6、参考左、参考右。每块 7680 字节，每分钟约 46 MB。占位算法直接调用 `fwrite`，磁盘阻塞可能使算法错过输出期限。

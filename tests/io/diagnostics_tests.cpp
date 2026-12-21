@@ -260,6 +260,7 @@ void diagnostic_reports()
               snapshot.find("\"from\":[" + muted_id + ",0],\"to\":[" + mixer_id + ",1]") != std::string::npos &&
               snapshot.find("\"id\":" + std::to_string(input.value) + ",\"from\":") != std::string::npos &&
               snapshot.find("\"gain\":0.5") != std::string::npos &&
+              snapshot.find("\"weights\":[0.5,0.5]") != std::string::npos &&
               snapshot.find("\"format\":\"F32P\",\"muted\":true") != std::string::npos &&
               snapshot.find("\"high\":false,\"suppressed\":false") != std::string::npos &&
               snapshot.find("\"format\":\"S16LE\",\"muted\":false") != std::string::npos &&

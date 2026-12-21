@@ -46,6 +46,53 @@ std::string node_label(const Json &node)
     return text(node, "type", "(removed)") + name_suffix(node);
 }
 
+std::string fmt_number(double value)
+{
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << (value == 0 ? 0 : value);
+    return out.str();
+}
+
+MatrixMap::MatrixMap(const Json &node, UiMode mode)
+{
+    const auto &weights = array_field(node, "weights");
+    if (weights.empty() || field(node, "type") != "Matrix")
+        return;
+    const auto inputs = number(item(field(node, "inputs"), 0), "channels");
+    const auto outputs = number(item(field(node, "outputs"), 0), "channels");
+    if (!inputs || weights.size() / inputs != outputs || weights.size() % inputs)
+        return;
+
+    const char *multiply = mode == UiMode::Rich ? " × " : " * ";
+    identity = inputs == outputs;
+    rows.resize(outputs);
+    for (std::size_t o = 0; o < outputs; ++o)
+    {
+        auto &row = rows[o];
+        for (std::size_t i = 0; i < inputs; ++i)
+        {
+            const auto weight = weights[o * inputs + i].get<float>();
+            if (weight != (i == o ? 1.f : 0.f))
+                identity = false;
+            if (weight == 0)
+                continue;
+            const auto channel = std::to_string(i + 1);
+            row.label = row.expression.empty() && weight == 1 ? channel : "Mix";
+            if (!row.expression.empty())
+                row.expression += weight < 0 ? " - " : " + ";
+            else if (weight < 0)
+                row.expression += '-';
+            row.expression += "In " + channel;
+            const auto magnitude = std::abs(weight);
+            if (magnitude != 1)
+                row.expression += multiply + fmt_number(magnitude);
+        }
+        if (row.expression.empty())
+            row = {"–", "Silence"};
+    }
+}
+
 std::string fixed(double value, int digits, bool sign)
 {
     std::ostringstream out;

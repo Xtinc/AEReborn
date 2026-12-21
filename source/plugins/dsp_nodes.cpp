@@ -280,6 +280,11 @@ void Matrix::inspect(DiagWriter &out) const
         summary << " [MUTE]";
     out.field_double("gain", target);
     out.field_string("summary", summary.str().c_str());
+    // Same row-major layout as ae_map, before applying the node gain.
+    out.begin_array("weights");
+    for (const auto coefficient : coefficients_)
+        out.field_double(nullptr, coefficient);
+    out.end_array();
 }
 
 namespace
