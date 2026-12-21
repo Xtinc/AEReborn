@@ -11,8 +11,8 @@ enum
     RATE = 48000,
     PERIOD_MS = 10,
     USB_CHANNELS = 6,
-    VIRTUAL_CHANNELS = 2,
-    INPUT_CHANNELS = USB_CHANNELS + VIRTUAL_CHANNELS
+    REF_CHANNELS = 2,
+    CHANNELS = USB_CHANNELS + REF_CHANNELS
 };
 
 /* Zero-initialize before creation. Keep alive until ae_destroy() returns. */

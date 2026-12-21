@@ -97,7 +97,7 @@ ae_status start_stream(ae_center *audio, ae_node *input, ae_node *output)
 
 ### 自定义 DSP 回调
 
-`ae_create_dsp(audio, "aec", rate, input_channels, output_channels, format, callback, user, &node)` 创建单输入、单输出的 UserDSP 节点。图端口使用 F32P，回调接收交错 PCM。采样率、输入声道数、输出声道数、格式分别传零时默认 48000 Hz、2、2、S16LE。IIPB 将 6 路 USB 输入和 2 路参考拼成 8 声道输入，输出双声道。
+`ae_create_dsp(audio, "aec", rate, input_channels, output_channels, format, callback, user, &node)` 创建单输入、单输出的 UserDSP 节点。图端口使用 F32P，回调接收交错 PCM。采样率、输入声道数、输出声道数、格式分别传零时默认 48000 Hz、2、2、S16LE。IIPB 将 6 路 USB 输入和虚拟卡第 7、8 路参考拼成 8 声道，经过占位算法后按相同顺序写回虚拟卡。
 
 每个执行中的节点有一个工作线程，由图时钟提交数据。回调每次收到当前周期的帧数、只读输入、已清零的输出和用户上下文。输入不活跃时提供静音。正常延迟为一个最大图块，48 kHz、10 ms 时为 480 帧，44.1 kHz、5 ms 时为 221 帧。启动首块补静音。每个节点最多处理一块，下一周期未完成时补静音并跳过新输入，过期结果直接丢弃。
 

@@ -2,9 +2,9 @@
 
 `iipb.c` 负责声卡路由、音频图和服务启停。`algorithm.h` 定义音频参数和算法上下文。`algorithm.c` 通过 `ae_create_dsp` 注册回调，AEReborn 负责线程调度、缓冲和 PCM 转换。
 
-- `hw:Class,0` 采集 6 路 USB 输入。
-- `hw:Default,0` 采集双声道参考，同时直接送往 `hw:APE,0` 播放。
-- 算法每 10 ms 收到 480 帧，将双声道结果写回 `hw:Default,0`。占位实现输出 USB 的第 1、2 声道。
+- `hw:Class,0` 以 48 kHz、S16_LE 采集 6 路 USB 输入。
+- `hw:Default,0` 采集与播放均为 48 kHz、S16_LE、8 声道。采集时只取第 7、8 路作为左右参考，同时直通 `hw:APE,0` 播放。
+- DSP 每 10 ms 处理 480 帧。占位算法原样输出 8 路，写回虚拟卡的第 1–6 路为 USB 输入，第 7、8 路为左右参考。
 
 ## 构建与运行
 
