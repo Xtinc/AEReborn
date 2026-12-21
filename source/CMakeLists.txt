@@ -10,6 +10,7 @@ add_library(aereborn_engine OBJECT
     core/audio_primitives.cpp
     plugins/dsp_nodes.cpp
     plugins/endpoint.cpp
+    plugins/user_dsp.cpp
     plugins/stream_nodes.cpp
     backend/backend.cpp
     backend/device_monitor.cpp

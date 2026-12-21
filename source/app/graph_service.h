@@ -62,13 +62,14 @@ class GraphService
     /// @brief Prepare, bind, and publish an endpoint on the control thread.
     /// @note Only TransferBinding instances share ownership with caller-thread PCM transfers.
     /// @throws Error RetCode::EPARAM when an argument is empty.
-    NodeId add_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding);
+    NodeId add_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding,
+                        const std::string &name = {});
 
     /// @brief Add a node to the draft graph.
     /// @pre Call on the control thread.
     NodeId add_node(std::unique_ptr<Node> node) { return draft().add_node(std::move(node)); }
 
-    void set_name(NodeId id, const std::string &name) { draft().set_name(id, name); }
+    void set_name(NodeId id, const std::string &name);
     NodeId lookup(const std::string &name) const { return draft().lookup(name); }
 
     /// @brief Borrow a draft node as a concrete type on the control thread.

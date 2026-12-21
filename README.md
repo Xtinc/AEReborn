@@ -29,7 +29,7 @@ cmake --build build/release --config Release --parallel
 | `AEREBORN_ENABLE_OPUS` | `ON` | 将 Opus 静态编入库。关闭后网络只支持 PCM |
 | `BUILD_TESTING` | `OFF` | 构建测试并启用 CTest |
 
-只构建库时使用 `-DAEREBORN_BUILD_CLI=OFF`。项目仅支持 Linux 和 Windows。Linux 部署环境需提供 `libasound` 和 `libudev` 运行库（无需 `-dev` 开发包）。Asio 以头文件方式使用，应用无需额外链接这些依赖。
+只构建库时使用 `-DAEREBORN_BUILD_CLI=OFF`。项目仅支持 Linux 和 Windows。Linux 部署环境需提供 `libasound`、`libudev` 和 `libgcc_s`（跨动态库展开 C++ 异常）运行库（无需 `-dev` 开发包）。Asio 以头文件方式使用，应用无需额外链接这些依赖。
 
 ## 外部应用接入
 
@@ -93,12 +93,25 @@ ae_status start_stream(ae_center *audio, ae_node *input, ae_node *output)
 
 建图和控制返回 `ae_status`，成功为 `AE_OK`，仅成功时写入输出参数。引擎和控制客户端都用 `ae_strerror(rc)` 查询错误说明。自动选择输入时，端口全满返回 `AE_INPUTBUSY`，没有输入返回 `AE_EPORT`。`ae_port` 仅用于显式下标，传入 65534 或更大的值会得到无效端口。
 
-`examples/` 直接编译仓库中的 AEReborn 源码，默认构建[板卡服务和客户端](#linux-板卡双声卡音频服务)。[对讲发送](examples/intercom_sender.c)和[对讲接收](examples/intercom_receiver.c)可按需构建，启用 Opus 时在配置命令中追加 `-DAEREBORN_ENABLE_OPUS=ON`。
+`examples/board_audio/` 中的[板卡服务和客户端](#linux-板卡双声卡音频服务)直接编译仓库中的 AEReborn 源码。`examples/iipb/` 中的 [IIPB 音频服务](examples/iipb/README.md) 单独链接预编译的 `libaereborn.so`。
 
-```sh
-cmake -S examples -B build/examples
-cmake --build build/examples --target intercom_sender intercom_receiver
-```
+### 自定义 DSP 回调
+
+`ae_create_dsp(audio, "aec", rate, input_channels, output_channels, format, callback, user, &node)` 创建单输入、单输出的 UserDSP 节点。图端口使用 F32P，回调接收交错 PCM。采样率、输入声道数、输出声道数、格式分别传零时默认 48000 Hz、2、2、S16LE。IIPB 将 6 路 USB 输入和 2 路参考拼成 8 声道输入，输出双声道。
+
+每个执行中的节点有一个工作线程，由图时钟提交数据。回调每次收到当前周期的帧数、只读输入、已清零的输出和用户上下文。输入不活跃时提供静音。正常延迟为一个最大图块，48 kHz、10 ms 时为 480 帧，44.1 kHz、5 ms 时为 221 帧。启动首块补静音。每个节点最多处理一块，下一周期未完成时补静音并跳过新输入，过期结果直接丢弃。
+
+回调须及时返回，不得调用引擎控制或销毁函数。停止、暂停生效、移除生效和销毁会等待执行中的回调返回。C++ 异常使当前节点离线并持续输出静音，重新进入执行计划或重启引擎后可恢复。回调与宿主共用进程，段错误、内存破坏或 `abort()` 仍可能导致进程崩溃。
+
+创建时必须传入非空且在宿主内唯一的名称。传入 NULL 或空字符串返回 `AE_EPARAM`，重名返回 `AE_DUPLICATE`。运行中可通过 `ae_set_name` 改名，不能清空。在 `ae-ctl` 用 `nodes UserDSP` 列出各实例，用 `watch 500 node @aec` 持续查看指定实例。`status` 的告警也会带上名称。计数从本次节点启动开始。
+
+| 字段 | 含义 |
+|---|---|
+| `state`、`error` | 节点状态和离线原因。离线或正在超时的回调也会出现在 `nodes alerts` 中。 |
+| `period_us`、`delay_frames` | 图周期（微秒）和正常延迟（帧）。 |
+| `last_us` | 最近一次正常返回的回调耗时（微秒）。 |
+| `running_us` | 当前回调已运行时间（微秒）。空闲时为 0，超过图周期时显示 `DSP OVERRUN`。 |
+| `missed_outputs` | 本次启动以来未按时取得输出的周期数，不含启动首块。回调过慢或线程调度延迟都会使该值增加。 |
 
 ### 网络音频收发
 
@@ -162,15 +175,16 @@ demo 检查连接、开启采集并降低增益，推送一秒 500 Hz 双声道 
 | --- | --- |
 | `include/` | 仅包含音频服务与控制客户端的两个公共 C 头文件。 |
 | `examples/board_audio/` | 面向板卡业务进程的独立 C11 封装 SDK 与示例。 |
+| `examples/iipb/` | USB 采集、参考信号直通与用户 DSP 回调示例。 |
 | `cmake/` | 第三方依赖声明（Asio、Opus、nlohmann/json）。 |
 | `source/app/` | C 接口、宿主生命周期、图、设备、网络、播放器和诊断服务。 |
 | `source/core/` | 音频基础类型、图草稿、渲染计划、软件时钟、节点接口、控制队列、帧环和重采样。 |
 | `source/net/` | 网络节点、收发会话、编解码和音频包协议。 |
-| `source/plugins/` | Convert、Matrix、Mixer、Player 和图侧端点。 |
+| `source/plugins/` | Convert、Matrix、Mixer、UserDSP、Player 和图侧端点。 |
 | `source/backend/` | 设备枚举与热插拔监听、ALSA、WASAPI、WAV、Null、PCM 推拉及回调后端。 |
 | `source/diag/` | 图快照、诊断协议、TCP 控制客户端与自动重连。 |
 | `tools/ae-ctl/` | 查看运行中的引擎，编辑路由，提交执行计划，导出 JSON 快照或 SVG 音频图。 |
-| `examples/`、`tests/` | 示例、自动化测试、实机测试和测试素材。 |
+| `tests/` | 自动化测试、实机测试和测试素材。 |
 
 ### 一次修改如何生效
 
@@ -192,7 +206,7 @@ demo 检查连接、开启采集并降低增益，推送一秒 500 Hz 双声道 
 
 ### 按名称控制
 
-节点默认为匿名。服务使用 `ae_set_name(audio, node, name)` 设置名称，传入 NULL 或空字符串可清除。名称在同一宿主内唯一，区分大小写，最多 4091 个 UTF-8 字节，不接受控制字符和双向嵌入、覆盖或隔离控制符。改名无需提交，用 `ae_find_node(audio, name, &node)` 可立即查找。
+UserDSP 必须在创建时命名。其他节点默认为匿名，可用 `ae_set_name(audio, node, name)` 命名，传入 NULL 或空字符串可清除。名称在同一宿主内唯一，区分大小写，最多 4091 个 UTF-8 字节，不接受控制字符和双向嵌入、覆盖或隔离控制符。改名无需提交，用 `ae_find_node(audio, name, &node)` 可立即查找。
 
 控制程序只需包含 `aereborn_ctl.h`。以下示例假设本机服务监听 17900，且已把一个矩阵节点命名为 `master`。
 

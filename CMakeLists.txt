@@ -47,7 +47,14 @@ function(aereborn_runtime target)
         # Include winpthreads with the MinGW POSIX runtime.
         target_link_options(${target} PRIVATE -static)
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        target_link_options(${target} PRIVATE -static-libstdc++ -static-libgcc)
+        target_link_options(${target} PRIVATE -static-libstdc++)
+        # Exceptions from application DSP callbacks must use the same unwinder across the DSO boundary.
+        get_target_property(runtime_type ${target} TYPE)
+        if(runtime_type STREQUAL "SHARED_LIBRARY")
+            target_link_options(${target} PRIVATE -shared-libgcc)
+        else()
+            target_link_options(${target} PRIVATE -static-libgcc)
+        endif()
     endif()
 endfunction()
 

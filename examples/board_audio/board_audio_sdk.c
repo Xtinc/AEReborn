@@ -1,5 +1,5 @@
 #include "board_audio_sdk.h"
-#include "../example.h"
+#include "example.h"
 #include "board_audio_graph.h"
 #include "aereborn_ctl.h"
 

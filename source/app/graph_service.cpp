@@ -3,6 +3,7 @@
 #include "core/graph_compiler.h"
 #include "diag/graph_diagnostics.h"
 #include "plugins/dsp_nodes.h"
+#include "plugins/user_dsp.h"
 #include <algorithm>
 #include <cassert>
 #include <utility>
@@ -26,7 +27,15 @@ GraphService::~GraphService()
     engine_.stop();
 }
 
-NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding)
+void GraphService::set_name(NodeId id, const std::string &name)
+{
+    if (name.empty() && find_node<UserDsp>(id))
+        throw Error(RetCode::EPARAM);
+    draft().set_name(id, name);
+}
+
+NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::unique_ptr<NodeBinding> binding,
+                                  const std::string &name)
 {
     assert_on_thread();
     if (!binding)
@@ -35,6 +44,7 @@ NodeId GraphService::add_endpoint(std::unique_ptr<Node> endpoint, std::unique_pt
     const bool dirty = graph_.dirty();
     const auto id = graph_.add_node(std::move(endpoint), block_period());
     auto remove_node = make_scope_exit([&]() noexcept { graph_.discard_new_node(id, dirty); });
+    set_name(id, name);
 
     if (dynamic_cast<TransferBinding *>(binding.get()))
     {

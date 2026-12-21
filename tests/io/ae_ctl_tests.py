@@ -79,6 +79,24 @@ def prompt(port):
     return f"ae:{port}> ".encode()
 
 
+def dsp():
+    with Process(HOST, "--dsp") as host:
+        target = endpoint(host_port(host))
+
+        def once(command):
+            return subprocess.run([CLI, target, "-c", command], capture_output=True, timeout=5, check=True).stdout
+
+        nodes = once("nodes UserDSP")
+        assert nodes.count(b"UserDSP") == 2 and b"mic clean" in nodes and b"monitor" in nodes, nodes
+        alerts = once("status")
+        assert b'UserDSP @"mic clean"' in alerts and b"DSP OFFLINE" in alerts and b"monitor" not in alerts, alerts
+        assert b'state="online"' in once("node @monitor")
+        report = once('node @"mic clean"')
+        for field in (b"callback exception", b"last_us=", b"running_us=", b"missed_outputs="):
+            assert field in report, report
+        host.finish()
+
+
 def live():
     for help_args in (("--help",), ("-h",), ("-r", "--help")):
         result = subprocess.run([CLI, *help_args], capture_output=True, timeout=5, check=True)
@@ -607,7 +625,7 @@ def views():
                  device=dict(spec, format="F32LE"), max_frames=441, drift_ppm=1499.9, error="OK", recoveries=3)])
     status, nodes, backends, hardware, wav = render(drift_fixture, "st", "ls", "b", "n 6", "n 3")
     assert b"Recoveries" in hardware and b"3" in hardware, hardware
-    assert b"Alerts (2)" in status and b'#2 Playback  drift=-1500.0ppm  dev="' + short_guid + b'"' in status
+    assert b"Alerts (2)" in status and b'#2 Playback @default  drift=-1500.0ppm  dev="' + short_guid + b'"' in status
     assert b'dev="' + capture_id + b'"' in status
     for overview in (status, nodes):
         assert all(target in overview for target in (short_guid, capture_id, short_file, wav_file, b"hw:0")), overview
@@ -1374,5 +1392,5 @@ def devices():
 
 if __name__ == "__main__":
     CASE, CLI, HOST = sys.argv[1:]
-    {"live": live, "views": views, "protocol": protocol, "terminal": terminal_modes, "network": network, "devices": devices,
+    {"dsp": dsp, "live": live, "views": views, "protocol": protocol, "terminal": terminal_modes, "network": network, "devices": devices,
      "meter": meter_commands, "control": control_commands, "routing": routing}[CASE]()

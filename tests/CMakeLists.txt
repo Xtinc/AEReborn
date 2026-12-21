@@ -39,6 +39,7 @@ foreach(target aereborn_app_audio_center_tests aereborn_app_control_client_tests
 endforeach()
 
 aereborn_test_group(app custom_node_tests.cpp custom_node meter_levels)
+aereborn_test_group(app user_dsp_tests.cpp dsp_isolation dsp_exception dsp_fractional)
 
 set(device_tests device_parameters)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -108,7 +109,7 @@ if(TARGET ae-ctl)
         add_executable(aereborn_ae_ctl_host io/ae_ctl_host.cpp)
         target_include_directories(aereborn_ae_ctl_host PRIVATE "${PROJECT_SOURCE_DIR}/source")
         target_link_libraries(aereborn_ae_ctl_host PRIVATE test_center)
-        foreach(case live views protocol terminal network devices meter control routing)
+        foreach(case live views protocol terminal network devices meter control routing dsp)
             add_test(NAME io.ae_ctl_${case} COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/io/ae_ctl_tests.py" ${case}
                 "$<TARGET_FILE:ae-ctl>" "$<TARGET_FILE:aereborn_ae_ctl_host>")
@@ -158,6 +159,11 @@ foreach(suite c_api c_ctl ctl_standalone)
     add_test(NAME public.${suite} COMMAND ${target} ${args})
     set_tests_properties(public.${suite} PROPERTIES LABELS public TIMEOUT 20)
 endforeach()
+
+add_executable(aereborn_dsp_exception_tests public/dsp_exception_tests.cpp)
+target_link_libraries(aereborn_dsp_exception_tests PRIVATE aereborn::aereborn Threads::Threads)
+add_test(NAME public.dsp_exception COMMAND aereborn_dsp_exception_tests)
+set_tests_properties(public.dsp_exception PROPERTIES LABELS public TIMEOUT 10)
 
 if(AEREBORN_BUILD_SHARED AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_NM)
     add_test(NAME public.exports COMMAND "${CMAKE_COMMAND}"

@@ -287,6 +287,62 @@ static void network_test(void)
     ae_destroy(audio);
 }
 
+static void dsp_right(const void *input, void *output, size_t frames, void *user)
+{
+    const unsigned char *src = input;
+    unsigned char *dst = output;
+    CHECK(frames == 480 && ae_commit(user) == AE_BUSY);
+    for (size_t i = 0; i < frames; ++i)
+    {
+        CHECK(dst[2 * i] == 0 && dst[2 * i + 1] == 0);
+        memcpy(dst + 2 * i, src + 4 * i + 2, 2);
+    }
+}
+
+static void dsp_test(void)
+{
+    ae_center *audio;
+    ae_node source, dsp = 0, sink;
+    ae_spec spec;
+    CHECK(ae_create(NULL, 0, 10, &audio) == AE_OK);
+    CHECK(ae_create_dsp(audio, NULL, 0, 0, 1, 0, dsp_right, audio, &dsp) == AE_EPARAM && !dsp);
+    CHECK(ae_create_dsp(audio, "", 0, 0, 1, 0, dsp_right, audio, &dsp) == AE_EPARAM && !dsp);
+    CHECK(ae_create_dsp(audio, "bad\nname", 0, 0, 1, 0, dsp_right, audio, &dsp) == AE_EPARAM && !dsp);
+    CHECK(ae_create_dsp(audio, "aec", 0, 0, 1, 0, NULL, NULL, &dsp) == AE_EPARAM && !dsp);
+    CHECK(ae_create_dsp(audio, "aec", 0, 0, 1, UINT32_MAX, dsp_right, audio, &dsp) == AE_EPARAM && !dsp);
+    CHECK(ae_create_dsp(audio, "aec", 123, 0, 1, 0, dsp_right, audio, &dsp) == AE_EPARAM && !dsp);
+    CHECK(ae_create_dsp(audio, "aec", 0, 0, 1, 0, dsp_right, audio, &dsp) == AE_OK);
+    ae_node other = 0;
+    CHECK(ae_create_dsp(audio, "aec", 0, 0, 1, 0, dsp_right, audio, &other) == AE_DUPLICATE && !other);
+    CHECK(ae_set_name(audio, dsp, NULL) == AE_EPARAM);
+    CHECK(ae_set_name(audio, dsp, "") == AE_EPARAM);
+    CHECK(ae_find_node(audio, "aec", &other) == AE_OK && other == dsp);
+    CHECK(ae_set_name(audio, dsp, "echo") == AE_OK);
+    CHECK(ae_find_node(audio, "echo", &other) == AE_OK && other == dsp);
+    CHECK(ae_output_spec(audio, dsp, &spec) == AE_OK && spec.rate == 48000 &&
+          spec.channels == 1 && spec.format == AE_F32P);
+    CHECK(ae_create_ipush(audio, stereo, &source) == AE_OK);
+    CHECK(ae_create_opull(audio, mono, &sink) == AE_OK);
+    CHECK(ae_connect(audio, source, dsp) == AE_OK);
+    CHECK(ae_connect(audio, dsp, sink) == AE_OK);
+    CHECK(ae_start(audio) == AE_OK);
+    unsigned char input[480 * 4] = {0}, output[480 * 2];
+    for (size_t i = 0; i < 480; ++i)
+        input[4 * i + 3] = 32;
+    bool heard = false;
+    for (int i = 0; i < 200 && !heard; ++i)
+    {
+        ae_push(audio, source, input, 480);
+        const size_t n = ae_pull(audio, sink, output, 480);
+        for (size_t j = 0; j < n; ++j)
+            heard |= output[2 * j + 1] == 32;
+        wait_ms(2);
+    }
+    CHECK(heard);
+    CHECK(ae_remove(audio, dsp) == AE_OK && ae_commit(audio) == AE_OK);
+    ae_destroy(audio);
+}
+
 static void nlms_test(void)
 {
     ae_center *audio = NULL;
@@ -317,6 +373,7 @@ int main(int argc, char **argv)
     file_test(argv[1]);
     device_test();
     network_test();
+    dsp_test();
     nlms_test();
     return 0;
 }

@@ -1,5 +1,5 @@
-#ifndef AEREBORN_EXAMPLE_H
-#define AEREBORN_EXAMPLE_H
+#ifndef BOARD_AUDIO_EXAMPLE_H
+#define BOARD_AUDIO_EXAMPLE_H
 
 #include "aereborn.h"
 #include <stdio.h>

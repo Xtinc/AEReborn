@@ -67,6 +67,24 @@ int main(int argc, char **argv)
         return 1;
     using namespace aereborn;
     TestCenter center("", 0);
+    if (std::string(argv[1]) == "--dsp")
+    {
+        const auto attach = [&](const char *name, ae_dsp_callback process) {
+            const auto dsp = center.commands.sync([&] {
+                return io::create_dsp(*center.graph, name, default_pcm, 2, process, nullptr);
+            });
+            center.connect(dsp, create_opull(center));
+        };
+        attach("mic clean", [](const void *, void *, std::size_t, void *) { throw 1; });
+        attach("monitor", [](const void *, void *, std::size_t, void *) {});
+        center.start();
+        test::wait_for([&] { return center_snapshot(center).find("DSP OFFLINE") != std::string::npos; },
+                       "DSP exception reported");
+        std::cout << "PORT=" << center.diag_port() << " READY" << std::endl;
+        std::string command;
+        std::getline(std::cin, command);
+        return 0;
+    }
     const bool routing = std::string(argv[1]) == "--routing";
     const auto source = create_ipush(center, {BandWidth::Full, 1, SampleFormat::S16LE});
     const auto mixer = create_mixer(center, BandWidth::Full, 1, routing ? 3 : 1);

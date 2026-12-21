@@ -2,6 +2,7 @@
 #include "backend/pcm_backend.h"
 #include "backend/wav_backend.h"
 #include "core/audio_primitives.h"
+#include "plugins/user_dsp.h"
 #include <cassert>
 #include <limits>
 #include <mutex>
@@ -38,6 +39,21 @@ struct ActiveBinding : NodeBinding
     void unbind() noexcept override { driver.unbind(); }
 
     Driver driver;
+};
+
+struct DspBinding final : NodeBinding
+{
+    void bind(NodeId, Node &node) override { dsp = &static_cast<UserDsp &>(node); }
+    void start() override { dsp->start(); }
+    void stop() noexcept override { dsp->stop(); }
+    void unbind() noexcept override
+    {
+        if (dsp)
+            dsp->stop();
+        dsp = nullptr;
+    }
+
+    UserDsp *dsp = nullptr;
 };
 
 struct WavOutputBinding final : ActiveBinding<Playback, WavPlayback>
@@ -228,6 +244,13 @@ NodeId create_icallback(GraphService &graph, PortSpec spec, ae_icallback callbac
 NodeId create_ocallback(GraphService &graph, PortSpec spec, ae_ocallback callback, void *user_data, std::size_t frames)
 {
     return create_callback_endpoint<Playback, UsrPlayback>(graph, spec, pcm_transfer(callback, user_data, __func__), frames);
+}
+
+NodeId create_dsp(GraphService &graph, const std::string &name, PortSpec input, std::size_t output_channels,
+                  ae_dsp_callback callback, void *user)
+{
+    return graph.add_endpoint(std::make_unique<UserDsp>(input, output_channels, callback, user),
+                              std::make_unique<DspBinding>(), name);
 }
 
 NodeId create_ipush(GraphService &graph, PortSpec spec)

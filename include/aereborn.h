@@ -166,7 +166,7 @@ AE_API ae_status ae_commit(ae_center *audio);
  * @param audio Audio center returned by ae_create().
  * @param node Node handle with port index zero.
  * @param name Case-sensitive UTF-8 name of up to 4091 bytes without control or bidi override
- *     characters. NULL or empty clears the name.
+ *     characters. NULL or empty clears the name, except for DSP nodes (AE_EPARAM).
  * @return AE_OK on success, AE_DUPLICATE for a name conflict, AE_TOOLARGE for an oversized name,
  * or a validation error.
  */
@@ -332,6 +332,37 @@ AE_API ae_status ae_create_convert(ae_center *audio, uint32_t from_rate, uint32_
  */
 AE_API ae_status ae_create_nlms(ae_center *audio, uint32_t rate, size_t channels,
                                 size_t filter_length, ae_node *out);
+
+/**
+ * @brief Process one graph tick on a dedicated worker, with interleaved PCM on both sides.
+ * @param input Read-only samples, silent when the graph input is inactive.
+ * @param output Zero-initialized destination for the same frame count.
+ * @param frames Frames per channel, possibly varying by one at fractional periods.
+ * @param user Context passed to ae_create_dsp().
+ * @note Buffers are valid only during this call. Return promptly. Do not call engine control or
+ * destruction functions. A callback runs in the host process and must not fault or abort.
+ */
+typedef void (*ae_dsp_callback)(const void *input, void *output, size_t frames, void *user);
+
+/**
+ * @brief Create a single-input, single-output asynchronous DSP node with F32P graph ports.
+ * @note The graph never waits for the callback. Latency is one maximum graph block. Missing
+ * results produce silence, late results are discarded and busy workers skip new inputs.
+ * A C++ exception stops this worker until the node restarts. Stop and removal join the worker.
+ * @param audio Audio center returned by ae_create().
+ * @param name Required nonempty name, unique in this center. See ae_set_name() for naming rules.
+ * @param rate Shared sample rate in Hz, or zero for 48000.
+ * @param input_channels Input channels, or zero for stereo.
+ * @param output_channels Output channels, or zero for stereo.
+ * @param format Interleaved PCM format on both sides of the callback, or zero for AE_S16LE.
+ * @param callback Non-NULL callback invoked serially on this node's worker.
+ * @param user Keep valid until removal is committed or the center is destroyed.
+ * @param[out] out Handle of the new node, owned by the center.
+ * @return AE_OK on success or a negative status on failure.
+ */
+AE_API ae_status ae_create_dsp(ae_center *audio, const char *name, uint32_t rate, size_t input_channels,
+                               size_t output_channels, uint32_t format, ae_dsp_callback callback,
+                               void *user, ae_node *out);
 
 /**
  * @brief Update the matrix gain target without a graph commit.

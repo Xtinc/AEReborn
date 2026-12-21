@@ -19,6 +19,9 @@ NodeId create_icallback(GraphService &graph, PortSpec spec, ae_icallback callbac
 
 NodeId create_ocallback(GraphService &graph, PortSpec spec, ae_ocallback callback, void *user_data, std::size_t frames);
 
+NodeId create_dsp(GraphService &graph, const std::string &name, PortSpec input, std::size_t output_channels,
+                  ae_dsp_callback callback, void *user);
+
 NodeId create_ipush(GraphService &graph, PortSpec spec);
 
 NodeId create_opull(GraphService &graph, PortSpec spec);

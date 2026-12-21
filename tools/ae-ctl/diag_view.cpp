@@ -121,7 +121,7 @@ void DiagView::render_status(UiWriter &ui, bool detailed) const
         const auto id = std::to_string(entry.first);
         const auto node_alerts = format_node_alerts(value, false);
         if (!node_alerts.empty())
-            add_alert(alerts, '#' + id + ' ' + text(value, "type"), node_alerts);
+            add_alert(alerts, '#' + id + ' ' + node_label(value), node_alerts);
         if (net.add(entry.first, value))
             continue;
         const auto view = node_view(field(value, "type"));
@@ -153,7 +153,7 @@ void DiagView::render_status(UiWriter &ui, bool detailed) const
         {
             if (!target.empty())
                 append(alert, (field(driver, "file").is_string() ? "file=" : "dev=") + quote_terminal(target), "  ");
-            add_alert(alerts, '#' + id + ' ' + text(value, "type"), alert);
+            add_alert(alerts, '#' + id + ' ' + node_label(value), alert);
         }
         if (detailed)
         {

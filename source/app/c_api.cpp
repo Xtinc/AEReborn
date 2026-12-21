@@ -4,6 +4,7 @@
 #include "audio_io.h"
 #include "net_service.h"
 #include "plugins/dsp_nodes.h"
+#include "plugins/user_dsp.h"
 #include "backend/backend.h"
 
 using namespace aereborn;
@@ -20,6 +21,8 @@ template <class Fn> ae_status control(const ae_center *audio, Fn fn) noexcept
 {
     if (!audio)
         return AE_EPARAM;
+    if (UserDsp::on_worker())
+        return AE_BUSY;
     return audio->control(fn);
 }
 
@@ -84,7 +87,8 @@ ae_status ae_create(const char *diag_ip, uint16_t diag_port, uint32_t period_ms,
 
 void ae_destroy(ae_center *audio)
 {
-    delete audio;
+    if (!UserDsp::on_worker())
+        delete audio;
 }
 
 uint16_t ae_diag_port(const ae_center *audio)
@@ -183,6 +187,16 @@ ae_status ae_create_nlms(ae_center *audio, uint32_t rate, size_t channels, size_
     return create_node(audio, out, [&] {
         const auto taps = filter_length ? filter_length : Nlms::default_taps;
         return audio->graph->add_node(std::make_unique<Nlms>(bandwidth(rate), channel_count(channels), taps));
+    });
+}
+
+ae_status ae_create_dsp(ae_center *audio, const char *name, uint32_t rate, size_t input_channels,
+                        size_t output_channels, uint32_t format, ae_dsp_callback callback,
+                        void *user, ae_node *out)
+{
+    return create_node(audio, out, [&] {
+        return io::create_dsp(*audio->graph, required(name), pcm({rate, input_channels, format}),
+                              channel_count(output_channels), callback, user);
     });
 }
 

@@ -6,18 +6,16 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
 set(AEREBORN_BUILD_SHARED OFF)
-option(AEREBORN_ENABLE_OPUS "Enable Opus for the intercom examples" OFF)
+option(AEREBORN_ENABLE_OPUS "Enable Opus network audio" OFF)
 add_subdirectory(.. aereborn EXCLUDE_FROM_ALL)
-
-foreach(example intercom_sender intercom_receiver)
-    add_executable(${example} EXCLUDE_FROM_ALL ${example}.c)
-    target_link_libraries(${example} PRIVATE aereborn::aereborn)
-endforeach()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(Threads REQUIRED)
     add_executable(board_service board_audio/board_service.c)
     target_link_libraries(board_service PRIVATE aereborn::aereborn Threads::Threads)
+
+    # IIPB consumes the prebuilt shared library, independently of the static examples.
+    add_subdirectory(iipb iipb-build EXCLUDE_FROM_ALL)
 endif()
 
 add_library(board_audio_sdk SHARED board_audio/board_audio_sdk.c)
