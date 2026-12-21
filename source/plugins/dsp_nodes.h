@@ -53,6 +53,31 @@ class Convert final : public NodeT<1, 1>
     Buffer resampled_; ///< Allocated only when resampler_.needs_fir() && output is PCM.
 };
 
+/// @brief Fixed, sample-accurate delay on the render thread.
+class Delay final : public AutoSpecNode
+{
+  public:
+    explicit Delay(std::uint32_t delay_ms) : delay_ms_(delay_ms) {}
+    const char *type_name() const noexcept override { return "Delay"; }
+    void prepare(BlockPeriod period) override;
+    void process(const ProcessContext &context) noexcept override;
+    void reset() noexcept override;
+    void inspect(DiagWriter &out) const override;
+
+  private:
+    Delay(PortSpec spec, std::uint32_t delay_ms);
+    std::unique_ptr<AutoSpecNode> with_spec(PortSpec spec) const override
+    {
+        return std::unique_ptr<AutoSpecNode>(new Delay(spec, delay_ms_));
+    }
+
+    const std::uint32_t delay_ms_;
+    std::size_t frames_ = 0;
+    Buffer history_;
+    std::vector<std::uint8_t> active_;
+    std::size_t cursor_ = 0;
+};
+
 /// @brief Map F32P channels using a fixed matrix and a runtime-adjustable gain.
 /// @note Matrix rows correspond to output channels and columns to input channels.
 ///       Both ports use the same sample rate.

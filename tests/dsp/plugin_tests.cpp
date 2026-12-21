@@ -581,6 +581,76 @@ void convert_activity_and_tail()
     }
 }
 
+void delay_timing()
+{
+    Graph graph;
+    const auto effect = graph.emplace_node<Delay>(10);
+    graph.set_name(effect, "bypass.delay");
+    graph.set_imute(effect, true);
+    graph.set_omute(effect, true);
+    const auto saved = graph;
+    const PortSpec quad(rate, 4, SampleFormat::F32P);
+    const auto sink = graph.emplace_node<PacketSink>(quad);
+    graph.connect(effect, sink);
+    expect_error(RetCode::ESTATE, [&] { saved.output_spec(effect); });
+    const auto &entry = graph.entry(effect);
+    check(graph.lookup("bypass.delay") == effect && entry.input_mutes.snapshot()[0] &&
+              entry.output_mutes.snapshot()[0], "Resolving a delay preserves its name and port mutes");
+    graph.disconnect(sink);
+    check(graph.output_spec(effect) == quad && entry.inputs[0] == quad, "Both ports retain the first peer's layout");
+
+    const auto verify = [](BandWidth hz, std::uint32_t ms, std::size_t delay_frames) {
+        const PortSpec spec(hz, 2, SampleFormat::F32P);
+        Graph graph;
+        const auto id = graph.emplace_node<Delay>(ms);
+        graph.connect(id, graph.emplace_node<PacketSink>(spec));
+        auto &delay = *graph.node<Delay>(id);
+        delay.prepare(period);
+        const auto capacity = max_block_frames(hz, period);
+        std::vector<float> src(2 * capacity), dst(2 * capacity);
+        // Compare against the input timeline shifted by a silent prefix.
+        std::vector<float> timeline(delay_frames, 0.0f);
+        std::vector<bool> activity(delay_frames, false);
+        std::size_t position = 0;
+        for (unsigned tick = 0; tick < 12; ++tick)
+        {
+            if (tick == 9)
+            {
+                delay.reset();
+                std::fill(timeline.begin() + position, timeline.end(), 0.0f);
+                std::fill(activity.begin() + position, activity.end(), false);
+            }
+            const auto frames = block_frames(hz, period, tick);
+            const IBBlock input(reinterpret_cast<const std::uint8_t *>(src.data()), spec, frames);
+            const OBBlock output(reinterpret_cast<std::uint8_t *>(dst.data()), spec, frames);
+            std::uint8_t active = tick < 3 || tick == 4 || tick == 8, emitted = 0;
+            for (std::size_t i = 0; i < frames; ++i)
+            {
+                // Tick 4 contains active silence, distinct from an inactive input.
+                src[i] = active && tick != 4 ? float(position + i + 1) : 0.0f;
+                src[frames + i] = -src[i];
+                timeline.push_back(src[i]);
+            }
+            activity.insert(activity.end(), frames, active);
+            delay.process({period, tick, {&input, 1}, {&output, 1}, {&active, 1}, {&emitted, 1}});
+            bool expected_active = false;
+            for (std::size_t i = 0; i < frames; ++i)
+            {
+                const float expected = timeline[position + i];
+                check(dst[i] == expected && dst[frames + i] == -expected, "Delay preserves sample order and channels");
+                expected_active |= activity[position + i];
+            }
+            check(emitted == expected_active, "Activity follows delayed audio, including tail and reset");
+            position += frames;
+        }
+    };
+    verify(rate, 0, 0);
+    verify(rate, 1, 48);
+    verify(rate, 10, 480);
+    verify(rate, 13, 624);
+    verify(BandWidth::CDQuality, 5, 221);
+}
+
 void fractional_rate_and_antialias()
 {
     for (const auto target : {BandWidth::CDQuality, BandWidth::Wide})
@@ -895,6 +965,7 @@ int main(int argc, char **argv)
                                                 {"mixer_priority_limits", mixer_priority_limits},
                                                 {"mixer_priority_transitions", mixer_priority_transitions},
                                                 {"mixer_priority_single_frame_and_reset", mixer_priority_single_frame_and_reset},
+                                                {"delay_timing", delay_timing},
                                                 {"fractional_rate_and_antialias", fractional_rate_and_antialias},
                                                 {"convert_activity_and_tail", convert_activity_and_tail},
                                                 {"meter_samples_and_publication", meter_samples_and_publication},

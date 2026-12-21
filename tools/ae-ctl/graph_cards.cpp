@@ -373,11 +373,14 @@ void add_edge(Graph &g, const Snapshot &snapshot, const std::map<Id, Index> &ind
 void measure(Card &c, const Json &n, const Graph &g)
 {
     const auto extra = c.rows.size() > 2 ? (c.rows.size() - 2) * 12. : 0.;
-    double first = std::max(47., 43 + extra), row = 17, span = 0;
     const bool output_rows = c.hub && c.inputs.empty();
+    auto &slots = output_rows ? c.outputs : c.inputs;
+    double row = 17;
+    double spans[2] = {}; // Centered port stacks on the input and output sides.
     for (bool output : {false, true})
     {
         auto &ports = output ? c.outputs : c.inputs;
+        auto &span = spans[output];
         for (Index i = 0; i < ports.size(); ++i)
         {
             auto &port = ports[i];
@@ -386,41 +389,44 @@ void measure(Card &c, const Json &n, const Graph &g)
             const auto count = port.edges.size();
             port.title = label + ": " + spec(p) + (flag(p, "muted") ? " [MUTE]" : "") + "\n" +
                          to_string(count) + (count == 1 ? " connection" : " connections");
-            if (output)
+            if (count)
             {
-                if (count)
-                {
-                    // One pixel of separation between adjacent branches.
-                    port.height = count - 1;
-                    for (const auto edge : port.edges)
-                        port.height += g.edges[edge].width;
-                }
-                span += port.height + 1 + (i ? 6 : 0);
-                if (output_rows)
-                    row = std::max(row, port.height + 7);
+                // One pixel of separation between adjacent branches.
+                port.height = count - 1;
+                for (const auto edge : port.edges)
+                    port.height += g.edges[edge].width;
             }
-            else if (count)
-                port.height = std::max(7., g.edges[port.edges.back()].width);
             if (c.hub && output == output_rows)
-                row = std::max(row, ribbon(p) + 3);
+                row = std::max({row, ribbon(p) + 3, port.height + (output ? 7 : 3)});
+            else
+            {
+                if (i)
+                    span += 7;
+                const double height = port.marker_height();
+                port.y = span + height / 2;
+                span += height;
+            }
         }
     }
 
-    if (output_rows)
-        first = std::max(first, row / 2 + 3);
-    const auto &slots = output_rows ? c.outputs : c.inputs;
-    c.height = std::max({c.has_queue ? 74. : 42., 38 + extra, span + 6});
+    // Keep the entire ribbon on the straight section of the card edge.
+    c.height = std::max({c.has_queue ? 74. : 42., 38 + extra, std::max(spans[0], spans[1]) + 2 * c.radius()});
     if (c.hub && !slots.empty())
-        c.height = std::max(c.height, first + (slots.size() - 1) * row + (output_rows ? row / 2 + 3 : 10));
-    c.height = std::ceil(c.height);
-    for (Index i = 0; i < c.inputs.size(); ++i)
-        c.inputs[i].y = c.hub ? first + i * row : c.height / 2;
-    double top = (c.height - span) / 2;
-    for (Index i = 0; i < c.outputs.size(); ++i)
     {
-        auto &p = c.outputs[i];
-        p.y = output_rows ? first + i * row : top + (p.height + 1) / 2;
-        top += p.height + 7;
+        const double inset = row / 2 + c.radius();
+        const double first = std::max({47., 43 + extra, inset});
+        for (Index i = 0; i < slots.size(); ++i)
+            slots[i].y = first + i * row;
+        c.height = std::max(c.height, slots.back().y + inset);
+    }
+    c.height = std::ceil(c.height);
+    for (bool output : {false, true})
+    {
+        if (!spans[output])
+            continue;
+        const double top = (c.height - spans[output]) / 2;
+        for (auto &port : output ? c.outputs : c.inputs)
+            port.y += top;
     }
 
     for (Index i = 0; c.hub && i < slots.size(); ++i)
@@ -445,7 +451,7 @@ void measure(Card &c, const Json &n, const Graph &g)
         if (!flags.empty())
             label += " [" + flags.substr(1) + "]";
         const string tone = mute ? "off-text" : high ? "high-text" : suppressed ? "warn-text" : active ? "" : "off-text";
-        c.rows.push_back({label, "slot " + tone, first + i * row + 3.5});
+        c.rows.push_back({label, "slot " + tone, slots[i].y + 3.5});
     }
     c.width = std::max(c.has_queue ? 112. : 91., tag_width(c.badge) + 14);
     for (const auto &line : c.rows)

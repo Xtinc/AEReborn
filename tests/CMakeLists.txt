@@ -71,7 +71,7 @@ aereborn_test_group(core command_queue_tests.cpp
 aereborn_test_group(dsp plugin_tests.cpp
     pcm_byte_values float_channel_bits matrix_and_mix_contracts matrix_and_mix_activity matrix_block_ramp
     mixer_priority_limits mixer_priority_transitions mixer_priority_single_frame_and_reset
-    fractional_rate_and_antialias convert_activity_and_tail player_slots meter_samples_and_publication stateful_nodes_rejoin
+    delay_timing fractional_rate_and_antialias convert_activity_and_tail player_slots meter_samples_and_publication stateful_nodes_rejoin
     nlms_contracts_and_activity nlms_echo_and_noise_cancellation nlms_audio_center_integration)
 aereborn_test_group(io backend_tests.cpp
     endpoint_ownership_and_restart endpoint_prefill_bounds user_capture_contract user_capture_samples_and_restart

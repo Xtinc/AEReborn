@@ -212,7 +212,7 @@ static inline ae_node ae_port_auto(ae_node node)
  * @param audio Audio center returned by ae_create().
  * @param output Source output selected with ae_port().
  * @param[out] out Graph-side sample rate, channels and format.
- * @return AE_OK on success, or a negative ae_status on failure.
+ * @return AE_OK on success, AE_ESTATE before the port specification is known, or another graph error.
  */
 AE_API ae_status ae_output_spec(const ae_center *audio, ae_node output, ae_spec *out);
 
@@ -223,7 +223,7 @@ AE_API ae_status ae_output_spec(const ae_center *audio, ae_node output, ae_spec 
  * @param to Destination input port or ae_port_auto(node). A node with no inputs returns AE_EPORT.
  * Automatic selection returns AE_INPUTBUSY if all inputs are occupied.
  * @return AE_OK on success, AE_INVFMT for incompatible ports, AE_INPUTBUSY for an occupied input,
- * or another graph error.
+ * AE_ESTATE if neither port has a specification, or AE_TOOLARGE if the delay history exceeds 64 MiB.
  */
 AE_API ae_status ae_connect(ae_center *audio, ae_node from, ae_node to);
 
@@ -305,6 +305,17 @@ AE_API ae_status ae_create_matrix(ae_center *audio, uint32_t rate, const ae_map 
  * @return AE_OK on success, or a negative ae_status on failure.
  */
 AE_API ae_status ae_create_gain(ae_center *audio, uint32_t rate, size_t channels, float gain, ae_node *out);
+
+/**
+ * @brief Delay all channels by a fixed duration, starting with silence.
+ * The first successful ae_connect() on either side fixes both ports to the peer's F32P specification.
+ * Disconnecting does not change the specification.
+ * @param audio Audio center returned by ae_create().
+ * @param delay_ms Delay in milliseconds, rounded up to whole frames. Zero passes audio through.
+ * @param[out] out Handle of the new node, owned by the center.
+ * @return AE_OK on success, or a negative ae_status on failure.
+ */
+AE_API ae_status ae_create_delay(ae_center *audio, uint32_t delay_ms, ae_node *out);
 
 /**
  * @brief Create a sample rate converter that preserves the channel count.

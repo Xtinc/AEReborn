@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 
 namespace aereborn
 {
@@ -136,6 +137,19 @@ template <std::size_t I, std::size_t O> class NodeT : public Node
   private:
     const std::array<PortSpec, I> inputs_;
     const std::array<PortSpec, O> outputs_;
+};
+
+/// @brief A one-in, one-out effect whose ports share the first connected peer's specification.
+/// The draft replaces the unresolved instance so saved graphs keep their original port views.
+class AutoSpecNode : public NodeT<1, 1>
+{
+  protected:
+    explicit AutoSpecNode(PortSpec spec = {}) : NodeT({spec}, {spec}) {}
+
+  private:
+    friend struct NodeEntry;
+    /// The graph has validated the peer's specification before binding.
+    virtual std::unique_ptr<AutoSpecNode> with_spec(PortSpec spec) const = 0;
 };
 
 } // namespace aereborn

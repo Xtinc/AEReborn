@@ -174,6 +174,11 @@ ae_status ae_create_gain(ae_center *audio, uint32_t rate, size_t channels, float
     });
 }
 
+ae_status ae_create_delay(ae_center *audio, uint32_t delay_ms, ae_node *out)
+{
+    return create_node(audio, out, [&] { return audio->graph->add_node(std::make_unique<Delay>(delay_ms)); });
+}
+
 ae_status ae_create_convert(ae_center *audio, uint32_t from_rate, uint32_t to_rate, size_t channels, ae_node *out)
 {
     return create_node(audio, out, [&] {

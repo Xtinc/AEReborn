@@ -94,6 +94,76 @@ void Convert::reset() noexcept
     tail_remaining_ = 0;
 }
 
+Delay::Delay(PortSpec spec, std::uint32_t delay_ms) : AutoSpecNode(spec), delay_ms_(delay_ms)
+{
+    if (spec.format != SampleFormat::F32P)
+        throw Error(RetCode::INVFMT);
+    const auto frames = frames_ceil(spec.bandwidth, std::chrono::milliseconds(delay_ms));
+    constexpr std::size_t max_samples = 64 * 1024 * 1024 / sizeof(float);
+    if (frames > max_samples / spec.channels)
+        throw Error(RetCode::TOOLARGE);
+    frames_ = static_cast<std::size_t>(frames);
+}
+
+void Delay::prepare(BlockPeriod)
+{
+    if (frames_)
+        history_.resize(inputs()[0].channels, frames_);
+    active_.assign(frames_, 0);
+    cursor_ = 0;
+}
+
+void Delay::reset() noexcept
+{
+    history_.clear();
+    std::fill(active_.begin(), active_.end(), 0);
+    cursor_ = 0;
+}
+
+void Delay::process(const ProcessContext &context) noexcept
+{
+    const auto input = context.inputs[0].f32p_view();
+    const auto output = context.outputs[0].f32p_view();
+    const bool active = context.has_input(0);
+    // Only the prefix needs history. A shorter delay (including zero) leaves
+    // part of the current input in this same output block.
+    const auto buffered = std::min(frames_, input.frames());
+    const auto direct = input.frames() - buffered;
+    if (direct)
+        for (std::size_t ch = 0; ch < input.channels(); ++ch)
+            std::copy_n(input.channel(ch), direct, output.channel(ch) + buffered);
+
+    const auto history = history_.block(frames_);
+    bool output_active = direct && active;
+    for (std::size_t offset = 0; offset < buffered;)
+    {
+        const auto count = std::min(frames_ - cursor_, buffered - offset);
+        for (std::size_t ch = 0; ch < input.channels(); ++ch)
+        {
+            auto *slot = history.channel(ch) + cursor_;
+            std::copy_n(slot, count, output.channel(ch) + offset);
+            std::copy_n(input.channel(ch) + direct + offset, count, slot);
+        }
+        // Preserve the activity of the delayed samples, including the tail after input stops.
+        auto *flags = active_.data() + cursor_;
+        output_active = output_active || std::find(flags, flags + count, 1) != flags + count;
+        std::fill_n(flags, count, active);
+        offset += count;
+        cursor_ += count;
+        if (cursor_ == frames_)
+            cursor_ = 0;
+    }
+    context.set_output_active(0, output_active);
+}
+
+void Delay::inspect(DiagWriter &out) const
+{
+    out.field_string("summary", ("delay=" + std::to_string(delay_ms_) + "ms").c_str());
+    out.field_uint("delay_ms", delay_ms_);
+    if (inputs()[0] != PortSpec{})
+        out.field_uint("delay_frames", frames_);
+}
+
 namespace
 {
 

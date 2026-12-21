@@ -82,7 +82,10 @@ void aereborn::throw_unexpected_node_type(NodeId id, const Node &node)
 PortSpec Graph::output_spec(NodeId port) const
 {
     const auto &source = entry(port.base());
-    return source.outputs[checked_port_index(*source.node, port, "output", source.outputs.size())];
+    const auto spec = source.outputs[checked_port_index(*source.node, port, "output", source.outputs.size())];
+    if (spec == PortSpec{})
+        throw Error(RetCode::ESTATE, "output specification is pending the first connection");
+    return spec;
 }
 
 void Graph::set_name(NodeId id, const std::string &name)
@@ -121,16 +124,20 @@ NodeId Graph::add_node(std::unique_ptr<Node> instance, BlockPeriod prepare_perio
     const auto outputs = instance->outputs();
     if (inputs.empty() && outputs.empty())
         throw Error(RetCode::EPARAM);
+    const bool prepare_now = prepare_period != BlockPeriod{};
     for (const auto ports : {inputs, outputs})
     {
         if (ports.size() > max_node_ports)
             throw Error(RetCode::TOOLARGE);
         for (const auto &port : ports)
-            if (!port.valid())
+        {
+            if (port.valid())
+                continue;
+            if (prepare_now || port != PortSpec{} || !dynamic_cast<AutoSpecNode *>(instance.get()))
                 throw Error(RetCode::EPARAM);
+        }
     }
 
-    const bool prepare_now = prepare_period != BlockPeriod{};
     if (prepare_now)
         instance->prepare(prepare_period);
 
@@ -223,7 +230,8 @@ bool Graph::paused(NodeId id) const
 
 ConnId Graph::connect(NodeId from, NodeId to)
 {
-    const auto &source = entry(from.base());
+    auto &upstream = find_node(nodes_, from.base())->second;
+    const auto &source = *upstream.entry;
     const auto &output_spec = source.outputs[checked_port_index(*source.node, from, "output", source.outputs.size())];
     auto &destination = find_node(nodes_, to.base())->second;
     const auto &target = *destination.entry;
@@ -239,7 +247,12 @@ ConnId Graph::connect(NodeId from, NodeId to)
     }
     const auto input_index = checked_port_index(*target.node, to, "input", target.inputs.size());
     const auto &input_spec = target.inputs[input_index];
-    if (output_spec != input_spec)
+    DraftNode *pending = nullptr;
+    if (output_spec == PortSpec{})
+        pending = &upstream;
+    else if (input_spec == PortSpec{})
+        pending = &destination;
+    else if (output_spec != input_spec)
         throw Error(RetCode::INVFMT, "connect " + port_name(*source.node, from) + '(' + spec_name(output_spec) +
                                          ") -> " + port_name(*target.node, to) + '(' + spec_name(input_spec) +
                                          "): format mismatch");
@@ -258,8 +271,21 @@ ConnId Graph::connect(NodeId from, NodeId to)
     }
     if (would_cycle(source.id, target.id))
         throw Error(RetCode::CYCLE, connection_name() + ": would create a cycle");
+
+    std::shared_ptr<NodeEntry> resolved;
+    if (pending)
+    {
+        const auto spec = pending == &upstream ? input_spec : output_spec;
+        if (spec == PortSpec{})
+            throw Error(RetCode::ESTATE, connection_name() + ": connect a port with a known specification first");
+        resolved = std::make_shared<NodeEntry>(*pending->entry, spec);
+    }
+
+    // Keep the original draft intact if allocating the connection fails.
     const ConnId id{next_identifier()};
     connections_.emplace(id, ConnectionPorts{from, to});
+    if (pending)
+        pending->entry = std::move(resolved);
     input = id;
     dirty_ = true;
     return id;

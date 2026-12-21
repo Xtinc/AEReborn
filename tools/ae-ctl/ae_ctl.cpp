@@ -1277,7 +1277,7 @@ LineEditor::Completion AeCtl::complete(const std::string &prefix)
     if (cmd == Command::Nodes)
     {
         for (const auto *option : {"net", "in-plan", "off-plan", "paused", "alerts", "Capture", "Playback", "Mixer",
-                                   "Matrix", "Convert", "Nlms", "UserDSP", "Player", "NetTx", "NetRx", "Meter"})
+                                   "Matrix", "Convert", "Delay", "Nlms", "UserDSP", "Player", "NetTx", "NetRx", "Meter"})
             add_match(option);
     }
     else if (cmd == Command::Meter)

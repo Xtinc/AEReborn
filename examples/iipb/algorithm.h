@@ -12,7 +12,7 @@ enum
     PERIOD_MS = 10,
     USB_CHANNELS = 6,
     REF_CHANNELS = 2,
-    CHANNELS = USB_CHANNELS + REF_CHANNELS
+    DSP_INPUT_CHANNELS = USB_CHANNELS + REF_CHANNELS
 };
 
 /* Zero-initialize before creation. Keep alive until ae_destroy() returns. */

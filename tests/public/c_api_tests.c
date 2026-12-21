@@ -84,7 +84,7 @@ static void defaults_and_auto_ports(void)
 static void graph_test(void)
 {
     ae_center *audio = NULL;
-    ae_node source, mixer, matrix, sink, other = 0;
+    ae_node source, mixer, matrix, delay, sink, other = 0;
     ae_spec spec;
     float weights[] = {0.0f, 1.0f};
     const ae_map right = {2, 1, weights};
@@ -105,8 +105,20 @@ static void graph_test(void)
     CHECK(ae_create_opull(audio, mono, &sink) == AE_OK);
     CHECK(ae_create_opull(audio, mono, NULL) == AE_EPARAM);
     CHECK(ae_create_ipush(audio, (ae_spec){48000, 2, UINT32_MAX}, &other) == AE_EPARAM && !other);
+    CHECK(ae_create_delay(audio, 10, &delay) == AE_OK);
+    CHECK(ae_create_delay(audio, UINT32_MAX, &other) == AE_OK);
+    CHECK(ae_connect(audio, delay, other) == AE_ESTATE);
+    CHECK(ae_connect(audio, source, other) == AE_TOOLARGE);
+    CHECK(ae_output_spec(audio, other, &spec) == AE_ESTATE);
+    CHECK(ae_remove(audio, other) == AE_OK);
     CHECK(ae_create_convert(audio, 48000, 44100, 1, &other) == AE_OK);
     CHECK(ae_output_spec(audio, other, &spec) == AE_OK && spec.rate == 44100);
+    CHECK(ae_output_spec(audio, delay, &spec) == AE_ESTATE);
+    CHECK(ae_connect(audio, other, delay) == AE_OK);
+    CHECK(ae_output_spec(audio, delay, &spec) == AE_OK && spec.rate == 44100 &&
+          spec.channels == 1 && spec.format == AE_F32P);
+    CHECK(ae_connect(audio, delay, sink) == AE_INVFMT);
+    CHECK(ae_remove(audio, delay) == AE_OK);
     CHECK(ae_remove(audio, other) == AE_OK);
     CHECK(ae_output_spec(audio, other, &spec) == AE_ENODE && spec.rate == 44100);
     CHECK(ae_output_spec(audio, matrix, &spec) == AE_OK);
@@ -116,7 +128,10 @@ static void graph_test(void)
     CHECK(ae_connect(audio, source, ae_port(mixer, SIZE_MAX)) == AE_EPORT);
     CHECK(ae_connect(audio, source, ae_port(mixer, 1)) == AE_OK);
     CHECK(ae_connect(audio, mixer, matrix) == AE_OK);
-    CHECK(ae_connect(audio, matrix, sink) == AE_OK);
+    CHECK(ae_create_delay(audio, 10, &delay) == AE_OK);
+    CHECK(ae_connect(audio, delay, sink) == AE_OK);
+    CHECK(ae_connect(audio, source, delay) == AE_INVFMT);
+    CHECK(ae_connect(audio, matrix, delay) == AE_OK);
     CHECK(ae_set_imute(audio, ae_port(mixer, 2), true) == AE_EPORT);
     CHECK(ae_set_omute(audio, sink, true) == AE_EPORT);
     CHECK(ae_set_imute(audio, source, true) == AE_EPORT);

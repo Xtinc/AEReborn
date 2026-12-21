@@ -27,6 +27,16 @@ struct NodeEntry
         : id(id), name(std::move(name)), node(std::move(instance)), inputs(inputs), outputs(outputs), prepared(prepared)
     {
     }
+
+    /// Bind a pending effect without changing the instance held by a saved draft.
+    NodeEntry(const NodeEntry &pending, PortSpec spec)
+        : id(pending.id), name(pending.name), node(dynamic_cast<const AutoSpecNode &>(*pending.node).with_spec(spec)),
+          inputs(node->inputs()), outputs(node->outputs()), prepared(false)
+    {
+        input_mutes.set(0, pending.input_mutes.snapshot()[0]);
+        output_mutes.set(0, pending.output_mutes.snapshot()[0]);
+    }
+
     const NodeId id;
     std::string name; // Control-thread only.
     std::unique_ptr<Node> node;

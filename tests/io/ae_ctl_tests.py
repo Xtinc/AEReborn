@@ -179,7 +179,9 @@ def live():
         assert saved.read_bytes() == original_bytes
         cli.send(f'dump "{saved.with_suffix(".svg")}"')
         assert b"Wrote" in cli.until(prompt(port))
-        assert saved.with_suffix(".svg").read_bytes() == svg
+        # Interactive and one-shot exports can straddle a second.
+        timestamp = rb"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC"
+        assert re.sub(timestamp, b"", saved.with_suffix(".svg").read_bytes()) == re.sub(timestamp, b"", svg)
         assert saved.read_bytes() == original_bytes
         matrix = next(node["id"] for node in json.loads(original_bytes)["nodes"] if node["type"] == "Matrix")
         mixer = next(node["id"] for node in json.loads(original_bytes)["nodes"] if node["type"] == "Mixer")

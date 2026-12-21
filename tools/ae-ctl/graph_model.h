@@ -1,6 +1,7 @@
 #ifndef AEREBORN_AE_CTL_GRAPH_MODEL_H
 #define AEREBORN_AE_CTL_GRAPH_MODEL_H
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -27,8 +28,10 @@ struct Text
 struct Port
 {
     std::string title;
-    double y = 0, height = 7;
+    double y = 0, height = 0;
     std::vector<Index> edges;
+
+    double marker_height() const { return std::max(7., height); }
 };
 
 struct Card
@@ -43,6 +46,7 @@ struct Card
     Lines queue;
     std::vector<Port> inputs, outputs;
 
+    int radius() const { return has_queue || hub ? 8 : 6; }
     double box_height() const { return height + (queue.empty() ? 0 : queue.size() * 13 + 5); }
 };
 

@@ -83,6 +83,7 @@ ae_status start_stream(ae_center *audio, ae_node *input, ae_node *output)
 | 使用默认声卡 | `ae_create_odev(audio, NULL, &speaker)`。指定设备时先将 `ae_dev_config` 零初始化。硬件格式为零时自动协商。设备离线时图仍可启动，可用 `ae_set_device_callback` 接收通知。 |
 | 传输 PCM | `ae_spec` 各字段独立取默认值。全零为 48000 Hz、双声道、S16LE。`ae_push` 和 `ae_pull` 返回实际传输的帧数，可能小于请求值。帧数无需乘声道数。 |
 | 调节音量 | `ae_create_gain(audio, 0, 0, 0.5f, &gain)` 将样本振幅缩放到一半。需要声道映射时用 `ae_create_matrix`，传 `&map` 自定义映射，传 `NULL` 使用双声道单位映射。 |
+| 固定延迟 | `ae_create_delay(audio, 10, &delay)` 将所有声道延迟 10 ms。用 `ae_connect` 分别连接上下游。延迟不足整帧时向上取整，0 表示直通。 |
 | 混音 | `ae_create_mixer(audio, 0, 0, 0, &mix)` 默认有 8 路输入。用 `ae_connect(audio, source, ae_port_auto(mix))` 接入首个空闲端口。 |
 | 更新路由 | `ae_start()` 自动提交草稿。运行中改动路由后调用 `ae_commit()`。 |
 | 结束使用 | 需要保留图以便重启时调用 `ae_stop(audio)`。彻底退出时先结束外部调用，再用 `ae_destroy(audio)` 一次性停止并释放宿主。 |
@@ -97,9 +98,21 @@ ae_status start_stream(ae_center *audio, ae_node *input, ae_node *output)
 
 ### 自定义 DSP 回调
 
-`ae_create_dsp(audio, "aec", rate, input_channels, output_channels, format, callback, user, &node)` 创建单输入、单输出的 UserDSP 节点。图端口使用 F32P，回调接收交错 PCM。采样率、输入声道数、输出声道数、格式分别传零时默认 48000 Hz、2、2、S16LE。IIPB 将 6 路 USB 输入和虚拟卡第 7、8 路参考拼成 8 声道，经过占位算法后按相同顺序写回虚拟卡。
+`ae_create_dsp(audio, "aec", rate, input_channels, output_channels, format, callback, user, &node)` 创建单输入、单输出的 UserDSP 节点。图端口使用 F32P，回调接收交错 PCM。采样率、输入声道数、输出声道数、格式分别传零时默认 48000 Hz、2、2、S16LE。IIPB 将 6 路 USB 输入和虚拟卡采集的第 3、4 路参考拼成 8 声道。算法输出单声道，复制到虚拟卡播放的第 1、2 路，USB 第 5、6 路延迟一个图周期后送到第 3、4 路。
 
 每个执行中的节点有一个工作线程，由图时钟提交数据。回调每次收到当前周期的帧数、只读输入、已清零的输出和用户上下文。输入不活跃时提供静音。正常延迟为一个最大图块，48 kHz、10 ms 时为 480 帧，44.1 kHz、5 ms 时为 221 帧。启动首块补静音。每个节点最多处理一块，下一周期未完成时补静音并跳过新输入，过期结果直接丢弃。
+
+需要与 UserDSP 对齐时，在并行分支上加入 `Delay`，将 `delay_ms` 设为图周期。若算法内部另有固定延迟，需将其计入补偿时间。
+
+```c
+ae_create_delay(audio, delay_ms, &delay);
+ae_connect(audio, source, delay);
+ae_connect(audio, delay, sink);
+```
+
+首次连接成功时，延迟节点的输入和输出都沿用对端规格。先接上游或下游均可。首次连接前查询 `ae_output_spec` 或直接连接两个规格待定的节点会返回 `AE_ESTATE`。断开连接后规格保持不变，换用不同规格时需重新创建节点。
+
+节点在图准备阶段按声道数和延迟帧数分配环形缓冲区，启动时补静音，每个节点的浮点音频缓存上限为 64 MiB。`ae-ctl` 可查看 `delay_ms` 和 `delay_frames`。
 
 回调须及时返回，不得调用引擎控制或销毁函数。停止、暂停生效、移除生效和销毁会等待执行中的回调返回。C++ 异常使当前节点离线并持续输出静音，重新进入执行计划或重启引擎后可恢复。回调与宿主共用进程，段错误、内存破坏或 `abort()` 仍可能导致进程崩溃。
 
@@ -175,12 +188,12 @@ demo 检查连接、开启采集并降低增益，推送一秒 500 Hz 双声道 
 | --- | --- |
 | `include/` | 仅包含音频服务与控制客户端的两个公共 C 头文件。 |
 | `examples/board_audio/` | 面向板卡业务进程的独立 C11 封装 SDK 与示例。 |
-| `examples/iipb/` | USB 采集、参考信号直通与用户 DSP 回调示例。 |
+| `examples/iipb/` | USB 采集、四声道虚拟声卡路由与用户 DSP 回调示例。 |
 | `cmake/` | 第三方依赖声明（Asio、Opus、nlohmann/json）。 |
 | `source/app/` | C 接口、宿主生命周期、图、设备、网络、播放器和诊断服务。 |
 | `source/core/` | 音频基础类型、图草稿、渲染计划、软件时钟、节点接口、控制队列、帧环和重采样。 |
 | `source/net/` | 网络节点、收发会话、编解码和音频包协议。 |
-| `source/plugins/` | Convert、Matrix、Mixer、UserDSP、Player 和图侧端点。 |
+| `source/plugins/` | Convert、Matrix、Mixer、Delay、UserDSP、Player 和图侧端点。 |
 | `source/backend/` | 设备枚举与热插拔监听、ALSA、WASAPI、WAV、Null、PCM 推拉及回调后端。 |
 | `source/diag/` | 图快照、诊断协议、TCP 控制客户端与自动重连。 |
 | `tools/ae-ctl/` | 查看运行中的引擎，编辑路由，提交执行计划，导出 JSON 快照或 SVG 音频图。 |
@@ -251,7 +264,7 @@ ae:12345> quit
 ./build/bin/ae-ctl 127.0.0.1:12345 -c "dump graph.svg"
 ```
 
-SVG 从左向右排列音频图，未进入执行计划的节点单独放在下方。卡片的 `#编号` 对应节点 ID，例如 `#3 Matrix` 可用 `node 3` 查看详情。有名称的卡片带有 `data-name` 属性。线路宽度反映声道数，图例只列出当前图使用的样式。`Empty` 表示端口没有连接，`Off-plan` 表示有连接但未进入当前执行计划。
+SVG 从左向右排列音频图，未进入执行计划的节点单独放在下方。卡片的 `#编号` 对应节点 ID，例如 `#3 Matrix` 可用 `node 3` 查看详情。有名称的卡片带有 `data-name` 属性。线路宽度反映声道数，图例只列出当前图使用的样式。`Empty` 表示端口没有连接，`Off-plan` 表示有连接但未进入当前执行计划。图底部标注生成该图的 AEReborn 工具版本和 UTC 导出时间。
 
 ### 查看已发布的渲染计划
 
