@@ -55,11 +55,11 @@ static ae_status build_graph(ae_center *audio, struct algorithm *algo)
     ae_status status;
     ae_node usb, virtual_in, virtual_out, ape_out, inputs, dsp, playback, delay;
     const ae_dev_config mic = {
-        .name = USB_PCM, .rate = RATE, .channels = USB_CHANNELS,
+        .name = USB_PCM, .rate = SAMPLE_RATE_HZ, .channels = USB_CHANNELS,
         .flags = AE_RECOVERSOFT, .format = AE_S16LE
     };
     const ae_dev_config card = {
-        .name = VIRTUAL_PCM, .rate = RATE, .channels = VIRTUAL_CHANNELS,
+        .name = VIRTUAL_PCM, .rate = SAMPLE_RATE_HZ, .channels = VIRTUAL_CHANNELS,
         .flags = AE_RECOVERSOFT | AE_MEMCPY, .format = AE_S32LE
     };
     const ae_dev_config ape = {.name = APE_PCM, .flags = AE_RECOVERSOFT};
@@ -74,7 +74,7 @@ static ae_status build_graph(ae_center *audio, struct algorithm *algo)
 
     const unsigned microphones[DSP_INPUT_CHANNELS] = {1, 2, 3, 4, 5, 6, 0, 0};
     const unsigned reference[DSP_INPUT_CHANNELS]   = {0, 0, 0, 0, 0, 0, 3, 4};
-    AE_CHECK(ae_create_mixer(audio, RATE, DSP_INPUT_CHANNELS, 2, &inputs));
+    AE_CHECK(ae_create_mixer(audio, SAMPLE_RATE_HZ, DSP_INPUT_CHANNELS, 2, &inputs));
     AE_TRY(route(audio, "microphones", usb, ae_port(inputs, 0), DSP_INPUT_CHANNELS, microphones));
     AE_TRY(route(audio, "reference", virtual_in, ae_port(inputs, 1), DSP_INPUT_CHANNELS, reference));
     AE_CHECK(algorithm_create(audio, algo, &dsp));
@@ -82,20 +82,20 @@ static ae_status build_graph(ae_center *audio, struct algorithm *algo)
 
     /* Record both sides of the DSP. Only the output recording runs at 44.1 kHz. */
     ae_node input_wav, convert, output_wav;
-    const ae_spec input_spec = {RATE, DSP_INPUT_CHANNELS, AE_S16LE};
+    const ae_spec input_spec = {SAMPLE_RATE_HZ, DSP_INPUT_CHANNELS, AE_S16LE};
     const ae_spec output_spec = {44100, DSP_OUTPUT_CHANNELS, AE_S16LE};
     AE_CHECK(ae_create_owav(audio, "iipb_input.wav", input_spec, 0, &input_wav));
     AE_CHECK(ae_connect(audio, inputs, input_wav));
-    AE_CHECK(ae_create_convert(audio, RATE, output_spec.rate, output_spec.channels, &convert));
+    AE_CHECK(ae_create_convert(audio, SAMPLE_RATE_HZ, output_spec.rate, output_spec.channels, &convert));
     AE_CHECK(ae_connect(audio, dsp, convert));
     AE_CHECK(ae_create_owav(audio, "iipb_output.wav", output_spec, 0, &output_wav));
     AE_CHECK(ae_connect(audio, convert, output_wav));
 
-    /* Delay the USB bypass by one tick to match UserDSP on the other pair. */
+    /* Delay the USB bypass by one DSP period to match UserDSP on the other pair. */
     const unsigned mono[VIRTUAL_CHANNELS]   = {1, 1, 0, 0};
     const unsigned bypass[VIRTUAL_CHANNELS] = {0, 0, 5, 6};
-    AE_CHECK(ae_create_mixer(audio, RATE, VIRTUAL_CHANNELS, 2, &playback));
-    AE_CHECK(ae_create_delay(audio, PERIOD_MS, &delay));
+    AE_CHECK(ae_create_mixer(audio, SAMPLE_RATE_HZ, VIRTUAL_CHANNELS, 2, &playback));
+    AE_CHECK(ae_create_delay(audio, DSP_PERIOD_MS, &delay));
     AE_TRY(route(audio, "mono", dsp, ae_port(playback, 0), VIRTUAL_CHANNELS, mono));
     AE_TRY(route(audio, "bypass", usb, delay, VIRTUAL_CHANNELS, bypass));
     AE_CHECK(ae_connect(audio, delay, ae_port(playback, 1)));
@@ -130,7 +130,7 @@ int main(void)
     ae_center *audio = NULL;
     struct algorithm algo = {0};
     ae_status status;
-    AE_CHECK(ae_create(NULL, 0, PERIOD_MS, &audio));
+    AE_CHECK(ae_create(NULL, 0, ENGINE_PERIOD_MS, &audio));
     AE_TRY(build_graph(audio, &algo));
     AE_CHECK(ae_start(audio));
     printf("IIPB running, DSP %s, control 127.0.0.1:%u\n", DSP_NAME, (unsigned)ae_diag_port(audio));

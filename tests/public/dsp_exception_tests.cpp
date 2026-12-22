@@ -29,7 +29,7 @@ int main()
     ae_node dsp, sink;
     if (ae_create(nullptr, 0, 5, &audio) != AE_OK)
         return 1;
-    const bool started = ae_create_dsp(audio, "external", 0, 0, 0, 0, process, nullptr, &dsp) == AE_OK &&
+    const bool started = ae_create_dsp(audio, "external", 0, 0, 0, 0, 1, process, nullptr, &dsp) == AE_OK &&
                          ae_create_opull(audio, {}, &sink) == AE_OK && ae_connect(audio, dsp, sink) == AE_OK &&
                          ae_start(audio) == AE_OK && wait_for_calls(1);
     std::this_thread::sleep_for(std::chrono::milliseconds(30));

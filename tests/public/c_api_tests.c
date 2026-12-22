@@ -306,7 +306,7 @@ static void dsp_right(const void *input, void *output, size_t frames, void *user
 {
     const unsigned char *src = input;
     unsigned char *dst = output;
-    CHECK(frames == 480 && ae_commit(user) == AE_BUSY);
+    CHECK(frames == 1440 && ae_commit(user) == AE_BUSY);
     for (size_t i = 0; i < frames; ++i)
     {
         CHECK(dst[2 * i] == 0 && dst[2 * i + 1] == 0);
@@ -320,15 +320,18 @@ static void dsp_test(void)
     ae_node source, dsp = 0, sink;
     ae_spec spec;
     CHECK(ae_create(NULL, 0, 10, &audio) == AE_OK);
-    CHECK(ae_create_dsp(audio, NULL, 0, 0, 1, 0, dsp_right, audio, &dsp) == AE_EPARAM && !dsp);
-    CHECK(ae_create_dsp(audio, "", 0, 0, 1, 0, dsp_right, audio, &dsp) == AE_EPARAM && !dsp);
-    CHECK(ae_create_dsp(audio, "bad\nname", 0, 0, 1, 0, dsp_right, audio, &dsp) == AE_EPARAM && !dsp);
-    CHECK(ae_create_dsp(audio, "aec", 0, 0, 1, 0, NULL, NULL, &dsp) == AE_EPARAM && !dsp);
-    CHECK(ae_create_dsp(audio, "aec", 0, 0, 1, UINT32_MAX, dsp_right, audio, &dsp) == AE_EPARAM && !dsp);
-    CHECK(ae_create_dsp(audio, "aec", 123, 0, 1, 0, dsp_right, audio, &dsp) == AE_EPARAM && !dsp);
-    CHECK(ae_create_dsp(audio, "aec", 0, 0, 1, 0, dsp_right, audio, &dsp) == AE_OK);
+    CHECK(ae_create_dsp(audio, NULL, 0, 0, 1, 0, 3, dsp_right, audio, &dsp) == AE_EPARAM && !dsp);
+    CHECK(ae_create_dsp(audio, "", 0, 0, 1, 0, 3, dsp_right, audio, &dsp) == AE_EPARAM && !dsp);
+    CHECK(ae_create_dsp(audio, "bad\nname", 0, 0, 1, 0, 3, dsp_right, audio, &dsp) == AE_EPARAM && !dsp);
+    CHECK(ae_create_dsp(audio, "aec", 0, 0, 1, 0, 3, NULL, NULL, &dsp) == AE_EPARAM && !dsp);
+    CHECK(ae_create_dsp(audio, "aec", 0, 0, 1, UINT32_MAX, 3, dsp_right, audio, &dsp) == AE_EPARAM && !dsp);
+    CHECK(ae_create_dsp(audio, "aec", 123, 0, 1, 0, 3, dsp_right, audio, &dsp) == AE_EPARAM && !dsp);
+    CHECK(ae_create_dsp(audio, "aec", 0, 0, 1, 0, 0, dsp_right, audio, &dsp) == AE_EPARAM && !dsp);
+    CHECK(ae_create_dsp(audio, "aec", 0, SIZE_MAX, 1, 0, 1, dsp_right, audio, &dsp) == AE_TOOLARGE && !dsp);
+    CHECK(ae_create_dsp(audio, "aec", 0, 0, 1, 0, UINT32_MAX, dsp_right, audio, &dsp) == AE_TOOLARGE && !dsp);
+    CHECK(ae_create_dsp(audio, "aec", 0, 0, 1, 0, 3, dsp_right, audio, &dsp) == AE_OK);
     ae_node other = 0;
-    CHECK(ae_create_dsp(audio, "aec", 0, 0, 1, 0, dsp_right, audio, &other) == AE_DUPLICATE && !other);
+    CHECK(ae_create_dsp(audio, "aec", 0, 0, 1, 0, 3, dsp_right, audio, &other) == AE_DUPLICATE && !other);
     CHECK(ae_set_name(audio, dsp, NULL) == AE_EPARAM);
     CHECK(ae_set_name(audio, dsp, "") == AE_EPARAM);
     CHECK(ae_find_node(audio, "aec", &other) == AE_OK && other == dsp);

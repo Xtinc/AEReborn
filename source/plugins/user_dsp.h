@@ -11,11 +11,12 @@
 namespace aereborn
 {
 
-/// @brief One graph-clocked PCM callback with at most one block in flight.
+/// @brief Aggregate engine ticks into PCM batches with at most one callback in flight.
 class UserDsp final : public NodeT<1, 1>
 {
   public:
-    UserDsp(PortSpec input, std::size_t output_channels, ae_dsp_callback callback, void *user);
+    UserDsp(PortSpec input, std::size_t output_channels, std::uint32_t period_multiplier,
+            ae_dsp_callback callback, void *user);
     ~UserDsp() override;
 
     const char *type_name() const noexcept override { return "UserDSP"; }
@@ -35,9 +36,9 @@ class UserDsp final : public NodeT<1, 1>
     void run() noexcept;
     void signal() noexcept;
     bool wait() noexcept;
-    void emit(OFBlock output) noexcept;
 
     const PortSpec input_spec_, output_spec_;
+    const std::uint32_t period_multiplier_;
     const ae_dsp_callback callback_;
     void *const user_;
     GraphGate gate_;
@@ -50,13 +51,16 @@ class UserDsp final : public NodeT<1, 1>
     std::atomic<State> state_{State::Idle};
     const char *failure_ = nullptr; // Published with State::Failed.
 
-    // Busy transfers the slot to the worker. Ready returns it to the graph.
-    Buffer slot_;
+    // The graph fills one slot while the other is being processed or played.
+    Buffer slots_[2];
+    unsigned worker_slot_ = 0;
+    std::uint32_t pending_ticks_ = 0;
+    std::size_t pending_frames_ = 0;
+    bool playing_ = false;
     std::vector<std::uint8_t> input_pcm_, output_pcm_;
-    std::size_t frames_ = 0;
+    std::size_t worker_frames_ = 0;
     std::uint64_t submitted_ = 0;
-    std::vector<float> carry_;
-    std::uint64_t period_us_ = 0;
+    std::uint64_t engine_period_us_ = 0;
 
     // Diagnostic samples only. Slot ownership is synchronized by state_.
     std::atomic<std::int64_t> started_us_{0};

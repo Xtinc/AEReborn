@@ -1,3 +1,4 @@
+#include "tests/support/audio_fixture.h"
 #include "tests/support/test_center.h"
 #include "tests/support/test_common.h"
 #include <array>
@@ -11,9 +12,11 @@ using namespace std::chrono_literals;
 
 constexpr PortSpec mono{BandWidth::Full, 1, SampleFormat::S16LE};
 
-NodeId add_dsp(TestCenter &audio, PortSpec spec, ae_dsp_callback callback, void *user)
+NodeId add_dsp(TestCenter &audio, PortSpec spec, unsigned multiplier, ae_dsp_callback callback, void *user)
 {
-    return audio.commands.sync([&] { return io::create_dsp(*audio.graph, "probe", spec, 1, callback, user); });
+    return audio.commands.sync([&] {
+        return io::create_dsp(*audio.graph, "probe", spec, 1, multiplier, callback, user);
+    });
 }
 
 void dsp_isolation()
@@ -23,7 +26,7 @@ void dsp_isolation()
         std::atomic<bool> entered{false}, release{false};
     } probe;
     TestCenter audio("", 0);
-    const auto dsp = add_dsp(audio, mono, [](const void *, void *output, size_t frames, void *user) {
+    const auto dsp = add_dsp(audio, mono, 3, [](const void *, void *output, size_t frames, void *user) {
         auto &p = *static_cast<Probe *>(user);
         const bool first = !p.entered.exchange(true);
         while (!p.release)
@@ -70,7 +73,7 @@ void dsp_exception()
 {
     std::atomic<unsigned> calls{0};
     TestCenter audio("", 0);
-    const auto dsp = add_dsp(audio, mono, [](const void *, void *output, size_t frames, void *user) {
+    const auto dsp = add_dsp(audio, mono, 1, [](const void *, void *output, size_t frames, void *user) {
         std::memset(output, 7, frames * 2);
         if (++*static_cast<std::atomic<unsigned> *>(user) == 1)
             throw std::runtime_error("callback failure");
@@ -108,29 +111,53 @@ void dsp_exception()
 void dsp_fractional()
 {
     const PortSpec spec{BandWidth::CDQuality, 1, SampleFormat::F32LE};
-    unsigned position = 0;
-    TestCenter audio("", 0, BlockPeriod::INR_05MS);
-    const auto dsp = add_dsp(audio, spec, [](const void *, void *output, size_t frames, void *user) {
-        auto &pos = *static_cast<unsigned *>(user);
-        for (std::size_t i = 0; i < frames; ++i)
-            write_le<std::uint32_t>(static_cast<std::uint8_t *>(output) + 4 * i, 0x3e000000u + ++pos);
-    }, &position);
-    const auto sink = create_opull(audio, spec);
-    audio.connect(dsp, sink);
-    audio.start();
-    std::array<std::uint8_t, 4 * 221> out{};
-    unsigned continuous = 0;
-    std::uint32_t last = 0;
-    wait_for([&] {
-        const auto n = io::pull(*audio.graph, sink, out.data(), 221);
-        for (std::size_t i = 0; i < n; ++i)
+    const auto position = [&](std::size_t tick) { return frame_position(spec.bandwidth, period, tick); };
+    constexpr std::size_t batch_count = 6;
+    for (const auto multiplier : {1u, 2u, 3u, 5u})
+    {
+        std::vector<std::size_t> batches;
+        batches.reserve(batch_count + 1);
+        TestCenter audio("", 0, period);
+        const auto source = add_test_node<FloatSource>(audio, spec.bandwidth, 1,
+            [](std::uint64_t frame, std::size_t) { return static_cast<float>(frame + 1) / 65536; });
+        const auto dsp = add_dsp(audio, spec, multiplier, [](const void *in, void *out, size_t frames, void *user) {
+            static_cast<std::vector<std::size_t> *>(user)->push_back(frames);
+            std::memcpy(out, in, frames * sizeof(float));
+        }, &batches);
+        const auto sink = create_opull(audio, spec);
+        audio.connect(source, dsp);
+        audio.connect(dsp, sink);
+
+        const auto delay = position(multiplier);
+        // Stop one tick into the next batch, then verify that restart discards partial input.
+        for (int run = 0; run < 2; ++run)
         {
-            const auto sample = read_le<std::uint32_t>(out.data() + 4 * i);
-            continuous = sample && sample == last + 1 ? continuous + 1 : 0;
-            last = sample;
+            const auto start = with_test_node<FloatSource>(audio, source,
+                [](const FloatSource &node) { return node.calls; });
+            const auto first = position(start);
+            const auto end = position(start + batch_count * multiplier + 1);
+            std::size_t frame = 0;
+            batches.clear();
+            audio.start();
+            wait_for([&] {
+                std::array<std::uint8_t, 221 * 4> output;
+                const auto count = io::pull(*audio.graph, sink, output.data(), 221);
+                for (std::size_t i = 0; i < count; ++i, ++frame)
+                {
+                    const auto expected = frame < delay ? 0.0f : static_cast<float>(first + frame - delay + 1) / 65536;
+                    check(read_f32le(output.data() + 4 * i) == expected, "DSP preserves sample order and exact delay");
+                }
+                return first + frame >= end;
+            }, "Receive complete batches and the next graph tick");
+            audio.stop();
+            check(batches.size() >= batch_count, "Receive one callback per DSP period");
+            for (std::size_t i = 0; i < batch_count; ++i)
+            {
+                const auto tick = start + i * multiplier;
+                check(batches[i] == position(tick + multiplier) - position(tick), "Batch includes all 220/221-frame ticks");
+            }
         }
-        return continuous >= 2205;
-    }, "44.1 kHz at 5 ms preserves sample order across 220/221-frame blocks");
+    }
 }
 } // namespace
 

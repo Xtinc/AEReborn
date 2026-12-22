@@ -196,12 +196,12 @@ ae_status ae_create_nlms(ae_center *audio, uint32_t rate, size_t channels, size_
 }
 
 ae_status ae_create_dsp(ae_center *audio, const char *name, uint32_t rate, size_t input_channels,
-                        size_t output_channels, uint32_t format, ae_dsp_callback callback,
-                        void *user, ae_node *out)
+                        size_t output_channels, uint32_t format, uint32_t period_multiplier,
+                        ae_dsp_callback callback, void *user, ae_node *out)
 {
     return create_node(audio, out, [&] {
         return io::create_dsp(*audio->graph, required(name), pcm({rate, input_channels, format}),
-                              channel_count(output_channels), callback, user);
+                              channel_count(output_channels), period_multiplier, callback, user);
     });
 }
 

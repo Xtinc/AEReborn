@@ -90,9 +90,11 @@ def dsp():
         assert nodes.count(b"UserDSP") == 2 and b"mic clean" in nodes and b"monitor" in nodes, nodes
         alerts = once("status")
         assert b'UserDSP @"mic clean"' in alerts and b"DSP OFFLINE" in alerts and b"monitor" not in alerts, alerts
-        assert b'state="online"' in once("node @monitor")
+        monitor = once("node @monitor")
+        assert b'state="online"' in monitor and b"period_multiplier=1" in monitor, monitor
         report = once('node @"mic clean"')
-        for field in (b"callback exception", b"last_us=", b"running_us=", b"missed_outputs="):
+        for field in (b"callback exception", b"period_multiplier=3", b"period_us=30000",
+                      b"delay_frames=1440", b"last_us=", b"running_us=", b"missed_outputs="):
             assert field in report, report
         host.finish()
 

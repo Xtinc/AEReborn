@@ -345,7 +345,7 @@ AE_API ae_status ae_create_nlms(ae_center *audio, uint32_t rate, size_t channels
                                 size_t filter_length, ae_node *out);
 
 /**
- * @brief Process one graph tick on a dedicated worker, with interleaved PCM on both sides.
+ * @brief Process one DSP period on a dedicated worker, with interleaved PCM on both sides.
  * @param input Read-only samples, silent when the graph input is inactive.
  * @param output Zero-initialized destination for the same frame count.
  * @param frames Frames per channel, possibly varying by one at fractional periods.
@@ -357,8 +357,9 @@ typedef void (*ae_dsp_callback)(const void *input, void *output, size_t frames, 
 
 /**
  * @brief Create a single-input, single-output asynchronous DSP node with F32P graph ports.
- * @note The graph never waits for the callback. Latency is one maximum graph block. Missing
- * results produce silence, late results are discarded and busy workers skip new inputs.
+ * @note The graph never waits for the callback. Latency is one DSP period rounded up to whole frames.
+ * The worker has one engine tick to finish each batch. A missed deadline silences the entire
+ * output batch. Late results are discarded and a busy worker skips new batches.
  * A C++ exception stops this worker until the node restarts. Stop and removal join the worker.
  * @param audio Audio center returned by ae_create().
  * @param name Required nonempty name, unique in this center. See ae_set_name() for naming rules.
@@ -366,14 +367,15 @@ typedef void (*ae_dsp_callback)(const void *input, void *output, size_t frames, 
  * @param input_channels Input channels, or zero for stereo.
  * @param output_channels Output channels, or zero for stereo.
  * @param format Interleaved PCM format on both sides of the callback, or zero for AE_S16LE.
+ * @param period_multiplier Engine ticks per DSP period. Use 1 for every tick. Zero is invalid.
  * @param callback Non-NULL callback invoked serially on this node's worker.
  * @param user Keep valid until removal is committed or the center is destroyed.
  * @param[out] out Handle of the new node, owned by the center.
  * @return AE_OK on success or a negative status on failure.
  */
 AE_API ae_status ae_create_dsp(ae_center *audio, const char *name, uint32_t rate, size_t input_channels,
-                               size_t output_channels, uint32_t format, ae_dsp_callback callback,
-                               void *user, ae_node *out);
+                               size_t output_channels, uint32_t format, uint32_t period_multiplier,
+                               ae_dsp_callback callback, void *user, ae_node *out);
 
 /**
  * @brief Update the matrix gain target without a graph commit.

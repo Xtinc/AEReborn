@@ -14,8 +14,8 @@ static void process_block(const void *input, void *output, size_t frames, void *
      * 对应缓冲区的声道数为 C 时，第 i 帧第 ch 路的字节偏移为 (i * C + ch) * B，
      * 其中 0 <= i < frames，0 <= ch < C。
      *
-     * 例如 48 kHz、10 ms、AE_S16LE 时，480 帧的 8 路输入占 7680 字节
-     * （USB 1–6、左参考、右参考），单声道输出占 960 字节。
+     * 例如 48 kHz、30 ms、AE_S16LE 时，1440 帧的 8 路输入占 23040 字节
+     * （USB 1–6、左参考、右参考），单声道输出占 2880 字节。
      */
     (void)input;
     (void)output;
@@ -26,8 +26,8 @@ static void process_block(const void *input, void *output, size_t frames, void *
 ae_status algorithm_create(ae_center *audio, struct algorithm *algo, ae_node *out)
 {
     /* 在此初始化厂商算法，将句柄保存到 algo->handle。 */
-    return ae_create_dsp(audio, DSP_NAME, RATE, DSP_INPUT_CHANNELS, DSP_OUTPUT_CHANNELS,
-                         DSP_FORMAT, process_block, algo, out);
+    return ae_create_dsp(audio, DSP_NAME, SAMPLE_RATE_HZ, DSP_INPUT_CHANNELS, DSP_OUTPUT_CHANNELS,
+                         DSP_FORMAT, DSP_PERIOD_MULTIPLIER, process_block, algo, out);
 }
 
 void algorithm_close(struct algorithm *algo)

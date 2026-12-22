@@ -2,7 +2,7 @@
 
 `iipb.c` 负责声卡路由、音频图、WAV 录制和服务启停。`algorithm.h` 定义音频参数和 DSP 名称。`algorithm.c` 通过 `ae_create_dsp` 注册回调，AEReborn 负责线程调度、缓冲和 PCM 转换。
 
-USB 声卡 `hw:Class,0` 以 48 kHz、S16_LE 采集 6 声道，虚拟声卡 `hw:Default,0` 以 48 kHz、S32_LE 采集和播放各 4 声道。DSP 回调的输入和输出共用 [algorithm.h](algorithm.h) 中的 `DSP_FORMAT`，示例设为 `AE_S16LE`。声卡和 WAV 的格式分别配置。当前 DSP 每 10 ms 处理 480 帧，输入 8 声道，输出单声道。以下通道编号从 1 开始。
+USB 声卡 `hw:Class,0` 以 48 kHz、S16_LE 采集 6 声道，虚拟声卡 `hw:Default,0` 以 48 kHz、S32_LE 采集和播放各 4 声道。DSP 回调的输入和输出共用 [algorithm.h](algorithm.h) 中的 `DSP_FORMAT`，示例设为 `AE_S16LE`。声卡和 WAV 的格式分别配置。当前 DSP 每 30 ms 处理 1440 帧，输入 8 声道，输出单声道。以下通道编号从 1 开始。
 
 | 输入 | 去向 |
 |---|---|
@@ -10,7 +10,7 @@ USB 声卡 `hw:Class,0` 以 48 kHz、S16_LE 采集 6 声道，虚拟声卡 `hw:D
 | `Default.in` 1、2 | `hw:APE,0` 左、右扬声器 |
 | `Default.in` 3、4 | DSP 输入 7、8，作为左右参考 |
 | DSP 单声道输出 | 同时写入 `Default.out` 1、2 |
-| `Class.in` 5、6 | 经 `bypass.delay` 延迟一个图周期后送到 `Default.out` 3、4 |
+| `Class.in` 5、6 | 经 `bypass.delay` 延迟一个 DSP 周期后送到 `Default.out` 3、4 |
 
 ## 构建与运行
 
@@ -36,11 +36,13 @@ cmake --build build
 
 ## 诊断
 
-用 `n @Default.in` 和 `n @Default.out` 检查虚拟卡。设备端的 `Backend` 应显示 `48k/4ch S32LE`，图内为 `48k/4ch F32P`。虚拟卡的 48 帧硬件周期（1 ms）由 ALSA 后端处理，DSP 仍按 10 ms 运行。
+用 `n @Default.in` 和 `n @Default.out` 检查虚拟卡。设备端的 `Backend` 应显示 `48k/4ch S32LE`，图内为 `48k/4ch F32P`。虚拟卡的 48 帧硬件周期（1 ms）由 ALSA 后端处理，引擎每 10 ms 推进一次，DSP 每 30 ms 回调一次。
 
 DSP 名称在 [algorithm.h](algorithm.h) 中用 `DSP_NAME` 指定，示例使用 `"aec"`。改名后重新编译即可。名称不能为空，也不能与其他节点重名。用 `ae-ctl` 连接启动时打印的地址，执行 `watch 500 node @aec` 查看名为 `aec` 的实例。
 
-`ae_create_delay(audio, PERIOD_MS, &delay)` 只指定延迟时间。`route` 将 `bypass` 矩阵接到延迟节点时，节点继承矩阵输出的 48 kHz、4 声道规格。延迟一个图周期（480 帧，10 ms）后，虚拟卡输出的四路对应同一块 USB 输入。如果厂商算法还会缓存音频，将其额外延迟加到 `PERIOD_MS` 上作为延迟参数，图周期保持不变。
+在 [algorithm.h](algorithm.h) 中，`SAMPLE_RATE_HZ` 为 48000，`ENGINE_PERIOD_MS` 为 10，周期乘数 `DSP_PERIOD_MULTIPLIER` 为 3。乘数必须大于零，设为 1 即每个引擎周期处理一次。无论乘数是多少，算法线程都要在一个引擎周期内完成处理。
+
+`DSP_PERIOD_MS` 由引擎周期和乘数相乘得到。`ae_create_delay(audio, DSP_PERIOD_MS, &delay)` 让 USB 旁路延迟 30 ms（1440 帧），虚拟卡四路输出对应同一段 USB 输入。修改乘数后，旁路延迟同步变化。如果厂商算法还会缓存音频，将其额外延迟加到旁路延迟上。
 
 执行 `node @bypass.delay` 可查看毫秒数和实际帧数。算法超时时仅第 1、2 路补静音，第 3、4 路和 APE 继续播放。可用 `nodes UserDSP` 查看摘要。
 

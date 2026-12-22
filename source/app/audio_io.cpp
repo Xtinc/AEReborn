@@ -247,9 +247,9 @@ NodeId create_ocallback(GraphService &graph, PortSpec spec, ae_ocallback callbac
 }
 
 NodeId create_dsp(GraphService &graph, const std::string &name, PortSpec input, std::size_t output_channels,
-                  ae_dsp_callback callback, void *user)
+                  std::uint32_t period_multiplier, ae_dsp_callback callback, void *user)
 {
-    return graph.add_endpoint(std::make_unique<UserDsp>(input, output_channels, callback, user),
+    return graph.add_endpoint(std::make_unique<UserDsp>(input, output_channels, period_multiplier, callback, user),
                               std::make_unique<DspBinding>(), name);
 }
 

@@ -98,11 +98,21 @@ ae_status start_stream(ae_center *audio, ae_node *input, ae_node *output)
 
 ### 自定义 DSP 回调
 
-`ae_create_dsp(audio, "aec", rate, input_channels, output_channels, format, callback, user, &node)` 创建单输入、单输出的 UserDSP 节点。图端口使用 F32P，回调接收交错 PCM。采样率、输入声道数、输出声道数、格式分别传零时默认 48000 Hz、2、2、S16LE。IIPB 将 6 路 USB 输入和虚拟卡采集的第 3、4 路参考拼成 8 声道。算法输出单声道，复制到虚拟卡播放的第 1、2 路，USB 第 5、6 路延迟一个图周期后送到第 3、4 路。
+用 `ae_create_dsp(audio, "aec", rate, input_channels, output_channels, format, period_multiplier, callback, user, &node)` 创建单输入、单输出的 UserDSP 节点。图端口使用 F32P，回调接收交错 PCM。采样率、输入声道数、输出声道数、格式分别传零时默认 48000 Hz、2、2、S16LE。
 
-每个执行中的节点有一个工作线程，由图时钟提交数据。回调每次收到当前周期的帧数、只读输入、已清零的输出和用户上下文。输入不活跃时提供静音。正常延迟为一个最大图块，48 kHz、10 ms 时为 480 帧，44.1 kHz、5 ms 时为 221 帧。启动首块补静音。每个节点最多处理一块，下一周期未完成时补静音并跳过新输入，过期结果直接丢弃。
+每个节点独立指定周期乘数 `period_multiplier`。传 1 时每个引擎周期回调一次，传 0 返回 `AE_EPARAM`。从旧版升级时，请在 `format` 后补上乘数并重新编译调用方。节点预分配的音频缓冲区总量超过 64 MiB 时返回 `AE_TOOLARGE`。
 
-需要与 UserDSP 对齐时，在并行分支上加入 `Delay`，将 `delay_ms` 设为图周期。若算法内部另有固定延迟，需将其计入补偿时间。
+乘数为 N 时，节点累计 N 个引擎周期的输入，交给独立工作线程处理。回调收到实际累计帧数、只读输入、已清零的输出和用户上下文。输入不活跃时提供静音。结果从下一个引擎周期开始分 N 次输出，启动前 N 个周期补静音。正常延迟为一个 DSP 周期，按总时长向上取整到帧。
+
+| 采样率 | 引擎周期 | 周期乘数 | DSP 周期 | 每次回调帧数 | 延迟帧数 |
+|---|---|---|---|---|---|
+| 48 kHz | 10 ms | 3 | 30 ms | 1440 | 1440 |
+| 44.1 kHz | 5 ms | 2 | 10 ms | 441 | 441 |
+| 44.1 kHz | 5 ms | 3 | 15 ms | 661 或 662 | 662 |
+
+工作线程必须在一个引擎周期内完成 PCM 转换和回调。错过期限时，整批输出补静音，过期结果丢弃。每个节点最多处理一批，下一批输入收齐时若工作线程仍忙，则跳过该批输入。其他节点仍按引擎时钟运行。
+
+需要与 UserDSP 对齐时，在并行分支上加入 `Delay`，将 `delay_ms` 设为引擎周期毫秒数乘以周期乘数。若算法内部另有固定延迟，需将其计入补偿时间。可参考 [IIPB 示例](examples/iipb/README.md)。
 
 ```c
 ae_create_delay(audio, delay_ms, &delay);
@@ -121,10 +131,10 @@ ae_connect(audio, delay, sink);
 | 字段 | 含义 |
 |---|---|
 | `state`、`error` | 节点状态和离线原因。离线或正在超时的回调也会出现在 `nodes alerts` 中。 |
-| `period_us`、`delay_frames` | 图周期（微秒）和正常延迟（帧）。 |
+| `period_multiplier`、`period_us`、`delay_frames` | 周期乘数、DSP 周期（微秒）和正常延迟（帧）。 |
 | `last_us` | 最近一次正常返回的回调耗时（微秒）。 |
 | `running_us` | 当前回调已运行时间（微秒）。空闲时为 0，超过图周期时显示 `DSP OVERRUN`。 |
-| `missed_outputs` | 本次启动以来未按时取得输出的周期数，不含启动首块。回调过慢或线程调度延迟都会使该值增加。 |
+| `missed_outputs` | 本次启动以来未按时取得输出的引擎周期数，不含启动时的首个 DSP 周期。回调过慢或线程调度延迟都会使该值增加。 |
 
 ### 网络音频收发
 

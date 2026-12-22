@@ -69,14 +69,14 @@ int main(int argc, char **argv)
     TestCenter center("", 0);
     if (std::string(argv[1]) == "--dsp")
     {
-        const auto attach = [&](const char *name, ae_dsp_callback process) {
+        const auto attach = [&](const char *name, unsigned multiplier, ae_dsp_callback process) {
             const auto dsp = center.commands.sync([&] {
-                return io::create_dsp(*center.graph, name, default_pcm, 2, process, nullptr);
+                return io::create_dsp(*center.graph, name, default_pcm, 2, multiplier, process, nullptr);
             });
             center.connect(dsp, create_opull(center));
         };
-        attach("mic clean", [](const void *, void *, std::size_t, void *) { throw 1; });
-        attach("monitor", [](const void *, void *, std::size_t, void *) {});
+        attach("mic clean", 3, [](const void *, void *, std::size_t, void *) { throw 1; });
+        attach("monitor", 1, [](const void *, void *, std::size_t, void *) {});
         center.start();
         test::wait_for([&] { return center_snapshot(center).find("DSP OFFLINE") != std::string::npos; },
                        "DSP exception reported");
