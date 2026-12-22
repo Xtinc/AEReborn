@@ -60,7 +60,7 @@ static ae_status build_graph(ae_center *audio, struct algorithm *algo)
     };
     const ae_dev_config card = {
         .name = VIRTUAL_PCM, .rate = RATE, .channels = VIRTUAL_CHANNELS,
-        .flags = AE_RECOVERSOFT | AE_MEMCPY, .format = AE_S16LE
+        .flags = AE_RECOVERSOFT | AE_MEMCPY, .format = AE_S32LE
     };
     const ae_dev_config ape = {.name = APE_PCM, .flags = AE_RECOVERSOFT};
     AE_CHECK(ae_create_idev(audio, &mic, &usb));
@@ -80,6 +80,17 @@ static ae_status build_graph(ae_center *audio, struct algorithm *algo)
     AE_CHECK(algorithm_create(audio, algo, &dsp));
     AE_CHECK(ae_connect(audio, inputs, dsp));
 
+    /* Record both sides of the DSP. Only the output recording runs at 44.1 kHz. */
+    ae_node input_wav, convert, output_wav;
+    const ae_spec input_spec = {RATE, DSP_INPUT_CHANNELS, AE_S16LE};
+    const ae_spec output_spec = {44100, DSP_OUTPUT_CHANNELS, AE_S16LE};
+    AE_CHECK(ae_create_owav(audio, "iipb_input.wav", input_spec, 0, &input_wav));
+    AE_CHECK(ae_connect(audio, inputs, input_wav));
+    AE_CHECK(ae_create_convert(audio, RATE, output_spec.rate, output_spec.channels, &convert));
+    AE_CHECK(ae_connect(audio, dsp, convert));
+    AE_CHECK(ae_create_owav(audio, "iipb_output.wav", output_spec, 0, &output_wav));
+    AE_CHECK(ae_connect(audio, convert, output_wav));
+
     /* Delay the USB bypass by one tick to match UserDSP on the other pair. */
     const unsigned mono[VIRTUAL_CHANNELS]   = {1, 1, 0, 0};
     const unsigned bypass[VIRTUAL_CHANNELS] = {0, 0, 5, 6};
@@ -95,6 +106,9 @@ static ae_status build_graph(ae_center *audio, struct algorithm *algo)
     AE_CHECK(ae_set_name(audio, virtual_out, "Default.out"));
     AE_CHECK(ae_set_name(audio, ape_out, "APE.out"));
     AE_CHECK(ae_set_name(audio, inputs, "inputs"));
+    AE_CHECK(ae_set_name(audio, input_wav, "input.wav"));
+    AE_CHECK(ae_set_name(audio, convert, "output.convert"));
+    AE_CHECK(ae_set_name(audio, output_wav, "output.wav"));
     AE_CHECK(ae_set_name(audio, delay, "bypass.delay"));
     AE_CHECK(ae_set_name(audio, playback, "playback"));
 

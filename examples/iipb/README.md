@@ -1,8 +1,8 @@
 # IIPB 音频服务
 
-`iipb.c` 负责声卡路由、音频图和服务启停。`algorithm.h` 定义音频参数和算法上下文。`algorithm.c` 通过 `ae_create_dsp` 注册回调，AEReborn 负责线程调度、缓冲和 PCM 转换。
+`iipb.c` 负责声卡路由、音频图、WAV 录制和服务启停。`algorithm.h` 定义音频参数和 DSP 名称。`algorithm.c` 通过 `ae_create_dsp` 注册回调，AEReborn 负责线程调度、缓冲和 PCM 转换。
 
-USB 声卡 `hw:Class,0` 采集 6 声道，虚拟声卡 `hw:Default,0` 采集和播放各 4 声道，均使用 48 kHz、S16_LE。DSP 每 10 ms 处理 480 帧，输入 8 声道，输出单声道。以下通道编号从 1 开始。
+USB 声卡 `hw:Class,0` 以 48 kHz、S16_LE 采集 6 声道，虚拟声卡 `hw:Default,0` 以 48 kHz、S32_LE 采集和播放各 4 声道。DSP 回调的输入和输出共用 [algorithm.h](algorithm.h) 中的 `DSP_FORMAT`，示例设为 `AE_S16LE`。声卡和 WAV 的格式分别配置。当前 DSP 每 10 ms 处理 480 帧，输入 8 声道，输出单声道。以下通道编号从 1 开始。
 
 | 输入 | 去向 |
 |---|---|
@@ -36,6 +36,8 @@ cmake --build build
 
 ## 诊断
 
+用 `n @Default.in` 和 `n @Default.out` 检查虚拟卡。设备端的 `Backend` 应显示 `48k/4ch S32LE`，图内为 `48k/4ch F32P`。虚拟卡的 48 帧硬件周期（1 ms）由 ALSA 后端处理，DSP 仍按 10 ms 运行。
+
 DSP 名称在 [algorithm.h](algorithm.h) 中用 `DSP_NAME` 指定，示例使用 `"aec"`。改名后重新编译即可。名称不能为空，也不能与其他节点重名。用 `ae-ctl` 连接启动时打印的地址，执行 `watch 500 node @aec` 查看名为 `aec` 的实例。
 
 `ae_create_delay(audio, PERIOD_MS, &delay)` 只指定延迟时间。`route` 将 `bypass` 矩阵接到延迟节点时，节点继承矩阵输出的 48 kHz、4 声道规格。延迟一个图周期（480 帧，10 ms）后，虚拟卡输出的四路对应同一块 USB 输入。如果厂商算法还会缓存音频，将其额外延迟加到 `PERIOD_MS` 上作为延迟参数，图周期保持不变。
@@ -46,6 +48,32 @@ DSP 名称在 [algorithm.h](algorithm.h) 中用 `DSP_NAME` 指定，示例使用
 
 ## 占位算法与录音
 
-占位算法取 USB 第 1 路作为单声道输出。每次启动后收到第一块输入时会覆盖工作目录中的 `iipb_input.pcm`。该文件为 48 kHz、S16_LE、8 声道交错裸 PCM，每帧依次为 USB 1–6、参考左、参考右。每块 7680 字节，每分钟约 46 MB。占位算法直接调用 `fwrite`，磁盘阻塞可能使算法错过输出期限。
+每次启动时，两个 WAV 节点会在工作目录创建或覆盖以下文件。按 Ctrl+C 或发送 SIGTERM 正常退出，等待录音写完。
 
-接入实际算法时，在 `CMakeLists.txt` 的 `target_include_directories` 和 `target_link_libraries` 中加入厂商头文件目录和动态库。在 `algorithm.h` 的 `struct algorithm` 中保存厂商句柄，在 `algorithm.c` 中完成初始化与释放，在 `process_block` 中调用算法。输入输出缓冲区只在当次处理期间有效。
+| 文件 | 录音来源 | 格式 |
+|---|---|---|
+| `iipb_input.wav` | `inputs` 混音器送往 DSP 的信号，依次为 USB 1–6、参考左、参考右 | 48 kHz，8 声道，S16_LE |
+| `iipb_output.wav` | DSP 单声道输出经 `output.convert` 重采样 | 44.1 kHz，单声道，S16_LE |
+
+只有输出录音分支重采样，虚拟卡播放仍为 48 kHz。`process_block` 暂时留空，引擎在每次回调前清零输出，因此输出录音和虚拟卡第 1、2 路为静音。USB 旁路和 APE 扬声器仍正常工作。
+
+## 接入厂商算法
+
+沿用当前音频规格时，只需修改 `CMakeLists.txt` 和 `algorithm.c`。例如将 `vendor.h` 和 `libvendor.so` 放入示例的 `vendor/` 目录，在 `CMakeLists.txt` 末尾添加以下两行。
+
+```cmake
+target_include_directories(iipb PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/vendor")
+target_link_libraries(iipb PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/libvendor.so")
+```
+
+在 `algorithm.c` 包含厂商头文件，按厂商接口填入以下三处。
+
+| 函数 | 接入方式 |
+|---|---|
+| `algorithm_create` | 在 `ae_create_dsp` 前初始化算法，将句柄保存到 `algo->handle`。初始化失败时返回 `AE_FAILED`，跳过节点注册。 |
+| `process_block` | 使用同一个句柄处理 `input`，将结果写入 `output`。按本次 `frames` 和配置的声道数计算长度。缓冲区仅在本次回调期间有效。 |
+| `algorithm_close` | 释放已创建的句柄。若尚未创建句柄，直接返回。 |
+
+主线程在正常退出和启动失败时都会先调用 `ae_destroy`，等 DSP 回调退出后再调用 `algorithm_close`。即使节点注册或后续建图失败，已保存的句柄也统一在这里释放。
+
+若算法需要其他 PCM 格式，调整 `algorithm.h` 中的 `DSP_FORMAT`。若声道布局变化，还需同步调整 `iipb.c` 中的输入和播放映射。
